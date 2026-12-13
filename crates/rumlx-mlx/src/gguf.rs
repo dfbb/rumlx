@@ -710,6 +710,25 @@ impl GgufSsdTableHandle {
         Ok(())
     }
 
+    /// Reads raw bytes at `rel_byte_offset` within this SSD table via thread-safe `pread` (`F_NOCACHE`).
+    pub fn read_range_bytes(&self, rel_byte_offset: u64, dst: &mut [u8]) -> Result<(), MlxError> {
+        let end = rel_byte_offset
+            .checked_add(dst.len() as u64)
+            .ok_or_else(|| MlxError::InvalidArg("SSD range offset overflow".into()))?;
+        if end > self.byte_len {
+            return Err(MlxError::InvalidArg(format!(
+                "SSD read range [{rel_byte_offset}..{end}] exceeds byte_len {} for `{}`",
+                self.byte_len, self.name
+            )));
+        }
+        let off = self
+            .file_offset
+            .checked_add(rel_byte_offset)
+            .ok_or_else(|| MlxError::InvalidArg("SSD file offset overflow".into()))?;
+        self.file.read_exact_at(dst, off)?;
+        Ok(())
+    }
+
     /// Reads and dequantizes a single row from SSD directly into FP32 values.
     pub fn dequantize_row_f32(&self, row_idx: u64) -> Result<Vec<f32>, MlxError> {
         let mut raw = vec![0u8; self.row_bytes as usize];
@@ -717,6 +736,62 @@ impl GgufSsdTableHandle {
         let mut out = vec![0.0f32; self.row_dim as usize];
         dequantize_ggml_row_f32(self.ggml_type, &raw, self.row_dim as usize, &mut out)?;
         Ok(out)
+    }
+}
+
+/// Row-wise reverse permutation (`tiled -> grouped`) applied while streaming a
+/// quantized GGUF projection matrix into `MDGG0001` planar tiles without
+/// dequantizing or exceeding the 32 MiB staging cap.
+///
+/// For destination row `row >= from_row`, grouped V-head
+/// `h = (row - from_row) / head_rows` pulls from GGUF tiled V-head
+/// `src_h = (h % ratio) * num_k_heads + (h / ratio)`, where
+/// `ratio = num_v_heads / num_k_heads`. Rows `< from_row` stay identity-mapped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GgufTiledVHeadRowOrder {
+    pub from_row: usize,
+    pub num_k_heads: usize,
+    pub num_v_heads: usize,
+    pub head_rows: usize,
+}
+
+impl GgufTiledVHeadRowOrder {
+    pub fn validate(&self, total_rows: usize) -> Result<(), MlxError> {
+        if self.num_k_heads == 0
+            || self.num_v_heads == 0
+            || self.head_rows == 0
+            || !self.num_v_heads.is_multiple_of(self.num_k_heads)
+        {
+            return Err(MlxError::InvalidArg(format!(
+                "invalid GgufTiledVHeadRowOrder: {self:?}"
+            )));
+        }
+        let needed = self
+            .from_row
+            .checked_add(self.num_v_heads * self.head_rows)
+            .ok_or_else(|| MlxError::InvalidArg("GgufTiledVHeadRowOrder overflow".into()))?;
+        if needed > total_rows {
+            return Err(MlxError::ShapeMismatch(format!(
+                "GgufTiledVHeadRowOrder requires {needed} rows, tensor has {total_rows}"
+            )));
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub fn source_row(&self, dst_row: usize) -> usize {
+        if dst_row < self.from_row {
+            return dst_row;
+        }
+        let rel = dst_row - self.from_row;
+        let h = rel / self.head_rows;
+        if h >= self.num_v_heads {
+            return dst_row;
+        }
+        let in_head = rel % self.head_rows;
+        let ratio = self.num_v_heads / self.num_k_heads;
+        let src_h = (h % ratio) * self.num_k_heads + (h / ratio);
+        self.from_row + src_h * self.head_rows + in_head
     }
 }
 
@@ -888,6 +963,52 @@ impl GgufArchive {
             },
             stats,
         ))
+    }
+
+    /// Streams a 2D tensor (`[K, N]` in GGUF) through `F_NOCACHE` <= 32 MiB staging
+    /// while applying a `tiled -> grouped` V-head row reverse permutation (`order`)
+    /// directly in native GGML row bytes before GPU `MDGG0001` repacking.
+    pub fn load_mdgg_linear_permuted(
+        &self,
+        name: &str,
+        order: GgufTiledVHeadRowOrder,
+    ) -> Result<GgufLinear, MlxError> {
+        let info = self.require_tensor(name)?;
+        if info.dims.len() != 2 {
+            return Err(MlxError::ShapeMismatch(format!(
+                "load_mdgg_linear_permuted expects 2-D tensor `[K, N]`, got `{name}` dims={:?}",
+                info.dims
+            )));
+        }
+        let k = info.dims[0] as usize;
+        let n = info.dims[1] as usize;
+        if n == 0 || !n.is_multiple_of(QUANT_TILE_ROWS) {
+            return Err(MlxError::ShapeMismatch(format!(
+                "load_mdgg_linear_permuted requires N multiple of 64, got `{name}` N={n}"
+            )));
+        }
+        order.validate(n)?;
+        let fmt = GgufQuantFormat::from_ggml_type(info.ggml_type, k)?;
+        let file = &self.shard_files[info.shard_index];
+        let (p0, p1, meta, _stats) = repack_file_rows_to_mdgg_permuted(
+            file,
+            info.file_offset,
+            info.ggml_type,
+            fmt,
+            k,
+            n,
+            self.max_staging_bytes,
+            order,
+        )?;
+        Ok(GgufLinear {
+            plane0: p0,
+            plane1: p1,
+            meta,
+            fmt,
+            in_features: k,
+            out_features: n,
+            bias: None,
+        })
     }
 
     /// Streams a 3D MoE expert stack (`[K, N, E]` in GGUF -> logical `[E, N, K]`)
@@ -1351,6 +1472,48 @@ fn repack_file_rows_to_mdgg(
                 .ok_or_else(|| MlxError::InvalidArg("GGUF chunk file offset overflow".into()))?;
             file.read_exact_at(dst, off)?;
             let _ = chunk_rows;
+            Ok(())
+        },
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn repack_file_rows_to_mdgg_permuted(
+    file: &File,
+    file_offset: u64,
+    ggml_type: GgmlType,
+    fmt: GgufQuantFormat,
+    in_features: usize,
+    total_rows: usize,
+    max_staging_bytes: usize,
+    order: GgufTiledVHeadRowOrder,
+) -> Result<(MlxArray, Option<MlxArray>, MlxArray, GgufStagingStats), MlxError> {
+    let src_row_bytes = ggml_type.row_bytes(in_features as u64)? as usize;
+    repack_chunks_to_mdgg(
+        ggml_type,
+        fmt,
+        in_features,
+        total_rows,
+        max_staging_bytes,
+        |row_start, chunk_rows, dst| {
+            let mut i = 0usize;
+            while i < chunk_rows {
+                let src0 = order.source_row(row_start + i);
+                let mut run_len = 1usize;
+                while i + run_len < chunk_rows
+                    && order.source_row(row_start + i + run_len) == src0 + run_len
+                {
+                    run_len += 1;
+                }
+                let off = file_offset
+                    .checked_add((src0 as u64) * (src_row_bytes as u64))
+                    .ok_or_else(|| {
+                        MlxError::InvalidArg("GGUF permuted chunk file offset overflow".into())
+                    })?;
+                let dst_slice = &mut dst[i * src_row_bytes..(i + run_len) * src_row_bytes];
+                file.read_exact_at(dst_slice, off)?;
+                i += run_len;
+            }
             Ok(())
         },
     )

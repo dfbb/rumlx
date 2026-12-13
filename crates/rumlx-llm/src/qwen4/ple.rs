@@ -23,12 +23,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread::JoinHandle;
 
+use lru::LruCache;
 use memmap2::Mmap;
 use parking_lot::Mutex;
 use rumlx_mlx::{
-    CompiledFn, Dtype, Linear, MaybeQuantizedLinear, MlxArray, MlxError, QuantMode, RmsNorm,
-    RmsNormConfig, SafetensorsLoader, VerifyTree, metal_is_available, normalize_conv1d_weight, ops,
-    primitives,
+    CompiledFn, Dtype, GgufArchive, GgufQuantFormat, GgufSsdTableHandle, GgufTensorClass, Linear,
+    MaybeQuantizedLinear, MlxArray, MlxError, QuantMode, RmsNorm, RmsNormConfig,
+    SafetensorsLoader, VerifyTree, metal_is_available, normalize_conv1d_weight, ops, primitives,
 };
 use safetensors::SafeTensors;
 
@@ -61,6 +62,12 @@ pub struct PleGpuGatherOutput {
     /// Updated trailing token context `[B, ngram_size - 1]` (`Int64`) kept resident on GPU.
     pub next_history: MlxArray,
 }
+
+/// Hard LRU memory ceiling for [`SsdPleRowCache`] (**237 MiB**, matching §5.1.3).
+///
+/// For Flash-Next's 90 B/row `IQ4_NL` `per_layer_token_embd.weight` table (26.822 GiB on disk),
+/// 237 MiB caches ~2.76 million compressed rows without breaching the 58 GiB RSS gate.
+pub const PLE_ROW_CACHE_MAX_BYTES: usize = 237 * 1024 * 1024;
 
 /// Maximum byte gap between sorted SSD PLE row offsets merged into a single `pread` call (64 KiB).
 const PLE_PREAD_MAX_GAP: usize = 64 * 1024;
@@ -1576,10 +1583,441 @@ impl SsdShardedEmbedding {
     }
 }
 
+enum SsdPleRowSource {
+    Gguf(GgufSsdTableHandle),
+    Safetensors(SsdShardedEmbedding),
+}
+
+struct SsdPleLruState {
+    cache: LruCache<u64, Vec<u8>>,
+    current_bytes: usize,
+}
+
+/// Byte-bounded LRU row cache (hard ceiling [`PLE_ROW_CACHE_MAX_BYTES`] = 237 MiB)
+/// layered in front of SSD-resident PLE tables (both GGUF `IQ4_NL` `F_NOCACHE` `pread`
+/// and safetensors [`SsdShardedEmbedding`]).
+///
+/// For GGUF `per_layer_token_embd.weight` (`IQ4_NL`, 90 B/row, 160 dims/head), the LRU
+/// stores compact compressed GGML row bytes (90 B/entry), coalesces cache-miss `pread`s
+/// within 64 KiB gaps across up to 8 threads, and dequantizes on the fly into FP32/BF16
+/// for 16-head concat (`16 * 160 = 2560`).
+pub struct SsdPleRowCache {
+    source: SsdPleRowSource,
+    head_dim: usize,
+    max_bytes: usize,
+    state: Mutex<SsdPleLruState>,
+    hits: AtomicU64,
+    misses: AtomicU64,
+}
+
+impl std::fmt::Debug for SsdPleRowCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let cur = self.current_bytes();
+        let kind = match &self.source {
+            SsdPleRowSource::Gguf(h) => format!("Gguf({}:{})", h.name, h.ggml_type.name()),
+            SsdPleRowSource::Safetensors(_) => "Safetensors".to_string(),
+        };
+        f.debug_struct("SsdPleRowCache")
+            .field("source", &kind)
+            .field("head_dim", &self.head_dim)
+            .field("current_bytes", &cur)
+            .field("max_bytes", &self.max_bytes)
+            .field("hits", &self.hit_count())
+            .field("misses", &self.miss_count())
+            .finish()
+    }
+}
+
+impl SsdPleRowCache {
+    /// Creates a row cache over a GGUF `SsdStreamingRows` table (e.g., `per_layer_token_embd.weight`),
+    /// enforcing `max_bytes <= PLE_ROW_CACHE_MAX_BYTES` (237 MiB).
+    pub fn from_gguf(handle: GgufSsdTableHandle, max_bytes: usize) -> Self {
+        let head_dim = handle.row_dim as usize;
+        Self {
+            source: SsdPleRowSource::Gguf(handle),
+            head_dim,
+            max_bytes: max_bytes.min(PLE_ROW_CACHE_MAX_BYTES),
+            state: Mutex::new(SsdPleLruState {
+                cache: LruCache::unbounded(),
+                current_bytes: 0,
+            }),
+            hits: AtomicU64::new(0),
+            misses: AtomicU64::new(0),
+        }
+    }
+
+    /// Creates a row cache over a safetensors [`SsdShardedEmbedding`],
+    /// enforcing `max_bytes <= PLE_ROW_CACHE_MAX_BYTES` (237 MiB).
+    pub fn from_safetensors(ssd: SsdShardedEmbedding, max_bytes: usize) -> Self {
+        let head_dim = ssd.head_dim;
+        Self {
+            source: SsdPleRowSource::Safetensors(ssd),
+            head_dim,
+            max_bytes: max_bytes.min(PLE_ROW_CACHE_MAX_BYTES),
+            state: Mutex::new(SsdPleLruState {
+                cache: LruCache::unbounded(),
+                current_bytes: 0,
+            }),
+            hits: AtomicU64::new(0),
+            misses: AtomicU64::new(0),
+        }
+    }
+
+    #[inline]
+    pub fn max_bytes(&self) -> usize {
+        self.max_bytes
+    }
+
+    #[inline]
+    pub fn current_bytes(&self) -> usize {
+        self.state.lock().current_bytes
+    }
+
+    #[inline]
+    pub fn hit_count(&self) -> u64 {
+        self.hits.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub fn miss_count(&self) -> u64 {
+        self.misses.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub fn head_dim(&self) -> usize {
+        self.head_dim
+    }
+
+    /// Releases all cached rows immediately (used by `idle_release_secs` / memory pressure hooks).
+    pub fn clear(&self) {
+        let mut st = self.state.lock();
+        st.cache.clear();
+        st.current_bytes = 0;
+    }
+
+    pub fn prefetch_async(&self, indices: Vec<i64>) {
+        if let SsdPleRowSource::Safetensors(ssd) = &self.source {
+            ssd.prefetch_async(indices);
+        }
+    }
+
+    pub fn prefetch_stats(&self) -> (u64, u64) {
+        match &self.source {
+            SsdPleRowSource::Safetensors(ssd) => ssd.prefetch_stats(),
+            SsdPleRowSource::Gguf(_) => (self.hit_count(), self.miss_count()),
+        }
+    }
+
+    fn insert_cached_rows(&self, entries: Vec<(u64, Vec<u8>)>) {
+        if self.max_bytes == 0 || entries.is_empty() {
+            return;
+        }
+        let mut st = self.state.lock();
+        for (row_idx, bytes) in entries {
+            let entry_len = bytes.len();
+            if entry_len == 0 || entry_len > self.max_bytes {
+                continue;
+            }
+            if st.cache.contains(&row_idx) {
+                let _ = st.cache.get(&row_idx);
+                continue;
+            }
+            while st.current_bytes + entry_len > self.max_bytes {
+                if let Some((_, evicted)) = st.cache.pop_lru() {
+                    st.current_bytes = st.current_bytes.saturating_sub(evicted.len());
+                } else {
+                    break;
+                }
+            }
+            if st.current_bytes + entry_len <= self.max_bytes {
+                if let Some(prev) = st.cache.put(row_idx, bytes) {
+                    st.current_bytes = st.current_bytes.saturating_sub(prev.len());
+                }
+                st.current_bytes += entry_len;
+            }
+        }
+    }
+
+    /// Looks up flattened 1-D row indices `[N]` -> `[N, head_dim]` (`Float32`).
+    pub fn lookup_flat(&self, indices: &[i64]) -> Result<MlxArray, MlxError> {
+        if indices.is_empty() {
+            return MlxArray::zeros(&[0, self.head_dim as i32], Dtype::Float32);
+        }
+        match &self.source {
+            SsdPleRowSource::Gguf(handle) => self.lookup_flat_gguf(handle, indices),
+            SsdPleRowSource::Safetensors(ssd) => self.lookup_flat_safetensors(ssd, indices),
+        }
+    }
+
+    /// Looks up flattened `[B * L * num_heads]` row indices and concatenates heads into
+    /// `[B, L, num_heads * head_dim]` (e.g. `[B, L, 16 * 160 = 2560]` for Flash-Next).
+    pub fn lookup_16head_concat(
+        &self,
+        indices: &[i64],
+        batch: usize,
+        seq_len: usize,
+        num_heads: usize,
+    ) -> Result<MlxArray, MlxError> {
+        let expected = batch * seq_len * num_heads;
+        if indices.len() != expected {
+            return Err(MlxError::ShapeMismatch(format!(
+                "SsdPleRowCache::lookup_16head_concat indices len {} != B*L*H ({expected})",
+                indices.len()
+            )));
+        }
+        let flat = self.lookup_flat(indices)?;
+        flat.reshape(&[batch as i32, seq_len as i32, (num_heads * self.head_dim) as i32])
+    }
+
+    fn lookup_flat_gguf(
+        &self,
+        handle: &GgufSsdTableHandle,
+        indices: &[i64],
+    ) -> Result<MlxArray, MlxError> {
+        let row_bytes = handle.row_bytes as usize;
+        let head_dim = self.head_dim;
+
+        // Deduplicate requested row indices while preserving output order via `inverse_pos`.
+        let mut unique_rows: Vec<u64> = Vec::with_capacity(indices.len());
+        let mut row_to_pos: HashMap<u64, usize> = HashMap::with_capacity(indices.len());
+        let mut inverse_pos: Vec<usize> = Vec::with_capacity(indices.len());
+        for &raw_idx in indices {
+            if raw_idx < 0 || (raw_idx as u64) >= handle.num_rows {
+                return Err(MlxError::InvalidArg(format!(
+                    "GGUF PLE row index {raw_idx} out of bounds for `{}` (num_rows={})",
+                    handle.name, handle.num_rows
+                )));
+            }
+            let r = raw_idx as u64;
+            let pos = match row_to_pos.get(&r) {
+                Some(&p) => p,
+                None => {
+                    let p = unique_rows.len();
+                    unique_rows.push(r);
+                    row_to_pos.insert(r, p);
+                    p
+                }
+            };
+            inverse_pos.push(pos);
+        }
+
+        let unique_count = unique_rows.len();
+        let mut raw_slots: Vec<Vec<u8>> = vec![Vec::new(); unique_count];
+        let mut misses: Vec<(usize, u64)> = Vec::new();
+        {
+            let mut st = self.state.lock();
+            let mut local_hits = 0u64;
+            let mut local_misses = 0u64;
+            for (pos, &row_idx) in unique_rows.iter().enumerate() {
+                if let Some(cached) = st.cache.get(&row_idx) {
+                    raw_slots[pos] = cached.clone();
+                    local_hits += 1;
+                } else {
+                    misses.push((pos, row_idx));
+                    local_misses += 1;
+                }
+            }
+            self.hits.fetch_add(local_hits, Ordering::Relaxed);
+            self.misses.fetch_add(local_misses, Ordering::Relaxed);
+        }
+
+        if !misses.is_empty() {
+            misses.sort_unstable_by_key(|&(_, row_idx)| row_idx);
+
+            // Coalesce sorted row misses into contiguous `pread` spans within 64 KiB gap / 4 MiB max span.
+            struct Span {
+                start_byte: u64,
+                end_byte: u64,
+                items: Vec<(usize, u64, usize)>, // (unique_pos, row_idx, offset_in_span)
+            }
+            let mut spans: Vec<Span> = Vec::new();
+            for &(pos, row_idx) in &misses {
+                let row_start = row_idx * (row_bytes as u64);
+                let row_end = row_start + (row_bytes as u64);
+                let merge = spans.last().is_some_and(|s| {
+                    let gap = row_start.saturating_sub(s.end_byte);
+                    let new_len = row_end.saturating_sub(s.start_byte);
+                    gap <= PLE_PREAD_MAX_GAP as u64 && new_len <= PLE_PREAD_MAX_SPAN as u64
+                });
+                if merge {
+                    let s = spans.last_mut().unwrap();
+                    let rel = (row_start - s.start_byte) as usize;
+                    s.end_byte = s.end_byte.max(row_end);
+                    s.items.push((pos, row_idx, rel));
+                } else {
+                    spans.push(Span {
+                        start_byte: row_start,
+                        end_byte: row_end,
+                        items: vec![(pos, row_idx, 0)],
+                    });
+                }
+            }
+
+            type FetchedRow = (usize, u64, Vec<u8>);
+            let mut fetched: Vec<FetchedRow> = Vec::with_capacity(misses.len());
+            if spans.len() <= 2 {
+                let mut span_buf = Vec::new();
+                for span in &spans {
+                    let span_len = (span.end_byte - span.start_byte) as usize;
+                    span_buf.resize(span_len, 0u8);
+                    handle.read_range_bytes(span.start_byte, &mut span_buf)?;
+                    for &(pos, row_idx, rel) in &span.items {
+                        fetched.push((pos, row_idx, span_buf[rel..rel + row_bytes].to_vec()));
+                    }
+                }
+            } else {
+                let num_threads = spans.len().min(PLE_PREAD_MAX_THREADS);
+                let chunk_size = spans.len().div_ceil(num_threads);
+                let results: Vec<Result<Vec<FetchedRow>, MlxError>> =
+                    std::thread::scope(|s| {
+                        let mut handles = Vec::with_capacity(num_threads);
+                        for chunk in spans.chunks(chunk_size) {
+                            handles.push(s.spawn(move || {
+                                let mut local = Vec::new();
+                                let mut span_buf = Vec::new();
+                                for span in chunk {
+                                    let span_len = (span.end_byte - span.start_byte) as usize;
+                                    span_buf.resize(span_len, 0u8);
+                                    handle.read_range_bytes(span.start_byte, &mut span_buf)?;
+                                    for &(pos, row_idx, rel) in &span.items {
+                                        local.push((
+                                            pos,
+                                            row_idx,
+                                            span_buf[rel..rel + row_bytes].to_vec(),
+                                        ));
+                                    }
+                                }
+                                Ok(local)
+                            }));
+                        }
+                        handles
+                            .into_iter()
+                            .map(|h| {
+                                h.join().unwrap_or_else(|_| {
+                                    Err(MlxError::CApi("GGUF PLE pread worker panicked".into()))
+                                })
+                            })
+                            .collect()
+                    });
+                for r in results {
+                    fetched.extend(r?);
+                }
+            }
+
+            let mut to_cache = Vec::with_capacity(fetched.len());
+            for (pos, row_idx, bytes) in fetched {
+                to_cache.push((row_idx, bytes.clone()));
+                raw_slots[pos] = bytes;
+            }
+            self.insert_cached_rows(to_cache);
+        }
+
+        // Dequantize unique rows from GGML format into FP32.
+        let mut unique_f32 = vec![0.0f32; unique_count * head_dim];
+        for (pos, raw) in raw_slots.iter().enumerate() {
+            let dst = &mut unique_f32[pos * head_dim..(pos + 1) * head_dim];
+            rumlx_mlx::gguf::dequantize_ggml_row_f32(handle.ggml_type, raw, head_dim, dst)?;
+        }
+
+        // Gather in original index order.
+        let mut out_f32 = vec![0.0f32; indices.len() * head_dim];
+        for (i, &u_pos) in inverse_pos.iter().enumerate() {
+            out_f32[i * head_dim..(i + 1) * head_dim]
+                .copy_from_slice(&unique_f32[u_pos * head_dim..(u_pos + 1) * head_dim]);
+        }
+        MlxArray::from_slice_f32(&out_f32, &[indices.len() as i32, head_dim as i32])
+    }
+
+    fn lookup_flat_safetensors(
+        &self,
+        ssd: &SsdShardedEmbedding,
+        indices: &[i64],
+    ) -> Result<MlxArray, MlxError> {
+        let head_dim = self.head_dim;
+        let row_bytes = head_dim * std::mem::size_of::<f32>();
+
+        let mut unique_rows: Vec<u64> = Vec::with_capacity(indices.len());
+        let mut row_to_pos: HashMap<u64, usize> = HashMap::with_capacity(indices.len());
+        let mut inverse_pos: Vec<usize> = Vec::with_capacity(indices.len());
+        for &raw_idx in indices {
+            if raw_idx < 0 || (raw_idx as usize) >= ssd.total_rows() {
+                return Err(MlxError::InvalidArg(format!(
+                    "Safetensors PLE row index {raw_idx} out of bounds (total_rows={})",
+                    ssd.total_rows()
+                )));
+            }
+            let r = raw_idx as u64;
+            let pos = match row_to_pos.get(&r) {
+                Some(&p) => p,
+                None => {
+                    let p = unique_rows.len();
+                    unique_rows.push(r);
+                    row_to_pos.insert(r, p);
+                    p
+                }
+            };
+            inverse_pos.push(pos);
+        }
+
+        let unique_count = unique_rows.len();
+        let mut unique_f32 = vec![0.0f32; unique_count * head_dim];
+        let mut miss_positions: Vec<usize> = Vec::new();
+        let mut miss_ids: Vec<i64> = Vec::new();
+        {
+            let mut st = self.state.lock();
+            let mut local_hits = 0u64;
+            let mut local_misses = 0u64;
+            for (pos, &row_idx) in unique_rows.iter().enumerate() {
+                if let Some(cached) = st.cache.get(&row_idx)
+                    && cached.len() == row_bytes
+                {
+                    let dst = &mut unique_f32[pos * head_dim..(pos + 1) * head_dim];
+                    let f32_slice: &[f32] = bytemuck::cast_slice(cached);
+                    dst.copy_from_slice(f32_slice);
+                    local_hits += 1;
+                } else {
+                    miss_positions.push(pos);
+                    miss_ids.push(row_idx as i64);
+                    local_misses += 1;
+                }
+            }
+            self.hits.fetch_add(local_hits, Ordering::Relaxed);
+            self.misses.fetch_add(local_misses, Ordering::Relaxed);
+        }
+
+        let mut preferred_dtype = Dtype::Float32;
+        if !miss_ids.is_empty() {
+            let fetched_arr = ssd.lookup_flat(&miss_ids)?;
+            preferred_dtype = fetched_arr.dtype();
+            let fetched_f32 = fetched_arr.astype(Dtype::Float32)?.to_vec_f32()?;
+            let mut to_cache = Vec::with_capacity(miss_positions.len());
+            for (i, &pos) in miss_positions.iter().enumerate() {
+                let row = &fetched_f32[i * head_dim..(i + 1) * head_dim];
+                unique_f32[pos * head_dim..(pos + 1) * head_dim].copy_from_slice(row);
+                to_cache.push((unique_rows[pos], bytemuck::cast_slice(row).to_vec()));
+            }
+            self.insert_cached_rows(to_cache);
+        }
+
+        let mut out_f32 = vec![0.0f32; indices.len() * head_dim];
+        for (i, &u_pos) in inverse_pos.iter().enumerate() {
+            out_f32[i * head_dim..(i + 1) * head_dim]
+                .copy_from_slice(&unique_f32[u_pos * head_dim..(u_pos + 1) * head_dim]);
+        }
+        let arr = MlxArray::from_slice_f32(&out_f32, &[indices.len() as i32, head_dim as i32])?;
+        if preferred_dtype != Dtype::Float32 {
+            arr.astype(preferred_dtype)
+        } else {
+            Ok(arr)
+        }
+    }
+}
+
 #[derive(Debug)]
 pub enum NgramEmbeddingBackend {
     InRam(InRamShardedEmbedding),
     Ssd(SsdShardedEmbedding),
+    RowCached(SsdPleRowCache),
 }
 
 impl NgramEmbeddingBackend {
@@ -1587,12 +2025,15 @@ impl NgramEmbeddingBackend {
         match self {
             Self::InRam(ram) => ram.lookup_flat(indices),
             Self::Ssd(ssd) => ssd.lookup_flat(indices),
+            Self::RowCached(cache) => cache.lookup_flat(indices),
         }
     }
 
     pub fn prefetch_async(&self, indices: Vec<i64>) {
-        if let Self::Ssd(ssd) = self {
-            ssd.prefetch_async(indices);
+        match self {
+            Self::InRam(_) => {}
+            Self::Ssd(ssd) => ssd.prefetch_async(indices),
+            Self::RowCached(cache) => cache.prefetch_async(indices),
         }
     }
 
@@ -1600,6 +2041,13 @@ impl NgramEmbeddingBackend {
         match self {
             Self::InRam(_) => (0, 0),
             Self::Ssd(ssd) => ssd.prefetch_stats(),
+            Self::RowCached(cache) => cache.prefetch_stats(),
+        }
+    }
+
+    pub fn clear_row_cache(&self) {
+        if let Self::RowCached(cache) = self {
+            cache.clear();
         }
     }
 }
@@ -2125,12 +2573,18 @@ impl Qwen4PleLayer {
                     weight_scale,
                 )?)
             }
-            ResolvedPleMode::Ssd => NgramEmbeddingBackend::Ssd(SsdShardedEmbedding::open(
-                loader,
-                ple_prefix,
-                &shard_sizes,
-                config.head_dim(),
-            )?),
+            ResolvedPleMode::Ssd => {
+                let ssd = SsdShardedEmbedding::open(
+                    loader,
+                    ple_prefix,
+                    &shard_sizes,
+                    config.head_dim(),
+                )?;
+                NgramEmbeddingBackend::RowCached(SsdPleRowCache::from_safetensors(
+                    ssd,
+                    PLE_ROW_CACHE_MAX_BYTES,
+                ))
+            }
             ResolvedPleMode::Off => {
                 return Err(MlxError::InvalidArg(
                     "Qwen4PleLayer::load called with ResolvedPleMode::Off".into(),
@@ -2196,6 +2650,144 @@ impl Qwen4PleLayer {
         })
     }
 
+    /// Loads `blk.{layer_idx}.ple_*` and `per_layer_token_embd.weight` from a native GGUF
+    /// archive (`qwen4exp` format), using 1-centered RMSNorms (`zero_centered_unshifted = false`)
+    /// and a byte-capped [`SsdPleRowCache`] (`<= 237 MiB`).
+    pub fn load_from_gguf(
+        archive: &GgufArchive,
+        layer_idx: usize,
+        config: PleConfig,
+        row_cache_max_bytes: usize,
+    ) -> Result<Self, MlxError> {
+        config.validate()?;
+        let (default_sizes, default_offsets, _, _, _) = config.table_layout()?;
+        let default_mults = build_layer_multipliers(
+            config.unigram_vocab_size,
+            config.ngram_size,
+            config.ple_layer_index,
+            config.seed,
+        );
+
+        let idx = archive.index();
+        let arch = idx.architecture().unwrap_or("qwen4exp");
+        let get_i64_vec = |suffix: &str, fallback: Vec<i64>| -> Vec<i64> {
+            let key = format!("{arch}.ple.{suffix}");
+            idx.get_i64_array(&key)
+                .or_else(|| {
+                    idx.get_u64_array(&key)
+                        .map(|v| v.into_iter().map(|x| x as i64).collect())
+                })
+                .filter(|v| !v.is_empty())
+                .unwrap_or(fallback)
+        };
+
+        let layer_multipliers = get_i64_vec("layer_multipliers", default_mults);
+        let head_vocab_sizes = get_i64_vec("head_vocab_sizes", default_sizes);
+        let head_offsets = get_i64_vec("head_offsets", default_offsets);
+
+        let handle = archive.open_ssd_streaming_rows("per_layer_token_embd.weight")?;
+        if handle.row_dim as usize != config.head_dim() {
+            return Err(MlxError::ShapeMismatch(format!(
+                "GGUF per_layer_token_embd row_dim {} != expected head_dim {}",
+                handle.row_dim,
+                config.head_dim()
+            )));
+        }
+        let backend = NgramEmbeddingBackend::RowCached(SsdPleRowCache::from_gguf(
+            handle,
+            row_cache_max_bytes,
+        ));
+
+        let load_gguf_proj = |name: &str| -> Result<MaybeQuantizedLinear, MlxError> {
+            let info = idx.tensor(name).ok_or_else(|| {
+                MlxError::InvalidArg(format!("GGUF PLE projection missing: `{name}`"))
+            })?;
+            match rumlx_mlx::gguf::classify_tensor(info) {
+                GgufTensorClass::MdggPlanar
+                    if info.dims.len() == 2
+                        && (info.dims[1] as usize).is_multiple_of(64)
+                        && GgufQuantFormat::from_ggml_type(info.ggml_type, info.dims[0] as usize)
+                            .is_ok() =>
+                {
+                    Ok(MaybeQuantizedLinear::Gguf(archive.load_mdgg_linear(name)?))
+                }
+                GgufTensorClass::SmallQuantDequant => {
+                    let w = archive.load_small_quant_dequant(name, Dtype::BFloat16)?;
+                    Ok(MaybeQuantizedLinear::Dense(Linear::from_weights(w, None)))
+                }
+                _ => {
+                    let w = archive.load_native_float(name)?;
+                    Ok(MaybeQuantizedLinear::Dense(Linear::from_weights(w, None)))
+                }
+            }
+        };
+
+        let prefix = format!("blk.{layer_idx}");
+        let key_proj = load_gguf_proj(&format!("{prefix}.ple_key.weight"))?;
+        let value_proj = load_gguf_proj(&format!("{prefix}.ple_value.weight"))?;
+
+        // GGUF qwen4exp RMSNorm weights are 1-centered (never apply +1 shift!).
+        let norm_cfg = RmsNormConfig {
+            eps: config.rms_norm_eps,
+            zero_centered_unshifted: false,
+            group_size: Some(config.hidden_size),
+            compute_f32: true,
+        };
+        let norm_key = RmsNorm::from_weight(
+            archive.load_native_float(&format!("{prefix}.ple_norm_key.weight"))?,
+            norm_cfg,
+        )?;
+        let norm_query = RmsNorm::from_weight(
+            archive.load_native_float(&format!("{prefix}.ple_norm_query.weight"))?,
+            norm_cfg,
+        )?;
+        let norm_conv = RmsNorm::from_weight(
+            archive.load_native_float(&format!("{prefix}.ple_norm_conv.weight"))?,
+            norm_cfg,
+        )?;
+
+        let conv1d_weight = normalize_conv1d_weight(
+            archive.load_native_float(&format!("{prefix}.ple_conv1d.weight"))?,
+            config.hc_hidden_size() as i32,
+            config.conv_kernel_size as i32,
+        )?;
+        let conv1d_weight_nlc = conv1d_weight.reshape(&[
+            config.hc_hidden_size() as i32,
+            config.conv_kernel_size as i32,
+            1,
+        ])?;
+
+        let gpu_layer_multipliers =
+            MlxArray::from_slice_i64(&layer_multipliers, &[layer_multipliers.len() as i32])?;
+        let gpu_head_vocab_sizes =
+            MlxArray::from_slice_i64(&head_vocab_sizes, &[head_vocab_sizes.len() as i32])?;
+        let gpu_head_offsets =
+            MlxArray::from_slice_i64(&head_offsets, &[head_offsets.len() as i32])?;
+
+        Ok(Self {
+            config,
+            layer_multipliers,
+            head_vocab_sizes,
+            head_offsets,
+            gpu_layer_multipliers,
+            gpu_head_vocab_sizes,
+            gpu_head_offsets,
+            backend,
+            key_proj,
+            value_proj,
+            norm_key,
+            norm_query,
+            norm_conv,
+            conv1d_weight,
+            conv1d_weight_nlc,
+        })
+    }
+
+    /// Clears the 237 MiB SSD PLE LRU row cache (no-op for resident tables).
+    pub fn clear_row_cache(&self) {
+        self.backend.clear_row_cache();
+    }
+
     /// Triggers background SSD PLE lookahead prefetch for the upcoming chunk `next_host_ids`
     /// given the `context_len` trailing tokens preceding it (`prev_context`).
     /// No-op when PLE is backed by RAM.
@@ -2205,7 +2797,11 @@ impl Qwen4PleLayer {
         batch: usize,
         next_host_ids: &[i64],
     ) {
-        if !matches!(self.backend, NgramEmbeddingBackend::Ssd(_)) || next_host_ids.is_empty() {
+        if !matches!(
+            self.backend,
+            NgramEmbeddingBackend::Ssd(_) | NgramEmbeddingBackend::RowCached(_)
+        ) || next_host_ids.is_empty()
+        {
             return;
         }
         let ctx_len = self.config.context_len();

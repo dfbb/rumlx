@@ -24,10 +24,12 @@ use std::path::Path;
 
 use rumlx_core::{GraphEdge, GraphNode, ModelGraphSpec, TraceRegistry};
 use rumlx_mlx::{
-    BatchKvCache, DeltaNetCache, Dtype, Embedding, GatedDeltaNetConfig, GatedDeltaNetLayer, Linear,
-    MaybeQuantizedEmbedding, MaybeQuantizedLinear, MlxArray, MlxError, MoeLayer, OutputGateAct,
-    QmmDispatchMode, RmsNormGated, SafetensorsLoader, VerifyTree, async_eval,
-    current_qmm_dispatch_mode, eval, ops, safe_clear_cache, with_qmm_dispatch_mode,
+    BatchKvCache, DeltaNetCache, Dtype, Embedding, GatedDeltaNetConfig, GatedDeltaNetLayer,
+    GgufArchive, GgufEmbedding, GgufQuantFormat, GgufSwitchLinear, GgufTensorClass,
+    GgufTiledVHeadRowOrder, KvQuantFormat, Linear, MaybeQuantizedEmbedding, MaybeQuantizedLinear,
+    MlxArray, MlxError, MoeLayer, OutputGateAct, QmmDispatchMode, RmsNormGated, SafetensorsLoader,
+    SharedMlp, SwitchGlu, SwitchLinear, VerifyTree, async_eval, current_qmm_dispatch_mode, eval,
+    ops, safe_clear_cache, with_qmm_dispatch_mode,
 };
 
 /// Lightweight inter-layer `async_eval` cadence across the 40-layer Qwen4 backbone so
@@ -339,6 +341,21 @@ impl Qwen4Cache {
         v_bits: Option<i32>,
         use_rht: bool,
     ) -> Self {
+        let kv_format = KvQuantFormat::from_legacy_bits(k_bits.or(v_bits));
+        Self::new_with_kv_format(config, kv_format, k_bits, v_bits, use_rht)
+    }
+
+    /// Creates a [`Qwen4Cache`] with explicit [`KvQuantFormat`] (`Full`, `Affine4`, `Affine8`,
+    /// `Nvfp4Gqa8`, `Nvfp4Gqa12`), protecting the final QSA layer on deep stacks when affine
+    /// quantization is active while using exact 4.5 bpw NVFP4 across all QSA layers when
+    /// `kv_format.is_nvfp4()`.
+    pub fn new_with_kv_format(
+        config: &Qwen4TextConfig,
+        kv_format: KvQuantFormat,
+        k_bits: Option<i32>,
+        v_bits: Option<i32>,
+        use_rht: bool,
+    ) -> Self {
         let layer_types = config.effective_layer_types();
         let num_full = layer_types
             .iter()
@@ -356,15 +373,31 @@ impl Qwen4Cache {
                     ),
                 ),
                 LayerType::FullAttention => {
-                    let quantize_this = (k_bits.is_some() || v_bits.is_some())
-                        && should_quantize_kv_layer(full_idx, num_full);
                     let seed = 0x517C_C1B7u64.wrapping_add(full_idx as u64);
-                    full_idx += 1;
-                    if quantize_this {
-                        LayerCache::Full(QsaCache::new_with_options(k_bits, v_bits, use_rht, seed))
+                    let use_this_full = if kv_format.is_nvfp4() {
+                        full_idx += 1;
+                        QsaCache::new_with_format(kv_format, None, None, false, 0)
                     } else {
-                        LayerCache::Full(QsaCache::new_with_options(None, None, false, 0))
-                    }
+                        let eff_k = k_bits.or(match kv_format {
+                            KvQuantFormat::Affine4 => Some(4),
+                            KvQuantFormat::Affine8 => Some(8),
+                            _ => None,
+                        });
+                        let eff_v = v_bits.or(match kv_format {
+                            KvQuantFormat::Affine4 => Some(4),
+                            KvQuantFormat::Affine8 => Some(8),
+                            _ => None,
+                        });
+                        let quantize_this = (eff_k.is_some() || eff_v.is_some())
+                            && should_quantize_kv_layer(full_idx, num_full);
+                        full_idx += 1;
+                        if quantize_this {
+                            QsaCache::new_with_options(eff_k, eff_v, use_rht, seed)
+                        } else {
+                            QsaCache::new_with_options(None, None, false, 0)
+                        }
+                    };
+                    LayerCache::Full(use_this_full)
                 }
             })
             .collect();
@@ -616,7 +649,7 @@ impl BatchQwen4Cache {
                                     singles.push(kv.clone());
                                     indexers.push(qsa.indexer.clone());
                                 }
-                                QsaKvStorage::Quantized(_) => {
+                                QsaKvStorage::Quantized(_) | QsaKvStorage::Nvfp4(_) => {
                                     return Err(MlxError::InvalidArg(
                                         "BatchQwen4Cache::merge requires full-precision KvCache"
                                             .into(),
@@ -1149,6 +1182,148 @@ impl DecoderLayer {
             true,
             zero_centered_unshifted,
         )?;
+
+        Ok(Self {
+            layer_idx,
+            layer_type,
+            attention,
+            mlp,
+            attn_hyper_connection,
+            mlp_hyper_connection,
+        })
+    }
+
+    /// Loads one `blk.{layer_idx}.*` decoder layer from a native `qwen4exp` GGUF archive,
+    /// applying full Splash/llama.cpp normalization:
+    /// - 7-tensor GDN `tiled -> grouped` V-head reverse permutation (`(h % ratio) * Hk + h / ratio`),
+    /// - `ssm_a` direct pass-through (`a_is_neg_exp = true`),
+    /// - `tiled_v_heads = true` for un-permutable quantized `ssm_out.weight` (`GDN_TILED_HEADS`),
+    /// - 1-centered RMSNorms (`zero_centered_unshifted = false`),
+    /// - Separate BF16 QSA indexer alongside quantized Q/K/V,
+    /// - 1-D `ffn_gate_inp_shexp.weight` reshaped to `[1, hidden_size]`.
+    pub fn load_from_gguf(
+        archive: &GgufArchive,
+        config: &Qwen4TextConfig,
+        layer_idx: usize,
+    ) -> Result<Self, MlxError> {
+        let layer_types = config.effective_layer_types();
+        let layer_type = layer_types[layer_idx];
+        let p = format!("blk.{layer_idx}");
+
+        let attention = match layer_type {
+            LayerType::LinearAttention => {
+                let dn_cfg = deltanet_config_from_text(config)?;
+                let hk = dn_cfg.num_k_heads as usize;
+                let hv = dn_cfg.num_v_heads as usize;
+                let dk = dn_cfg.key_head_dim as usize;
+                let dv = dn_cfg.value_head_dim as usize;
+                let key_rows = 2 * hk * dk;
+
+                let qkv_order = GgufTiledVHeadRowOrder {
+                    from_row: key_rows,
+                    num_k_heads: hk,
+                    num_v_heads: hv,
+                    head_rows: dv,
+                };
+                let gate_order = GgufTiledVHeadRowOrder {
+                    from_row: 0,
+                    num_k_heads: hk,
+                    num_v_heads: hv,
+                    head_rows: dv,
+                };
+
+                let in_proj_qkv = load_gguf_linear_maybe_permuted(
+                    archive,
+                    &format!("{p}.attn_qkv.weight"),
+                    Some(qkv_order),
+                )?;
+                let in_proj_z = load_gguf_linear_maybe_permuted(
+                    archive,
+                    &format!("{p}.attn_gate.weight"),
+                    Some(gate_order),
+                )?;
+
+                // `ssm_alpha` and `ssm_beta` are `[48, hidden]` (`SmallQuantDequant` / `NativeFloat`):
+                // load dense and apply 1-row-per-head `tiled -> grouped` reverse permute.
+                let load_ab = |name: &str| -> Result<MaybeQuantizedLinear, MlxError> {
+                    let info = archive.index().tensor(name).ok_or_else(|| {
+                        MlxError::InvalidArg(format!("GGUF GDN tensor missing: `{name}`"))
+                    })?;
+                    let raw = match rumlx_mlx::gguf::classify_tensor(info) {
+                        GgufTensorClass::NativeFloat => archive.load_native_float(name)?,
+                        _ => archive.load_small_quant_dequant(name, Dtype::BFloat16)?,
+                    };
+                    let perm = permute_qwen4exp_gdn_v_heads_grouped(&raw, 0, hk, hv, 1)?;
+                    Ok(MaybeQuantizedLinear::Dense(Linear::from_weights(perm, None)))
+                };
+                let in_proj_a = load_ab(&format!("{p}.ssm_alpha.weight"))?;
+                let in_proj_b = load_ab(&format!("{p}.ssm_beta.weight"))?;
+
+                let conv_raw = archive.load_native_float(&format!("{p}.ssm_conv1d.weight"))?;
+                let conv_norm_shape = normalize_conv1d_weight_for_gdn(
+                    conv_raw,
+                    dn_cfg.conv_dim(),
+                    dn_cfg.conv_kernel_size,
+                )?;
+                let conv1d_weight = permute_qwen4exp_gdn_v_heads_grouped(
+                    &conv_norm_shape,
+                    key_rows,
+                    hk,
+                    hv,
+                    dv,
+                )?;
+
+                let ssm_a_raw = archive.load_native_float(&format!("{p}.ssm_a"))?;
+                let ssm_a = permute_qwen4exp_gdn_v_heads_grouped(&ssm_a_raw, 0, hk, hv, 1)?;
+
+                let dt_raw = archive.load_native_float(&format!("{p}.ssm_dt.bias"))?;
+                let dt_bias = permute_qwen4exp_gdn_v_heads_grouped(&dt_raw, 0, hk, hv, 1)?;
+
+                let norm = RmsNormGated::from_weight(
+                    archive.load_native_float(&format!("{p}.ssm_norm.weight"))?,
+                    config.rms_norm_eps,
+                    dn_cfg.gate_act,
+                );
+                // `ssm_out.weight` stays in native GGUF tiled column order (`tiled_v_heads = true`).
+                let out_proj =
+                    load_gguf_linear_maybe_permuted(archive, &format!("{p}.ssm_out.weight"), None)?;
+
+                let dn = GatedDeltaNetLayer::from_parts_with_options(
+                    dn_cfg,
+                    in_proj_qkv,
+                    in_proj_z,
+                    in_proj_a,
+                    in_proj_b,
+                    conv1d_weight,
+                    ssm_a,
+                    dt_bias,
+                    norm,
+                    out_proj,
+                    true, // `ssm_a` is already `-exp(A_log)` — NEVER apply `-exp` again!
+                    true, // `GDN_TILED_HEADS`: match un-permutable `ssm_out.weight` columns!
+                )?;
+                AttentionBlock::Linear(dn)
+            }
+            LayerType::FullAttention => AttentionBlock::Full(QsaAttention::load_from_gguf(
+                archive,
+                &p,
+                config,
+                config.rope_parameters.rope_theta,
+            )?),
+        };
+
+        let mlp = load_gguf_moe_layer(
+            archive,
+            &p,
+            config.num_experts,
+            config.num_experts_per_tok,
+            config.norm_topk_prob,
+            config.hidden_size,
+        )?;
+        let attn_hyper_connection =
+            GatedResidual::load_from_gguf(archive, &format!("{p}.hc_attn"), config, true)?;
+        let mlp_hyper_connection =
+            GatedResidual::load_from_gguf(archive, &format!("{p}.hc_ffn"), config, true)?;
 
         Ok(Self {
             layer_idx,
@@ -1894,8 +2069,9 @@ impl Qwen4Model {
         Ok(fused)
     }
 
-    /// Loads `Qwen4-35B-A3B` (mixed-precision `oQ6e` / `oQ4e` / BF16) from `model_dir`
-    /// using mmap-backed [`SafetensorsLoader`].
+    /// Loads `Qwen4-35B-A3B` (mixed-precision `oQ6e` / `oQ4e` / BF16 safetensors) or native
+    /// `qwen4exp` GGUF (`Qwen3.8-Flash-Next-Uncensored-GGUF`, single `.gguf` file or directory)
+    /// automatically based on the checkpoint files present at `model_dir`.
     pub fn load_from_dir(
         model_id: &str,
         model_dir: &Path,
@@ -1904,6 +2080,15 @@ impl Qwen4Model {
         enable_mtp: bool,
         enable_dflash: bool,
     ) -> Result<Self, MlxError> {
+        if model_dir.is_file() || !model_dir.join("config.json").is_file() {
+            return Self::load_from_gguf(
+                model_id,
+                model_dir,
+                ple_mode,
+                language_only,
+                enable_dflash,
+            );
+        }
         let config = Qwen4MoeConfig::from_model_dir(model_dir)
             .map_err(|e| MlxError::InvalidArg(format!("failed to parse Qwen4 config.json: {e}")))?;
         let tc = &config.text_config;
@@ -2052,6 +2237,168 @@ impl Qwen4Model {
         })
     }
 
+    /// Loads a native `qwen4exp` GGUF model (single `.gguf` file, split shards, or directory
+    /// with optional paired `mmproj-*.gguf`) through the `F_NOCACHE` <= 32 MiB streaming pipeline,
+    /// applying full `qwen4exp` normalization (7-tensor GDN reverse permute + `GDN_TILED_HEADS`,
+    /// `ssm_a` direct pass-through, 1-centered RMSNorms, 0-based `ple.layers=[1]` -> Layer 1 with
+    /// 237 MiB `SsdPleRowCache`, separate BF16 QSA indexer, graceful `mtp = None`, and dual-frame
+    /// `mmproj` vision tower skipped under `language_only = true`).
+    pub fn load_from_gguf(
+        model_id: &str,
+        model_path: &Path,
+        ple_mode: ResolvedPleMode,
+        language_only: bool,
+        enable_dflash: bool,
+    ) -> Result<Self, MlxError> {
+        let archive = GgufArchive::open(model_path)?;
+        let config = Qwen4MoeConfig::from_gguf_index(archive.index())
+            .map_err(|e| MlxError::InvalidArg(format!("failed to parse GGUF qwen4exp metadata: {e}")))?;
+        let tc = &config.text_config;
+
+        tracing::info!(
+            model_path = %model_path.display(),
+            arch = archive.index().architecture().unwrap_or("qwen4exp"),
+            layers = tc.num_hidden_layers,
+            experts = tc.num_experts,
+            ?ple_mode,
+            language_only,
+            has_mmproj = archive.index().mmproj.is_some(),
+            "loading native GGUF Qwen4-MoE weights"
+        );
+
+        // Token embedding: `RawEmbedRows` (e.g. IQ3_S) or dense float fallback in synthetic tests.
+        let embed_info = archive.index().tensor("token_embd.weight").ok_or_else(|| {
+            MlxError::InvalidArg("GGUF model missing `token_embd.weight`".into())
+        })?;
+        let embed_tokens = match rumlx_mlx::gguf::classify_tensor(embed_info) {
+            GgufTensorClass::RawEmbedRows => {
+                let raw = archive.load_raw_embed_rows("token_embd.weight")?;
+                MaybeQuantizedEmbedding::Gguf(GgufEmbedding::from_raw_table(raw))
+            }
+            _ => {
+                let w = archive.load_native_float("token_embd.weight")?;
+                MaybeQuantizedEmbedding::Dense(Embedding::from_weight(w))
+            }
+        };
+
+        let hyper_connection_mixer =
+            GatedResidual::load_from_gguf(&archive, "output_hc", tc, false)?;
+
+        let lm_head = if !config.tie_word_embeddings
+            && archive.index().tensor("output.weight").is_some()
+        {
+            Some(load_gguf_linear_maybe_permuted(&archive, "output.weight", None)?)
+        } else {
+            None
+        };
+
+        let mut layers = Vec::with_capacity(tc.num_hidden_layers as usize);
+        for i in 0..tc.num_hidden_layers as usize {
+            layers.push(DecoderLayer::load_from_gguf(&archive, tc, i)?);
+            // Periodically clear MLX free-buffer pool during 50+ GiB GGUF streaming load
+            // so RSS never balloons past the 58 GiB budget during startup.
+            if (i + 1) % 4 == 0 {
+                safe_clear_cache()?;
+            }
+        }
+
+        let mut ple_layers = HashMap::new();
+        if ple_mode != ResolvedPleMode::Off
+            && archive.index().tensor("per_layer_token_embd.weight").is_some()
+        {
+            for &one_based in &tc.ple_layer_ids {
+                if one_based >= 1 {
+                    let layer_idx = (one_based - 1) as usize;
+                    if archive
+                        .index()
+                        .tensor(&format!("blk.{layer_idx}.ple_key.weight"))
+                        .is_some()
+                    {
+                        let ple_cfg = PleConfig::from_text_config(tc, layer_idx)?;
+                        let ple = Qwen4PleLayer::load_from_gguf(
+                            &archive,
+                            layer_idx,
+                            ple_cfg,
+                            crate::qwen4::ple::PLE_ROW_CACHE_MAX_BYTES,
+                        )?;
+                        ple_layers.insert(layer_idx, ple);
+                    }
+                }
+            }
+        }
+
+        // Graceful degradation when no built-in MTP tensors exist in GGUF.
+        let mtp = None;
+
+        // Paired dual-frame `mmproj-*.gguf` (skipped cleanly under `--language-only`).
+        let vision_tower = if !language_only
+            && archive.index().mmproj.is_some()
+            && let Some(vcfg) = config.vision_config.clone()
+        {
+            let preproc_dir = if model_path.is_dir() {
+                model_path
+            } else {
+                model_path.parent().unwrap_or(model_path)
+            };
+            let preproc = PreprocessorConfig::load_or_default(preproc_dir);
+            Some(Qwen4VisionTower::load_from_gguf(&archive, vcfg, preproc)?)
+        } else {
+            None
+        };
+
+        let dflash = if enable_dflash && model_path.is_dir() {
+            DFlash2DraftModel::load_if_present(model_path).ok().flatten()
+        } else {
+            None
+        };
+
+        let (graph_spec, graph_ids) = build_qwen4_graph_spec(
+            model_id,
+            tc,
+            vision_tower.is_some(),
+            !ple_layers.is_empty(),
+            false,
+        );
+
+        safe_clear_cache()?;
+
+        Ok(Self {
+            config,
+            embed_tokens,
+            layers,
+            hyper_connection_mixer,
+            lm_head,
+            ple_layers,
+            mtp,
+            vision_tower,
+            dflash,
+            mtp_hidden_layer_idx: None,
+            graph_ids,
+            graph_spec,
+        })
+    }
+
+    /// Releases transient/cached buffers during idle periods (`idle_release_secs` hook):
+    /// clears the 237 MiB SSD PLE LRU row caches, clears any `OffloadSwitchLinear` slots,
+    /// and flushes the MLX allocator free-buffer pool.
+    pub fn release_idle_memory(&mut self) -> Result<(), MlxError> {
+        for ple in self.ple_layers.values() {
+            ple.clear_row_cache();
+        }
+        for layer in &self.layers {
+            for sl in [
+                &layer.mlp.switch_mlp.gate_proj,
+                &layer.mlp.switch_mlp.up_proj,
+                &layer.mlp.switch_mlp.down_proj,
+            ] {
+                if let SwitchLinear::Offload(offload) = sl {
+                    offload.clear_slots();
+                }
+            }
+        }
+        safe_clear_cache()
+    }
+
     pub fn make_cache(&self, kv_bits: Option<i32>) -> Qwen4Cache {
         Qwen4Cache::new(&self.config.text_config, kv_bits)
     }
@@ -2063,6 +2410,16 @@ impl Qwen4Model {
         use_rht: bool,
     ) -> Qwen4Cache {
         Qwen4Cache::new_with_kv_options(&self.config.text_config, k_bits, v_bits, use_rht)
+    }
+
+    pub fn make_cache_with_format(
+        &self,
+        kv_format: KvQuantFormat,
+        k_bits: Option<i32>,
+        v_bits: Option<i32>,
+        use_rht: bool,
+    ) -> Qwen4Cache {
+        Qwen4Cache::new_with_kv_format(&self.config.text_config, kv_format, k_bits, v_bits, use_rht)
     }
 
     pub fn make_mtp_cache(&self, kv_bits: Option<i32>) -> Option<Vec<QsaCache>> {
@@ -2078,6 +2435,18 @@ impl Qwen4Model {
         self.mtp
             .as_ref()
             .map(|m| m.make_cache_with_options(k_bits, v_bits, use_rht))
+    }
+
+    pub fn make_mtp_cache_with_format(
+        &self,
+        kv_format: KvQuantFormat,
+        k_bits: Option<i32>,
+        v_bits: Option<i32>,
+        use_rht: bool,
+    ) -> Option<Vec<QsaCache>> {
+        self.mtp
+            .as_ref()
+            .map(|m| m.make_cache_with_format(kv_format, k_bits, v_bits, use_rht))
     }
 
     pub fn embed_tokens(&self, token_ids: &MlxArray) -> Result<MlxArray, MlxError> {
@@ -2984,4 +3353,198 @@ fn detect_zero_centered_norms(loader: &SafetensorsLoader, model_prefix: &str) ->
             || k.starts_with("language_model.")
             || k.ends_with("block_inject_weight.weight")
     })
+}
+
+/// Applies the `qwen4exp` GGUF GDN V-head reverse permutation (`tiled -> grouped`) along
+/// `axis = 0` for any of the 7 load-time permutable tensors:
+/// `attn_qkv` (V section after `prefix_rows = 2 * Hk * Dk`), `attn_gate`, `ssm_conv1d.weight`
+/// (V section), `ssm_a`, `ssm_dt.bias`, `ssm_alpha`, and `ssm_beta`.
+///
+/// For destination grouped V-head `h in 0..num_v_heads`, pulls from GGUF tiled head
+/// `src_h = (h % ratio) * num_k_heads + (h / ratio)` where `ratio = num_v_heads / num_k_heads`
+/// (e.g. for Flash-Next `48 / 16 = 3`: `src_h = (h % 3) * 16 + h / 3`).
+pub fn permute_qwen4exp_gdn_v_heads_grouped(
+    arr: &MlxArray,
+    prefix_rows: usize,
+    num_k_heads: usize,
+    num_v_heads: usize,
+    head_rows: usize,
+) -> Result<MlxArray, MlxError> {
+    if num_k_heads == 0
+        || num_v_heads == 0
+        || head_rows == 0
+        || !num_v_heads.is_multiple_of(num_k_heads)
+    {
+        return Err(MlxError::InvalidArg(format!(
+            "invalid GDN head permute params: Hk={num_k_heads}, Hv={num_v_heads}, head_rows={head_rows}"
+        )));
+    }
+    let total_rows = arr.dim(0) as usize;
+    let needed = prefix_rows
+        .checked_add(num_v_heads * head_rows)
+        .ok_or_else(|| MlxError::InvalidArg("GDN head permute row overflow".into()))?;
+    if needed > total_rows {
+        return Err(MlxError::ShapeMismatch(format!(
+            "permute_qwen4exp_gdn_v_heads_grouped requires {needed} rows, got {total_rows}"
+        )));
+    }
+    let ratio = num_v_heads / num_k_heads;
+    if ratio == 1 {
+        return Ok(arr.clone());
+    }
+    let mut indices = Vec::with_capacity(total_rows);
+    for r in 0..prefix_rows {
+        indices.push(r as i32);
+    }
+    for h in 0..num_v_heads {
+        let src_h = (h % ratio) * num_k_heads + (h / ratio);
+        let base = prefix_rows + src_h * head_rows;
+        for r in 0..head_rows {
+            indices.push((base + r) as i32);
+        }
+    }
+    for r in needed..total_rows {
+        indices.push(r as i32);
+    }
+    let idx_arr = MlxArray::from_slice_i32(&indices, &[indices.len() as i32])?;
+    ops::take_axis(arr, &idx_arr, 0)?.contiguous()
+}
+
+fn normalize_conv1d_weight_for_gdn(
+    weight: MlxArray,
+    conv_dim: i32,
+    kernel_size: i32,
+) -> Result<MlxArray, MlxError> {
+    rumlx_mlx::normalize_conv1d_weight(weight, conv_dim, kernel_size)
+}
+
+fn load_gguf_linear_maybe_permuted(
+    archive: &GgufArchive,
+    name: &str,
+    order: Option<GgufTiledVHeadRowOrder>,
+) -> Result<MaybeQuantizedLinear, MlxError> {
+    let info = archive
+        .index()
+        .tensor(name)
+        .ok_or_else(|| MlxError::InvalidArg(format!("GGUF linear tensor missing: `{name}`")))?;
+    let class = rumlx_mlx::gguf::classify_tensor(info);
+    if class == GgufTensorClass::MdggPlanar
+        && info.dims.len() == 2
+        && (info.dims[1] as usize).is_multiple_of(64)
+        && GgufQuantFormat::from_ggml_type(info.ggml_type, info.dims[0] as usize).is_ok()
+    {
+        let lin = match order {
+            Some(ord) => archive.load_mdgg_linear_permuted(name, ord)?,
+            None => archive.load_mdgg_linear(name)?,
+        };
+        return Ok(MaybeQuantizedLinear::Gguf(lin));
+    }
+
+    let mut w = match class {
+        GgufTensorClass::SmallQuantDequant => archive.load_small_quant_dequant(name, Dtype::BFloat16)?,
+        _ => archive.load_native_float(name)?,
+    };
+    if let Some(ord) = order {
+        w = permute_qwen4exp_gdn_v_heads_grouped(
+            &w,
+            ord.from_row,
+            ord.num_k_heads,
+            ord.num_v_heads,
+            ord.head_rows,
+        )?;
+    }
+    Ok(MaybeQuantizedLinear::Dense(Linear::from_weights(w, None)))
+}
+
+fn load_gguf_switch_linear(archive: &GgufArchive, name: &str) -> Result<SwitchLinear, MlxError> {
+    let info = archive
+        .index()
+        .tensor(name)
+        .ok_or_else(|| MlxError::InvalidArg(format!("GGUF MoE tensor missing: `{name}`")))?;
+    let class = rumlx_mlx::gguf::classify_tensor(info);
+    if class == GgufTensorClass::MdggPlanar
+        && info.dims.len() == 3
+        && (info.dims[1] as usize).is_multiple_of(64)
+        && GgufQuantFormat::from_ggml_type(info.ggml_type, info.dims[0] as usize).is_ok()
+    {
+        let experts = archive.load_mdgg_experts(name)?;
+        return Ok(SwitchLinear::Gguf(GgufSwitchLinear::from_experts(experts)));
+    }
+    let w = archive.load_native_float(name)?;
+    SwitchLinear::from_dense_weight(w)
+}
+
+fn load_gguf_moe_layer(
+    archive: &GgufArchive,
+    blk_prefix: &str,
+    num_experts: i32,
+    top_k: i32,
+    norm_topk_prob: bool,
+    hidden_size: i32,
+) -> Result<MoeLayer, MlxError> {
+    let gate = load_gguf_linear_maybe_permuted(
+        archive,
+        &format!("{blk_prefix}.ffn_gate_inp.weight"),
+        None,
+    )?;
+
+    let gate_proj = load_gguf_switch_linear(archive, &format!("{blk_prefix}.ffn_gate_exps.weight"))?;
+    let up_proj = load_gguf_switch_linear(archive, &format!("{blk_prefix}.ffn_up_exps.weight"))?;
+    let down_proj = load_gguf_switch_linear(archive, &format!("{blk_prefix}.ffn_down_exps.weight"))?;
+    let switch_mlp = SwitchGlu {
+        gate_proj,
+        up_proj,
+        down_proj,
+    };
+
+    let shared_expert = if archive
+        .index()
+        .tensor(&format!("{blk_prefix}.ffn_gate_shexp.weight"))
+        .is_some()
+    {
+        Some(SharedMlp {
+            gate_proj: load_gguf_linear_maybe_permuted(
+                archive,
+                &format!("{blk_prefix}.ffn_gate_shexp.weight"),
+                None,
+            )?,
+            up_proj: load_gguf_linear_maybe_permuted(
+                archive,
+                &format!("{blk_prefix}.ffn_up_shexp.weight"),
+                None,
+            )?,
+            down_proj: load_gguf_linear_maybe_permuted(
+                archive,
+                &format!("{blk_prefix}.ffn_down_shexp.weight"),
+                None,
+            )?,
+        })
+    } else {
+        None
+    };
+
+    // Real Flash-Next GGUF stores `blk.{i}.ffn_gate_inp_shexp.weight` as 1-D `[hidden_size]` F32;
+    // reshape to 2-D `[1, hidden_size]` so `Linear::forward` works identically to safetensors!
+    let shexp_gate_name = format!("{blk_prefix}.ffn_gate_inp_shexp.weight");
+    let shared_expert_gate = if archive.index().tensor(&shexp_gate_name).is_some() {
+        let raw = archive.load_native_float(&shexp_gate_name)?;
+        let w2d = if raw.ndim() == 1 {
+            raw.reshape(&[1, hidden_size])?
+        } else {
+            raw
+        };
+        Some(MaybeQuantizedLinear::Dense(Linear::from_weights(w2d, None)))
+    } else {
+        None
+    };
+
+    Ok(MoeLayer::from_parts(
+        num_experts,
+        top_k,
+        norm_topk_prob,
+        gate,
+        switch_mlp,
+        shared_expert,
+        shared_expert_gate,
+    ))
 }

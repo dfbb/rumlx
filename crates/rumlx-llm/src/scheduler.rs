@@ -1201,6 +1201,13 @@ struct CumulativeTelemetry {
     total_mtp_accepted: u64,
 }
 
+fn now_epoch_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
 /// Thread-safe LLM inference engine wrapping a dedicated single-thread [`MlxGpuExecutor`],
 /// loaded [`Qwen4Model`], [`Qwen4Tokenizer`], [`BlockPagedPrefixCache`] (RAM + optional SSD),
 /// [`VisionFeatureCache`] (RAM + optional SSD), per-request cancel tokens, and iteration-level
@@ -1226,6 +1233,7 @@ pub struct LlmEngine {
     coarse_draft_head: Mutex<Option<CoarseDraftHead>>,
     draft_vocabulary: Mutex<Option<DraftVocabulary>>,
     telemetry: Arc<Mutex<CumulativeTelemetry>>,
+    last_active_epoch_secs: AtomicU64,
 }
 
 impl LlmEngine {
@@ -1272,10 +1280,12 @@ impl LlmEngine {
         } else {
             DeltaNetSidecarDtype::BFloat16
         };
-        let prefix_cache = BlockPagedPrefixCache::new_with_ple_layers(
+        let kv_format = params.effective_kv_format(Some(&model.config.text_config));
+        let prefix_cache = BlockPagedPrefixCache::new_with_kv_format(
             &model_name,
             &model.config.text_config,
             prefix_cache_max_bytes,
+            kv_format,
             params.effective_kv_k_bits(),
             params.effective_kv_v_bits(),
             params.kv_rht,
@@ -1372,7 +1382,39 @@ impl LlmEngine {
             coarse_draft_head: Mutex::new(coarse_draft_head),
             draft_vocabulary: Mutex::new(draft_vocabulary),
             telemetry: Arc::new(Mutex::new(CumulativeTelemetry::default())),
+            last_active_epoch_secs: AtomicU64::new(now_epoch_secs()),
         }
+    }
+
+    /// Touches the idle activity timestamp (`idle_release_secs` hook).
+    pub fn touch_activity(&self) {
+        self.last_active_epoch_secs
+            .store(now_epoch_secs(), Ordering::Relaxed);
+    }
+
+    /// Releases transient model memory (237 MiB SSD PLE row cache, `OffloadSwitchLinear` slots,
+    /// and MLX free-buffer cache) if the engine is idle for at least `idle_release_secs`.
+    pub fn maybe_release_idle_memory(&self) -> bool {
+        let Some(threshold) = self.params.idle_release_secs else {
+            return false;
+        };
+        if self.loop_active.load(Ordering::Acquire) {
+            return false;
+        }
+        let now = now_epoch_secs();
+        let last = self.last_active_epoch_secs.load(Ordering::Relaxed);
+        if now.saturating_sub(last) < threshold {
+            return false;
+        }
+        if let Some(mut model) = self.model.try_lock() {
+            if let Err(err) = model.release_idle_memory() {
+                tracing::warn!(error = %err, "idle memory release failed");
+                return false;
+            }
+            self.last_active_epoch_secs.store(now, Ordering::Relaxed);
+            return true;
+        }
+        false
     }
 
     /// Effective verification QMM dispatch mode (`VerifyRowExact` when configured, else `VerifyFast`).
@@ -1491,6 +1533,7 @@ impl LlmEngine {
             );
         }
 
+        self.touch_activity();
         let permit = self
             .concurrency
             .clone()
@@ -1662,6 +1705,7 @@ fn run_continuous_scheduler_loop(engine: &Arc<LlmEngine>) {
             // Double-check `incoming` under lock before releasing `loop_active` to avoid race.
             let inc = engine.incoming.lock();
             if inc.is_empty() {
+                engine.touch_activity();
                 engine.loop_active.store(false, Ordering::Release);
                 break;
             }
@@ -2055,10 +2099,11 @@ fn prepare_prefilling_request(
 
     let use_dflash = params.dflash_enabled && model.dflash.is_some();
     let use_mtp = params.mtp_enabled && !use_dflash && model.mtp.is_some();
+    let kv_format = params.effective_kv_format(Some(&model.config.text_config));
     let k_bits = params.effective_kv_k_bits();
     let v_bits = params.effective_kv_v_bits();
 
-    let mut cache = model.make_cache_with_options(k_bits, v_bits, params.kv_rht);
+    let mut cache = model.make_cache_with_format(kv_format, k_bits, v_bits, params.kv_rht);
     cache.set_max_context(params.max_context);
     let _ = cache.reserve_prefill_capacity(
         prompt_ids.len().min(params.max_context),
@@ -2069,7 +2114,7 @@ fn prepare_prefilling_request(
 
     let mut mtp_cache = if use_mtp {
         model
-            .make_mtp_cache_with_options(k_bits, v_bits, params.kv_rht)
+            .make_mtp_cache_with_format(kv_format, k_bits, v_bits, params.kv_rht)
             .map(|mut mc| {
                 for c in &mut mc {
                     c.kv.set_max_capacity(Some(params.max_context));

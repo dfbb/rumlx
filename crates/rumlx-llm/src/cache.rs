@@ -44,8 +44,8 @@ use parking_lot::Mutex;
 use rumlx_core::TraceRegistry;
 use rumlx_mlx::kernels::{rht_rotate_forward, rht_rotate_inverse, rht_sign_vector};
 use rumlx_mlx::{
-    Dtype, MlxArray, MlxError, QmmDispatchMode, current_qmm_dispatch_mode, eval, ops,
-    safe_clear_cache, with_qmm_dispatch_mode,
+    Dtype, KvQuantFormat, MlxArray, MlxError, Nvfp4KvCache, Nvfp4Tensor, QmmDispatchMode,
+    current_qmm_dispatch_mode, eval, ops, safe_clear_cache, with_qmm_dispatch_mode,
 };
 use safetensors::SafeTensors;
 use safetensors::tensor::TensorView;
@@ -1421,6 +1421,13 @@ pub enum KvBlockSlice {
         use_rht: bool,
         rht_seed: u64,
     },
+    Nvfp4 {
+        k_codes: MlxArray,
+        k_scales: MlxArray,
+        v_codes: MlxArray,
+        v_scales: MlxArray,
+        format: KvQuantFormat,
+    },
 }
 
 impl KvBlockSlice {
@@ -1482,6 +1489,21 @@ impl KvBlockSlice {
                     rht_seed: q.rht_seed,
                 })
             }
+            QsaKvStorage::Nvfp4(nv) => {
+                let kb = nv.keys.as_ref().ok_or_else(|| {
+                    MlxError::InvalidArg("cannot slice empty Nvfp4KvCache keys".into())
+                })?;
+                let vb = nv.values.as_ref().ok_or_else(|| {
+                    MlxError::InvalidArg("cannot slice empty Nvfp4KvCache values".into())
+                })?;
+                Ok(Self::Nvfp4 {
+                    k_codes: kb.codes.slice_axis(2, s, e)?.deep_copy()?,
+                    k_scales: kb.scales.slice_axis(2, s, e)?.deep_copy()?,
+                    v_codes: vb.codes.slice_axis(2, s, e)?.deep_copy()?,
+                    v_scales: vb.scales.slice_axis(2, s, e)?.deep_copy()?,
+                    format: nv.format,
+                })
+            }
         }
     }
 
@@ -1522,6 +1544,19 @@ impl KvBlockSlice {
                 use_rht: *use_rht,
                 rht_seed: *rht_seed,
             }),
+            Self::Nvfp4 {
+                k_codes,
+                k_scales,
+                v_codes,
+                v_scales,
+                format,
+            } => Ok(Self::Nvfp4 {
+                k_codes: k_codes.deep_copy()?,
+                k_scales: k_scales.deep_copy()?,
+                v_codes: v_codes.deep_copy()?,
+                v_scales: v_scales.deep_copy()?,
+                format: *format,
+            }),
         }
     }
 
@@ -1551,6 +1586,18 @@ impl KvBlockSlice {
                     out.push(b);
                 }
             }
+            Self::Nvfp4 {
+                k_codes,
+                k_scales,
+                v_codes,
+                v_scales,
+                ..
+            } => {
+                out.push(k_codes);
+                out.push(k_scales);
+                out.push(v_codes);
+                out.push(v_scales);
+            }
         }
     }
 
@@ -1571,6 +1618,13 @@ impl KvBlockSlice {
                 (k_weight.nbytes() + k_scales.nbytes() + kb + v_weight.nbytes() + v_scales.nbytes() + vb)
                     as u64
             }
+            Self::Nvfp4 {
+                k_codes,
+                k_scales,
+                v_codes,
+                v_scales,
+                ..
+            } => (k_codes.nbytes() + k_scales.nbytes() + v_codes.nbytes() + v_scales.nbytes()) as u64,
         }
     }
 }
@@ -1703,6 +1757,10 @@ enum KvLayerMetaEntry {
         use_rht: bool,
         rht_seed: u64,
     },
+    Nvfp4 {
+        format: KvQuantFormat,
+        layout_version: u32,
+    },
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -1792,6 +1850,22 @@ impl CacheBlock {
                         v_bits: *v_bits,
                         use_rht: *use_rht,
                         rht_seed: *rht_seed,
+                    });
+                }
+                KvBlockSlice::Nvfp4 {
+                    k_codes,
+                    k_scales,
+                    v_codes,
+                    v_scales,
+                    format,
+                } => {
+                    tensors.insert(format!("kv.{i}.kc"), array_to_serialized_tensor(k_codes)?);
+                    tensors.insert(format!("kv.{i}.ks"), array_to_serialized_tensor(k_scales)?);
+                    tensors.insert(format!("kv.{i}.vc"), array_to_serialized_tensor(v_codes)?);
+                    tensors.insert(format!("kv.{i}.vs"), array_to_serialized_tensor(v_scales)?);
+                    kv_meta.push(KvLayerMetaEntry::Nvfp4 {
+                        format: *format,
+                        layout_version: format.layout_version(),
                     });
                 }
             }
@@ -1917,6 +1991,35 @@ impl CacheBlock {
                         v_bits,
                         use_rht,
                         rht_seed,
+                    }
+                }
+                KvLayerMetaEntry::Nvfp4 {
+                    format,
+                    layout_version,
+                } => {
+                    if !format.is_nvfp4() || layout_version != format.layout_version() {
+                        return Err(MlxError::Safetensors(format!(
+                            "incompatible NVFP4 KV block format {format:?} / layout_version={layout_version}"
+                        )));
+                    }
+                    let k_codes = tensors.remove(&format!("kv.{i}.kc")).ok_or_else(|| {
+                        MlxError::Safetensors(format!("missing kv.{i}.kc"))
+                    })?;
+                    let k_scales = tensors.remove(&format!("kv.{i}.ks")).ok_or_else(|| {
+                        MlxError::Safetensors(format!("missing kv.{i}.ks"))
+                    })?;
+                    let v_codes = tensors.remove(&format!("kv.{i}.vc")).ok_or_else(|| {
+                        MlxError::Safetensors(format!("missing kv.{i}.vc"))
+                    })?;
+                    let v_scales = tensors.remove(&format!("kv.{i}.vs")).ok_or_else(|| {
+                        MlxError::Safetensors(format!("missing kv.{i}.vs"))
+                    })?;
+                    KvBlockSlice::Nvfp4 {
+                        k_codes,
+                        k_scales,
+                        v_codes,
+                        v_scales,
+                        format,
                     }
                 }
             };
@@ -2453,6 +2556,7 @@ pub struct BlockPagedPrefixCache {
     current_mtp_bytes: u64,
     max_ram_bytes: u64,
     sidecar_dtype: DeltaNetSidecarDtype,
+    kv_format: KvQuantFormat,
     is_hybrid_model: bool,
     salt: [u8; 16],
     compat_sig: String,
@@ -2512,6 +2616,39 @@ impl BlockPagedPrefixCache {
         ssd_max_bytes: u64,
         ple_layers: &[usize],
     ) -> Self {
+        let kv_format = KvQuantFormat::from_legacy_bits(kv_k_bits.or(kv_v_bits));
+        Self::new_with_kv_format(
+            model_name,
+            config,
+            max_ram_bytes,
+            kv_format,
+            kv_k_bits,
+            kv_v_bits,
+            kv_rht,
+            sidecar_dtype,
+            ssd_dir,
+            ssd_max_bytes,
+            ple_layers,
+        )
+    }
+
+    /// Creates a [`BlockPagedPrefixCache`] with explicit [`KvQuantFormat`] isolation
+    /// (`compat_sig` incorporates `kv_mode`, GQA ratio, and layout version so `Affine4`,
+    /// `Nvfp4Gqa8`, and `Nvfp4Gqa12` are strictly mutually exclusive across RAM & SSD).
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_kv_format(
+        model_name: &str,
+        config: &Qwen4TextConfig,
+        max_ram_bytes: u64,
+        kv_format: KvQuantFormat,
+        kv_k_bits: Option<i32>,
+        kv_v_bits: Option<i32>,
+        kv_rht: bool,
+        sidecar_dtype: DeltaNetSidecarDtype,
+        ssd_dir: Option<PathBuf>,
+        ssd_max_bytes: u64,
+        ple_layers: &[usize],
+    ) -> Self {
         let mut sorted_ple: Vec<usize> = ple_layers.to_vec();
         sorted_ple.sort_unstable();
         sorted_ple.dedup();
@@ -2520,11 +2657,16 @@ impl BlockPagedPrefixCache {
             .map(usize::to_string)
             .collect::<Vec<_>>()
             .join(",");
+        let gqa_ratio = (config.num_attention_heads / config.num_key_value_heads.max(1)).max(1);
         let compat_sig = format!(
-            "rumlx-paged-v3:{model_name}:L{}:H{}:D{}:k{}:v{}:rht{}:ple[{ple_tag}]",
+            "rumlx-paged-v4:{model_name}:L{}:HQ{}:HKV{}:GQA{}:D{}:kv={}:lv{}:k{}:v{}:rht{}:ple[{ple_tag}]",
             config.num_hidden_layers,
+            config.num_attention_heads,
             config.num_key_value_heads,
+            gqa_ratio,
             config.head_dim,
+            kv_format.as_str(),
+            kv_format.layout_version(),
             kv_k_bits.unwrap_or(0),
             kv_v_bits.unwrap_or(0),
             u8::from(kv_rht),
@@ -2568,6 +2710,7 @@ impl BlockPagedPrefixCache {
             current_mtp_bytes: 0,
             max_ram_bytes,
             sidecar_dtype,
+            kv_format,
             is_hybrid_model,
             salt,
             compat_sig,
@@ -3279,6 +3422,59 @@ impl BlockPagedPrefixCache {
                             _ => unreachable!(),
                         }
                         qsa.kv = fresh;
+                    }
+                    KvBlockSlice::Nvfp4 { format, .. } => {
+                        let expected_fmt = *format;
+                        if !expected_fmt.is_nvfp4() || expected_fmt != self.kv_format {
+                            return Err(MlxError::InvalidArg(format!(
+                                "NVFP4 KV block format mismatch: block={expected_fmt:?} vs cache={:?}",
+                                self.kv_format
+                            )));
+                        }
+                        let mut kc_v = Vec::with_capacity(blocks.len());
+                        let mut ks_v = Vec::with_capacity(blocks.len());
+                        let mut vc_v = Vec::with_capacity(blocks.len());
+                        let mut vs_v = Vec::with_capacity(blocks.len());
+                        for b in blocks {
+                            match &b.kv_layers[full_i] {
+                                KvBlockSlice::Nvfp4 {
+                                    k_codes,
+                                    k_scales,
+                                    v_codes,
+                                    v_scales,
+                                    format: blk_fmt,
+                                } if *blk_fmt == expected_fmt => {
+                                    kc_v.push(k_codes);
+                                    ks_v.push(k_scales);
+                                    vc_v.push(v_codes);
+                                    vs_v.push(v_scales);
+                                }
+                                _ => {
+                                    return Err(MlxError::InvalidArg(
+                                        "mixed or cross-format NVFP4 blocks in chain".into(),
+                                    ));
+                                }
+                            }
+                        }
+                        let cat = |arrs: &[&MlxArray]| -> Result<MlxArray, MlxError> {
+                            if arrs.len() == 1 {
+                                arrs[0].deep_copy()
+                            } else {
+                                ops::concatenate(arrs, 2)
+                            }
+                        };
+                        let k_packed = Nvfp4Tensor {
+                            codes: cat(&kc_v)?,
+                            scales: cat(&ks_v)?,
+                        };
+                        let v_packed = Nvfp4Tensor {
+                            codes: cat(&vc_v)?,
+                            scales: cat(&vs_v)?,
+                        };
+                        let mut nv = Nvfp4KvCache::new(expected_fmt)?;
+                        nv.set_max_capacity(prev_max_cap);
+                        nv.load_packed_nvfp4(k_packed, v_packed)?;
+                        qsa.kv = QsaKvStorage::Nvfp4(nv);
                     }
                 }
 

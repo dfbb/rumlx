@@ -4691,6 +4691,495 @@ class RumlxGgufEmbedGatherPrimitive final : public RumlxMetalPrimitive {
   int out_dtype_;
 };
 
+// ============================================================================
+// Exact 4.5 bpw NVFP4 KV Cache Primitives (GQA8 & GQA12, rumlx_mlx_base)
+// ============================================================================
+
+struct Nvfp4WriteParamsHost {
+  int32_t B;
+  int32_t Hkv;
+  int32_t S;
+  int32_t D;
+};
+
+struct Nvfp4AttnParamsHost {
+  int32_t B;
+  int32_t Hkv;
+  int32_t S;
+  int32_t visible;
+  int32_t k_cap;
+  int32_t D;
+  int32_t blocks;
+  int32_t k_sel;
+  int32_t q_idx_len;
+  float scale;
+  uint32_t flags;
+  uint32_t _pad;
+};
+
+struct Nvfp4Pass2ParamsHost {
+  int32_t B;
+  int32_t Hq;
+  int32_t S;
+  int32_t D;
+  int32_t blocks;
+  int32_t _pad;
+};
+
+struct Nvfp4CommitParamsHost {
+  int32_t B;
+  int32_t Hkv;
+  int32_t T_cap;
+  int32_t base_offset;
+  int32_t n_accepted;
+  int32_t D;
+};
+
+struct Nvfp4DequantParamsHost {
+  int32_t rows;
+  int32_t D;
+};
+
+static constexpr uint32_t kNvfp4AttnFlagCausal = 1u << 0;
+static constexpr uint32_t kNvfp4AttnFlagSparse = 1u << 1;
+static constexpr uint32_t kNvfp4AttnFlagHasCounts = 1u << 2;
+static constexpr uint32_t kNvfp4AttnFlagHasAncestors = 1u << 3;
+
+static const char* nvfp4_gqa_tag(int gqa_ratio, const char* ctx) {
+  if (gqa_ratio == 8) {
+    return "gqa8";
+  }
+  if (gqa_ratio == 12) {
+    return "gqa12";
+  }
+  throw std::invalid_argument(
+      std::string(ctx) + " unsupported NVFP4 KV gqa_ratio=" + std::to_string(gqa_ratio) +
+      " (expected 8 or 12)");
+}
+
+static void validate_nvfp4_write_inputs(
+    const mlx::core::array& k_in,
+    const mlx::core::array& v_in,
+    int gqa_ratio,
+    const char* ctx) {
+  (void)nvfp4_gqa_tag(gqa_ratio, ctx);
+  if (k_in.ndim() != 4 || v_in.ndim() != 4 || k_in.shape() != v_in.shape()) {
+    throw std::invalid_argument(
+        std::string(ctx) + " expects matching 4D [B, Hkv, S, D] k_in and v_in");
+  }
+  if (k_in.dtype() != v_in.dtype() ||
+      (k_in.dtype() != mlx::core::bfloat16 &&
+       k_in.dtype() != mlx::core::float16 &&
+       k_in.dtype() != mlx::core::float32)) {
+    throw std::invalid_argument(
+        std::string(ctx) + " expects matching BF16/FP16/F32 k_in and v_in");
+  }
+  const int D = k_in.shape(3);
+  if (D < 32 || (D % 32) != 0) {
+    throw std::invalid_argument(
+        std::string(ctx) + " requires head_dim >= 32 and divisible by 32");
+  }
+}
+
+class RumlxNvfp4KvWritePrimitive final : public RumlxMetalPrimitive {
+ public:
+  RumlxNvfp4KvWritePrimitive(mlx::core::Stream stream, int gqa_ratio)
+      : RumlxMetalPrimitive(stream), gqa_ratio_(gqa_ratio) {}
+
+  const char* name() const override {
+    return "RumlxNvfp4KvWrite";
+  }
+
+  std::vector<mlx::core::Shape> output_shapes(
+      const std::vector<mlx::core::array>& inputs) override {
+    const int B = inputs[0].shape(0);
+    const int Hkv = inputs[0].shape(1);
+    const int S = inputs[0].shape(2);
+    const int D = inputs[0].shape(3);
+    return {
+        mlx::core::Shape{B, Hkv, S, D / 2},
+        mlx::core::Shape{B, Hkv, S, D / 16},
+        mlx::core::Shape{B, Hkv, S, D / 2},
+        mlx::core::Shape{B, Hkv, S, D / 16},
+    };
+  }
+
+  bool is_equivalent(const mlx::core::Primitive& other) const override {
+    const auto* o = dynamic_cast<const RumlxNvfp4KvWritePrimitive*>(&other);
+    return o != nullptr && gqa_ratio_ == o->gqa_ratio_;
+  }
+
+  void eval_gpu(
+      const std::vector<mlx::core::array>& inputs,
+      std::vector<mlx::core::array>& outputs) override {
+    validate_nvfp4_write_inputs(inputs[0], inputs[1], gqa_ratio_, "[RumlxNvfp4KvWrite]");
+    auto& enc = command_encoder();
+    mlx::core::array k_in = ensure_row_contiguous(inputs[0], enc);
+    mlx::core::array v_in = ensure_row_contiguous(inputs[1], enc);
+    for (int i = 0; i < 4; ++i) {
+      allocate_output(outputs[i]);
+    }
+    const int B = k_in.shape(0);
+    const int Hkv = k_in.shape(1);
+    const int S = k_in.shape(2);
+    const int D = k_in.shape(3);
+    if (B == 0 || Hkv == 0 || S == 0) {
+      return;
+    }
+
+    const char* dt_tag = metal_float_dtype_tag(k_in.dtype());
+    const char* gqa_tag = nvfp4_gqa_tag(gqa_ratio_, "[RumlxNvfp4KvWrite]");
+    const std::string kname =
+        std::string("nvfp4_kv_write_") + gqa_tag + "_" + dt_tag;
+    auto* kernel = get_kernel("rumlx_mlx_base", kname);
+
+    Nvfp4WriteParamsHost p{B, Hkv, S, D};
+    enc.set_compute_pipeline_state(kernel);
+    enc.set_input_array(k_in, 0);
+    enc.set_input_array(v_in, 1);
+    enc.set_output_array(outputs[0], 2);
+    enc.set_output_array(outputs[1], 3);
+    enc.set_output_array(outputs[2], 4);
+    enc.set_output_array(outputs[3], 5);
+    enc.set_bytes(p, 6);
+
+    const NS::UInteger tg_x = static_cast<NS::UInteger>(std::min(D, 256));
+    enc.dispatch_threadgroups(
+        MTL::Size(static_cast<NS::UInteger>(S),
+                  static_cast<NS::UInteger>(Hkv),
+                  static_cast<NS::UInteger>(B)),
+        MTL::Size(tg_x, 1, 1));
+  }
+
+ private:
+  int gqa_ratio_;
+};
+
+static void validate_nvfp4_attend_inputs(
+    const mlx::core::array& q,
+    const mlx::core::array& kc,
+    const mlx::core::array& ks,
+    const mlx::core::array& vc,
+    const mlx::core::array& vs,
+    int visible,
+    int gqa_ratio,
+    const char* ctx) {
+  (void)nvfp4_gqa_tag(gqa_ratio, ctx);
+  if (q.ndim() != 4 || kc.ndim() != 4 || ks.ndim() != 4 || vc.ndim() != 4 || vs.ndim() != 4) {
+    throw std::invalid_argument(std::string(ctx) + " expects 4D q and NVFP4 KV tensors");
+  }
+  const int B = q.shape(0);
+  const int Hq = q.shape(1);
+  const int D = q.shape(3);
+  const int Hkv = kc.shape(1);
+  const int k_cap = kc.shape(2);
+  if (Hkv <= 0 || Hq != Hkv * gqa_ratio) {
+    throw std::invalid_argument(
+        std::string(ctx) + " Hq/Hkv mismatch for NVFP4 gqa_ratio=" + std::to_string(gqa_ratio));
+  }
+  if (D < 64 || D > 256 || (D % 32) != 0) {
+    throw std::invalid_argument(
+        std::string(ctx) + " requires D in [64, 256] divisible by 32");
+  }
+  if (kc.dtype() != mlx::core::uint8 || ks.dtype() != mlx::core::uint8 ||
+      vc.dtype() != mlx::core::uint8 || vs.dtype() != mlx::core::uint8) {
+    throw std::invalid_argument(std::string(ctx) + " NVFP4 codes and scales must be uint8");
+  }
+  if (kc.shape(0) != B || vc.shape() != kc.shape() ||
+      ks.shape(0) != B || ks.shape(1) != Hkv || ks.shape(2) != k_cap ||
+      ks.shape(3) != D / 16 || kc.shape(3) != D / 2 || vs.shape() != ks.shape()) {
+    throw std::invalid_argument(std::string(ctx) + " NVFP4 KV shape mismatch");
+  }
+  if (visible < 0 || visible > k_cap) {
+    throw std::invalid_argument(std::string(ctx) + " visible out of [0, k_cap]");
+  }
+}
+
+class RumlxNvfp4KvAttendPrimitive final : public RumlxMetalPrimitive {
+ public:
+  RumlxNvfp4KvAttendPrimitive(
+      mlx::core::Stream stream,
+      int visible,
+      int gqa_ratio,
+      float scale,
+      bool causal,
+      bool is_sparse,
+      bool has_counts,
+      bool has_ancestors)
+      : RumlxMetalPrimitive(stream),
+        visible_(visible),
+        gqa_ratio_(gqa_ratio),
+        scale_(scale),
+        causal_(causal),
+        is_sparse_(is_sparse),
+        has_counts_(has_counts),
+        has_ancestors_(has_ancestors) {}
+
+  const char* name() const override {
+    return "RumlxNvfp4KvAttend";
+  }
+
+  std::vector<mlx::core::Shape> output_shapes(
+      const std::vector<mlx::core::array>& inputs) override {
+    return {inputs[0].shape()};
+  }
+
+  bool is_equivalent(const mlx::core::Primitive& other) const override {
+    const auto* o = dynamic_cast<const RumlxNvfp4KvAttendPrimitive*>(&other);
+    return o != nullptr && visible_ == o->visible_ && gqa_ratio_ == o->gqa_ratio_ &&
+        scale_ == o->scale_ && causal_ == o->causal_ && is_sparse_ == o->is_sparse_ &&
+        has_counts_ == o->has_counts_ && has_ancestors_ == o->has_ancestors_;
+  }
+
+  void eval_gpu(
+      const std::vector<mlx::core::array>& inputs,
+      std::vector<mlx::core::array>& outputs) override {
+    validate_nvfp4_attend_inputs(
+        inputs[0], inputs[1], inputs[2], inputs[3], inputs[4],
+        visible_, gqa_ratio_, "[RumlxNvfp4KvAttend]");
+    auto& enc = command_encoder();
+    mlx::core::array q = ensure_row_contiguous(inputs[0], enc);
+    mlx::core::array kc = ensure_row_contiguous(inputs[1], enc);
+    mlx::core::array ks = ensure_row_contiguous(inputs[2], enc);
+    mlx::core::array vc = ensure_row_contiguous(inputs[3], enc);
+    mlx::core::array vs = ensure_row_contiguous(inputs[4], enc);
+    mlx::core::array tidx = ensure_row_contiguous(inputs[5], enc);
+    mlx::core::array tcnt = ensure_row_contiguous(inputs[6], enc);
+    mlx::core::array anc = ensure_row_contiguous(inputs[7], enc);
+    mlx::core::array& out = outputs[0];
+    allocate_output(out);
+
+    const int B = q.shape(0);
+    const int Hq = q.shape(1);
+    const int S = q.shape(2);
+    const int D = q.shape(3);
+    const int Hkv = kc.shape(1);
+    const int k_cap = kc.shape(2);
+    if (B == 0 || S == 0 || Hkv == 0) {
+      return;
+    }
+
+    const int k_sel = is_sparse_ ? tidx.shape(tidx.ndim() - 1) : 0;
+    const int q_idx_len = (is_sparse_ && tidx.ndim() >= 3) ? tidx.shape(1) : 1;
+    const int work_len = is_sparse_ ? k_sel : visible_;
+    const int blocks = (work_len <= 128) ? 1 : std::min(32, (work_len + 63) / 64);
+
+    mlx::core::array partials(
+        mlx::core::Shape{B, Hq, S, blocks, D}, mlx::core::float32, nullptr, {});
+    mlx::core::array maxs(
+        mlx::core::Shape{B, Hq, S, blocks}, mlx::core::float32, nullptr, {});
+    mlx::core::array sums(
+        mlx::core::Shape{B, Hq, S, blocks}, mlx::core::float32, nullptr, {});
+    partials.set_data(mlx::core::allocator::malloc(partials.nbytes()));
+    maxs.set_data(mlx::core::allocator::malloc(maxs.nbytes()));
+    sums.set_data(mlx::core::allocator::malloc(sums.nbytes()));
+    enc.add_temporary(partials);
+    enc.add_temporary(maxs);
+    enc.add_temporary(sums);
+
+    const char* dt_tag = metal_float_dtype_tag(q.dtype());
+    const char* gqa_tag = nvfp4_gqa_tag(gqa_ratio_, "[RumlxNvfp4KvAttend]");
+    const std::string k1_name = std::string("nvfp4_kv_") +
+        (is_sparse_ ? "sparse_sdpa_pass1_" : "sdpa_pass1_") + gqa_tag + "_" + dt_tag;
+    auto* k1 = get_kernel("rumlx_mlx_base", k1_name);
+
+    uint32_t flags = 0u;
+    if (causal_) flags |= kNvfp4AttnFlagCausal;
+    if (is_sparse_) flags |= kNvfp4AttnFlagSparse;
+    if (has_counts_) flags |= kNvfp4AttnFlagHasCounts;
+    if (has_ancestors_) flags |= kNvfp4AttnFlagHasAncestors;
+
+    Nvfp4AttnParamsHost p1{};
+    p1.B = B;
+    p1.Hkv = Hkv;
+    p1.S = S;
+    p1.visible = visible_;
+    p1.k_cap = k_cap;
+    p1.D = D;
+    p1.blocks = blocks;
+    p1.k_sel = k_sel;
+    p1.q_idx_len = q_idx_len;
+    p1.scale = scale_;
+    p1.flags = flags;
+
+    const int gqa_tg = 4;
+    const int gqa_chunks = (gqa_ratio_ + gqa_tg - 1) / gqa_tg;
+
+    enc.set_compute_pipeline_state(k1);
+    enc.set_input_array(q, 0);
+    enc.set_input_array(kc, 1);
+    enc.set_input_array(ks, 2);
+    enc.set_input_array(vc, 3);
+    enc.set_input_array(vs, 4);
+    enc.set_input_array(tidx, 5);
+    enc.set_input_array(tcnt, 6);
+    enc.set_input_array(anc, 7);
+    enc.set_output_array(partials, 8);
+    enc.set_output_array(maxs, 9);
+    enc.set_output_array(sums, 10);
+    enc.set_bytes(p1, 11);
+
+    enc.dispatch_threadgroups(
+        MTL::Size(static_cast<NS::UInteger>(Hkv * gqa_chunks),
+                  static_cast<NS::UInteger>(B * S),
+                  static_cast<NS::UInteger>(blocks)),
+        MTL::Size(32, static_cast<NS::UInteger>(gqa_tg), 1));
+
+    enc.barrier();
+
+    const std::string k2_name = std::string("nvfp4_kv_sdpa_pass2_") + dt_tag;
+    auto* k2 = get_kernel("rumlx_mlx_base", k2_name);
+    Nvfp4Pass2ParamsHost p2{B, Hq, S, D, blocks, 0};
+    enc.set_compute_pipeline_state(k2);
+    enc.set_input_array(partials, 0);
+    enc.set_input_array(maxs, 1);
+    enc.set_input_array(sums, 2);
+    enc.set_output_array(out, 3);
+    enc.set_bytes(p2, 4);
+    enc.dispatch_threadgroups(
+        MTL::Size(static_cast<NS::UInteger>(Hq),
+                  static_cast<NS::UInteger>(B * S),
+                  1),
+        MTL::Size(32, 1, 1));
+  }
+
+ private:
+  int visible_;
+  int gqa_ratio_;
+  float scale_;
+  bool causal_;
+  bool is_sparse_;
+  bool has_counts_;
+  bool has_ancestors_;
+};
+
+class RumlxNvfp4KvCommitPrimitive final : public RumlxMetalPrimitive {
+ public:
+  RumlxNvfp4KvCommitPrimitive(mlx::core::Stream stream, int base_offset, int gqa_ratio)
+      : RumlxMetalPrimitive(stream), base_offset_(base_offset), gqa_ratio_(gqa_ratio) {}
+
+  const char* name() const override {
+    return "RumlxNvfp4KvCommit";
+  }
+
+  std::vector<mlx::core::Shape> output_shapes(
+      const std::vector<mlx::core::array>& inputs) override {
+    return {
+        inputs[0].shape(),
+        inputs[1].shape(),
+        inputs[2].shape(),
+        inputs[3].shape(),
+    };
+  }
+
+  bool is_equivalent(const mlx::core::Primitive& other) const override {
+    const auto* o = dynamic_cast<const RumlxNvfp4KvCommitPrimitive*>(&other);
+    return o != nullptr && base_offset_ == o->base_offset_ && gqa_ratio_ == o->gqa_ratio_;
+  }
+
+  void eval_gpu(
+      const std::vector<mlx::core::array>& inputs,
+      std::vector<mlx::core::array>& outputs) override {
+    const char* gqa_tag = nvfp4_gqa_tag(gqa_ratio_, "[RumlxNvfp4KvCommit]");
+    auto& enc = command_encoder();
+    mlx::core::array kc = ensure_row_contiguous(inputs[0], enc);
+    mlx::core::array ks = ensure_row_contiguous(inputs[1], enc);
+    mlx::core::array vc = ensure_row_contiguous(inputs[2], enc);
+    mlx::core::array vs = ensure_row_contiguous(inputs[3], enc);
+    mlx::core::array acc = ensure_row_contiguous(inputs[4], enc);
+    for (int i = 0; i < 4; ++i) {
+      allocate_output(outputs[i]);
+    }
+    const int B = kc.shape(0);
+    const int Hkv = kc.shape(1);
+    const int T_cap = kc.shape(2);
+    const int D = kc.shape(3) * 2;
+    const int n_accepted = static_cast<int>(acc.size());
+    if (B == 0 || Hkv == 0 || T_cap == 0) {
+      return;
+    }
+
+    const std::string kname = std::string("nvfp4_kv_commit_") + gqa_tag;
+    auto* kernel = get_kernel("rumlx_mlx_base", kname);
+    Nvfp4CommitParamsHost p{B, Hkv, T_cap, base_offset_, n_accepted, D};
+    enc.set_compute_pipeline_state(kernel);
+    enc.set_input_array(kc, 0);
+    enc.set_input_array(ks, 1);
+    enc.set_input_array(vc, 2);
+    enc.set_input_array(vs, 3);
+    enc.set_input_array(acc, 4);
+    enc.set_output_array(outputs[0], 5);
+    enc.set_output_array(outputs[1], 6);
+    enc.set_output_array(outputs[2], 7);
+    enc.set_output_array(outputs[3], 8);
+    enc.set_bytes(p, 9);
+
+    enc.dispatch_threadgroups(
+        MTL::Size(static_cast<NS::UInteger>(T_cap),
+                  static_cast<NS::UInteger>(Hkv),
+                  static_cast<NS::UInteger>(B)),
+        MTL::Size(128, 1, 1));
+  }
+
+ private:
+  int base_offset_;
+  int gqa_ratio_;
+};
+
+class RumlxNvfp4KvDequantPrimitive final : public RumlxMetalPrimitive {
+ public:
+  RumlxNvfp4KvDequantPrimitive(mlx::core::Stream stream, int out_dtype)
+      : RumlxMetalPrimitive(stream), out_dtype_(out_dtype) {}
+
+  const char* name() const override {
+    return "RumlxNvfp4KvDequant";
+  }
+
+  std::vector<mlx::core::Shape> output_shapes(
+      const std::vector<mlx::core::array>& inputs) override {
+    auto sh = inputs[0].shape();
+    sh.back() = sh.back() * 2;
+    return {sh};
+  }
+
+  bool is_equivalent(const mlx::core::Primitive& other) const override {
+    const auto* o = dynamic_cast<const RumlxNvfp4KvDequantPrimitive*>(&other);
+    return o != nullptr && out_dtype_ == o->out_dtype_;
+  }
+
+  void eval_gpu(
+      const std::vector<mlx::core::array>& inputs,
+      std::vector<mlx::core::array>& outputs) override {
+    auto& enc = command_encoder();
+    mlx::core::array codes = ensure_row_contiguous(inputs[0], enc);
+    mlx::core::array scales = ensure_row_contiguous(inputs[1], enc);
+    mlx::core::array& out = outputs[0];
+    allocate_output(out);
+    const int D = codes.shape(codes.ndim() - 1) * 2;
+    const int rows = static_cast<int>(codes.size() / static_cast<size_t>(codes.shape(codes.ndim() - 1)));
+    if (rows == 0 || D == 0) {
+      return;
+    }
+    const char* dt_tag = metal_float_dtype_tag(out.dtype());
+    const std::string kname = std::string("nvfp4_kv_dequant_") + dt_tag;
+    auto* kernel = get_kernel("rumlx_mlx_base", kname);
+    Nvfp4DequantParamsHost p{rows, D};
+    enc.set_compute_pipeline_state(kernel);
+    enc.set_input_array(codes, 0);
+    enc.set_input_array(scales, 1);
+    enc.set_output_array(out, 2);
+    enc.set_bytes(p, 3);
+    const NS::UInteger tg_x = std::min<NS::UInteger>(64, static_cast<NS::UInteger>(D));
+    const NS::UInteger tg_y = std::min<NS::UInteger>(4, static_cast<NS::UInteger>(rows));
+    enc.dispatch_threads(
+        MTL::Size(static_cast<NS::UInteger>(D), static_cast<NS::UInteger>(rows), 1),
+        MTL::Size(tg_x, tg_y, 1));
+  }
+
+ private:
+  int out_dtype_;
+};
+
 } // namespace rumlx
 
 extern "C" int rumlx_prim_gdn_step_fused(
@@ -5343,6 +5832,187 @@ extern "C" int rumlx_prim_gguf_embed_gather(
     return 1;
   } catch (...) {
     mlx_error("rumlx_prim_gguf_embed_gather: unknown C++ exception");
+    return 1;
+  }
+}
+
+extern "C" int rumlx_prim_nvfp4_kv_write(
+    mlx_array* out_k_codes,
+    mlx_array* out_k_scales,
+    mlx_array* out_v_codes,
+    mlx_array* out_v_scales,
+    const mlx_array k_in,
+    const mlx_array v_in,
+    int gqa_ratio,
+    const mlx_stream s) {
+  try {
+    if (!out_k_codes || !out_k_scales || !out_v_codes || !out_v_scales) {
+      throw std::invalid_argument("[rumlx_prim_nvfp4_kv_write] null output handle");
+    }
+    const auto& ak = mlx_array_get_(k_in);
+    const auto& av = mlx_array_get_(v_in);
+    rumlx::validate_nvfp4_write_inputs(ak, av, gqa_ratio, "[rumlx_prim_nvfp4_kv_write]");
+    auto stream = mlx_stream_get_(s);
+    const int B = ak.shape(0);
+    const int Hkv = ak.shape(1);
+    const int S = ak.shape(2);
+    const int D = ak.shape(3);
+    auto prim = std::make_shared<rumlx::RumlxNvfp4KvWritePrimitive>(stream, gqa_ratio);
+    auto outputs = mlx::core::array::make_arrays(
+        {
+            mlx::core::Shape{B, Hkv, S, D / 2},
+            mlx::core::Shape{B, Hkv, S, D / 16},
+            mlx::core::Shape{B, Hkv, S, D / 2},
+            mlx::core::Shape{B, Hkv, S, D / 16},
+        },
+        {mlx::core::uint8, mlx::core::uint8, mlx::core::uint8, mlx::core::uint8},
+        prim,
+        {ak, av});
+    mlx_array_set_(*out_k_codes, std::move(outputs[0]));
+    mlx_array_set_(*out_k_scales, std::move(outputs[1]));
+    mlx_array_set_(*out_v_codes, std::move(outputs[2]));
+    mlx_array_set_(*out_v_scales, std::move(outputs[3]));
+    return 0;
+  } catch (const std::exception& e) {
+    mlx_error(e.what());
+    return 1;
+  } catch (...) {
+    mlx_error("rumlx_prim_nvfp4_kv_write: unknown C++ exception");
+    return 1;
+  }
+}
+
+extern "C" int rumlx_prim_nvfp4_kv_attend(
+    mlx_array* res,
+    const mlx_array queries,
+    const mlx_array k_codes,
+    const mlx_array k_scales,
+    const mlx_array v_codes,
+    const mlx_array v_scales,
+    const mlx_array token_indices,
+    const mlx_array token_counts,
+    const mlx_array ancestors_mask,
+    int visible,
+    int gqa_ratio,
+    float scale,
+    bool causal,
+    bool is_sparse,
+    bool has_counts,
+    bool has_ancestors,
+    const mlx_stream s) {
+  try {
+    if (!res) {
+      throw std::invalid_argument("[rumlx_prim_nvfp4_kv_attend] null output handle");
+    }
+    const auto& aq = mlx_array_get_(queries);
+    const auto& akc = mlx_array_get_(k_codes);
+    const auto& aks = mlx_array_get_(k_scales);
+    const auto& avc = mlx_array_get_(v_codes);
+    const auto& avs = mlx_array_get_(v_scales);
+    const auto& atidx = mlx_array_get_(token_indices);
+    const auto& atcnt = mlx_array_get_(token_counts);
+    const auto& aanc = mlx_array_get_(ancestors_mask);
+    rumlx::validate_nvfp4_attend_inputs(
+        aq, akc, aks, avc, avs, visible, gqa_ratio, "[rumlx_prim_nvfp4_kv_attend]");
+    auto stream = mlx_stream_get_(s);
+    auto prim = std::make_shared<rumlx::RumlxNvfp4KvAttendPrimitive>(
+        stream, visible, gqa_ratio, scale, causal, is_sparse, has_counts, has_ancestors);
+    auto outputs = mlx::core::array::make_arrays(
+        {aq.shape()},
+        {aq.dtype()},
+        prim,
+        {aq, akc, aks, avc, avs, atidx, atcnt, aanc});
+    mlx_array_set_(*res, std::move(outputs[0]));
+    return 0;
+  } catch (const std::exception& e) {
+    mlx_error(e.what());
+    return 1;
+  } catch (...) {
+    mlx_error("rumlx_prim_nvfp4_kv_attend: unknown C++ exception");
+    return 1;
+  }
+}
+
+extern "C" int rumlx_prim_nvfp4_kv_commit(
+    mlx_array* out_k_codes,
+    mlx_array* out_k_scales,
+    mlx_array* out_v_codes,
+    mlx_array* out_v_scales,
+    const mlx_array k_codes,
+    const mlx_array k_scales,
+    const mlx_array v_codes,
+    const mlx_array v_scales,
+    const mlx_array accepted_rows,
+    int base_offset,
+    int gqa_ratio,
+    const mlx_stream s) {
+  try {
+    if (!out_k_codes || !out_k_scales || !out_v_codes || !out_v_scales) {
+      throw std::invalid_argument("[rumlx_prim_nvfp4_kv_commit] null output handle");
+    }
+    const auto& akc = mlx_array_get_(k_codes);
+    const auto& aks = mlx_array_get_(k_scales);
+    const auto& avc = mlx_array_get_(v_codes);
+    const auto& avs = mlx_array_get_(v_scales);
+    const auto& aacc = mlx_array_get_(accepted_rows);
+    (void)rumlx::nvfp4_gqa_tag(gqa_ratio, "[rumlx_prim_nvfp4_kv_commit]");
+    if (akc.ndim() != 4 || aks.ndim() != 4 || avc.ndim() != 4 || avs.ndim() != 4) {
+      throw std::invalid_argument("[rumlx_prim_nvfp4_kv_commit] expects 4D NVFP4 KV tensors");
+    }
+    if (base_offset < 0 || base_offset > akc.shape(2)) {
+      throw std::invalid_argument("[rumlx_prim_nvfp4_kv_commit] base_offset out of bounds");
+    }
+    auto stream = mlx_stream_get_(s);
+    auto prim = std::make_shared<rumlx::RumlxNvfp4KvCommitPrimitive>(
+        stream, base_offset, gqa_ratio);
+    auto outputs = mlx::core::array::make_arrays(
+        {akc.shape(), aks.shape(), avc.shape(), avs.shape()},
+        {mlx::core::uint8, mlx::core::uint8, mlx::core::uint8, mlx::core::uint8},
+        prim,
+        {akc, aks, avc, avs, aacc});
+    mlx_array_set_(*out_k_codes, std::move(outputs[0]));
+    mlx_array_set_(*out_k_scales, std::move(outputs[1]));
+    mlx_array_set_(*out_v_codes, std::move(outputs[2]));
+    mlx_array_set_(*out_v_scales, std::move(outputs[3]));
+    return 0;
+  } catch (const std::exception& e) {
+    mlx_error(e.what());
+    return 1;
+  } catch (...) {
+    mlx_error("rumlx_prim_nvfp4_kv_commit: unknown C++ exception");
+    return 1;
+  }
+}
+
+extern "C" int rumlx_prim_nvfp4_kv_dequant(
+    mlx_array* res,
+    const mlx_array codes,
+    const mlx_array scales,
+    int out_dtype,
+    const mlx_stream s) {
+  try {
+    if (!res) {
+      throw std::invalid_argument("[rumlx_prim_nvfp4_kv_dequant] null output handle");
+    }
+    const auto& ac = mlx_array_get_(codes);
+    const auto& as = mlx_array_get_(scales);
+    if (ac.ndim() < 1 || ac.ndim() != as.ndim() ||
+        ac.dtype() != mlx::core::uint8 || as.dtype() != mlx::core::uint8) {
+      throw std::invalid_argument("[rumlx_prim_nvfp4_kv_dequant] expects matching uint8 codes and scales");
+    }
+    auto dt = rumlx::gguf_embed_out_dtype(out_dtype, "[rumlx_prim_nvfp4_kv_dequant]");
+    auto out_shape = ac.shape();
+    out_shape.back() = out_shape.back() * 2;
+    auto stream = mlx_stream_get_(s);
+    auto prim = std::make_shared<rumlx::RumlxNvfp4KvDequantPrimitive>(stream, out_dtype);
+    auto outputs = mlx::core::array::make_arrays({std::move(out_shape)}, {dt}, prim, {ac, as});
+    mlx_array_set_(*res, std::move(outputs[0]));
+    return 0;
+  } catch (const std::exception& e) {
+    mlx_error(e.what());
+    return 1;
+  } catch (...) {
+    mlx_error("rumlx_prim_nvfp4_kv_dequant: unknown C++ exception");
     return 1;
   }
 }

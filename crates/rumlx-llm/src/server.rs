@@ -678,6 +678,7 @@ pub async fn run_worker(
     let trace = Arc::new(TraceRegistry::new(model.graph_spec.clone()));
     let base_state = Arc::new(WorkerServerState::new(entry, trace));
 
+    let idle_release_secs = eff.idle_release_secs;
     let engine = Arc::new(LlmEngine::new_with_data_dir(
         executor,
         model,
@@ -687,6 +688,29 @@ pub async fn run_worker(
         mem_plan.prefix_cache_max_bytes,
         Some(data_dir),
     ));
+
+    if let Some(secs) = idle_release_secs {
+        let engine_idle = Arc::clone(&engine);
+        let mut idle_shutdown = shutdown_rx.clone();
+        let poll_secs = (secs / 2).clamp(1, 30);
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(poll_secs));
+            loop {
+                tokio::select! {
+                    _ = interval.tick() => {
+                        if engine_idle.maybe_release_idle_memory() {
+                            tracing::info!(idle_release_secs = secs, "released idle LLM cache/buffer memory");
+                        }
+                    }
+                    _ = idle_shutdown.changed() => {
+                        if *idle_shutdown.borrow() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+    }
 
     let router = build_llm_router(engine, base_state);
     serve_worker(&host, port, router, shutdown_rx).await?;

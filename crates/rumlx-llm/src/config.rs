@@ -6,13 +6,17 @@ use std::fs::{self, File};
 use std::path::Path;
 
 use memmap2::Mmap;
+use rumlx_core::gguf_meta::{GgufMetadataIndex, GgufTensorClass, classify_tensor};
 use rumlx_core::{
     AdmissionError, ArchitectureId, CoreError, GIB, HardwareProfile, MIB, MemoryBudget, ModelEntry,
     ModelFactory, ModelKind, metal_wired_cap_bytes,
 };
+pub use rumlx_mlx::KvQuantFormat;
 use safetensors::SafeTensors;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+use crate::qwen4::ple::PLE_ROW_CACHE_MAX_BYTES;
 
 // ============================================================================
 // Verified Qwen4-35B-A3B-Uncensored-oQ6e-mtp Component Byte Sizes
@@ -25,7 +29,7 @@ pub const QWEN4_OQ6E_PLE_SMALL_BYTES: u64 = 22_397_210; // 0.021 GiB
 pub const QWEN4_OQ6E_MTP_BYTES: u64 = 711_388_800; // 0.663 GiB
 pub const QWEN4_OQ6E_VISION_BYTES: u64 = 893_142_496; // 0.832 GiB
 
-/// Per-component weight byte breakdown inspected from `.safetensors` headers.
+/// Per-component weight byte breakdown inspected from `.safetensors` or `.gguf` headers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LlmWeightBreakdown {
     pub backbone_bytes: u64,
@@ -33,6 +37,11 @@ pub struct LlmWeightBreakdown {
     pub ple_small_bytes: u64,
     pub mtp_bytes: u64,
     pub vision_bytes: u64,
+    /// `true` when PLE comes from a GGUF `SsdStreamingRows` table (e.g., 26.822 GiB
+    /// `per_layer_token_embd.weight` in Flash-Next), forcing `PleMode::Auto -> ResolvedPleMode::Ssd`
+    /// even on 128 GB Apple Silicon hosts.
+    #[serde(default)]
+    pub is_gguf_ssd_ple: bool,
 }
 
 impl LlmWeightBreakdown {
@@ -44,6 +53,7 @@ impl LlmWeightBreakdown {
             ple_small_bytes: QWEN4_OQ6E_PLE_SMALL_BYTES,
             mtp_bytes: QWEN4_OQ6E_MTP_BYTES,
             vision_bytes: QWEN4_OQ6E_VISION_BYTES,
+            is_gguf_ssd_ple: false,
         }
     }
 
@@ -76,15 +86,51 @@ impl LlmWeightBreakdown {
         in_ram_total > memory_ceiling && ssd_total <= memory_ceiling
     }
 
-    /// Inspects actual `.safetensors` shard headers in `model_dir` (zero GPU allocation,
-    /// zero tensor reads). Falls back to [`Self::qwen4_oq6e_default`] if the directory
-    /// contains no `.safetensors` files (e.g., synthetic test entries).
+    /// Inspects actual `.safetensors` or `.gguf` (+ `mmproj`) headers in `model_dir`
+    /// (zero GPU allocation, zero tensor reads). Falls back to [`Self::qwen4_oq6e_default`]
+    /// if the path contains neither `.safetensors` nor `.gguf` files (e.g., synthetic test entries).
     pub fn inspect_dir(model_dir: &Path) -> Self {
-        match inspect_safetensors_breakdown(model_dir) {
-            Some(b) if b.total_bytes() > 0 => b,
-            _ => Self::qwen4_oq6e_default(),
+        if let Some(b) = inspect_safetensors_breakdown(model_dir)
+            && b.total_bytes() > 0
+        {
+            return b;
+        }
+        if let Some(b) = inspect_gguf_breakdown(model_dir)
+            && b.total_bytes() > 0
+        {
+            return b;
+        }
+        Self::qwen4_oq6e_default()
+    }
+}
+
+fn inspect_gguf_breakdown(model_path: &Path) -> Option<LlmWeightBreakdown> {
+    let index = GgufMetadataIndex::open_dir_or_file(model_path).ok()?;
+    let mut out = LlmWeightBreakdown {
+        backbone_bytes: 0,
+        ple_shards_bytes: 0,
+        ple_small_bytes: 0,
+        mtp_bytes: 0,
+        vision_bytes: 0,
+        is_gguf_ssd_ple: false,
+    };
+    for t in &index.tensors {
+        let nb = t.byte_len;
+        if classify_tensor(t) == GgufTensorClass::SsdStreamingRows {
+            out.ple_shards_bytes = out.ple_shards_bytes.saturating_add(nb);
+            out.is_gguf_ssd_ple = true;
+        } else if t.name.starts_with("mtp.") {
+            out.mtp_bytes = out.mtp_bytes.saturating_add(nb);
+        } else if t.name.contains(".ple_") {
+            out.ple_small_bytes = out.ple_small_bytes.saturating_add(nb);
+        } else {
+            out.backbone_bytes = out.backbone_bytes.saturating_add(nb);
         }
     }
+    if let Some(mm) = &index.mmproj {
+        out.vision_bytes = mm.tensors.iter().map(|t| t.byte_len).sum();
+    }
+    Some(out)
 }
 
 fn inspect_safetensors_breakdown(model_dir: &Path) -> Option<LlmWeightBreakdown> {
@@ -135,6 +181,7 @@ fn inspect_safetensors_breakdown(model_dir: &Path) -> Option<LlmWeightBreakdown>
         ple_small_bytes: 0,
         mtp_bytes: 0,
         vision_bytes: 0,
+        is_gguf_ssd_ple: false,
     };
 
     for shard_path in shard_paths {
@@ -242,6 +289,12 @@ pub struct LlmEffectiveParams {
     /// Optional orthogonal RHT rotation before KV quantization (improves low-bit accuracy).
     #[serde(default)]
     pub kv_rht: bool,
+    /// Optional explicit KV cache storage format (`Full`, `Affine4`, `Affine8`, `Nvfp4Gqa8`, `Nvfp4Gqa12`).
+    #[serde(default)]
+    pub kv_format: Option<KvQuantFormat>,
+    /// Auto-select 4.5 bpw NVFP4 KV (`Nvfp4Gqa8` for 16Q/2KV, `Nvfp4Gqa12` for 24Q/2KV).
+    #[serde(default)]
+    pub kv_nvfp4: bool,
     pub max_concurrent_requests: usize,
     pub mtp_enabled: bool,
     pub num_draft_tokens: usize,
@@ -265,6 +318,10 @@ pub struct LlmEffectiveParams {
     /// for bit-exact greedy parity vs `M=1` standard decode.
     #[serde(default)]
     pub row_exact_verify: bool,
+    /// Optional idle seconds after which cached PLE rows, offload slots, and MLX allocator
+    /// buffers are released back to macOS unified memory.
+    #[serde(default)]
+    pub idle_release_secs: Option<u64>,
 }
 
 impl Default for LlmEffectiveParams {
@@ -277,6 +334,8 @@ impl Default for LlmEffectiveParams {
             kv_k_bits: None,
             kv_v_bits: None,
             kv_rht: false,
+            kv_format: None,
+            kv_nvfp4: false,
             max_concurrent_requests: 1,
             mtp_enabled: true,
             num_draft_tokens: 3,
@@ -287,6 +346,7 @@ impl Default for LlmEffectiveParams {
             vision_cache_max_bytes: None,
             tree_verify_enabled: false,
             row_exact_verify: false,
+            idle_release_secs: None,
         }
     }
 }
@@ -305,6 +365,29 @@ impl LlmEffectiveParams {
         match self.kv_v_bits {
             Some(b) => Some(b),
             None => self.kv_bits,
+        }
+    }
+
+    /// Resolves the concrete [`KvQuantFormat`] for `text_cfg` (auto-selecting
+    /// `Nvfp4Gqa8` for `16Q/2KV` vs `Nvfp4Gqa12` for `24Q/2KV` when `kv_nvfp4` is set).
+    pub fn effective_kv_format(&self, text_cfg: Option<&Qwen4TextConfig>) -> KvQuantFormat {
+        if let Some(fmt) = self.kv_format {
+            return fmt;
+        }
+        if self.kv_nvfp4 {
+            let gqa = text_cfg
+                .map(|c| c.num_attention_heads.max(1) / c.num_key_value_heads.max(1))
+                .unwrap_or(8);
+            return if gqa >= 12 {
+                KvQuantFormat::Nvfp4Gqa12
+            } else {
+                KvQuantFormat::Nvfp4Gqa8
+            };
+        }
+        match (self.effective_kv_k_bits(), self.effective_kv_v_bits()) {
+            (Some(4), Some(4)) => KvQuantFormat::Affine4,
+            (Some(8), Some(8)) => KvQuantFormat::Affine8,
+            _ => KvQuantFormat::Full,
         }
     }
 
@@ -357,6 +440,48 @@ impl LlmEffectiveParams {
         {
             cfg.kv_rht = v;
         }
+        if let Some(raw_fmt) = obj
+            .get("kv_format")
+            .or_else(|| obj.get("kv_mode"))
+            .and_then(Value::as_str)
+        {
+            match raw_fmt.trim().to_ascii_lowercase().as_str() {
+                "full" | "bf16" | "fp16" | "none" => {
+                    cfg.kv_format = Some(KvQuantFormat::Full);
+                    cfg.kv_nvfp4 = false;
+                }
+                "affine4" | "q4" => {
+                    cfg.kv_format = Some(KvQuantFormat::Affine4);
+                    cfg.kv_bits = Some(4);
+                    cfg.kv_nvfp4 = false;
+                }
+                "affine8" | "q8" => {
+                    cfg.kv_format = Some(KvQuantFormat::Affine8);
+                    cfg.kv_bits = Some(8);
+                    cfg.kv_nvfp4 = false;
+                }
+                "nvfp4" | "nvfp4_auto" => {
+                    cfg.kv_format = None;
+                    cfg.kv_nvfp4 = true;
+                }
+                "nvfp4_gqa8" | "nvfp4-gqa8" => {
+                    cfg.kv_format = Some(KvQuantFormat::Nvfp4Gqa8);
+                    cfg.kv_nvfp4 = true;
+                }
+                "nvfp4_gqa12" | "nvfp4-gqa12" => {
+                    cfg.kv_format = Some(KvQuantFormat::Nvfp4Gqa12);
+                    cfg.kv_nvfp4 = true;
+                }
+                other => {
+                    return Err(CoreError::InvalidConfig(format!(
+                        "unsupported kv_format '{other}'; expected full | affine4 | affine8 | nvfp4 | nvfp4_gqa8 | nvfp4_gqa12"
+                    )));
+                }
+            }
+        }
+        if let Some(v) = obj.get("kv_nvfp4").and_then(Value::as_bool) {
+            cfg.kv_nvfp4 = v;
+        }
         if let Some(v) = obj.get("max_concurrent_requests").and_then(Value::as_u64) {
             cfg.max_concurrent_requests = (v as usize).clamp(1, 32);
         }
@@ -395,6 +520,9 @@ impl LlmEffectiveParams {
         }
         if let Some(v) = obj.get("row_exact_verify").and_then(Value::as_bool) {
             cfg.row_exact_verify = v;
+        }
+        if let Some(v) = obj.get("idle_release_secs").and_then(Value::as_u64) {
+            cfg.idle_release_secs = (v > 0).then_some(v);
         }
 
         Ok(cfg)
@@ -470,7 +598,15 @@ impl LlmFactory {
             .saturating_add(ple_shards);
         let in_ram_total = in_ram_resident.saturating_add(kv_reserve);
 
-        let ssd_resident = base_non_ple.saturating_add(ple_small);
+        // SSD PLE keeps only small projections + bounded 237 MiB `SsdPleRowCache` resident.
+        let ssd_row_cache_bytes = if ple_shards > 0 {
+            PLE_ROW_CACHE_MAX_BYTES as u64
+        } else {
+            0
+        };
+        let ssd_resident = base_non_ple
+            .saturating_add(ple_small)
+            .saturating_add(ssd_row_cache_bytes);
         let ssd_total = ssd_resident.saturating_add(kv_reserve);
 
         let off_resident = base_non_ple;
@@ -489,6 +625,18 @@ impl LlmFactory {
                         ));
                     }
                     (ResolvedPleMode::Off, off_resident)
+                } else if breakdown.is_gguf_ssd_ple {
+                    // GGUF `SsdStreamingRows` PLE (e.g. 26.822 GiB Flash-Next) ALWAYS defaults to
+                    // `ResolvedPleMode::Ssd` (+237 MiB `SsdPleRowCache`), even on 128 GB M5 Max!
+                    if ssd_total > wired_90_pct {
+                        return Err(CoreError::Admission(
+                            AdmissionError::MetalWiredLimitExceeded {
+                                required_bytes: ssd_total,
+                                limit_bytes: wired_90_pct,
+                            },
+                        ));
+                    }
+                    (ResolvedPleMode::Ssd, ssd_resident)
                 } else if in_ram_total <= wired_85_pct {
                     (ResolvedPleMode::InRam, in_ram_resident)
                 } else if ssd_total <= wired_90_pct {
@@ -759,6 +907,44 @@ pub fn plan_runtime_memory_caps(
     )
 }
 
+pub fn kv_bytes_per_token_for_format(
+    cfg: &Qwen4TextConfig,
+    kv_format: KvQuantFormat,
+    k_bits: Option<i32>,
+    v_bits: Option<i32>,
+    mtp_enabled: bool,
+) -> u64 {
+    if kv_format.is_nvfp4() {
+        let n_kv = cfg.num_key_value_heads.max(1) as u64;
+        let hd = cfg.head_dim.max(1) as u64;
+        let num_full = cfg
+            .effective_layer_types()
+            .iter()
+            .filter(|&&lt| lt == LayerType::FullAttention)
+            .count();
+        let elems = n_kv.saturating_mul(hd);
+        // Exact 4.5 bpw: 8B codes + 1B E4M3 scale per 16 values = 9 bytes / 16 values per tensor (K or V).
+        let nvfp4_layer_bytes = (elems.saturating_mul(9) / 16).saturating_mul(2);
+        let full_layer_bytes = elems.saturating_mul(4); // BF16 K + V
+        let mut total = 0u64;
+        for i in 0..num_full {
+            if should_quantize_kv_layer(i, num_full) {
+                total = total.saturating_add(nvfp4_layer_bytes);
+            } else {
+                total = total.saturating_add(full_layer_bytes);
+            }
+        }
+        if mtp_enabled
+            && let Some(mtp) = cfg.effective_mtp()
+        {
+            let mtp_layers = mtp.num_hidden_layers.max(1) as u64;
+            total = total.saturating_add(mtp_layers.saturating_mul(nvfp4_layer_bytes));
+        }
+        return total;
+    }
+    kv_bytes_per_token_for_config(cfg, k_bits, v_bits, mtp_enabled)
+}
+
 /// Dynamically enforces `memory_cap_bytes` using exact per-token KV/Indexer and DeltaNet
 /// byte counts derived from `text_cfg` and optional [`HardwareProfile`].
 pub fn plan_runtime_memory_caps_for_config(
@@ -768,12 +954,18 @@ pub fn plan_runtime_memory_caps_for_config(
     memory_cap_bytes: u64,
     hw: Option<&HardwareProfile>,
 ) -> RuntimeMemoryPlan {
-    let per_tok = per_token_kv_indexer_bytes_for_config(
+    let kv_format = eff.effective_kv_format(Some(text_cfg));
+    let per_tok = kv_bytes_per_token_for_format(
         text_cfg,
+        kv_format,
         eff.effective_kv_k_bits(),
         eff.effective_kv_v_bits(),
         eff.mtp_enabled,
-    );
+    )
+    .saturating_add(indexer_bytes_per_token_for_config(
+        text_cfg,
+        eff.mtp_enabled,
+    ));
     let dn_slot = deltanet_state_bytes_for_config(text_cfg);
     plan_runtime_memory_caps_inner(
         eff,
@@ -846,7 +1038,14 @@ fn plan_runtime_memory_caps_inner(
 /// - 30 DeltaNet states (F32 `[32, 128, 128]`): ~60 MiB/slot
 /// - Base activation scratch + prefix cache reserve: ~1.5 GiB (scaled up when memory allows)
 pub fn estimate_kv_and_runtime_workspace_bytes(eff: &LlmEffectiveParams) -> u64 {
-    let per_tok = per_token_kv_indexer_bytes(eff.kv_bits);
+    let is_nvfp4 = eff.kv_nvfp4
+        || eff.kv_format.is_some_and(KvQuantFormat::is_nvfp4);
+    let per_tok = if is_nvfp4 {
+        // 11 layers * (2 KV * 256 D * 9/8 B = 576 B) + 640 B indexer = 6,976 B/tok (4.5 bpw)
+        11 * (2 * 256 * 9 / 8) + INDEXER_BYTES_PER_TOKEN
+    } else {
+        per_token_kv_indexer_bytes(eff.kv_bits)
+    };
     let per_slot_kv = (eff.max_context as u64)
         .saturating_mul(per_tok)
         .saturating_add(DELTANET_STATE_PER_SLOT_BYTES);
@@ -1347,35 +1546,317 @@ pub struct Qwen4MoeConfig {
 }
 
 impl Qwen4MoeConfig {
-    /// Parses `config.json` from `model_dir` (supporting both composite `qwen4_moe` and
-    /// standalone `qwen4_moe_text` configs).
+    /// Parses `config.json` from `model_dir` (supporting composite `qwen4_moe`,
+    /// standalone `qwen4_moe_text`, and native GGUF `qwen4exp` directories or `.gguf` files).
     pub fn from_model_dir(model_dir: &Path) -> Result<Self, CoreError> {
         let path = model_dir.join("config.json");
-        let raw = fs::read_to_string(&path)?;
-        let val: Value = serde_json::from_str(&raw)?;
-        if val.get("text_config").is_some() {
-            let mut cfg: Self = serde_json::from_value(val)?;
-            if cfg.text_config.eos_token_id.is_none() {
-                cfg.text_config.eos_token_id = cfg.eos_token_id.clone();
+        if path.is_file() {
+            let raw = fs::read_to_string(&path)?;
+            let val: Value = serde_json::from_str(&raw)?;
+            if val.get("text_config").is_some() {
+                let mut cfg: Self = serde_json::from_value(val)?;
+                if cfg.text_config.eos_token_id.is_none() {
+                    cfg.text_config.eos_token_id = cfg.eos_token_id.clone();
+                }
+                return Ok(cfg);
+            } else {
+                let text_config: Qwen4TextConfig = serde_json::from_value(val)?;
+                let tie = text_config.tie_word_embeddings;
+                let eos = text_config.eos_token_id.clone();
+                return Ok(Self {
+                    model_type: "qwen4_moe_text".to_string(),
+                    text_config,
+                    vision_config: None,
+                    tie_word_embeddings: tie,
+                    language_model_only: true,
+                    image_token_id: default_image_token_id(),
+                    video_token_id: default_video_token_id(),
+                    vision_start_token_id: default_vision_start_token_id(),
+                    vision_end_token_id: default_vision_end_token_id(),
+                    eos_token_id: eos,
+                });
             }
-            Ok(cfg)
-        } else {
-            let text_config: Qwen4TextConfig = serde_json::from_value(val)?;
-            let tie = text_config.tie_word_embeddings;
-            let eos = text_config.eos_token_id.clone();
-            Ok(Self {
-                model_type: "qwen4_moe_text".to_string(),
-                text_config,
-                vision_config: None,
-                tie_word_embeddings: tie,
-                language_model_only: true,
-                image_token_id: default_image_token_id(),
-                video_token_id: default_video_token_id(),
-                vision_start_token_id: default_vision_start_token_id(),
-                vision_end_token_id: default_vision_end_token_id(),
-                eos_token_id: eos,
-            })
         }
+
+        // Native GGUF bundle (single file or directory without `config.json`).
+        let index = GgufMetadataIndex::open_dir_or_file(model_dir)?;
+        Self::from_gguf_index(&index)
+    }
+
+    /// Derives [`Qwen4MoeConfig`] directly from a parsed [`GgufMetadataIndex`] (`qwen4exp`),
+    /// including 0-based `ple.layers` -> 1-based `ple_layer_ids`, distinct `ple.eos_token_id`,
+    /// 48-head GDN geometry, 512-expert MoE geometry, graceful `mtp = None`, and `mmproj` vision config.
+    pub fn from_gguf_index(index: &GgufMetadataIndex) -> Result<Self, CoreError> {
+        let arch = index.architecture().unwrap_or("qwen4exp");
+        let get_u64 = |suffix: &str| index.get_u64(&format!("{arch}.{suffix}"));
+        let get_f64 = |suffix: &str| index.get_f64(&format!("{arch}.{suffix}"));
+
+        let hidden_size = get_u64("embedding_length").unwrap_or(2560) as i32;
+        let num_hidden_layers = get_u64("block_count").unwrap_or(48) as i32;
+        let num_attention_heads = get_u64("attention.head_count").unwrap_or(24) as i32;
+        let num_key_value_heads = get_u64("attention.head_count_kv").unwrap_or(2) as i32;
+        let head_dim = get_u64("attention.key_length").unwrap_or(256) as i32;
+        let vocab_size = index
+            .vocab_size()
+            .or_else(|| index.tensor("token_embd.weight").and_then(|t| t.dims.get(1)).map(|&v| v as usize))
+            .unwrap_or(248_320) as i32;
+        let max_position_embeddings = get_u64("context_length").unwrap_or(262_144) as i32;
+        let rms_norm_eps = get_f64("attention.layer_norm_rms_epsilon").unwrap_or(1e-6) as f32;
+        let tie_word_embeddings = index.tensor("output.weight").is_none();
+
+        let hc_count = get_u64("hyper_connection.count").unwrap_or(4) as i32;
+        let hc_lowrank = get_u64("hyper_connection.low_rank").unwrap_or(320) as i32;
+        let full_attention_interval = get_u64("full_attention_interval").unwrap_or(4) as i32;
+
+        // Layer schedule: honor explicit `attention.compress_ratios` if present, else `full_attention_interval`.
+        let compress_ratios = index.get_u64_array(&format!("{arch}.attention.compress_ratios"));
+        let layer_types: Vec<LayerType> = if let Some(ref ratios) = compress_ratios
+            && ratios.len() == num_hidden_layers as usize
+        {
+            ratios
+                .iter()
+                .map(|&r| {
+                    if r > 0 {
+                        LayerType::FullAttention
+                    } else {
+                        LayerType::LinearAttention
+                    }
+                })
+                .collect()
+        } else {
+            let interval = full_attention_interval.max(1);
+            (0..num_hidden_layers)
+                .map(|i| {
+                    if (i + 1) % interval == 0 {
+                        LayerType::FullAttention
+                    } else {
+                        LayerType::LinearAttention
+                    }
+                })
+                .collect()
+        };
+
+        let linear_conv_kernel_dim = get_u64("ssm.conv_kernel").unwrap_or(4) as i32;
+        let linear_num_key_heads = get_u64("ssm.group_count").unwrap_or(16) as i32;
+        let linear_num_value_heads = get_u64("ssm.time_step_rank").unwrap_or(48) as i32;
+        let linear_key_head_dim = get_u64("ssm.state_size").unwrap_or(128) as i32;
+        let ssm_inner = get_u64("ssm.inner_size")
+            .unwrap_or((linear_num_value_heads as u64) * (linear_key_head_dim as u64))
+            as i32;
+        let linear_value_head_dim = (ssm_inner / linear_num_value_heads.max(1)).max(1);
+
+        let indexer_n_heads = get_u64("attention.indexer.head_count").unwrap_or(4) as i32;
+        let indexer_head_dim = get_u64("attention.indexer.key_length").unwrap_or(128) as i32;
+        let indexer_budget = get_u64("attention.indexer.top_k").unwrap_or(2048) as i32;
+        let indexer_compress_ratio = compress_ratios
+            .as_ref()
+            .and_then(|v| v.iter().copied().find(|&r| r > 0))
+            .unwrap_or(4) as i32;
+
+        let rope_dim = get_u64("rope.dimension_count").unwrap_or(64) as f32;
+        let partial_rotary_factor = (rope_dim / (head_dim.max(1) as f32)).clamp(0.01, 1.0);
+        let rope_theta = get_f64("rope.freq_base").unwrap_or(10_000_000.0) as f32;
+        let mrope_section = index
+            .get_u64_array(&format!("{arch}.rope.dimension_sections"))
+            .or_else(|| {
+                index
+                    .get_i64_array(&format!("{arch}.rope.dimension_sections"))
+                    .map(|v| v.into_iter().map(|x| x.max(0) as u64).collect())
+            })
+            .map(|v| v.into_iter().take(3).map(|x| x as i32).collect::<Vec<_>>())
+            .filter(|v| v.len() == 3)
+            .unwrap_or_else(default_mrope_section);
+
+        let num_experts = get_u64("expert_count").unwrap_or(512) as i32;
+        let num_experts_per_tok = get_u64("expert_used_count").unwrap_or(10) as i32;
+        let moe_intermediate_size = get_u64("expert_feed_forward_length").unwrap_or(640) as i32;
+        let shared_expert_intermediate_size = get_u64("expert_shared_feed_forward_length")
+            .unwrap_or(moe_intermediate_size as u64)
+            as i32;
+
+        // GGUF `ple.layers` is 0-based (e.g. `[1]` = Layer 1), whereas `Qwen4TextConfig::ple_layer_ids`
+        // is 1-based (`[2]` -> `ple_layer_index_for(1) == Some(0)`).
+        let ple_layer_ids: Vec<i32> = index
+            .get_u64_array(&format!("{arch}.ple.layers"))
+            .or_else(|| {
+                index
+                    .get_i64_array(&format!("{arch}.ple.layers"))
+                    .map(|v| v.into_iter().map(|x| x.max(0) as u64).collect())
+            })
+            .unwrap_or_else(|| {
+                if index.tensor("per_layer_token_embd.weight").is_some() {
+                    vec![1]
+                } else {
+                    Vec::new()
+                }
+            })
+            .into_iter()
+            .map(|l| (l as i32) + 1)
+            .collect();
+
+        let ngram_size = get_u64("ple.ngram_size").unwrap_or(3) as i32;
+        let heads_per_ngram = get_u64("ple.heads_per_ngram").unwrap_or(8) as i32;
+        let ple_conv_kernel_size = get_u64("ple.conv_kernel").unwrap_or(4) as i32;
+        let ngram_heads = (ngram_size - 1).max(1) * heads_per_ngram.max(1);
+        let ple_head_dim = get_u64("embedding_length_per_layer_input")
+            .or_else(|| {
+                index
+                    .tensor("per_layer_token_embd.weight")
+                    .and_then(|t| t.dims.first().copied())
+            })
+            .unwrap_or((hidden_size / ngram_heads.max(1)).max(1) as u64)
+            as i32;
+        let ple_embed_dim = Some(ple_head_dim * ngram_heads);
+
+        let tok_eos = index.get_u64("tokenizer.ggml.eos_token_id").map(|v| v as i32);
+        let tok_bos = index.get_u64("tokenizer.ggml.bos_token_id").map(|v| v as i32);
+        let ple_eos = get_u64("ple.eos_token_id").map(|v| v as i64);
+
+        let mut eos_list = Vec::new();
+        if let Some(e) = tok_eos {
+            eos_list.push(e);
+        }
+        if let Some(pe) = ple_eos
+            && !eos_list.contains(&(pe as i32))
+        {
+            eos_list.push(pe as i32);
+        }
+        let eos_token_id = if eos_list.is_empty() {
+            Some(EosTokenId::Multiple(vec![248_046, 248_044]))
+        } else if eos_list.len() == 1 {
+            Some(EosTokenId::Single(eos_list[0]))
+        } else {
+            Some(EosTokenId::Multiple(eos_list))
+        };
+
+        let image_token_id = get_u64("ple.image_token_id")
+            .map(|v| v as i32)
+            .unwrap_or_else(default_image_token_id);
+
+        // Graceful MTP degradation: only enable MTP when `mtp.*` weights actually exist in GGUF.
+        let has_mtp_weights = index.tensors.iter().any(|t| t.name.starts_with("mtp."));
+        let mtp = if has_mtp_weights {
+            Some(MtpConfig::default())
+        } else {
+            None
+        };
+
+        let vision_config = index.mmproj.as_ref().map(|mm| {
+            let depth = mm.get_u64("clip.vision.block_count").unwrap_or(27) as usize;
+            let v_hidden = mm.get_u64("clip.vision.embedding_length").unwrap_or(1152) as i32;
+            let v_inter = mm.get_u64("clip.vision.feed_forward_length").unwrap_or(4304) as i32;
+            let v_heads = mm.get_u64("clip.vision.attention.head_count").unwrap_or(16) as i32;
+            let patch_size = mm.get_u64("clip.vision.patch_size").unwrap_or(16) as i32;
+            let spatial_merge_size = mm.get_u64("clip.vision.spatial_merge_size").unwrap_or(2) as i32;
+            let out_hidden_size = mm
+                .get_u64("clip.vision.projection_dim")
+                .unwrap_or(hidden_size as u64) as i32;
+            let layer_norm_eps = mm
+                .get_f64("clip.vision.attention.layer_norm_epsilon")
+                .unwrap_or(1e-6) as f32;
+            let num_position_embeddings = mm
+                .tensor("v.position_embd.weight")
+                .and_then(|t| t.dims.get(1).copied())
+                .map(|v| v as i32)
+                .unwrap_or_else(|| {
+                    let img_sz = mm.get_u64("clip.vision.image_size").unwrap_or(768) as i32;
+                    let side = (img_sz / patch_size.max(1)).max(1);
+                    side * side
+                });
+            let temporal_patch_size = if mm.tensor("v.patch_embd.weight.1").is_some() {
+                2
+            } else {
+                1
+            };
+            Qwen4VisionConfig {
+                depth,
+                hidden_size: v_hidden,
+                intermediate_size: v_inter,
+                num_heads: v_heads,
+                in_channels: 3,
+                patch_size,
+                spatial_merge_size,
+                temporal_patch_size,
+                num_position_embeddings,
+                out_hidden_size,
+                hidden_act: if mm.get_bool("clip.use_gelu").unwrap_or(true) {
+                    "gelu_pytorch_tanh".to_string()
+                } else {
+                    "gelu".to_string()
+                },
+                layer_norm_eps,
+                vision_rope_theta: default_vision_rope_theta(),
+            }
+        });
+
+        let text_config = Qwen4TextConfig {
+            hidden_size,
+            num_hidden_layers,
+            num_attention_heads,
+            num_key_value_heads,
+            head_dim,
+            vocab_size,
+            max_position_embeddings,
+            rms_norm_eps,
+            attention_bias: false,
+            tie_word_embeddings,
+            hc_count,
+            hc_lowrank,
+            full_attention_interval,
+            layer_types,
+            linear_conv_kernel_dim,
+            linear_num_key_heads,
+            linear_num_value_heads,
+            linear_key_head_dim,
+            linear_value_head_dim,
+            output_gate_type: default_output_gate_type(),
+            indexer_n_heads,
+            indexer_kv_heads: 1,
+            indexer_head_dim,
+            indexer_budget,
+            indexer_compress_ratio,
+            partial_rotary_factor,
+            rope_parameters: RopeParameters {
+                rope_theta,
+                partial_rotary_factor,
+                rope_type: Some("default".to_string()),
+                mrope_interleaved: true,
+                mrope_section,
+            },
+            num_experts,
+            num_experts_per_tok,
+            moe_intermediate_size,
+            shared_expert_intermediate_size,
+            norm_topk_prob: true,
+            ple_layer_ids,
+            ple_embed_dim,
+            ple_conv_kernel_size,
+            ngram_size,
+            heads_per_ngram,
+            ngram_vocab_size_base: default_ngram_vocab_size_base(),
+            make_ngram_vocab_size_divisible_by: default_make_ngram_vocab_divisible_by(),
+            split_ngram_parts: 1,
+            seed: default_ple_seed(),
+            ple_eos_token_id: ple_eos,
+            mtp,
+            mtp_num_hidden_layers: None,
+            bos_token_id: tok_bos,
+            eos_token_id: eos_token_id.clone(),
+        };
+
+        let language_model_only = vision_config.is_none();
+        Ok(Self {
+            model_type: arch.to_string(),
+            text_config,
+            vision_config,
+            tie_word_embeddings,
+            language_model_only,
+            image_token_id,
+            video_token_id: default_video_token_id(),
+            vision_start_token_id: default_vision_start_token_id(),
+            vision_end_token_id: default_vision_end_token_id(),
+            eos_token_id,
+        })
     }
 
     /// All configured stop / EOS token IDs (`[248046, 248044]` by default).

@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::gguf_meta::{GgufMetadataIndex, GgufTensorClass, classify_tensor};
 use crate::model_kind::{ArchitectureId, CoreError, ModelCapabilities, ModelKind};
 
 /// Discovered local model directory metadata.
@@ -40,6 +41,7 @@ pub fn discover_models(dirs: &[PathBuf]) -> Result<Vec<ModelEntry>, CoreError> {
 
         let read_dir = fs::read_dir(root)?;
         let mut subdirs: Vec<PathBuf> = Vec::new();
+        let mut direct_ggufs: Vec<PathBuf> = Vec::new();
         for item in read_dir {
             let item = match item {
                 Ok(entry) => entry,
@@ -47,17 +49,49 @@ pub fn discover_models(dirs: &[PathBuf]) -> Result<Vec<ModelEntry>, CoreError> {
             };
             let path = item.path();
             let file_name = item.file_name();
-            if file_name.to_string_lossy().starts_with('.') {
+            let name_lossy = file_name.to_string_lossy();
+            if name_lossy.starts_with('.') {
                 continue;
             }
             if path.is_dir() {
                 subdirs.push(path);
+            } else if path.is_file()
+                && path
+                    .extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
+            {
+                let lower = name_lossy.to_ascii_lowercase();
+                if !lower.starts_with("mmproj")
+                    && !lower.contains("mmproj-")
+                    && !lower.starts_with("imatrix")
+                    && !lower.starts_with("mtp-")
+                {
+                    direct_ggufs.push(path);
+                }
             }
         }
         subdirs.sort();
+        direct_ggufs.sort();
 
         for subdir in subdirs {
             if let Some(mut entry) = inspect_model_dir(&subdir)? {
+                let base_id = entry.id.clone();
+                let mut candidate_id = base_id.clone();
+                let mut suffix = 2usize;
+                while !used_ids.insert(candidate_id.clone()) {
+                    candidate_id = format!("{base_id}-{suffix}");
+                    suffix += 1;
+                }
+                entry.id = candidate_id;
+                entries.push(entry);
+            }
+        }
+
+        let mut seen_gguf_roots: HashSet<String> = HashSet::new();
+        for gguf_path in direct_ggufs {
+            if let Some(mut entry) = inspect_model_dir(&gguf_path)?
+                && seen_gguf_roots.insert(entry.name.clone())
+            {
                 let base_id = entry.id.clone();
                 let mut candidate_id = base_id.clone();
                 let mut suffix = 2usize;
@@ -81,10 +115,20 @@ pub fn discover_models(dirs: &[PathBuf]) -> Result<Vec<ModelEntry>, CoreError> {
     Ok(entries)
 }
 
-/// Inspects a single model directory and returns `Ok(Some(ModelEntry))` if it
-/// contains a recognizable model manifest (`modular_model_index.json`,
-/// `model_index.json`, or `config.json`).
+/// Inspects a single model directory (or single `.gguf` file) and returns
+/// `Ok(Some(ModelEntry))` if it contains a recognizable model manifest
+/// (`modular_model_index.json`, `model_index.json`, `config.json`, or GGUF bundle).
 pub fn inspect_model_dir(dir: &Path) -> Result<Option<ModelEntry>, CoreError> {
+    if dir.is_file() {
+        if dir
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
+            && let Ok(index) = GgufMetadataIndex::open_dir_or_file(dir)
+        {
+            return Ok(Some(entry_from_gguf_index(dir, &index)));
+        }
+        return Ok(None);
+    }
     if !dir.is_dir() {
         return Ok(None);
     }
@@ -155,7 +199,63 @@ pub fn inspect_model_dir(dir: &Path) -> Result<Option<ModelEntry>, CoreError> {
         }));
     }
 
+    // 4. Native GGUF bundle (single file, split shards, `VARIANT/` subdirs, optional `mmproj`)
+    if let Ok(index) = GgufMetadataIndex::open_dir_or_file(dir) {
+        return Ok(Some(entry_from_gguf_index(dir, &index)));
+    }
+
     Ok(None)
+}
+
+fn entry_from_gguf_index(path: &Path, index: &GgufMetadataIndex) -> ModelEntry {
+    let raw_name = if path.is_file() {
+        index.model_id.clone()
+    } else {
+        path.file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&index.model_id)
+            .to_string()
+    };
+    let id = sanitize_model_id(&raw_name);
+    let arch_raw = index.architecture().unwrap_or("unknown");
+    let arch_lower = arch_raw.to_ascii_lowercase();
+    let arch = match arch_lower.as_str() {
+        "qwen4exp" | "qwen4" | "qwen4_moe" | "qwen4moe" => ArchitectureId::Qwen4Moe,
+        _ => ArchitectureId::Unknown(arch_raw.to_string()),
+    };
+
+    let has_ssd_streaming_ple = index
+        .tensors
+        .iter()
+        .any(|t| classify_tensor(t) == GgufTensorClass::SsdStreamingRows);
+    let has_mtp = index.tensors.iter().any(|t| t.name.starts_with("mtp."));
+    let vision_input = index.mmproj.is_some();
+
+    let capabilities = ModelCapabilities {
+        chat: true,
+        vision_input,
+        ..Default::default()
+    };
+    let default_params = json!({
+        "language_only": false,
+        "ple_mode": if has_ssd_streaming_ple { "ssd" } else { "auto" },
+        "max_context": 32768,
+        "enable_mtp": has_mtp,
+        "kv_cache_bits": null,
+        "is_gguf": true,
+        "has_ssd_streaming_ple": has_ssd_streaming_ple,
+    });
+
+    ModelEntry {
+        id,
+        name: raw_name,
+        path: path.to_path_buf(),
+        kind: ModelKind::Llm,
+        arch,
+        capabilities,
+        disk_bytes: index.total_disk_bytes(),
+        default_params,
+    }
 }
 
 fn classify_modular_or_diffusers(

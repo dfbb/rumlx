@@ -5,6 +5,7 @@
 //! `group_size ∈ {32,64,128}`, supporting asymmetric `k_bits != v_bits` such as K=3/4 + V=4
 //! or K=8 + V=4) without ever dequantizing historical KV buffers back to BF16/FP16.
 
+use std::cell::Cell;
 use std::sync::OnceLock;
 
 use crate::array::{Dtype, MlxArray};
@@ -12,8 +13,11 @@ use crate::error::MlxError;
 use crate::fast::{MetalKernel, TemplateArg};
 use crate::kernels::qsa::sparse_gqa_attention;
 use crate::metallib::metal_is_available;
-use crate::nn::cache::QuantizedTensor;
+use crate::nn::cache::{Nvfp4Tensor, QuantizedTensor};
 use crate::ops;
+use crate::primitives::{
+    nvfp4_kv_attend_prim, nvfp4_kv_commit_prim, nvfp4_kv_dequant_prim, nvfp4_kv_write_prim,
+};
 
 // ============================================================================
 // 1. Deterministic Orthogonal Randomized Hadamard Transform (RHT) for KV Quant
@@ -942,4 +946,181 @@ pub fn quantized_kv_sparse_sdpa_with_visible(
         Some(dtype),
     )?;
     sparse_gqa_attention(queries, &k_deq, &v_deq, &idx_i32, Some(&counts_i32), scale, None)
+}
+
+// ============================================================================
+// 3. Exact 4.5 bpw NVFP4 KV Cache Dispatchers (GQA8 & GQA12 Independent Kernels)
+// ============================================================================
+
+thread_local! {
+    static NVFP4_GQA8_DISPATCH_COUNT: Cell<u64> = const { Cell::new(0) };
+    static NVFP4_GQA12_DISPATCH_COUNT: Cell<u64> = const { Cell::new(0) };
+}
+
+fn record_nvfp4_dispatch(gqa_ratio: i32) {
+    match gqa_ratio {
+        8 => NVFP4_GQA8_DISPATCH_COUNT.with(|c| c.set(c.get() + 1)),
+        12 => NVFP4_GQA12_DISPATCH_COUNT.with(|c| c.set(c.get() + 1)),
+        _ => {}
+    }
+}
+
+/// Resets thread-local NVFP4 KV GQA8/GQA12 Metal kernel dispatch counters.
+pub fn reset_nvfp4_kv_dispatch_counts() {
+    NVFP4_GQA8_DISPATCH_COUNT.with(|c| c.set(0));
+    NVFP4_GQA12_DISPATCH_COUNT.with(|c| c.set(0));
+}
+
+/// Returns how many times an independent GQA8 (`16Q/2KV/256D`) NVFP4 KV kernel ran on this thread.
+pub fn nvfp4_kv_gqa8_dispatch_count() -> u64 {
+    NVFP4_GQA8_DISPATCH_COUNT.with(Cell::get)
+}
+
+/// Returns how many times an independent GQA12 (`24Q/2KV/256D`) NVFP4 KV kernel ran on this thread.
+pub fn nvfp4_kv_gqa12_dispatch_count() -> u64 {
+    NVFP4_GQA12_DISPATCH_COUNT.with(Cell::get)
+}
+
+/// Quantizes `k_in`, `v_in` (`[B, Hkv, S, D]`) into exact 4.5 bpw NVFP4 storage
+/// (8B packed FP4 E2M1 codes + 1B FP8 E4M3 scale per 16 values, NO global scale)
+/// using the independent GQA8 or GQA12 Metal 3.2 kernel.
+pub fn nvfp4_kv_write(
+    k_in: &MlxArray,
+    v_in: &MlxArray,
+    gqa_ratio: i32,
+) -> Result<(Nvfp4Tensor, Nvfp4Tensor), MlxError> {
+    let (kc, ks, vc, vs) = nvfp4_kv_write_prim(k_in, v_in, gqa_ratio)?;
+    record_nvfp4_dispatch(gqa_ratio);
+    Ok((
+        Nvfp4Tensor {
+            codes: kc,
+            scales: ks,
+        },
+        Nvfp4Tensor {
+            codes: vc,
+            scales: vs,
+        },
+    ))
+}
+
+/// Dense 2-pass exact 4.5 bpw NVFP4 KV SDPA using independent GQA8 (`16Q/2KV/256D`)
+/// or GQA12 (`24Q/2KV/256D`) kernels directly on packed buffers.
+#[allow(clippy::too_many_arguments)]
+pub fn nvfp4_kv_sdpa(
+    queries: &MlxArray,
+    k_buf: &Nvfp4Tensor,
+    v_buf: &Nvfp4Tensor,
+    visible: i32,
+    gqa_ratio: i32,
+    scale: f32,
+    causal: bool,
+    ancestors_mask: Option<&MlxArray>,
+) -> Result<MlxArray, MlxError> {
+    let out = nvfp4_kv_attend_prim(
+        queries,
+        &k_buf.codes,
+        &k_buf.scales,
+        &v_buf.codes,
+        &v_buf.scales,
+        None,
+        None,
+        ancestors_mask,
+        visible,
+        gqa_ratio,
+        scale,
+        causal,
+    )?;
+    record_nvfp4_dispatch(gqa_ratio);
+    Ok(out)
+}
+
+/// Direct-index sparse 2-pass exact 4.5 bpw NVFP4 KV SDPA using independent GQA8
+/// or GQA12 kernels (reads selected `token_indices` directly from packed 4.5 bpw buffers).
+#[allow(clippy::too_many_arguments)]
+pub fn nvfp4_kv_sparse_sdpa(
+    queries: &MlxArray,
+    k_buf: &Nvfp4Tensor,
+    v_buf: &Nvfp4Tensor,
+    visible: i32,
+    token_indices: &MlxArray,
+    token_counts: Option<&MlxArray>,
+    gqa_ratio: i32,
+    scale: f32,
+) -> Result<MlxArray, MlxError> {
+    let idx_i32 = if token_indices.dtype() == Dtype::Int32 {
+        token_indices.clone()
+    } else {
+        token_indices.astype(Dtype::Int32)?
+    };
+    let counts_i32 = match token_counts {
+        Some(c) if c.dtype() == Dtype::Int32 => Some(c.clone()),
+        Some(c) => Some(c.astype(Dtype::Int32)?),
+        None => None,
+    };
+    let out = nvfp4_kv_attend_prim(
+        queries,
+        &k_buf.codes,
+        &k_buf.scales,
+        &v_buf.codes,
+        &v_buf.scales,
+        Some(&idx_i32),
+        counts_i32.as_ref(),
+        None,
+        visible,
+        gqa_ratio,
+        scale,
+        false,
+    )?;
+    record_nvfp4_dispatch(gqa_ratio);
+    Ok(out)
+}
+
+/// Compacts accepted speculative verify rows directly inside packed 4.5 bpw NVFP4 buffers.
+pub fn nvfp4_kv_commit(
+    k_buf: &Nvfp4Tensor,
+    v_buf: &Nvfp4Tensor,
+    accepted_rows: &[usize],
+    base_offset: i32,
+    gqa_ratio: i32,
+) -> Result<(Nvfp4Tensor, Nvfp4Tensor), MlxError> {
+    let rows_i32: Vec<i32> = accepted_rows.iter().map(|&r| r as i32).collect();
+    let acc_arr = MlxArray::from_slice_i32(&rows_i32, &[rows_i32.len() as i32])?;
+    let (kc, ks, vc, vs) = nvfp4_kv_commit_prim(
+        &k_buf.codes,
+        &k_buf.scales,
+        &v_buf.codes,
+        &v_buf.scales,
+        &acc_arr,
+        base_offset,
+        gqa_ratio,
+    )?;
+    record_nvfp4_dispatch(gqa_ratio);
+    Ok((
+        Nvfp4Tensor {
+            codes: kc,
+            scales: ks,
+        },
+        Nvfp4Tensor {
+            codes: vc,
+            scales: vs,
+        },
+    ))
+}
+
+/// Dequantizes packed 4.5 bpw NVFP4 codes + E4M3 scales into `out_dtype`.
+pub fn nvfp4_kv_dequant(
+    tensor: &Nvfp4Tensor,
+    out_dtype: Dtype,
+) -> Result<MlxArray, MlxError> {
+    let dt_id = match out_dtype {
+        Dtype::BFloat16 => 0,
+        Dtype::Float16 => 1,
+        Dtype::Float32 => 2,
+        other => {
+            return Err(MlxError::InvalidArg(format!(
+                "nvfp4_kv_dequant supports BF16/FP16/F32, got {other:?}"
+            )));
+        }
+    };
+    nvfp4_kv_dequant_prim(&tensor.codes, &tensor.scales, dt_id)
 }

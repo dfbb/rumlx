@@ -1,8 +1,18 @@
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs::File;
+use std::os::unix::fs::FileExt;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
 use rumlx_core::TraceRegistry;
+use rumlx_core::gguf_meta::GgmlType;
 
 use crate::array::{Dtype, MlxArray, eval};
 use crate::error::MlxError;
-use crate::gguf::{GgufExperts, GgufOneExpertViews, GgufQuantFormat};
+use crate::gguf::{
+    GgufExperts, GgufOneExpertViews, GgufQuantFormat, MAX_GGUF_STAGING_BYTES, QUANT_TILE_ROWS,
+    repack_raw_rows_to_mdgg,
+};
 use crate::kernels::elementwise::fused_swiglu;
 use crate::kernels::gguf::moe_gguf_switch_apply;
 use crate::kernels::moe::{
@@ -114,9 +124,951 @@ impl GgufSwitchLinear {
     }
 }
 
+/// Telemetry counters for [`OffloadSwitchLinear`] unique-expert chunking & slot caching.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct OffloadSwitchLinearStats {
+    pub total_chunks: u64,
+    pub slot_hits: u64,
+    pub slot_misses: u64,
+    pub slot_evictions: u64,
+    pub sync_barriers: u64,
+}
+
+/// Host memory budget simulation plan for MoE expert offloading (48 GB / 64 GB / 128 GB Macs).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MoeOffloadBudgetPlan {
+    pub host_ram_bytes: u64,
+    pub metal_wired_limit_bytes: u64,
+    pub wired_cap_90pct_bytes: u64,
+    pub offload_enabled: bool,
+    pub num_experts: usize,
+    pub top_k: usize,
+    pub slot_capacity: usize,
+    pub resident_moe_bytes: u64,
+    pub total_working_set_bytes: u64,
+}
+
+/// Simulates resident MoE expert slot capacity and working set within `90%` of
+/// `metal_wired_limit_bytes` (guaranteeing `slot_capacity >= top_k`).
+#[allow(clippy::too_many_arguments)]
+pub fn simulate_moe_offload_budget(
+    host_ram_bytes: u64,
+    metal_wired_limit_bytes: u64,
+    non_moe_resident_bytes: u64,
+    total_moe_bytes: u64,
+    _num_moe_layers: usize,
+    num_experts: usize,
+    top_k: usize,
+    kv_workspace_bytes: u64,
+) -> Result<MoeOffloadBudgetPlan, MlxError> {
+    if num_experts == 0 || top_k == 0 || top_k > num_experts {
+        return Err(MlxError::InvalidArg(format!(
+            "invalid MoE offload geometry: num_experts={num_experts}, top_k={top_k}"
+        )));
+    }
+    let wired_cap_90pct = ((metal_wired_limit_bytes as u128) * 90 / 100) as u64;
+    let fixed_bytes = non_moe_resident_bytes.saturating_add(kv_workspace_bytes);
+    if fixed_bytes.saturating_add(total_moe_bytes) <= wired_cap_90pct {
+        return Ok(MoeOffloadBudgetPlan {
+            host_ram_bytes,
+            metal_wired_limit_bytes,
+            wired_cap_90pct_bytes: wired_cap_90pct,
+            offload_enabled: false,
+            num_experts,
+            top_k,
+            slot_capacity: num_experts,
+            resident_moe_bytes: total_moe_bytes,
+            total_working_set_bytes: fixed_bytes.saturating_add(total_moe_bytes),
+        });
+    }
+    if fixed_bytes >= wired_cap_90pct {
+        return Err(MlxError::InvalidArg(format!(
+            "non-MoE + KV working set ({fixed_bytes} B) exceeds 90% wired cap ({wired_cap_90pct} B)"
+        )));
+    }
+    let avail_for_moe = wired_cap_90pct.saturating_sub(fixed_bytes);
+    let max_slots = (((avail_for_moe as u128) * (num_experts as u128))
+        / (total_moe_bytes.max(1) as u128)) as usize;
+    if max_slots < top_k {
+        return Err(MlxError::InvalidArg(format!(
+            "available MoE budget ({avail_for_moe} B) holds only {max_slots} slots < top_k={top_k}"
+        )));
+    }
+    let slot_capacity = max_slots.min(num_experts);
+    let resident_moe_bytes =
+        (((total_moe_bytes as u128) * (slot_capacity as u128)) / (num_experts as u128)) as u64;
+    Ok(MoeOffloadBudgetPlan {
+        host_ram_bytes,
+        metal_wired_limit_bytes,
+        wired_cap_90pct_bytes: wired_cap_90pct,
+        offload_enabled: true,
+        num_experts,
+        top_k,
+        slot_capacity,
+        resident_moe_bytes,
+        total_working_set_bytes: fixed_bytes.saturating_add(resident_moe_bytes),
+    })
+}
+
+/// Backing expert weight source for [`OffloadSwitchLinear`] (supports safetensors slab `pread`,
+/// GGUF `MDGG0001` per-expert `F_NOCACHE` streaming, and in-memory dense/quantized banks).
+#[derive(Debug, Clone)]
+pub enum OffloadExpertSource {
+    InMemoryDense {
+        weight: MlxArray,
+    },
+    InMemoryQuantized {
+        weight: MlxArray,
+        scales: MlxArray,
+        biases: Option<MlxArray>,
+        global_scale: Option<MlxArray>,
+        group_size: i32,
+        bits: i32,
+        mode: QuantMode,
+    },
+    Safetensors {
+        weight_file: Arc<File>,
+        weight_offset: u64,
+        weight_expert_bytes: usize,
+        weight_dtype: Dtype,
+        weight_expert_shape: Vec<i32>,
+        scales_file: Option<Arc<File>>,
+        scales_offset: u64,
+        scales_expert_bytes: usize,
+        scales_dtype: Dtype,
+        scales_expert_shape: Vec<i32>,
+        biases_file: Option<Arc<File>>,
+        biases_offset: u64,
+        biases_expert_bytes: usize,
+        biases_dtype: Dtype,
+        biases_expert_shape: Vec<i32>,
+        num_experts: usize,
+        in_dims: usize,
+        out_dims: usize,
+        group_size: i32,
+        bits: i32,
+        mode: QuantMode,
+    },
+    Gguf {
+        file: Arc<File>,
+        file_offset: u64,
+        ggml_type: GgmlType,
+        fmt: GgufQuantFormat,
+        num_experts: usize,
+        in_features: usize,
+        out_features: usize,
+        expert_raw_bytes: u64,
+    },
+}
+
+#[derive(Debug)]
+enum PhysicalSlotPool {
+    Dense {
+        weight_t: MlxArray,
+        in_dims: usize,
+        out_dims: usize,
+    },
+    Quantized {
+        weight: MlxArray,
+        scales: MlxArray,
+        biases: Option<MlxArray>,
+        global_scale: Option<MlxArray>,
+        group_size: i32,
+        bits: i32,
+        mode: QuantMode,
+        in_dims: usize,
+        out_dims: usize,
+    },
+    Gguf {
+        plane0: MlxArray,
+        plane1: Option<MlxArray>,
+        meta: MlxArray,
+        fmt: GgufQuantFormat,
+        in_features: usize,
+        out_features: usize,
+    },
+}
+
+impl PhysicalSlotPool {
+    fn out_dims(&self) -> usize {
+        match self {
+            Self::Dense { out_dims, .. } | Self::Quantized { out_dims, .. } => *out_dims,
+            Self::Gguf { out_features, .. } => *out_features,
+        }
+    }
+
+    fn in_dims(&self) -> usize {
+        match self {
+            Self::Dense { in_dims, .. } | Self::Quantized { in_dims, .. } => *in_dims,
+            Self::Gguf { in_features, .. } => *in_features,
+        }
+    }
+}
+
+#[derive(Debug)]
+struct OffloadSwitchLinearInner {
+    source: OffloadExpertSource,
+    pool: PhysicalSlotPool,
+    num_experts: usize,
+    slot_capacity: usize,
+    expert_to_slot: HashMap<usize, usize>,
+    slot_to_expert: Vec<Option<usize>>,
+    slot_last_used: Vec<u64>,
+    tick: u64,
+    stats: OffloadSwitchLinearStats,
+}
+
+#[cfg(target_os = "macos")]
+fn set_fd_nocache_moe(file: &File) {
+    use std::os::fd::AsRawFd;
+    // SAFETY: `F_NOCACHE` is a standard macOS fcntl flag taking an integer boolean.
+    unsafe {
+        let _ = libc::fcntl(file.as_raw_fd(), libc::F_NOCACHE, 1);
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn set_fd_nocache_moe(_file: &File) {}
+
+/// Streaming MoE expert linear projection with bounded physical GPU slot pool
+/// (`slot_capacity`), mandatory unique-expert chunking (`unique(routed_experts) <= slot_capacity`),
+/// strict GPU sync barriers before overwriting physical slots (zero in-flight slot hazard),
+/// and exact original-routing-order merge (error `< 1e-4`).
+#[derive(Debug, Clone)]
+pub struct OffloadSwitchLinear {
+    inner: Arc<Mutex<OffloadSwitchLinearInner>>,
+}
+
+impl OffloadSwitchLinear {
+    pub fn new(source: OffloadExpertSource, slot_capacity: usize) -> Result<Self, MlxError> {
+        if slot_capacity == 0 {
+            return Err(MlxError::InvalidArg(
+                "OffloadSwitchLinear requires slot_capacity >= 1".into(),
+            ));
+        }
+        let (num_experts, pool) = match &source {
+            OffloadExpertSource::InMemoryDense { weight } => {
+                let sh = weight.shape();
+                if sh.len() != 3 {
+                    return Err(MlxError::ShapeMismatch(format!(
+                        "InMemoryDense expects [E, out, in], got {sh:?}"
+                    )));
+                }
+                let e = sh[0] as usize;
+                let out_dims = sh[1] as usize;
+                let in_dims = sh[2] as usize;
+                let cap = slot_capacity.min(e).max(1);
+                let weight_t = MlxArray::zeros(
+                    &[cap as i32, in_dims as i32, out_dims as i32],
+                    weight.dtype(),
+                )?;
+                (
+                    e,
+                    PhysicalSlotPool::Dense {
+                        weight_t,
+                        in_dims,
+                        out_dims,
+                    },
+                )
+            }
+            OffloadExpertSource::InMemoryQuantized {
+                weight,
+                scales,
+                biases,
+                global_scale,
+                group_size,
+                bits,
+                mode,
+            } => {
+                let wsh = weight.shape();
+                let ssh = scales.shape();
+                if wsh.len() != 3 || ssh.len() != 3 {
+                    return Err(MlxError::ShapeMismatch(format!(
+                        "InMemoryQuantized expects 3D weight/scales, got {wsh:?} / {ssh:?}"
+                    )));
+                }
+                let e = wsh[0] as usize;
+                let out_dims = wsh[1] as usize;
+                let in_dims = (ssh[2] * *group_size) as usize;
+                let cap = slot_capacity.min(e).max(1) as i32;
+                let pw = MlxArray::zeros(&[cap, wsh[1], wsh[2]], weight.dtype())?;
+                let ps = MlxArray::zeros(&[cap, ssh[1], ssh[2]], scales.dtype())?;
+                let pb = match biases {
+                    Some(b) => {
+                        let bsh = b.shape();
+                        Some(MlxArray::zeros(&[cap, bsh[1], bsh[2]], b.dtype())?)
+                    }
+                    None => None,
+                };
+                let pgs = match global_scale {
+                    Some(g) => Some(MlxArray::zeros(&[cap], g.dtype())?),
+                    None => None,
+                };
+                (
+                    e,
+                    PhysicalSlotPool::Quantized {
+                        weight: pw,
+                        scales: ps,
+                        biases: pb,
+                        global_scale: pgs,
+                        group_size: *group_size,
+                        bits: *bits,
+                        mode: *mode,
+                        in_dims,
+                        out_dims,
+                    },
+                )
+            }
+            OffloadExpertSource::Safetensors {
+                weight_dtype,
+                weight_expert_shape,
+                scales_file,
+                scales_dtype,
+                scales_expert_shape,
+                biases_file,
+                biases_dtype,
+                biases_expert_shape,
+                num_experts,
+                in_dims,
+                out_dims,
+                group_size,
+                bits,
+                mode,
+                ..
+            } => {
+                let cap = slot_capacity.min(*num_experts).max(1) as i32;
+                if scales_file.is_some() {
+                    let mut wsh = vec![cap];
+                    wsh.extend_from_slice(weight_expert_shape);
+                    let mut ssh = vec![cap];
+                    ssh.extend_from_slice(scales_expert_shape);
+                    let pw = MlxArray::zeros(&wsh, *weight_dtype)?;
+                    let ps = MlxArray::zeros(&ssh, *scales_dtype)?;
+                    let pb = if biases_file.is_some() {
+                        let mut bsh = vec![cap];
+                        bsh.extend_from_slice(biases_expert_shape);
+                        Some(MlxArray::zeros(&bsh, *biases_dtype)?)
+                    } else {
+                        None
+                    };
+                    (
+                        *num_experts,
+                        PhysicalSlotPool::Quantized {
+                            weight: pw,
+                            scales: ps,
+                            biases: pb,
+                            global_scale: None,
+                            group_size: *group_size,
+                            bits: *bits,
+                            mode: *mode,
+                            in_dims: *in_dims,
+                            out_dims: *out_dims,
+                        },
+                    )
+                } else {
+                    let wt = MlxArray::zeros(
+                        &[cap, *in_dims as i32, *out_dims as i32],
+                        *weight_dtype,
+                    )?;
+                    (
+                        *num_experts,
+                        PhysicalSlotPool::Dense {
+                            weight_t: wt,
+                            in_dims: *in_dims,
+                            out_dims: *out_dims,
+                        },
+                    )
+                }
+            }
+            OffloadExpertSource::Gguf {
+                fmt,
+                num_experts,
+                in_features,
+                out_features,
+                ..
+            } => {
+                if !out_features.is_multiple_of(QUANT_TILE_ROWS)
+                    || !in_features.is_multiple_of(32)
+                {
+                    return Err(MlxError::ShapeMismatch(format!(
+                        "GGUF OffloadSwitchLinear requires out_features%64==0 & in_features%32==0, got {out_features}x{in_features}"
+                    )));
+                }
+                let cap = slot_capacity.min(*num_experts).max(1) as i32;
+                let tiles = (*out_features / QUANT_TILE_ROWS) as i32;
+                let groups = (*in_features / 32) as i32;
+                let meta_units = (groups as usize / fmt.meta_groups()) as i32;
+                let plane0 = MlxArray::zeros(
+                    &[cap, tiles, groups, QUANT_TILE_ROWS as i32, fmt.plane0_bytes() as i32],
+                    Dtype::UInt8,
+                )?;
+                let plane1 = if fmt.plane1_bytes() > 0 {
+                    Some(MlxArray::zeros(
+                        &[cap, tiles, groups, QUANT_TILE_ROWS as i32, fmt.plane1_bytes() as i32],
+                        Dtype::UInt8,
+                    )?)
+                } else {
+                    None
+                };
+                let meta = MlxArray::zeros(
+                    &[cap, tiles, meta_units, QUANT_TILE_ROWS as i32, fmt.meta_bytes() as i32],
+                    Dtype::UInt8,
+                )?;
+                (
+                    *num_experts,
+                    PhysicalSlotPool::Gguf {
+                        plane0,
+                        plane1,
+                        meta,
+                        fmt: *fmt,
+                        in_features: *in_features,
+                        out_features: *out_features,
+                    },
+                )
+            }
+        };
+
+        let eff_cap = slot_capacity.min(num_experts).max(1);
+        Ok(Self {
+            inner: Arc::new(Mutex::new(OffloadSwitchLinearInner {
+                source,
+                pool,
+                num_experts,
+                slot_capacity: eff_cap,
+                expert_to_slot: HashMap::with_capacity(eff_cap),
+                slot_to_expert: vec![None; eff_cap],
+                slot_last_used: vec![0; eff_cap],
+                tick: 0,
+                stats: OffloadSwitchLinearStats::default(),
+            })),
+        })
+    }
+
+    /// Convenience constructor opening a GGUF shard file (`F_NOCACHE`) for per-expert streaming.
+    pub fn from_gguf_file(
+        shard_path: &Path,
+        file_offset: u64,
+        ggml_type: GgmlType,
+        num_experts: usize,
+        in_features: usize,
+        out_features: usize,
+        slot_capacity: usize,
+    ) -> Result<Self, MlxError> {
+        let file = File::open(shard_path)?;
+        set_fd_nocache_moe(&file);
+        let fmt = GgufQuantFormat::from_ggml_type(ggml_type, in_features)?;
+        let row_bytes = ggml_type
+            .row_bytes(in_features as u64)
+            .map_err(|e| MlxError::InvalidArg(e.to_string()))?;
+        let expert_raw_bytes = row_bytes
+            .checked_mul(out_features as u64)
+            .ok_or_else(|| MlxError::InvalidArg("GGUF expert_raw_bytes overflow".into()))?;
+        Self::new(
+            OffloadExpertSource::Gguf {
+                file: Arc::new(file),
+                file_offset,
+                ggml_type,
+                fmt,
+                num_experts,
+                in_features,
+                out_features,
+                expert_raw_bytes,
+            },
+            slot_capacity,
+        )
+    }
+
+    pub fn stats(&self) -> OffloadSwitchLinearStats {
+        self.inner.lock().unwrap().stats
+    }
+
+    pub fn slot_capacity(&self) -> usize {
+        self.inner.lock().unwrap().slot_capacity
+    }
+
+    /// Evicts all resident expert mappings (used by optional `idle_release_secs` hooks).
+    pub fn clear_slots(&self) {
+        let mut st = self.inner.lock().unwrap();
+        st.expert_to_slot.clear();
+        st.slot_to_expert.fill(None);
+        st.slot_last_used.fill(0);
+    }
+
+    fn install_expert(
+        st: &mut OffloadSwitchLinearInner,
+        expert_id: usize,
+        slot: usize,
+    ) -> Result<(), MlxError> {
+        if expert_id >= st.num_experts {
+            return Err(MlxError::InvalidArg(format!(
+                "OffloadSwitchLinear expert_id {expert_id} >= num_experts {}",
+                st.num_experts
+            )));
+        }
+        let s = slot as i32;
+        let e = expert_id as i32;
+        match (&st.source, &mut st.pool) {
+            (OffloadExpertSource::InMemoryDense { weight }, PhysicalSlotPool::Dense { weight_t, .. }) => {
+                let slice_t = weight.slice_axis(0, e, e + 1)?.swapaxes(-1, -2)?;
+                *weight_t = ops::slice_update_axis(weight_t, &slice_t, 0, s, s + 1)?;
+            }
+            (
+                OffloadExpertSource::InMemoryQuantized {
+                    weight: src_w,
+                    scales: src_s,
+                    biases: src_b,
+                    global_scale: src_gs,
+                    ..
+                },
+                PhysicalSlotPool::Quantized {
+                    weight,
+                    scales,
+                    biases,
+                    global_scale,
+                    ..
+                },
+            ) => {
+                let sw = src_w.slice_axis(0, e, e + 1)?;
+                let ss = src_s.slice_axis(0, e, e + 1)?;
+                *weight = ops::slice_update_axis(weight, &sw, 0, s, s + 1)?;
+                *scales = ops::slice_update_axis(scales, &ss, 0, s, s + 1)?;
+                if let (Some(sb), Some(dst_b)) = (src_b.as_ref(), biases.as_mut()) {
+                    let slb = sb.slice_axis(0, e, e + 1)?;
+                    *dst_b = ops::slice_update_axis(dst_b, &slb, 0, s, s + 1)?;
+                }
+                if let (Some(sg), Some(dst_g)) = (src_gs.as_ref(), global_scale.as_mut()) {
+                    let slg = sg.slice_axis(0, e, e + 1)?;
+                    *dst_g = ops::slice_update_axis(dst_g, &slg, 0, s, s + 1)?;
+                }
+            }
+            (
+                OffloadExpertSource::Safetensors {
+                    weight_file,
+                    weight_offset,
+                    weight_expert_bytes,
+                    weight_dtype,
+                    weight_expert_shape,
+                    scales_file,
+                    scales_offset,
+                    scales_expert_bytes,
+                    scales_dtype,
+                    scales_expert_shape,
+                    biases_file,
+                    biases_offset,
+                    biases_expert_bytes,
+                    biases_dtype,
+                    biases_expert_shape,
+                    ..
+                },
+                pool,
+            ) => {
+                let mut w_raw = vec![0u8; *weight_expert_bytes];
+                weight_file.read_exact_at(
+                    &mut w_raw,
+                    weight_offset + (expert_id as u64) * (*weight_expert_bytes as u64),
+                )?;
+                let mut w_sh = vec![1i32];
+                w_sh.extend_from_slice(weight_expert_shape);
+                let w_arr = MlxArray::from_raw_bytes(&w_raw, &w_sh, *weight_dtype)?;
+                match pool {
+                    PhysicalSlotPool::Dense { weight_t, .. } => {
+                        let wt = w_arr.swapaxes(-1, -2)?;
+                        *weight_t = ops::slice_update_axis(weight_t, &wt, 0, s, s + 1)?;
+                    }
+                    PhysicalSlotPool::Quantized {
+                        weight,
+                        scales,
+                        biases,
+                        ..
+                    } => {
+                        let sf = scales_file.as_ref().ok_or_else(|| {
+                            MlxError::InvalidArg("Safetensors quantized source missing scales_file".into())
+                        })?;
+                        let mut s_raw = vec![0u8; *scales_expert_bytes];
+                        sf.read_exact_at(
+                            &mut s_raw,
+                            scales_offset + (expert_id as u64) * (*scales_expert_bytes as u64),
+                        )?;
+                        let mut s_sh = vec![1i32];
+                        s_sh.extend_from_slice(scales_expert_shape);
+                        let s_arr = MlxArray::from_raw_bytes(&s_raw, &s_sh, *scales_dtype)?;
+                        *weight = ops::slice_update_axis(weight, &w_arr, 0, s, s + 1)?;
+                        *scales = ops::slice_update_axis(scales, &s_arr, 0, s, s + 1)?;
+                        if let (Some(bf), Some(dst_b)) = (biases_file.as_ref(), biases.as_mut()) {
+                            let mut b_raw = vec![0u8; *biases_expert_bytes];
+                            bf.read_exact_at(
+                                &mut b_raw,
+                                biases_offset + (expert_id as u64) * (*biases_expert_bytes as u64),
+                            )?;
+                            let mut b_sh = vec![1i32];
+                            b_sh.extend_from_slice(biases_expert_shape);
+                            let b_arr = MlxArray::from_raw_bytes(&b_raw, &b_sh, *biases_dtype)?;
+                            *dst_b = ops::slice_update_axis(dst_b, &b_arr, 0, s, s + 1)?;
+                        }
+                    }
+                    PhysicalSlotPool::Gguf { .. } => unreachable!(),
+                }
+            }
+            (
+                OffloadExpertSource::Gguf {
+                    file,
+                    file_offset,
+                    ggml_type,
+                    in_features,
+                    out_features,
+                    expert_raw_bytes,
+                    ..
+                },
+                PhysicalSlotPool::Gguf {
+                    plane0,
+                    plane1,
+                    meta,
+                    ..
+                },
+            ) => {
+                let mut raw = vec![0u8; *expert_raw_bytes as usize];
+                let off = file_offset + (expert_id as u64) * (*expert_raw_bytes);
+                file.read_exact_at(&mut raw, off)?;
+                let (lin, _) = repack_raw_rows_to_mdgg(
+                    &raw,
+                    *ggml_type,
+                    *in_features,
+                    *out_features,
+                    MAX_GGUF_STAGING_BYTES,
+                )?;
+                let p0_e = lin.plane0.expand_dims(0)?;
+                let meta_e = lin.meta.expand_dims(0)?;
+                *plane0 = ops::slice_update_axis(plane0, &p0_e, 0, s, s + 1)?;
+                *meta = ops::slice_update_axis(meta, &meta_e, 0, s, s + 1)?;
+                if let (Some(src_p1), Some(dst_p1)) = (lin.plane1.as_ref(), plane1.as_mut()) {
+                    let p1_e = src_p1.expand_dims(0)?;
+                    *dst_p1 = ops::slice_update_axis(dst_p1, &p1_e, 0, s, s + 1)?;
+                }
+            }
+            _ => {
+                return Err(MlxError::InvalidArg(
+                    "OffloadSwitchLinear source/pool variant mismatch".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn ensure_chunk_experts(
+        st: &mut OffloadSwitchLinearInner,
+        chunk_experts: &[usize],
+    ) -> Result<(), MlxError> {
+        let protected: HashSet<usize> = chunk_experts.iter().copied().collect();
+        let mut installed_any = false;
+        for &eid in chunk_experts {
+            st.tick = st.tick.wrapping_add(1);
+            let now = st.tick;
+            if let Some(&slot) = st.expert_to_slot.get(&eid) {
+                st.slot_last_used[slot] = now;
+                st.stats.slot_hits += 1;
+                continue;
+            }
+            st.stats.slot_misses += 1;
+            let chosen_slot = if let Some(free) = st.slot_to_expert.iter().position(|s| s.is_none())
+            {
+                free
+            } else {
+                let mut victim = None;
+                let mut oldest = u64::MAX;
+                for slot in 0..st.slot_capacity {
+                    if let Some(prev_e) = st.slot_to_expert[slot]
+                        && !protected.contains(&prev_e)
+                        && st.slot_last_used[slot] < oldest
+                    {
+                        oldest = st.slot_last_used[slot];
+                        victim = Some(slot);
+                    }
+                }
+                let v = victim.ok_or_else(|| {
+                    MlxError::InvalidArg(
+                        "OffloadSwitchLinear chunk exceeds slot_capacity (no evictable slot)".into(),
+                    )
+                })?;
+                if let Some(prev_e) = st.slot_to_expert[v].take() {
+                    st.expert_to_slot.remove(&prev_e);
+                    st.stats.slot_evictions += 1;
+                }
+                v
+            };
+
+            Self::install_expert(st, eid, chosen_slot)?;
+            st.slot_to_expert[chosen_slot] = Some(eid);
+            st.expert_to_slot.insert(eid, chosen_slot);
+            st.slot_last_used[chosen_slot] = now;
+            installed_any = true;
+        }
+        if installed_any {
+            match &st.pool {
+                PhysicalSlotPool::Dense { weight_t, .. } => eval(&[weight_t])?,
+                PhysicalSlotPool::Quantized {
+                    weight,
+                    scales,
+                    biases,
+                    global_scale,
+                    ..
+                } => {
+                    let mut to_eval: Vec<&MlxArray> = vec![weight, scales];
+                    if let Some(b) = biases {
+                        to_eval.push(b);
+                    }
+                    if let Some(g) = global_scale {
+                        to_eval.push(g);
+                    }
+                    eval(&to_eval)?;
+                }
+                PhysicalSlotPool::Gguf {
+                    plane0,
+                    plane1,
+                    meta,
+                    ..
+                } => {
+                    let mut to_eval: Vec<&MlxArray> = vec![plane0, meta];
+                    if let Some(p1) = plane1 {
+                        to_eval.push(p1);
+                    }
+                    eval(&to_eval)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn execute_chunk(
+        pool: &PhysicalSlotPool,
+        x_2d: &MlxArray,
+        tok_ids: &[i32],
+        slot_ids: &[i32],
+    ) -> Result<MlxArray, MlxError> {
+        let n = tok_ids.len() as i32;
+        let in_dims = pool.in_dims() as i32;
+        let out_dims = pool.out_dims() as i32;
+        let tok_arr = MlxArray::from_slice_i32(tok_ids, &[n])?;
+        let chunk_x_2d = ops::take_axis(x_2d, &tok_arr, 0)?;
+
+        match pool {
+            PhysicalSlotPool::Dense { weight_t, .. } => {
+                let x_4d = chunk_x_2d.reshape(&[n, 1, 1, in_dims])?;
+                let sl_arr = MlxArray::from_slice_i32(slot_ids, &[n, 1])?;
+                let w_cast;
+                let w_ref = if weight_t.dtype() == x_4d.dtype() {
+                    weight_t
+                } else {
+                    w_cast = weight_t.astype(x_4d.dtype())?;
+                    &w_cast
+                };
+                let y = ops::gather_mm(&x_4d, w_ref, None, Some(&sl_arr), false)?;
+                y.reshape(&[n, out_dims])
+            }
+            PhysicalSlotPool::Quantized {
+                weight,
+                scales,
+                biases,
+                global_scale,
+                group_size,
+                bits,
+                mode,
+                ..
+            } => {
+                let x_4d = chunk_x_2d.reshape(&[n, 1, 1, in_dims])?;
+                let sl_arr = MlxArray::from_slice_i32(slot_ids, &[n, 1])?;
+                let gs_opt = if *mode == QuantMode::Nvfp4 {
+                    global_scale.as_ref()
+                } else {
+                    None
+                };
+                let y = ops::gather_qmm_with_global_scale(
+                    &x_4d,
+                    weight,
+                    scales,
+                    biases.as_ref(),
+                    None,
+                    Some(&sl_arr),
+                    true,
+                    Some(*group_size),
+                    Some(*bits),
+                    mode.as_str(),
+                    gs_opt,
+                    false,
+                )?;
+                y.reshape(&[n, out_dims])
+            }
+            PhysicalSlotPool::Gguf {
+                plane0,
+                plane1,
+                meta,
+                fmt,
+                in_features,
+                out_features,
+            } => {
+                let p0_c = plane0.contiguous()?;
+                let p1_c = match plane1 {
+                    Some(p1) => Some(p1.contiguous()?),
+                    None => None,
+                };
+                let meta_c = meta.contiguous()?;
+                let mut to_eval: Vec<&MlxArray> = vec![&p0_c, &meta_c];
+                if let Some(ref p1) = p1_c {
+                    to_eval.push(p1);
+                }
+                eval(&to_eval)?;
+                let p0_view = make_one_expert_view(&p0_c)?;
+                let p1_view = match &p1_c {
+                    Some(p1) => Some(make_one_expert_view(p1)?),
+                    None => None,
+                };
+                let meta_view = make_one_expert_view(&meta_c)?;
+                let groups = (*in_features / 32) as u64;
+                let meta_units = groups / (fmt.meta_groups() as u64);
+                let slot_experts = GgufExperts {
+                    plane0: p0_c,
+                    plane1: p1_c,
+                    meta: meta_c,
+                    fmt: *fmt,
+                    num_experts: plane0.dim(0) as usize,
+                    in_features: *in_features,
+                    out_features: *out_features,
+                    one_expert_views: GgufOneExpertViews {
+                        plane0_view: p0_view,
+                        plane1_view: p1_view,
+                        meta_view,
+                        expert_stride_p0: (*out_features as u64) * groups * (fmt.plane0_bytes() as u64),
+                        expert_stride_p1: (*out_features as u64) * groups * (fmt.plane1_bytes() as u64),
+                        expert_stride_meta: (*out_features as u64)
+                            * meta_units
+                            * (fmt.meta_bytes() as u64),
+                    },
+                };
+                let sl_arr = MlxArray::from_slice_i32(slot_ids, &[n])?;
+                let y = moe_gguf_switch_apply(&slot_experts, &chunk_x_2d, &sl_arr, false)?;
+                y.reshape(&[n, out_dims])
+            }
+        }
+    }
+
+    pub fn apply(
+        &self,
+        x: &MlxArray,
+        indices: &MlxArray,
+        _sorted_indices: bool,
+    ) -> Result<MlxArray, MlxError> {
+        let idx_shape = indices.shape();
+        let x_shape = x.shape();
+        if idx_shape.is_empty() || x_shape.is_empty() {
+            return Err(MlxError::ShapeMismatch(
+                "OffloadSwitchLinear::apply expects non-scalar x and indices".into(),
+            ));
+        }
+        let mut st = self.inner.lock().unwrap();
+        let out_dims = st.pool.out_dims();
+        let in_dims = st.pool.in_dims();
+        let x_last = *x_shape.last().unwrap() as usize;
+        if x_last != in_dims {
+            return Err(MlxError::ShapeMismatch(format!(
+                "OffloadSwitchLinear::apply x last dim {x_last} != in_dims {in_dims}"
+            )));
+        }
+
+        let total_routes: usize = idx_shape.iter().map(|&d| d.max(0) as usize).product();
+        let keep_inner_one = (x_shape.len() >= idx_shape.len() + 2
+            && x_shape[x_shape.len() - 2] == 1)
+            || (x_shape.len() == 3 && idx_shape.len() == 1 && x_shape[1] == 1);
+        let mut target_shape = idx_shape.clone();
+        if keep_inner_one {
+            target_shape.push(1);
+        }
+        target_shape.push(out_dims as i32);
+        if total_routes == 0 {
+            return MlxArray::zeros(&target_shape, x.dtype());
+        }
+
+        let x_rows = x.size() / in_dims;
+        if x_rows == 0 || !total_routes.is_multiple_of(x_rows) {
+            return Err(MlxError::ShapeMismatch(format!(
+                "OffloadSwitchLinear incompatible x_rows={x_rows} vs total_routes={total_routes}"
+            )));
+        }
+        let repeat_k = total_routes / x_rows;
+
+        let ids_flat = indices.flatten(0, -1)?.astype(Dtype::Int32)?;
+        eval(&[&ids_flat])?;
+        let ids = ids_flat.to_vec_i32()?;
+
+        // Group route positions by logical expert ID.
+        let mut by_expert: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+        for (pos, &raw_e) in ids.iter().enumerate() {
+            if raw_e < 0 || (raw_e as usize) >= st.num_experts {
+                return Err(MlxError::InvalidArg(format!(
+                    "OffloadSwitchLinear route expert_id {raw_e} out of [0, {})",
+                    st.num_experts
+                )));
+            }
+            by_expert.entry(raw_e as usize).or_default().push(pos);
+        }
+
+        // Order resident experts first so hits execute before evictions.
+        let mut resident_e = Vec::new();
+        let mut missing_e = Vec::new();
+        for &eid in by_expert.keys() {
+            if st.expert_to_slot.contains_key(&eid) {
+                resident_e.push(eid);
+            } else {
+                missing_e.push(eid);
+            }
+        }
+        let mut ordered_experts = resident_e;
+        ordered_experts.extend(missing_e);
+
+        let x_2d = x.reshape(&[x_rows as i32, in_dims as i32])?;
+        let cap = st.slot_capacity;
+        let mut chunk_outs: Vec<MlxArray> = Vec::new();
+        let mut concat_order: Vec<usize> = Vec::with_capacity(total_routes);
+
+        for chunk_experts in ordered_experts.chunks(cap) {
+            Self::ensure_chunk_experts(&mut st, chunk_experts)?;
+            let mut tok_ids = Vec::new();
+            let mut slot_ids = Vec::new();
+            for &eid in chunk_experts {
+                let slot = st.expert_to_slot[&eid] as i32;
+                for &route_pos in &by_expert[&eid] {
+                    tok_ids.push((route_pos / repeat_k) as i32);
+                    slot_ids.push(slot);
+                    concat_order.push(route_pos);
+                }
+            }
+            let chunk_out = Self::execute_chunk(&st.pool, &x_2d, &tok_ids, &slot_ids)?;
+            // HARD GPU SYNC BARRIER: materialize this chunk completely BEFORE the next
+            // chunk can overwrite any physical slot in `st.pool`!
+            eval(&[&chunk_out])?;
+            st.stats.total_chunks += 1;
+            st.stats.sync_barriers += 1;
+            chunk_outs.push(chunk_out);
+        }
+
+        let merged = if chunk_outs.len() == 1 {
+            chunk_outs.pop().unwrap()
+        } else {
+            let refs: Vec<&MlxArray> = chunk_outs.iter().collect();
+            ops::concatenate(&refs, 0)?
+        };
+        let mut inverse = vec![0i32; total_routes];
+        for (concat_idx, &orig_pos) in concat_order.iter().enumerate() {
+            inverse[orig_pos] = concat_idx as i32;
+        }
+        let inv_arr = MlxArray::from_slice_i32(&inverse, &[total_routes as i32])?;
+        let restored = ops::take_axis(&merged, &inv_arr, 0)?;
+        restored.reshape(&target_shape)
+    }
+}
+
 /// Stacked per-expert linear projection supporting dense (`gather_mm`),
 /// MLX-quantized (`gather_qmm`), GGUF `MDGG0001` (`moe_gguf_nax`/`moe_gguf_base`),
-/// load-time fused `gate_up_proj`, and verified 1-expert view binding.
+/// chunked SSD/streaming [`OffloadSwitchLinear`], load-time fused `gate_up_proj`,
+/// and verified 1-expert view binding.
 #[derive(Debug, Clone)]
 pub enum SwitchLinear {
     /// Pre-transposed `[num_experts, in_dims, out_dims]` dense weight for `gather_mm`.
@@ -148,6 +1100,8 @@ pub enum SwitchLinear {
     },
     /// GGUF `MDGG0001` expert bank with zero-copy 1-expert views (`moe_gguf_nax`/`moe_gguf_base`).
     Gguf(GgufSwitchLinear),
+    /// Bounded-slot SSD/streaming MoE expert offload with unique-expert chunking & GPU sync barriers.
+    Offload(OffloadSwitchLinear),
     /// Fused dense `[num_experts, in_dims, 2 * intermediate]` `gate_up` weight.
     FusedDenseGateUp { weight_t: MlxArray },
     /// Placeholder placed in `SwitchGlu::up_proj` after [`SwitchGlu::fuse_gate_up`]
@@ -389,6 +1343,7 @@ impl SwitchLinear {
                 )
             }
             Self::Gguf(g) => g.apply(x, indices, sorted_indices),
+            Self::Offload(o) => o.apply(x, indices, sorted_indices),
             Self::FusedIntoGate => Err(MlxError::InvalidArg(
                 "SwitchLinear::apply called directly on FusedIntoGate placeholder".into(),
             )),

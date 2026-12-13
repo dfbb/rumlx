@@ -1,12 +1,512 @@
+use serde::{Deserialize, Serialize};
+
 use crate::array::{Dtype, MlxArray};
 use crate::error::MlxError;
 use crate::kernels::deltanet::fused_gdn_replay_state;
 use crate::kernels::quant_kv::{
+    nvfp4_kv_commit, nvfp4_kv_dequant, nvfp4_kv_sdpa, nvfp4_kv_sparse_sdpa, nvfp4_kv_write,
     quantized_kv_sdpa_with_visible, quantized_kv_sparse_sdpa_with_visible, rht_rotate_forward,
     rht_rotate_inverse, rht_sign_vector,
 };
 use crate::ops;
 use crate::quant::QuantMode;
+
+/// Layout version tag for 4.5 bpw NVFP4 KV storage (8B E2M1 codes + 1B E4M3 scale per 16 values,
+/// no global scale), included in prefix-cache `compat_sig` to prevent format aliasing.
+pub const NVFP4_KV_LAYOUT_VERSION: u32 = 1;
+
+/// Explicit KV cache storage format distinguishing full precision, affine quantization,
+/// and independent GQA8 (`16Q/2KV/256D`) vs GQA12 (`24Q/2KV/256D`) 4.5 bpw NVFP4 kernels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KvQuantFormat {
+    #[default]
+    Full,
+    Affine4,
+    Affine8,
+    Nvfp4Gqa8,
+    Nvfp4Gqa12,
+}
+
+impl KvQuantFormat {
+    pub fn parse(s: &str) -> Result<Self, MlxError> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "full" | "bf16" | "fp16" | "none" => Ok(Self::Full),
+            "affine4" | "affine_4" | "q4" | "4" => Ok(Self::Affine4),
+            "affine8" | "affine_8" | "q8" | "int8" | "8" => Ok(Self::Affine8),
+            "nvfp4_gqa8" | "nvfp4-gqa8" | "nvfp4_8" => Ok(Self::Nvfp4Gqa8),
+            "nvfp4_gqa12" | "nvfp4-gqa12" | "nvfp4_12" => Ok(Self::Nvfp4Gqa12),
+            other => Err(MlxError::InvalidArg(format!(
+                "unsupported kv_format '{other}'; expected full | affine4 | affine8 | nvfp4_gqa8 | nvfp4_gqa12"
+            ))),
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Full => "full",
+            Self::Affine4 => "affine4",
+            Self::Affine8 => "affine8",
+            Self::Nvfp4Gqa8 => "nvfp4_gqa8",
+            Self::Nvfp4Gqa12 => "nvfp4_gqa12",
+        }
+    }
+
+    /// Required GQA ratio (`num_attention_heads / num_key_value_heads`) for NVFP4 variants.
+    pub const fn gqa_ratio(self) -> Option<i32> {
+        match self {
+            Self::Nvfp4Gqa8 => Some(8),
+            Self::Nvfp4Gqa12 => Some(12),
+            Self::Full | Self::Affine4 | Self::Affine8 => None,
+        }
+    }
+
+    pub const fn is_nvfp4(self) -> bool {
+        matches!(self, Self::Nvfp4Gqa8 | Self::Nvfp4Gqa12)
+    }
+
+    pub const fn layout_version(self) -> u32 {
+        match self {
+            Self::Full | Self::Affine4 | Self::Affine8 => 1,
+            Self::Nvfp4Gqa8 | Self::Nvfp4Gqa12 => NVFP4_KV_LAYOUT_VERSION,
+        }
+    }
+
+    /// Derives [`KvQuantFormat`] from legacy `kv_bits` when no explicit format was provided.
+    pub const fn from_legacy_bits(kv_bits: Option<i32>) -> Self {
+        match kv_bits {
+            Some(4) => Self::Affine4,
+            Some(8) => Self::Affine8,
+            _ => Self::Full,
+        }
+    }
+}
+
+/// Exact 4.5 bpw NVFP4 packed KV tensor:
+/// - `codes`: `UInt8 [B, Hkv, T, D / 2]` (2 E2M1 codes per byte, no global scale)
+/// - `scales`: `UInt8 [B, Hkv, T, D / 16]` (1 FP8 E4M3 scale byte per 16 values)
+#[derive(Debug, Clone)]
+pub struct Nvfp4Tensor {
+    pub codes: MlxArray,
+    pub scales: MlxArray,
+}
+
+impl Nvfp4Tensor {
+    pub fn slice_seq(&self, end: i32) -> Result<Self, MlxError> {
+        Ok(Self {
+            codes: self.codes.slice_axis(2, 0, end)?,
+            scales: self.scales.slice_axis(2, 0, end)?,
+        })
+    }
+
+    pub fn slice_seq_range(&self, start: i32, end: i32) -> Result<Self, MlxError> {
+        Ok(Self {
+            codes: self.codes.slice_axis(2, start, end)?,
+            scales: self.scales.slice_axis(2, start, end)?,
+        })
+    }
+
+    pub fn deep_copy(&self) -> Result<Self, MlxError> {
+        Ok(Self {
+            codes: self.codes.deep_copy()?,
+            scales: self.scales.deep_copy()?,
+        })
+    }
+
+    pub fn collect_eval_arrays<'a>(&'a self, out: &mut Vec<&'a MlxArray>) {
+        out.push(&self.codes);
+        out.push(&self.scales);
+    }
+
+    /// Exact byte size of active tokens `[0..visible)` (4.5 bpw = 9 bytes per 16 values).
+    pub fn active_nbytes(&self, visible: usize) -> usize {
+        let shape_c = self.codes.shape();
+        let shape_s = self.scales.shape();
+        if shape_c.len() != 4 || shape_s.len() != 4 {
+            return 0;
+        }
+        let b = shape_c[0].max(0) as usize;
+        let hkv = shape_c[1].max(0) as usize;
+        let c_dim = shape_c[3].max(0) as usize;
+        let s_dim = shape_s[3].max(0) as usize;
+        b * hkv * visible * (c_dim + s_dim)
+    }
+}
+
+/// Exact 4.5 bpw NVFP4 KV cache with independent GQA8 (`16Q/2KV/256D`) and
+/// GQA12 (`24Q/2KV/256D`) write / dense-read / sparse-read / commit Metal kernels.
+#[derive(Debug, Clone)]
+pub struct Nvfp4KvCache {
+    pub format: KvQuantFormat,
+    pub keys: Option<Nvfp4Tensor>,
+    pub values: Option<Nvfp4Tensor>,
+    pub offset: usize,
+    pub step: usize,
+    pub max_capacity: Option<usize>,
+    pub geometric_growth: bool,
+}
+
+impl Nvfp4KvCache {
+    pub fn new(format: KvQuantFormat) -> Result<Self, MlxError> {
+        if !format.is_nvfp4() {
+            return Err(MlxError::InvalidArg(format!(
+                "Nvfp4KvCache requires Nvfp4Gqa8 or Nvfp4Gqa12, got {format:?}"
+            )));
+        }
+        Ok(Self {
+            format,
+            keys: None,
+            values: None,
+            offset: 0,
+            step: 256,
+            max_capacity: None,
+            geometric_growth: true,
+        })
+    }
+
+    pub fn new_gqa8() -> Self {
+        Self::new(KvQuantFormat::Nvfp4Gqa8).unwrap()
+    }
+
+    pub fn new_gqa12() -> Self {
+        Self::new(KvQuantFormat::Nvfp4Gqa12).unwrap()
+    }
+
+    pub fn gqa_ratio(&self) -> i32 {
+        self.format.gqa_ratio().unwrap_or(8)
+    }
+
+    pub fn with_step(mut self, step: usize) -> Self {
+        self.step = step.max(1);
+        self
+    }
+
+    pub fn with_max_capacity(mut self, max_capacity: usize) -> Self {
+        self.max_capacity = Some(max_capacity);
+        self
+    }
+
+    pub fn with_geometric_growth(mut self, enabled: bool) -> Self {
+        self.geometric_growth = enabled;
+        self
+    }
+
+    pub fn set_max_capacity(&mut self, max_capacity: Option<usize>) {
+        self.max_capacity = max_capacity;
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.keys
+            .as_ref()
+            .map(|k| k.codes.dim(2) as usize)
+            .unwrap_or(0)
+    }
+
+    fn plan_capacity(&self, needed: usize) -> usize {
+        if self.geometric_growth {
+            ladder_capacity(needed, self.step, 8, self.max_capacity)
+        } else {
+            let target = needed.div_ceil(self.step) * self.step;
+            match self.max_capacity {
+                Some(cap) => target.min(cap).max(needed),
+                None => target,
+            }
+        }
+    }
+
+    /// Pre-allocates backing NVFP4 buffers for `min_capacity` tokens.
+    pub fn reserve_capacity(
+        &mut self,
+        min_capacity: usize,
+        batch: i32,
+        n_kv_heads: i32,
+        head_dim: i32,
+    ) -> Result<(), MlxError> {
+        if min_capacity == 0 || min_capacity <= self.capacity() {
+            return Ok(());
+        }
+        if let Some(cap) = self.max_capacity
+            && min_capacity > cap
+        {
+            return Err(MlxError::InvalidArg(format!(
+                "Nvfp4KvCache reserve_capacity ({min_capacity}) exceeds max_capacity ({cap})"
+            )));
+        }
+        let target_cap = self.plan_capacity(min_capacity) as i32;
+        let prev = self.offset;
+        let alloc = |slot: &mut Option<Nvfp4Tensor>| -> Result<(), MlxError> {
+            let mut c_buf =
+                MlxArray::zeros(&[batch, n_kv_heads, target_cap, head_dim / 2], Dtype::UInt8)?;
+            let mut s_buf =
+                MlxArray::zeros(&[batch, n_kv_heads, target_cap, head_dim / 16], Dtype::UInt8)?;
+            if prev > 0
+                && let Some(old) = slot.as_ref()
+            {
+                let oc = old.codes.slice_axis(2, 0, prev as i32)?;
+                let os = old.scales.slice_axis(2, 0, prev as i32)?;
+                c_buf = ops::slice_update_axis(&c_buf, &oc, 2, 0, prev as i32)?;
+                s_buf = ops::slice_update_axis(&s_buf, &os, 2, 0, prev as i32)?;
+            }
+            *slot = Some(Nvfp4Tensor {
+                codes: c_buf,
+                scales: s_buf,
+            });
+            Ok(())
+        };
+        alloc(&mut self.keys)?;
+        alloc(&mut self.values)?;
+        Ok(())
+    }
+
+    pub fn collect_eval_arrays<'a>(&'a self, out: &mut Vec<&'a MlxArray>) {
+        if let Some(k) = &self.keys {
+            k.collect_eval_arrays(out);
+        }
+        if let Some(v) = &self.values {
+            v.collect_eval_arrays(out);
+        }
+    }
+
+    /// Directly loads pre-packed 4.5 bpw NVFP4 K/V tensors (e.g., restored from Paged/SSD cache)
+    /// without lossy dequantization/requantization!
+    pub fn load_packed_nvfp4(
+        &mut self,
+        k_packed: Nvfp4Tensor,
+        v_packed: Nvfp4Tensor,
+    ) -> Result<(), MlxError> {
+        let seq_len = k_packed.codes.dim(2) as usize;
+        if let Some(max_cap) = self.max_capacity
+            && seq_len > max_cap
+        {
+            return Err(MlxError::InvalidArg(format!(
+                "Nvfp4KvCache packed load ({seq_len}) exceeds max_capacity ({max_cap})"
+            )));
+        }
+        let b = k_packed.codes.dim(0);
+        let hkv = k_packed.codes.dim(1);
+        let head_dim = k_packed.codes.dim(3) * 2;
+        self.reset();
+        self.reserve_capacity(seq_len.max(1), b, hkv, head_dim)?;
+        if seq_len > 0 {
+            let kb = self.keys.as_mut().unwrap();
+            kb.codes = ops::slice_update_axis(&kb.codes, &k_packed.codes, 2, 0, seq_len as i32)?;
+            kb.scales = ops::slice_update_axis(&kb.scales, &k_packed.scales, 2, 0, seq_len as i32)?;
+            let vb = self.values.as_mut().unwrap();
+            vb.codes = ops::slice_update_axis(&vb.codes, &v_packed.codes, 2, 0, seq_len as i32)?;
+            vb.scales = ops::slice_update_axis(&vb.scales, &v_packed.scales, 2, 0, seq_len as i32)?;
+            self.offset = seq_len;
+        }
+        Ok(())
+    }
+
+    /// Quantizes `new_keys` and `new_values` via the format's independent GQA8/GQA12 kernel,
+    /// appends them into backing buffers, and returns active views.
+    pub fn update_and_fetch_nvfp4(
+        &mut self,
+        new_keys: &MlxArray,
+        new_values: &MlxArray,
+    ) -> Result<(Nvfp4Tensor, Nvfp4Tensor), MlxError> {
+        let seq_len = new_keys.dim(2) as usize;
+        let prev = self.offset;
+        let next = prev + seq_len;
+        if let Some(max_cap) = self.max_capacity
+            && next > max_cap
+        {
+            return Err(MlxError::InvalidArg(format!(
+                "Nvfp4KvCache physical capacity exceeded: write [{prev}..{next}] exceeds max_capacity {max_cap}"
+            )));
+        }
+        let (k_nv, v_nv) = nvfp4_kv_write(new_keys, new_values, self.gqa_ratio())?;
+        let b = new_keys.dim(0);
+        let hkv = new_keys.dim(1);
+        let head_dim = new_keys.dim(3);
+        if next > self.capacity() {
+            self.reserve_capacity(next, b, hkv, head_dim)?;
+        }
+        let kb = self.keys.as_mut().unwrap();
+        kb.codes = ops::slice_update_axis(&kb.codes, &k_nv.codes, 2, prev as i32, next as i32)?;
+        kb.scales = ops::slice_update_axis(&kb.scales, &k_nv.scales, 2, prev as i32, next as i32)?;
+        let vb = self.values.as_mut().unwrap();
+        vb.codes = ops::slice_update_axis(&vb.codes, &v_nv.codes, 2, prev as i32, next as i32)?;
+        vb.scales = ops::slice_update_axis(&vb.scales, &v_nv.scales, 2, prev as i32, next as i32)?;
+        self.offset = next;
+        Ok((kb.slice_seq(next as i32)?, vb.slice_seq(next as i32)?))
+    }
+
+    /// Quantizes & appends `new_keys`/`new_values`, then runs dense 2-pass NVFP4 SDPA.
+    pub fn update_and_attend(
+        &mut self,
+        queries: &MlxArray,
+        new_keys: &MlxArray,
+        new_values: &MlxArray,
+        scale: f32,
+        causal: bool,
+    ) -> Result<MlxArray, MlxError> {
+        self.update_and_attend_with_ancestors(queries, new_keys, new_values, scale, causal, None)
+    }
+
+    /// Quantizes & appends `new_keys`/`new_values`, then runs dense 2-pass NVFP4 SDPA
+    /// with optional `VerifyTree` 32-bit `ancestors_mask`.
+    pub fn update_and_attend_with_ancestors(
+        &mut self,
+        queries: &MlxArray,
+        new_keys: &MlxArray,
+        new_values: &MlxArray,
+        scale: f32,
+        causal: bool,
+        ancestors_mask: Option<&MlxArray>,
+    ) -> Result<MlxArray, MlxError> {
+        let _ = self.update_and_fetch_nvfp4(new_keys, new_values)?;
+        let kb = self.keys.as_ref().unwrap();
+        let vb = self.values.as_ref().unwrap();
+        nvfp4_kv_sdpa(
+            queries,
+            kb,
+            vb,
+            self.offset as i32,
+            self.gqa_ratio(),
+            scale,
+            causal,
+            ancestors_mask,
+        )
+    }
+
+    /// Quantizes & appends `new_keys`/`new_values`, then runs direct-index sparse 2-pass NVFP4 SDPA.
+    pub fn update_and_attend_sparse(
+        &mut self,
+        queries: &MlxArray,
+        new_keys: &MlxArray,
+        new_values: &MlxArray,
+        token_indices: &MlxArray,
+        token_counts: Option<&MlxArray>,
+        scale: f32,
+    ) -> Result<MlxArray, MlxError> {
+        let _ = self.update_and_fetch_nvfp4(new_keys, new_values)?;
+        self.attend_sparse_existing(queries, token_indices, token_counts, scale)
+    }
+
+    /// Runs direct-index sparse 2-pass NVFP4 SDPA against already-stored KV tokens.
+    pub fn attend_sparse_existing(
+        &self,
+        queries: &MlxArray,
+        token_indices: &MlxArray,
+        token_counts: Option<&MlxArray>,
+        scale: f32,
+    ) -> Result<MlxArray, MlxError> {
+        let kb = self
+            .keys
+            .as_ref()
+            .ok_or_else(|| MlxError::InvalidArg("Nvfp4KvCache is empty".into()))?;
+        let vb = self
+            .values
+            .as_ref()
+            .ok_or_else(|| MlxError::InvalidArg("Nvfp4KvCache is empty".into()))?;
+        nvfp4_kv_sparse_sdpa(
+            queries,
+            kb,
+            vb,
+            self.offset as i32,
+            token_indices,
+            token_counts,
+            self.gqa_ratio(),
+            scale,
+        )
+    }
+
+    /// Appends `new_keys`/`new_values` and returns dequantized `(K, V)` (for compatibility/tests).
+    pub fn update_and_fetch_dequantized(
+        &mut self,
+        new_keys: &MlxArray,
+        new_values: &MlxArray,
+    ) -> Result<(MlxArray, MlxArray), MlxError> {
+        let dtype = new_keys.dtype();
+        let (kb, vb) = self.update_and_fetch_nvfp4(new_keys, new_values)?;
+        let k = nvfp4_kv_dequant(&kb, dtype)?;
+        let v = nvfp4_kv_dequant(&vb, dtype)?;
+        Ok((k, v))
+    }
+
+    /// Compacts accepted speculative verify rows directly in packed 4.5 bpw storage via
+    /// `nvfp4_kv_commit_gqa8` / `nvfp4_kv_commit_gqa12`.
+    pub fn commit_accepted_path(
+        &mut self,
+        base_offset: usize,
+        accepted_rows: &[usize],
+    ) -> Result<(), MlxError> {
+        let Some(kb) = self.keys.as_ref() else {
+            return Ok(());
+        };
+        let Some(vb) = self.values.as_ref() else {
+            return Ok(());
+        };
+        if accepted_rows.is_empty() {
+            self.offset = base_offset.min(self.offset);
+            return Ok(());
+        }
+        let (new_k, new_v) = nvfp4_kv_commit(
+            kb,
+            vb,
+            accepted_rows,
+            base_offset as i32,
+            self.gqa_ratio(),
+        )?;
+        self.keys = Some(new_k);
+        self.values = Some(new_v);
+        self.offset = base_offset + accepted_rows.len();
+        Ok(())
+    }
+
+    /// Measures exact stored bits per weight of active NVFP4 KV entries (must equal `4.5`).
+    pub fn measured_bits_per_weight(&self) -> Option<f64> {
+        let kb = self.keys.as_ref()?;
+        let vb = self.values.as_ref()?;
+        if self.offset == 0 {
+            return None;
+        }
+        let shape = kb.codes.shape();
+        let b = shape[0].max(0) as usize;
+        let hkv = shape[1].max(0) as usize;
+        let head_dim = (shape[3].max(0) as usize) * 2;
+        let total_elems = 2 * b * hkv * self.offset * head_dim;
+        if total_elems == 0 {
+            return None;
+        }
+        let total_bytes = kb.active_nbytes(self.offset) + vb.active_nbytes(self.offset);
+        Some((total_bytes as f64 * 8.0) / (total_elems as f64))
+    }
+
+    pub fn trim(&mut self, n: usize) {
+        self.offset = self.offset.saturating_sub(n);
+    }
+
+    pub fn deep_copy(&self) -> Result<Self, MlxError> {
+        Ok(Self {
+            format: self.format,
+            keys: match &self.keys {
+                Some(k) => Some(k.deep_copy()?),
+                None => None,
+            },
+            values: match &self.values {
+                Some(v) => Some(v.deep_copy()?),
+                None => None,
+            },
+            offset: self.offset,
+            step: self.step,
+            max_capacity: self.max_capacity,
+            geometric_growth: self.geometric_growth,
+        })
+    }
+
+    pub fn reset(&mut self) {
+        self.keys = None;
+        self.values = None;
+        self.offset = 0;
+    }
+
+    pub fn reset_keep_capacity(&mut self) {
+        self.offset = 0;
+    }
+}
 
 /// Computes a ratio-ladder buffer capacity (`>= needed`) aligned to `step`,
 /// preventing `O(N^2 / step)` full-history copies during long prefill/decode

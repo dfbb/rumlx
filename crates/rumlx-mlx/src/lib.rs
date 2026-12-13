@@ -32,7 +32,7 @@ pub use fast::{MetalKernel, TemplateArg};
 pub use gguf::{
     GgufArchive, GgufEmbedding, GgufExperts, GgufLinear, GgufLoadedTensor, GgufOneExpertViews,
     GgufQuantFormat, GgufRawEmbedTable, GgufSsdTableHandle, GgufStagingStats, GgufTensorClass,
-    MAX_GGUF_STAGING_BYTES,
+    GgufTiledVHeadRowOrder, MAX_GGUF_STAGING_BYTES,
 };
 pub use kernels::{
     DELTANET_STEP_METAL_SOURCE, GgufDispatchCounts, GgufKernelKind, GpuSampleResult,
@@ -49,11 +49,14 @@ pub use kernels::{
     gguf_kernel_last_dispatched, gguf_linear_forward, gpu_sample, gpu_sample_with_density,
     grouped_linear_forward, m5_gather_qmm_nax_dispatch, make_one_expert_view, mlx_qmv_fast_layout,
     moe_gguf_switch_apply, moe_routed_decode_verify, moe_routed_decode_verify_inline_router,
-    moe_weighted_sum_tiled, prep_qk_mrope_fused, qmv_fast_layout, qsa_indexer_score_topk,
+    moe_weighted_sum_tiled, nvfp4_kv_commit, nvfp4_kv_dequant, nvfp4_kv_gqa8_dispatch_count,
+    nvfp4_kv_gqa12_dispatch_count, nvfp4_kv_sdpa, nvfp4_kv_sparse_sdpa, nvfp4_kv_write,
+    prep_qk_mrope_fused, qmv_fast_layout, qsa_indexer_score_topk,
     qsa_prep_qk_mrope_fused_dispatch_count, qsa_verify_sdpa_fused_dispatch_count,
     quantized_kv_sdpa, quantized_kv_sdpa_with_visible, quantized_kv_sparse_sdpa_with_visible,
     quantized_linear_forward_dispatched, reset_gdn_step_fused_dispatch_count,
-    reset_gguf_kernel_dispatch_stats, reset_qsa_fused_dispatch_counts,
+    reset_gguf_kernel_dispatch_stats, reset_nvfp4_kv_dispatch_counts,
+    reset_qsa_fused_dispatch_counts,
     reset_verify_qmm_dispatch_stats, rht_rotate_forward, rht_rotate_inverse, rht_sign_vector,
     router_gemv, router_gemv_topk, router_softmax_topk, sparse_gqa_attention,
     swiglu_mlp_forward_dispatched, verify_qmm_dispatch_count, verify_qmm_last_dispatched_kernel,
@@ -69,16 +72,19 @@ pub use metallib::{
 pub use nn::{
     ArraysCache, BatchKvCache, DeltaNetCache, DeltaNetDeferredVerify, DeltaNetPendingReplay,
     DeltaNetSpeculativeSnapshot, Embedding, GatedDeltaNetConfig, GatedDeltaNetLayer,
-    GdnStepOptions, GgufSwitchLinear, KvCache, LayerNorm, Linear, MaybeQuantizedEmbedding,
-    MaybeQuantizedLinear, MoeLayer, MoeOutput, OneExpertQuantViews, OutputGateAct,
-    QuantizedEmbedding, QuantizedKvCache, QuantizedLinear, QuantizedTensor, RmsNorm, RmsNormConfig,
-    RmsNormGated, RotatingKvCache, SharedMlp, StaticPrefixKvCache, SwitchGlu, SwitchLinear,
-    ladder_capacity, normalize_conv1d_weight,
+    GdnStepOptions, GgufSwitchLinear, KvCache, KvQuantFormat, LayerNorm, Linear,
+    MaybeQuantizedEmbedding, MaybeQuantizedLinear, MoeLayer, MoeOffloadBudgetPlan, MoeOutput,
+    NVFP4_KV_LAYOUT_VERSION, Nvfp4KvCache, Nvfp4Tensor, OffloadExpertSource, OffloadSwitchLinear,
+    OffloadSwitchLinearStats, OneExpertQuantViews, OutputGateAct, QuantizedEmbedding,
+    QuantizedKvCache, QuantizedLinear, QuantizedTensor, RmsNorm, RmsNormConfig, RmsNormGated,
+    RotatingKvCache, SharedMlp, StaticPrefixKvCache, SwitchGlu, SwitchLinear, ladder_capacity,
+    normalize_conv1d_weight, simulate_moe_offload_budget,
 };
 pub use primitives::{
     dflash_block_attention_dispatch_count, dflash_block_attention_prim,
     dflash_select_fused_dispatch_count, dflash2_select_prim, gguf_embed_gather_prim,
-    gguf_linear_prim, gguf_repack_prim, moe_gguf_prim, reset_dflash_block_attention_dispatch_count,
+    gguf_linear_prim, gguf_repack_prim, moe_gguf_prim, nvfp4_kv_attend_prim, nvfp4_kv_commit_prim,
+    nvfp4_kv_dequant_prim, nvfp4_kv_write_prim, reset_dflash_block_attention_dispatch_count,
     reset_dflash_select_fused_dispatch_count, reset_topk_indices_dispatch_count,
     topk_indices_dispatch_count, topk_indices_prim,
 };

@@ -8,7 +8,7 @@
 use std::cell::Cell;
 use std::os::raw::c_int;
 
-use crate::array::{MlxArray, default_gpu_stream};
+use crate::array::{Dtype, MlxArray, default_gpu_stream};
 use crate::error::{MlxError, check_status, clear_last_error};
 use crate::metallib::{ensure_all_metallibs_loaded, has_nax_jit_consecutive};
 use crate::runtime::has_metal4_nax;
@@ -1141,6 +1141,174 @@ pub fn gguf_embed_gather_prim(
         )
     };
     if let Err(e) = check_status(rc, "rumlx_prim_gguf_embed_gather") {
+        unsafe { mlx_sys::mlx_array_free(res) };
+        return Err(e);
+    }
+    Ok(unsafe { MlxArray::from_raw(res) })
+}
+
+/// Metal 3.2 exact 4.5 bpw NVFP4 KV cache quantize/write primitive (`gqa_ratio` in `{8, 12}`):
+/// returns `(k_codes, k_scales, v_codes, v_scales)` all `UInt8`.
+pub fn nvfp4_kv_write_prim(
+    k_in: &MlxArray,
+    v_in: &MlxArray,
+    gqa_ratio: i32,
+) -> Result<(MlxArray, MlxArray, MlxArray, MlxArray), MlxError> {
+    let _ = ensure_all_metallibs_loaded()?;
+    let mut kc = MlxArray::new_empty_raw();
+    let mut ks = MlxArray::new_empty_raw();
+    let mut vc = MlxArray::new_empty_raw();
+    let mut vs = MlxArray::new_empty_raw();
+    clear_last_error();
+    let rc = unsafe {
+        mlx_sys::rumlx_prim_nvfp4_kv_write(
+            &mut kc,
+            &mut ks,
+            &mut vc,
+            &mut vs,
+            k_in.raw(),
+            v_in.raw(),
+            gqa_ratio as c_int,
+            default_gpu_stream(),
+        )
+    };
+    if let Err(e) = check_status(rc, "rumlx_prim_nvfp4_kv_write") {
+        unsafe {
+            mlx_sys::mlx_array_free(kc);
+            mlx_sys::mlx_array_free(ks);
+            mlx_sys::mlx_array_free(vc);
+            mlx_sys::mlx_array_free(vs);
+        }
+        return Err(e);
+    }
+    Ok((
+        unsafe { MlxArray::from_raw(kc) },
+        unsafe { MlxArray::from_raw(ks) },
+        unsafe { MlxArray::from_raw(vc) },
+        unsafe { MlxArray::from_raw(vs) },
+    ))
+}
+
+/// Metal 3.2 exact 4.5 bpw NVFP4 KV dense/sparse SDPA primitive (`gqa_ratio` in `{8, 12}`).
+#[allow(clippy::too_many_arguments)]
+pub fn nvfp4_kv_attend_prim(
+    queries: &MlxArray,
+    k_codes: &MlxArray,
+    k_scales: &MlxArray,
+    v_codes: &MlxArray,
+    v_scales: &MlxArray,
+    token_indices: Option<&MlxArray>,
+    token_counts: Option<&MlxArray>,
+    ancestors_mask: Option<&MlxArray>,
+    visible: i32,
+    gqa_ratio: i32,
+    scale: f32,
+    causal: bool,
+) -> Result<MlxArray, MlxError> {
+    let _ = ensure_all_metallibs_loaded()?;
+    let dummy_i32 = MlxArray::zeros(&[1], Dtype::Int32)?;
+    let dummy_u32 = MlxArray::zeros(&[1], Dtype::UInt32)?;
+    let tidx = token_indices.unwrap_or(&dummy_i32);
+    let tcnt = token_counts.unwrap_or(&dummy_i32);
+    let anc = ancestors_mask.unwrap_or(&dummy_u32);
+    let mut res = MlxArray::new_empty_raw();
+    clear_last_error();
+    let rc = unsafe {
+        mlx_sys::rumlx_prim_nvfp4_kv_attend(
+            &mut res,
+            queries.raw(),
+            k_codes.raw(),
+            k_scales.raw(),
+            v_codes.raw(),
+            v_scales.raw(),
+            tidx.raw(),
+            tcnt.raw(),
+            anc.raw(),
+            visible as c_int,
+            gqa_ratio as c_int,
+            scale,
+            causal,
+            token_indices.is_some(),
+            token_counts.is_some(),
+            ancestors_mask.is_some(),
+            default_gpu_stream(),
+        )
+    };
+    if let Err(e) = check_status(rc, "rumlx_prim_nvfp4_kv_attend") {
+        unsafe { mlx_sys::mlx_array_free(res) };
+        return Err(e);
+    }
+    Ok(unsafe { MlxArray::from_raw(res) })
+}
+
+/// Metal 3.2 exact 4.5 bpw NVFP4 KV speculative path commit/compaction (`gqa_ratio` in `{8, 12}`).
+pub fn nvfp4_kv_commit_prim(
+    k_codes: &MlxArray,
+    k_scales: &MlxArray,
+    v_codes: &MlxArray,
+    v_scales: &MlxArray,
+    accepted_rows: &MlxArray,
+    base_offset: i32,
+    gqa_ratio: i32,
+) -> Result<(MlxArray, MlxArray, MlxArray, MlxArray), MlxError> {
+    let _ = ensure_all_metallibs_loaded()?;
+    let mut out_kc = MlxArray::new_empty_raw();
+    let mut out_ks = MlxArray::new_empty_raw();
+    let mut out_vc = MlxArray::new_empty_raw();
+    let mut out_vs = MlxArray::new_empty_raw();
+    clear_last_error();
+    let rc = unsafe {
+        mlx_sys::rumlx_prim_nvfp4_kv_commit(
+            &mut out_kc,
+            &mut out_ks,
+            &mut out_vc,
+            &mut out_vs,
+            k_codes.raw(),
+            k_scales.raw(),
+            v_codes.raw(),
+            v_scales.raw(),
+            accepted_rows.raw(),
+            base_offset as c_int,
+            gqa_ratio as c_int,
+            default_gpu_stream(),
+        )
+    };
+    if let Err(e) = check_status(rc, "rumlx_prim_nvfp4_kv_commit") {
+        unsafe {
+            mlx_sys::mlx_array_free(out_kc);
+            mlx_sys::mlx_array_free(out_ks);
+            mlx_sys::mlx_array_free(out_vc);
+            mlx_sys::mlx_array_free(out_vs);
+        }
+        return Err(e);
+    }
+    Ok((
+        unsafe { MlxArray::from_raw(out_kc) },
+        unsafe { MlxArray::from_raw(out_ks) },
+        unsafe { MlxArray::from_raw(out_vc) },
+        unsafe { MlxArray::from_raw(out_vs) },
+    ))
+}
+
+/// Metal 3.2 exact 4.5 bpw NVFP4 KV dequantize helper (`0 = BF16`, `1 = FP16`, `2 = F32`).
+pub fn nvfp4_kv_dequant_prim(
+    codes: &MlxArray,
+    scales: &MlxArray,
+    out_dtype: i32,
+) -> Result<MlxArray, MlxError> {
+    let _ = ensure_all_metallibs_loaded()?;
+    let mut res = MlxArray::new_empty_raw();
+    clear_last_error();
+    let rc = unsafe {
+        mlx_sys::rumlx_prim_nvfp4_kv_dequant(
+            &mut res,
+            codes.raw(),
+            scales.raw(),
+            out_dtype as c_int,
+            default_gpu_stream(),
+        )
+    };
+    if let Err(e) = check_status(rc, "rumlx_prim_nvfp4_kv_dequant") {
         unsafe { mlx_sys::mlx_array_free(res) };
         return Err(e);
     }

@@ -387,4 +387,58 @@ unsafe extern "C" {
         out_dtype: c_int,
         s: mlx_stream,
     ) -> c_int;
+
+    pub fn rumlx_prim_nvfp4_kv_write(
+        out_k_codes: *mut mlx_array,
+        out_k_scales: *mut mlx_array,
+        out_v_codes: *mut mlx_array,
+        out_v_scales: *mut mlx_array,
+        k_in: mlx_array,
+        v_in: mlx_array,
+        gqa_ratio: c_int,
+        s: mlx_stream,
+    ) -> c_int;
+
+    pub fn rumlx_prim_nvfp4_kv_attend(
+        res: *mut mlx_array,
+        queries: mlx_array,
+        k_codes: mlx_array,
+        k_scales: mlx_array,
+        v_codes: mlx_array,
+        v_scales: mlx_array,
+        token_indices: mlx_array,
+        token_counts: mlx_array,
+        ancestors_mask: mlx_array,
+        visible: c_int,
+        gqa_ratio: c_int,
+        scale: f32,
+        causal: bool,
+        is_sparse: bool,
+        has_counts: bool,
+        has_ancestors: bool,
+        s: mlx_stream,
+    ) -> c_int;
+
+    pub fn rumlx_prim_nvfp4_kv_commit(
+        out_k_codes: *mut mlx_array,
+        out_k_scales: *mut mlx_array,
+        out_v_codes: *mut mlx_array,
+        out_v_scales: *mut mlx_array,
+        k_codes: mlx_array,
+        k_scales: mlx_array,
+        v_codes: mlx_array,
+        v_scales: mlx_array,
+        accepted_rows: mlx_array,
+        base_offset: c_int,
+        gqa_ratio: c_int,
+        s: mlx_stream,
+    ) -> c_int;
+
+    pub fn rumlx_prim_nvfp4_kv_dequant(
+        res: *mut mlx_array,
+        codes: mlx_array,
+        scales: mlx_array,
+        out_dtype: c_int,
+        s: mlx_stream,
+    ) -> c_int;
 }

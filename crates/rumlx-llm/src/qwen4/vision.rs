@@ -4,7 +4,9 @@
 //! tensors exist in the checkpoint (0.832 GiB BF16 in `Qwen4-35B-A3B-Uncensored-oQ6e-mtp`).
 
 use image::imageops::FilterType;
-use rumlx_mlx::{Dtype, LayerNorm, Linear, MlxArray, MlxError, SafetensorsLoader, fast, ops};
+use rumlx_mlx::{
+    Dtype, GgufArchive, LayerNorm, Linear, MlxArray, MlxError, SafetensorsLoader, fast, ops,
+};
 
 use crate::config::{PreprocessorConfig, Qwen4VisionConfig};
 
@@ -394,6 +396,58 @@ impl VisionBlock {
         })
     }
 
+    fn load_from_gguf(
+        archive: &GgufArchive,
+        prefix: &str,
+        cfg: &Qwen4VisionConfig,
+        target_dtype: Dtype,
+    ) -> Result<Self, MlxError> {
+        let load_cast = |name: &str| -> Result<MlxArray, MlxError> {
+            let t = archive.load_mmproj_tensor(name)?;
+            if t.dtype() == target_dtype {
+                Ok(t)
+            } else {
+                t.astype(target_dtype)
+            }
+        };
+        let load_cast_opt = |name: &str| -> Result<Option<MlxArray>, MlxError> {
+            if archive.index().mmproj_tensor(name).is_some() {
+                Ok(Some(load_cast(name)?))
+            } else {
+                Ok(None)
+            }
+        };
+        let load_ln = |p: &str| -> Result<LayerNorm, MlxError> {
+            let w = load_cast(&format!("{p}.weight"))?;
+            let b = load_cast(&format!("{p}.bias"))?;
+            Ok(LayerNorm::new(Some(w), Some(b), cfg.layer_norm_eps))
+        };
+        let load_lin = |p: &str| -> Result<Linear, MlxError> {
+            let w = load_cast(&format!("{p}.weight"))?;
+            let b = load_cast_opt(&format!("{p}.bias"))?;
+            Ok(Linear::from_weights(w, b))
+        };
+
+        let head_dim = cfg.head_dim();
+        let use_tanh_approx = matches!(
+            cfg.hidden_act.as_str(),
+            "gelu_pytorch_tanh" | "gelu_new" | "gelu_approx"
+        );
+
+        Ok(Self {
+            norm1: load_ln(&format!("{prefix}.ln1"))?,
+            qkv: load_lin(&format!("{prefix}.attn_qkv"))?,
+            proj: load_lin(&format!("{prefix}.attn_out"))?,
+            norm2: load_ln(&format!("{prefix}.ln2"))?,
+            fc1: load_lin(&format!("{prefix}.ffn_up"))?,
+            fc2: load_lin(&format!("{prefix}.ffn_down"))?,
+            num_heads: cfg.num_heads,
+            head_dim,
+            scale: (head_dim as f32).powf(-0.5),
+            use_tanh_approx,
+        })
+    }
+
     fn forward(
         &self,
         x: &MlxArray,
@@ -542,6 +596,130 @@ impl Qwen4VisionTower {
         let merger_fc2 = Linear::from_weights(
             loader.load_tensor(&format!("{VISION_PREFIX}.merger.linear_fc2.weight"))?,
             loader.load_tensor_opt(&format!("{VISION_PREFIX}.merger.linear_fc2.bias"))?,
+        );
+
+        Ok(Self {
+            config: cfg,
+            preprocessor,
+            patch_weight_flat,
+            patch_bias,
+            pos_embed,
+            rotary_inv_freq,
+            blocks,
+            merger_norm,
+            merger_fc1,
+            merger_fc2,
+        })
+    }
+
+    /// Loads `Qwen4VisionTower` from a paired `mmproj-*.gguf` inside `archive`,
+    /// concatenating dual-frame `v.patch_embd.weight` + `v.patch_embd.weight.1` along
+    /// temporal axis `2` (`[hidden, C, T=2, H, W] -> [hidden, 3*2*H*W]`).
+    pub fn load_from_gguf(
+        archive: &GgufArchive,
+        cfg: Qwen4VisionConfig,
+        mut preprocessor: PreprocessorConfig,
+    ) -> Result<Self, MlxError> {
+        let mm = archive.index().mmproj.as_ref().ok_or_else(|| {
+            MlxError::InvalidArg("GGUF archive does not contain an mmproj vision sub-index".into())
+        })?;
+
+        // Sync preprocessor geometry from mmproj metadata so image patchification matches exactly.
+        preprocessor.patch_size = cfg.patch_size as u32;
+        preprocessor.merge_size = cfg.spatial_merge_size as u32;
+        preprocessor.temporal_patch_size = cfg.temporal_patch_size as u32;
+        if let Some(mean) = mm.kv.get("clip.vision.image_mean").and_then(|v| match v {
+            rumlx_core::gguf_meta::GgufValue::Array(items) if items.len() == 3 => Some([
+                items[0].as_f64()? as f32,
+                items[1].as_f64()? as f32,
+                items[2].as_f64()? as f32,
+            ]),
+            _ => None,
+        }) {
+            preprocessor.image_mean = mean;
+        }
+        if let Some(std) = mm.kv.get("clip.vision.image_std").and_then(|v| match v {
+            rumlx_core::gguf_meta::GgufValue::Array(items) if items.len() == 3 => Some([
+                items[0].as_f64()? as f32,
+                items[1].as_f64()? as f32,
+                items[2].as_f64()? as f32,
+            ]),
+            _ => None,
+        }) {
+            preprocessor.image_std = std;
+        }
+
+        // Normalize all vision tower weights to the primary block linear dtype (BF16 on real mmproj).
+        let target_dtype = mm
+            .tensor("v.blk.0.attn_qkv.weight")
+            .map(|t| match t.ggml_type {
+                rumlx_core::gguf_meta::GgmlType::BF16 => Dtype::BFloat16,
+                rumlx_core::gguf_meta::GgmlType::F16 => Dtype::Float16,
+                _ => Dtype::Float32,
+            })
+            .unwrap_or(Dtype::BFloat16);
+
+        let load_cast = |name: &str| -> Result<MlxArray, MlxError> {
+            let t = archive.load_mmproj_tensor(name)?;
+            if t.dtype() == target_dtype {
+                Ok(t)
+            } else {
+                t.astype(target_dtype)
+            }
+        };
+        let load_cast_opt = |name: &str| -> Result<Option<MlxArray>, MlxError> {
+            if mm.tensor(name).is_some() {
+                Ok(Some(load_cast(name)?))
+            } else {
+                Ok(None)
+            }
+        };
+
+        // Dual-frame `v.patch_embd.weight` + `v.patch_embd.weight.1`:
+        // GGUF dims `[W, H, C, Out]` -> `load_mmproj_tensor` reverses to `[Out, C, H, W]`.
+        // Stacking on `axis = 2` produces `[Out, C, T=2, H, W]`, matching `preprocess_image_bytes`'s
+        // `(C, T, H, W)` flattened order `[Out, C * T * H * W]` bit-for-bit!
+        let f0 = load_cast("v.patch_embd.weight")?;
+        let patch_dim = cfg.patch_dim();
+        let patch_weight_flat = if mm.tensor("v.patch_embd.weight.1").is_some() {
+            let f1 = load_cast("v.patch_embd.weight.1")?;
+            let stacked = ops::stack(&[&f0, &f1], 2)?;
+            stacked.reshape(&[cfg.hidden_size, patch_dim])?.contiguous()?
+        } else {
+            f0.reshape(&[cfg.hidden_size, patch_dim])?.contiguous()?
+        };
+        let patch_bias = load_cast("v.patch_embd.bias")?;
+        let pos_embed = load_cast("v.position_embd.weight")?;
+
+        let head_dim = cfg.head_dim();
+        let spatial_dim = (head_dim / 2) as usize;
+        let half_spatial = spatial_dim / 2;
+        let rotary_inv_freq: Vec<f32> = (0..half_spatial)
+            .map(|i| 1.0f32 / cfg.vision_rope_theta.powf((2 * i) as f32 / spatial_dim as f32))
+            .collect();
+
+        let mut blocks = Vec::with_capacity(cfg.depth);
+        for i in 0..cfg.depth {
+            blocks.push(VisionBlock::load_from_gguf(
+                archive,
+                &format!("v.blk.{i}"),
+                &cfg,
+                target_dtype,
+            )?);
+        }
+
+        let merger_norm = LayerNorm::new(
+            Some(load_cast("v.post_ln.weight")?),
+            Some(load_cast("v.post_ln.bias")?),
+            cfg.layer_norm_eps,
+        );
+        let merger_fc1 = Linear::from_weights(
+            load_cast("mm.0.weight")?,
+            load_cast_opt("mm.0.bias")?,
+        );
+        let merger_fc2 = Linear::from_weights(
+            load_cast("mm.2.weight")?,
+            load_cast_opt("mm.2.bias")?,
         );
 
         Ok(Self {

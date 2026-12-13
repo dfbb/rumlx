@@ -453,6 +453,80 @@ int rumlx_prim_gguf_embed_gather(
     int out_dtype,
     const mlx_stream s);
 
+/**
+ * Metal 3.2 exact 4.5 bpw NVFP4 KV cache quantize/write primitive
+ * (`rumlx_mlx_base.metallib`, M1-M6):
+ *   - `gqa_ratio == 8`  -> `nvfp4_kv_write_gqa8_*`  (16Q/2KV/256D)
+ *   - `gqa_ratio == 12` -> `nvfp4_kv_write_gqa12_*` (24Q/2KV/256D)
+ * Inputs: `k_in`, `v_in` `[B, Hkv, S, D]` (`BF16`/`FP16`/`F32`, `D % 32 == 0`).
+ * Outputs (all `UInt8`):
+ *   - `out_k_codes`, `out_v_codes`: `[B, Hkv, S, D/2]`
+ *   - `out_k_scales`, `out_v_scales`: `[B, Hkv, S, D/16]`
+ */
+int rumlx_prim_nvfp4_kv_write(
+    mlx_array* out_k_codes,
+    mlx_array* out_k_scales,
+    mlx_array* out_v_codes,
+    mlx_array* out_v_scales,
+    const mlx_array k_in,
+    const mlx_array v_in,
+    int gqa_ratio,
+    const mlx_stream s);
+
+/**
+ * Metal 3.2 exact 4.5 bpw NVFP4 KV cache dense or sparse SDPA primitive
+ * (`rumlx_mlx_base.metallib`, M1-M6) with independent GQA8 (`16Q/2KV/256D`)
+ * and GQA12 (`24Q/2KV/256D`) pass-1 kernels + pass-2 online-softmax reduction.
+ */
+int rumlx_prim_nvfp4_kv_attend(
+    mlx_array* res,
+    const mlx_array queries,
+    const mlx_array k_codes,
+    const mlx_array k_scales,
+    const mlx_array v_codes,
+    const mlx_array v_scales,
+    const mlx_array token_indices,
+    const mlx_array token_counts,
+    const mlx_array ancestors_mask,
+    int visible,
+    int gqa_ratio,
+    float scale,
+    bool causal,
+    bool is_sparse,
+    bool has_counts,
+    bool has_ancestors,
+    const mlx_stream s);
+
+/**
+ * Metal 3.2 exact 4.5 bpw NVFP4 KV cache speculative path commit/compaction
+ * (`nvfp4_kv_commit_gqa8` / `nvfp4_kv_commit_gqa12`): compacts accepted rows
+ * directly in packed 4.5 bpw `UInt8` storage without dequantizing.
+ */
+int rumlx_prim_nvfp4_kv_commit(
+    mlx_array* out_k_codes,
+    mlx_array* out_k_scales,
+    mlx_array* out_v_codes,
+    mlx_array* out_v_scales,
+    const mlx_array k_codes,
+    const mlx_array k_scales,
+    const mlx_array v_codes,
+    const mlx_array v_scales,
+    const mlx_array accepted_rows,
+    int base_offset,
+    int gqa_ratio,
+    const mlx_stream s);
+
+/**
+ * Metal 3.2 exact 4.5 bpw NVFP4 KV dequantize helper (`nvfp4_kv_dequant_*`):
+ * `out_dtype`: 0 = BFloat16, 1 = Float16, 2 = Float32.
+ */
+int rumlx_prim_nvfp4_kv_dequant(
+    mlx_array* res,
+    const mlx_array codes,
+    const mlx_array scales,
+    int out_dtype,
+    const mlx_stream s);
+
 #ifdef __cplusplus
 }
 #endif

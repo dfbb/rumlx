@@ -6,8 +6,9 @@ pub mod norm;
 
 pub use cache::{
     ArraysCache, BatchKvCache, DeltaNetCache, DeltaNetDeferredVerify, DeltaNetPendingReplay,
-    DeltaNetSpeculativeSnapshot, KvCache, QuantizedKvCache, QuantizedTensor, RotatingKvCache,
-    StaticPrefixKvCache, ladder_capacity,
+    DeltaNetSpeculativeSnapshot, KvCache, KvQuantFormat, NVFP4_KV_LAYOUT_VERSION, Nvfp4KvCache,
+    Nvfp4Tensor, QuantizedKvCache, QuantizedTensor, RotatingKvCache, StaticPrefixKvCache,
+    ladder_capacity,
 };
 pub use deltanet::{
     GatedDeltaNetConfig, GatedDeltaNetLayer, GdnStepOptions, normalize_conv1d_weight,
@@ -17,6 +18,8 @@ pub use linear::{
     QuantizedLinear,
 };
 pub use moe::{
-    GgufSwitchLinear, MoeLayer, MoeOutput, OneExpertQuantViews, SharedMlp, SwitchGlu, SwitchLinear,
+    GgufSwitchLinear, MoeLayer, MoeOffloadBudgetPlan, MoeOutput, OffloadExpertSource,
+    OffloadSwitchLinear, OffloadSwitchLinearStats, OneExpertQuantViews, SharedMlp, SwitchGlu,
+    SwitchLinear, simulate_moe_offload_budget,
 };
 pub use norm::{LayerNorm, OutputGateAct, RmsNorm, RmsNormConfig, RmsNormGated};

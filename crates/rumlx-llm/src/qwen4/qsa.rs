@@ -14,10 +14,10 @@
 use std::sync::OnceLock;
 
 use rumlx_mlx::{
-    BatchKvCache, CompiledFn, Dtype, KvCache, Linear, MaybeQuantizedLinear, MlxArray, MlxError,
-    QsaPrepRope, QuantizedKvCache, RmsNorm, RmsNormConfig, SafetensorsLoader, VerifyTree, fast,
-    ladder_capacity, ops, prep_qk_mrope_fused, qsa_indexer_score_topk, sparse_gqa_attention,
-    verify_sdpa_fused,
+    BatchKvCache, CompiledFn, Dtype, GgufArchive, GgufQuantFormat, GgufTensorClass, KvCache,
+    KvQuantFormat, Linear, MaybeQuantizedLinear, MlxArray, MlxError, Nvfp4KvCache, QsaPrepRope,
+    QuantizedKvCache, RmsNorm, RmsNormConfig, SafetensorsLoader, VerifyTree, fast, ladder_capacity,
+    ops, prep_qk_mrope_fused, qsa_indexer_score_topk, sparse_gqa_attention, verify_sdpa_fused,
 };
 
 use crate::config::Qwen4TextConfig;
@@ -79,6 +79,7 @@ fn compute_batched_rope_cos_sin(
 pub enum QsaKvStorage {
     Full(KvCache),
     Quantized(QuantizedKvCache),
+    Nvfp4(Nvfp4KvCache),
 }
 
 impl Default for QsaKvStorage {
@@ -90,6 +91,47 @@ impl Default for QsaKvStorage {
 impl QsaKvStorage {
     pub fn new(kv_bits: Option<i32>) -> Self {
         Self::new_with_options(kv_bits, kv_bits, false, 0)
+    }
+
+    /// Creates a [`QsaKvStorage`] for an explicit [`KvQuantFormat`] (`Full`, `Affine4`,
+    /// `Affine8`, `Nvfp4Gqa8`, `Nvfp4Gqa12`) with optional asymmetric affine bit-widths & RHT.
+    pub fn new_with_format(
+        format: KvQuantFormat,
+        k_bits: Option<i32>,
+        v_bits: Option<i32>,
+        use_rht: bool,
+        rht_seed: u64,
+    ) -> Self {
+        match format {
+            KvQuantFormat::Nvfp4Gqa8 => {
+                Self::Nvfp4(Nvfp4KvCache::new_gqa8().with_geometric_growth(true))
+            }
+            KvQuantFormat::Nvfp4Gqa12 => {
+                Self::Nvfp4(Nvfp4KvCache::new_gqa12().with_geometric_growth(true))
+            }
+            KvQuantFormat::Affine4 => Self::new_with_options(
+                k_bits.or(Some(4)),
+                v_bits.or(Some(4)),
+                use_rht,
+                rht_seed,
+            ),
+            KvQuantFormat::Affine8 => Self::new_with_options(
+                k_bits.or(Some(8)),
+                v_bits.or(Some(8)),
+                use_rht,
+                rht_seed,
+            ),
+            KvQuantFormat::Full => Self::new_with_options(k_bits, v_bits, use_rht, rht_seed),
+        }
+    }
+
+    /// Returns the concrete [`KvQuantFormat`] of this storage layer.
+    pub fn kv_format(&self) -> KvQuantFormat {
+        match self {
+            Self::Full(_) => KvQuantFormat::Full,
+            Self::Quantized(q) => KvQuantFormat::from_legacy_bits(Some(q.k_bits)),
+            Self::Nvfp4(n) => n.format,
+        }
     }
 
     /// Creates a [`QsaKvStorage`] with independent `(k_bits, v_bits)` bit-widths,
@@ -124,6 +166,7 @@ impl QsaKvStorage {
         match self {
             Self::Full(c) => c.offset,
             Self::Quantized(c) => c.offset,
+            Self::Nvfp4(c) => c.offset,
         }
     }
 
@@ -131,6 +174,7 @@ impl QsaKvStorage {
         match self {
             Self::Full(c) => c.max_capacity,
             Self::Quantized(c) => c.max_capacity,
+            Self::Nvfp4(c) => c.max_capacity,
         }
     }
 
@@ -138,6 +182,7 @@ impl QsaKvStorage {
         match self {
             Self::Full(c) => c.set_max_capacity(max_capacity),
             Self::Quantized(c) => c.set_max_capacity(max_capacity),
+            Self::Nvfp4(c) => c.set_max_capacity(max_capacity),
         }
     }
 
@@ -157,6 +202,7 @@ impl QsaKvStorage {
             Self::Quantized(c) => {
                 c.reserve_capacity(min_capacity, batch, n_kv_heads, head_dim, dtype)
             }
+            Self::Nvfp4(c) => c.reserve_capacity(min_capacity, batch, n_kv_heads, head_dim),
         }
     }
 
@@ -165,6 +211,7 @@ impl QsaKvStorage {
         match self {
             Self::Full(c) => c.collect_eval_arrays(out),
             Self::Quantized(c) => c.collect_eval_arrays(out),
+            Self::Nvfp4(c) => c.collect_eval_arrays(out),
         }
     }
 
@@ -172,7 +219,7 @@ impl QsaKvStorage {
     pub fn fetch_full(&self) -> Result<Option<(MlxArray, MlxArray)>, MlxError> {
         match self {
             Self::Full(c) => c.fetch(),
-            Self::Quantized(_) => Ok(None),
+            Self::Quantized(_) | Self::Nvfp4(_) => Ok(None),
         }
     }
 
@@ -184,6 +231,7 @@ impl QsaKvStorage {
         match self {
             Self::Full(c) => c.update_and_fetch(new_keys, new_values),
             Self::Quantized(c) => c.update_and_fetch_dequantized(new_keys, new_values),
+            Self::Nvfp4(c) => c.update_and_fetch_dequantized(new_keys, new_values),
         }
     }
 
@@ -191,6 +239,7 @@ impl QsaKvStorage {
         match self {
             Self::Full(c) => c.trim(n),
             Self::Quantized(c) => c.trim(n),
+            Self::Nvfp4(c) => c.trim(n),
         }
     }
 
@@ -202,6 +251,11 @@ impl QsaKvStorage {
                     c.trim(c.offset - new_offset);
                 }
             }
+            Self::Nvfp4(c) => {
+                if new_offset < c.offset {
+                    c.trim(c.offset - new_offset);
+                }
+            }
         }
     }
 
@@ -209,6 +263,7 @@ impl QsaKvStorage {
         match self {
             Self::Full(c) => Ok(Self::Full(c.deep_copy()?)),
             Self::Quantized(c) => Ok(Self::Quantized(c.deep_copy()?)),
+            Self::Nvfp4(c) => Ok(Self::Nvfp4(c.deep_copy()?)),
         }
     }
 
@@ -216,6 +271,7 @@ impl QsaKvStorage {
         match self {
             Self::Full(c) => c.reset(),
             Self::Quantized(c) => c.reset(),
+            Self::Nvfp4(c) => c.reset(),
         }
     }
 
@@ -223,6 +279,7 @@ impl QsaKvStorage {
         match self {
             Self::Full(c) => c.reset_keep_capacity(),
             Self::Quantized(c) => c.reset_keep_capacity(),
+            Self::Nvfp4(c) => c.reset_keep_capacity(),
         }
     }
 
@@ -238,6 +295,11 @@ impl QsaKvStorage {
                 let v_packed = (per_tensor_elems * (q.v_bits as u64)).div_ceil(8);
                 let meta_per_tensor = (per_tensor_elems / gs) * 4; // BF16 scale + bias
                 toks * (k_packed + v_packed + meta_per_tensor * 2)
+            }
+            Self::Nvfp4(_) => {
+                // Exact 4.5 bpw: 8B E2M1 codes + 1B E4M3 scale per 16 values = 9/16 B/elem per tensor.
+                let per_tensor = (per_tensor_elems / 2) + (per_tensor_elems / 16);
+                toks * per_tensor * 2
             }
         }
     }
@@ -563,6 +625,20 @@ impl QsaCache {
         }
     }
 
+    pub fn new_with_format(
+        format: KvQuantFormat,
+        k_bits: Option<i32>,
+        v_bits: Option<i32>,
+        use_rht: bool,
+        rht_seed: u64,
+    ) -> Self {
+        Self {
+            kv: QsaKvStorage::new_with_format(format, k_bits, v_bits, use_rht, rht_seed),
+            indexer: QsaIndexerCache::new().with_geometric_growth(true),
+            tree_verify_kv: None,
+        }
+    }
+
     pub fn offset(&self) -> usize {
         self.kv.offset()
     }
@@ -643,6 +719,9 @@ impl QsaCache {
                     }
                     QsaKvStorage::Quantized(q_kv) => {
                         let _ = q_kv.update_and_fetch_quantized(&k_acc, &v_acc)?;
+                    }
+                    QsaKvStorage::Nvfp4(nv_kv) => {
+                        nv_kv.commit_accepted_path(kv_snap.prefix_len, accepted_rows)?;
                     }
                 }
             }
@@ -799,6 +878,99 @@ impl QsaIndexer {
         )?;
         let k_layernorm = RmsNorm::from_weight(
             loader.load_tensor(&format!("{prefix}.k_layernorm.weight"))?,
+            norm_cfg,
+        )?;
+
+        Ok(Self {
+            n_heads,
+            kv_heads,
+            head_dim,
+            token_budget,
+            compress_ratio,
+            block_topk,
+            rotary_dim,
+            rope_theta,
+            projection,
+            q_layernorm,
+            k_layernorm,
+        })
+    }
+
+    /// Loads `blk.{i}.indexer.*` from a native `qwen4exp` GGUF archive, keeping separate
+    /// BF16 `indexer.{q_proj, k_proj}` cleanly isolated from quantized Q/K/V carriers and
+    /// using 1-centered RMSNorms (`zero_centered_unshifted = false`).
+    pub fn load_from_gguf(
+        archive: &GgufArchive,
+        prefix: &str,
+        config: &Qwen4TextConfig,
+        rope_theta: f32,
+    ) -> Result<Self, MlxError> {
+        let n_heads = config.indexer_n_heads;
+        let kv_heads = config.indexer_kv_heads;
+        let head_dim = config.indexer_head_dim;
+        let token_budget = config.indexer_budget;
+        let compress_ratio = config.indexer_compress_ratio;
+        let block_topk = (token_budget / compress_ratio).max(1);
+        let rotary_dim = config.rotary_dim().min(head_dim);
+
+        let norm_cfg = RmsNormConfig {
+            eps: config.rms_norm_eps,
+            zero_centered_unshifted: false,
+            group_size: None,
+            compute_f32: false,
+        };
+
+        let load_proj = |name: &str| -> Result<MaybeQuantizedLinear, MlxError> {
+            let info = archive.index().tensor(name).ok_or_else(|| {
+                MlxError::InvalidArg(format!("GGUF QSA indexer projection missing: `{name}`"))
+            })?;
+            match rumlx_mlx::gguf::classify_tensor(info) {
+                GgufTensorClass::NativeFloat => Ok(MaybeQuantizedLinear::Dense(
+                    Linear::from_weights(archive.load_native_float(name)?, None),
+                )),
+                GgufTensorClass::SmallQuantDequant => Ok(MaybeQuantizedLinear::Dense(
+                    Linear::from_weights(
+                        archive.load_small_quant_dequant(name, Dtype::BFloat16)?,
+                        None,
+                    ),
+                )),
+                GgufTensorClass::MdggPlanar
+                    if info.dims.len() == 2
+                        && (info.dims[1] as usize).is_multiple_of(64)
+                        && GgufQuantFormat::from_ggml_type(info.ggml_type, info.dims[0] as usize)
+                            .is_ok() =>
+                {
+                    if matches!(
+                        info.ggml_type,
+                        rumlx_core::gguf_meta::GgmlType::BF16
+                            | rumlx_core::gguf_meta::GgmlType::F16
+                            | rumlx_core::gguf_meta::GgmlType::F32
+                    ) {
+                        Ok(MaybeQuantizedLinear::Dense(Linear::from_weights(
+                            archive.load_native_float(name)?,
+                            None,
+                        )))
+                    } else {
+                        Ok(MaybeQuantizedLinear::Gguf(archive.load_mdgg_linear(name)?))
+                    }
+                }
+                _ => Ok(MaybeQuantizedLinear::Dense(Linear::from_weights(
+                    archive.load_native_float(name)?,
+                    None,
+                ))),
+            }
+        };
+
+        let projection = QsaIndexerProjection::Separate {
+            q_proj: load_proj(&format!("{prefix}.q_proj.weight"))?,
+            k_proj: load_proj(&format!("{prefix}.k_proj.weight"))?,
+        };
+        let q_layernorm = RmsNorm::from_weight(
+            archive.load_native_float(&format!("{prefix}.q_norm.weight"))?,
+            norm_cfg,
+        )?;
+        let k_layernorm = RmsNorm::from_weight(
+            archive.load_native_float(&format!("{prefix}.k_norm.weight"))?,
             norm_cfg,
         )?;
 
@@ -1878,6 +2050,105 @@ impl QsaAttention {
         Ok(attn)
     }
 
+    /// Loads `blk.{layer_idx}.attn_*` + optional separate BF16 `blk.{layer_idx}.indexer.*`
+    /// from a native `qwen4exp` GGUF archive (1-centered RMSNorms, mixed quantized Q/K/V + BF16 indexer).
+    pub fn load_from_gguf(
+        archive: &GgufArchive,
+        blk_prefix: &str,
+        config: &Qwen4TextConfig,
+        rope_theta: f32,
+    ) -> Result<Self, MlxError> {
+        let n_heads = config.num_attention_heads;
+        let n_kv_heads = config.num_key_value_heads;
+        let head_dim = config.head_dim;
+        let rotary_dim = config.rotary_dim();
+
+        // GGUF qwen4exp norms are 1-centered (`zero_centered_unshifted = false`).
+        let norm_cfg = RmsNormConfig {
+            eps: config.rms_norm_eps,
+            zero_centered_unshifted: false,
+            group_size: None,
+            compute_f32: false,
+        };
+
+        let load_proj = |name: &str| -> Result<MaybeQuantizedLinear, MlxError> {
+            let info = archive.index().tensor(name).ok_or_else(|| {
+                MlxError::InvalidArg(format!("GGUF QSA projection missing: `{name}`"))
+            })?;
+            match rumlx_mlx::gguf::classify_tensor(info) {
+                GgufTensorClass::MdggPlanar
+                    if info.dims.len() == 2
+                        && (info.dims[1] as usize).is_multiple_of(64)
+                        && GgufQuantFormat::from_ggml_type(info.ggml_type, info.dims[0] as usize)
+                            .is_ok() =>
+                {
+                    Ok(MaybeQuantizedLinear::Gguf(archive.load_mdgg_linear(name)?))
+                }
+                GgufTensorClass::SmallQuantDequant => Ok(MaybeQuantizedLinear::Dense(
+                    Linear::from_weights(
+                        archive.load_small_quant_dequant(name, Dtype::BFloat16)?,
+                        None,
+                    ),
+                )),
+                _ => Ok(MaybeQuantizedLinear::Dense(Linear::from_weights(
+                    archive.load_native_float(name)?,
+                    None,
+                ))),
+            }
+        };
+
+        let q_proj = load_proj(&format!("{blk_prefix}.attn_q.weight"))?;
+        let k_proj = load_proj(&format!("{blk_prefix}.attn_k.weight"))?;
+        let v_proj = load_proj(&format!("{blk_prefix}.attn_v.weight"))?;
+        let o_proj = load_proj(&format!("{blk_prefix}.attn_output.weight"))?;
+        let q_norm = RmsNorm::from_weight(
+            archive.load_native_float(&format!("{blk_prefix}.attn_q_norm.weight"))?,
+            norm_cfg,
+        )?;
+        let k_norm = RmsNorm::from_weight(
+            archive.load_native_float(&format!("{blk_prefix}.attn_k_norm.weight"))?,
+            norm_cfg,
+        )?;
+
+        let idx_prefix = format!("{blk_prefix}.indexer");
+        let indexer = if archive
+            .index()
+            .tensor(&format!("{idx_prefix}.q_proj.weight"))
+            .is_some()
+            && archive
+                .index()
+                .tensor(&format!("{idx_prefix}.k_proj.weight"))
+                .is_some()
+        {
+            Some(QsaIndexer::load_from_gguf(
+                archive,
+                &idx_prefix,
+                config,
+                rope_theta,
+            )?)
+        } else {
+            None
+        };
+
+        Ok(Self {
+            n_heads,
+            n_kv_heads,
+            head_dim,
+            rotary_dim,
+            rope_theta,
+            scale: (head_dim as f32).sqrt().recip(),
+            sparse_prefill_min_context: DEFAULT_SPARSE_PREFILL_MIN_CONTEXT,
+            q_proj,
+            k_proj,
+            v_proj,
+            o_proj,
+            q_norm,
+            k_norm,
+            indexer,
+            fused_in_proj: None,
+        })
+    }
+
     /// Attempts load-time concatenation of homogeneous unbiased `QuantMode::Affine`
     /// `{q_proj, k_proj, v_proj}` (plus `indexer` projections when also homogeneous!)
     /// into a single `QuantizedLinear`, replacing individual fields with zero-copy views.
@@ -2260,6 +2531,22 @@ impl QsaAttention {
         // 4. Update KV cache & execute optimal dense / 2-pass quantized / direct-index sparse /
         //    zero-copy verify SDPA
         let attn_out = match (&mut cache.kv, selection) {
+            (QsaKvStorage::Nvfp4(nv_kv), None) => nv_kv.update_and_attend_with_ancestors(
+                &q,
+                &k,
+                &v,
+                self.scale,
+                S > 1,
+                ancestors_mask,
+            )?,
+            (QsaKvStorage::Nvfp4(nv_kv), Some(sel)) => nv_kv.update_and_attend_sparse(
+                &q,
+                &k,
+                &v,
+                &sel.token_indices,
+                sel.token_counts.as_ref(),
+                self.scale,
+            )?,
             (QsaKvStorage::Quantized(q_kv), None) => {
                 if let Some(anc) = ancestors_mask {
                     let (keys, values) = q_kv.update_and_fetch_dequantized(&k, &v)?;

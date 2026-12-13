@@ -330,6 +330,26 @@ impl Qwen4MtpModule {
             .collect()
     }
 
+    pub fn make_cache_with_format(
+        &self,
+        kv_format: rumlx_mlx::KvQuantFormat,
+        k_bits: Option<i32>,
+        v_bits: Option<i32>,
+        use_rht: bool,
+    ) -> Vec<QsaCache> {
+        (0..self.layers.len())
+            .map(|i| {
+                QsaCache::new_with_format(
+                    kv_format,
+                    k_bits,
+                    v_bits,
+                    use_rht,
+                    0xA5A5_1000u64 + i as u64,
+                )
+            })
+            .collect()
+    }
+
     /// Fuses next-token embeddings (`[B, L, H]`) with pre-mixer 4-stream hidden states
     /// (`[B, L, HC * H]`).
     #[allow(non_snake_case)]

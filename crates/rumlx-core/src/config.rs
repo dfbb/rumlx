@@ -118,7 +118,24 @@ pub fn hardware_default_params(entry: &ModelEntry, hw: &HardwareProfile) -> Valu
 
     match entry.arch {
         ArchitectureId::Qwen4Moe => {
-            let ple_mode = if hw.metal_wired_limit_bytes >= 64 * GIB {
+            let is_gguf_ssd_ple = obj
+                .get("has_ssd_streaming_ple")
+                .and_then(Value::as_bool)
+                .unwrap_or_else(|| {
+                    crate::gguf_meta::GgufMetadataIndex::open_dir_or_file(&entry.path)
+                        .ok()
+                        .is_some_and(|idx| {
+                            idx.tensors.iter().any(|t| {
+                                crate::gguf_meta::classify_tensor(t)
+                                    == crate::gguf_meta::GgufTensorClass::SsdStreamingRows
+                            })
+                        })
+                });
+            let ple_mode = if is_gguf_ssd_ple {
+                // Keep GGUF `SsdStreamingRows` PLE (e.g. Flash-Next 26.822 GiB) on SSD
+                // with 237 MiB `SsdPleRowCache` even on 128 GB M5 Max (wired limit >= 64 GiB).
+                "ssd"
+            } else if hw.metal_wired_limit_bytes >= 64 * GIB {
                 "in_ram"
             } else {
                 "ssd"

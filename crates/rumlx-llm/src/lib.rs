@@ -27,11 +27,12 @@ pub use cache::{
 pub use config::{
     BASE_ACTIVATION_SCRATCH_BYTES, DEFAULT_UNBOUNDED_PREFIX_CACHE_BYTES,
     DELTANET_STATE_PER_SLOT_BYTES, DFlash2Config, EosTokenId, HOST_OVERHEAD_BYTES,
-    INDEXER_BYTES_PER_TOKEN, LayerType, LlmEffectiveParams, LlmFactory, LlmWeightBreakdown,
-    MtpConfig, PleMode, PreprocessorConfig, Qwen4MoeConfig, Qwen4TextConfig, Qwen4VisionConfig,
-    ResolvedPleMode, RopeParameters, RuntimeMemoryPlan, deltanet_state_bytes_for_config,
-    indexer_bytes_per_token_for_config, kv_bytes_per_token, kv_bytes_per_token_for_config,
-    per_token_kv_indexer_bytes, per_token_kv_indexer_bytes_for_config, plan_runtime_memory_caps,
+    INDEXER_BYTES_PER_TOKEN, KvQuantFormat, LayerType, LlmEffectiveParams, LlmFactory,
+    LlmWeightBreakdown, MtpConfig, PleMode, PreprocessorConfig, Qwen4MoeConfig, Qwen4TextConfig,
+    Qwen4VisionConfig, ResolvedPleMode, RopeParameters, RuntimeMemoryPlan,
+    deltanet_state_bytes_for_config, indexer_bytes_per_token_for_config, kv_bytes_per_token,
+    kv_bytes_per_token_for_config, kv_bytes_per_token_for_format, per_token_kv_indexer_bytes,
+    per_token_kv_indexer_bytes_for_config, plan_runtime_memory_caps,
     plan_runtime_memory_caps_for_config, should_quantize_kv_layer,
 };
 pub use qwen4::dflash::{
@@ -42,13 +43,14 @@ pub use qwen4::hc::{GatedResidual, expand_streams, inject_residual};
 pub use qwen4::model::{
     AttentionBlock, BatchLayerCache, BatchQsaCache, BatchQwen4Cache, DecoderLayer,
     DeltaNetLayerCache, ForwardOutput, LayerCache, LogitsMode, Qwen4Cache, Qwen4GraphNodeIds,
-    Qwen4Model, build_qwen4_graph_spec,
+    Qwen4Model, build_qwen4_graph_spec, permute_qwen4exp_gdn_v_heads_grouped,
 };
 pub use qwen4::mtp::{MtpStep0Snapshot, Qwen4MtpLayer, Qwen4MtpModule};
 pub use qwen4::ple::{
-    InRamShardedEmbedding, NgramEmbeddingBackend, PleCache, PleConfig, PleGpuGatherOutput,
-    PleSpeculativeSnapshot, Qwen4PleLayer, SsdShardedEmbedding, gpu_hash_and_gather_16head,
-    ple_gpu_hash_gather_dispatch_count, reset_ple_gpu_hash_gather_dispatch_count,
+    InRamShardedEmbedding, NgramEmbeddingBackend, PLE_ROW_CACHE_MAX_BYTES, PleCache, PleConfig,
+    PleGpuGatherOutput, PleSpeculativeSnapshot, Qwen4PleLayer, SsdPleRowCache, SsdShardedEmbedding,
+    gpu_hash_and_gather_16head, ple_gpu_hash_gather_dispatch_count,
+    reset_ple_gpu_hash_gather_dispatch_count,
 };
 pub use qwen4::qsa::{
     QsaAttention, QsaCache, QsaIndexer, QsaIndexerCache, QsaIndexerProjection,

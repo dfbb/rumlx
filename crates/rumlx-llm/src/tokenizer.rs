@@ -453,10 +453,7 @@ pub struct HfCompatTokenizer {
 }
 
 impl HfCompatTokenizer {
-    pub fn from_file(path: &Path) -> Result<Self, CoreError> {
-        let inner = tokenizers::Tokenizer::from_file(path).map_err(|e| {
-            CoreError::InvalidConfig(format!("failed to load {}: {e}", path.display()))
-        })?;
+    fn build_special_re() -> Result<Regex, CoreError> {
         let mut keys: Vec<&str> = CANONICAL_SPECIAL_TOKENS.iter().map(|&(_, s)| s).collect();
         keys.sort_by_key(|a| std::cmp::Reverse(a.len()));
         let pat = keys
@@ -464,8 +461,21 @@ impl HfCompatTokenizer {
             .map(regex::escape)
             .collect::<Vec<_>>()
             .join("|");
-        let special_re = Regex::new(&pat)
-            .map_err(|e| CoreError::Other(format!("failed to build compat special regex: {e}")))?;
+        Regex::new(&pat)
+            .map_err(|e| CoreError::Other(format!("failed to build compat special regex: {e}")))
+    }
+
+    pub fn from_file(path: &Path) -> Result<Self, CoreError> {
+        let inner = tokenizers::Tokenizer::from_file(path).map_err(|e| {
+            CoreError::InvalidConfig(format!("failed to load {}: {e}", path.display()))
+        })?;
+        Self::from_tokenizer(inner)
+    }
+
+    /// Constructs an [`HfCompatTokenizer`] directly from an in-memory `tokenizers::Tokenizer`
+    /// (e.g. built from GGUF `tokenizer.ggml.*` metadata via `GgufArchive::build_tokenizer`).
+    pub fn from_tokenizer(inner: tokenizers::Tokenizer) -> Result<Self, CoreError> {
+        let special_re = Self::build_special_re()?;
         Ok(Self { inner, special_re })
     }
 
@@ -549,10 +559,26 @@ impl Qwen4Tokenizer {
             )?)));
         }
 
+        // Native GGUF bundle (single file or directory): construct in-memory tokenizer from KV.
+        if let Ok(archive) = rumlx_mlx::GgufArchive::open(model_dir) {
+            let tok = archive
+                .build_tokenizer()
+                .map_err(|e| CoreError::Other(format!("GGUF tokenizer build failed: {e}")))?;
+            return Self::from_in_memory(tok);
+        }
+
         Err(CoreError::NotFound(format!(
-            "no tiktoken.model or tokenizer.json found in {}",
+            "no tiktoken.model, tokenizer.json, or GGUF tokenizer found in {}",
             model_dir.display()
         )))
+    }
+
+    /// Constructs a [`Qwen4Tokenizer`] directly from an in-memory `tokenizers::Tokenizer`
+    /// (used by GGUF models whose vocabulary lives in `tokenizer.ggml.*` headers).
+    pub fn from_in_memory(tokenizer: tokenizers::Tokenizer) -> Result<Self, CoreError> {
+        Ok(Self::HfCompat(Box::new(HfCompatTokenizer::from_tokenizer(
+            tokenizer,
+        )?)))
     }
 
     pub fn synthetic(extra_merges: &[&[u8]]) -> Result<Self, CoreError> {
@@ -596,9 +622,17 @@ impl Qwen4Tokenizer {
 
 /// Incremental UTF-8 safe streaming decoder that buffers incomplete multibyte
 /// sequences across BPE tokens so CJK/emoji text streams cleanly without `U+FFFD`.
+///
+/// - For [`Qwen4Tokenizer::Tiktoken`], accumulates raw decoded bytes and drains valid UTF-8.
+/// - For [`Qwen4Tokenizer::HfCompat`] (including GGUF in-memory `tokenizers::Tokenizer`),
+///   accumulates a cumulative token window and diffs the decoded UTF-8 prefix while holding
+///   back trailing incomplete `U+FFFD` bytes until subsequent tokens complete the codepoint.
 #[derive(Debug, Default)]
 pub struct IncrementalTokenDecoder {
     pending_bytes: Vec<u8>,
+    hf_tokens: Vec<u32>,
+    hf_emitted_len: usize,
+    hf_pending_tail: String,
 }
 
 impl IncrementalTokenDecoder {
@@ -606,12 +640,45 @@ impl IncrementalTokenDecoder {
         Self::default()
     }
 
-    /// Appends bytes for `token_id` and returns any newly completed valid UTF-8 prefix.
+    /// Appends `token_id` and returns any newly completed valid UTF-8 delta.
     pub fn push_token(&mut self, tokenizer: &Qwen4Tokenizer, token_id: u32) -> String {
-        if let Ok(raw) = tokenizer.decode_bytes(&[token_id]) {
-            self.pending_bytes.extend_from_slice(&raw);
+        match tokenizer {
+            Qwen4Tokenizer::Tiktoken(t) => {
+                if let Ok(raw) = t.decode_bytes(&[token_id]) {
+                    self.pending_bytes.extend_from_slice(&raw);
+                }
+                self.drain_valid_utf8()
+            }
+            Qwen4Tokenizer::HfCompat(t) => {
+                self.hf_tokens.push(token_id);
+                let Ok(decoded) = t.decode(&self.hf_tokens) else {
+                    return String::new();
+                };
+                let clean = decoded.trim_end_matches('\u{FFFD}');
+                let delta = if self.hf_emitted_len <= clean.len()
+                    && clean.is_char_boundary(self.hf_emitted_len)
+                {
+                    let d = clean[self.hf_emitted_len..].to_string();
+                    self.hf_emitted_len = clean.len();
+                    d
+                } else {
+                    // Defensive reset if tokenizer normalized prefix length unexpectedly.
+                    self.hf_emitted_len = clean.len();
+                    clean.to_string()
+                };
+
+                if clean.len() == decoded.len() {
+                    // Clean UTF-8 boundary reached: flush pending tail and reset bounded window.
+                    self.hf_tokens.clear();
+                    self.hf_emitted_len = 0;
+                    self.hf_pending_tail.clear();
+                } else {
+                    // Incomplete trailing multibyte UTF-8 sequence — hold back for next token.
+                    self.hf_pending_tail = decoded[clean.len()..].to_string();
+                }
+                delta
+            }
         }
-        self.drain_valid_utf8()
     }
 
     fn drain_valid_utf8(&mut self) -> String {
@@ -645,12 +712,18 @@ impl IncrementalTokenDecoder {
 
     /// Flushes any trailing incomplete bytes at end-of-stream.
     pub fn finish(&mut self) -> String {
-        if self.pending_bytes.is_empty() {
-            return String::new();
+        let mut out = String::new();
+        if !self.pending_bytes.is_empty() {
+            out.push_str(&String::from_utf8_lossy(&self.pending_bytes));
+            self.pending_bytes.clear();
         }
-        let s = String::from_utf8_lossy(&self.pending_bytes).into_owned();
-        self.pending_bytes.clear();
-        s
+        if !self.hf_pending_tail.is_empty() {
+            out.push_str(&self.hf_pending_tail);
+            self.hf_pending_tail.clear();
+        }
+        self.hf_tokens.clear();
+        self.hf_emitted_len = 0;
+        out
     }
 }
 

@@ -36,8 +36,10 @@ pub use qsa::{
     reset_qsa_fused_dispatch_counts, sparse_gqa_attention, verify_sdpa_fused,
 };
 pub use quant_kv::{
+    nvfp4_kv_commit, nvfp4_kv_dequant, nvfp4_kv_gqa8_dispatch_count,
+    nvfp4_kv_gqa12_dispatch_count, nvfp4_kv_sdpa, nvfp4_kv_sparse_sdpa, nvfp4_kv_write,
     quantized_kv_sdpa, quantized_kv_sdpa_with_visible, quantized_kv_sparse_sdpa_with_visible,
-    rht_rotate_forward, rht_rotate_inverse, rht_sign_vector,
+    reset_nvfp4_kv_dispatch_counts, rht_rotate_forward, rht_rotate_inverse, rht_sign_vector,
 };
 pub use sampling::{
     GpuSampleResult, GpuSamplingConfig, apply_min_p, apply_presence_frequency_penalty,

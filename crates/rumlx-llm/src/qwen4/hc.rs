@@ -15,9 +15,9 @@
 use std::sync::OnceLock;
 
 use rumlx_mlx::{
-    CompiledFn, Linear, MaybeQuantizedLinear, MlxArray, MlxError, RmsNorm, RmsNormConfig,
-    SafetensorsLoader, fused_hc_grouped_norm_inject, fused_hc_post_combine, fused_hc_pre_mix,
-    fused_hc_quantized_decode, ops,
+    CompiledFn, Dtype, GgufArchive, GgufQuantFormat, GgufTensorClass, Linear, MaybeQuantizedLinear,
+    MlxArray, MlxError, RmsNorm, RmsNormConfig, SafetensorsLoader, fused_hc_grouped_norm_inject,
+    fused_hc_post_combine, fused_hc_pre_mix, fused_hc_quantized_decode, ops,
 };
 
 use crate::config::Qwen4TextConfig;
@@ -169,6 +169,103 @@ impl GatedResidual {
         } else {
             None
         };
+
+        Ok(Self {
+            hc_count,
+            hidden_size,
+            hc_lowrank,
+            use_combine,
+            hc_norm,
+            input_mix_weight_down,
+            input_mix_weight_up,
+            block_inject_weight,
+        })
+    }
+
+    /// Loads `GatedResidual` from a native `qwen4exp` GGUF archive (`{stem}_norm.weight`,
+    /// `{stem}_down.weight`, `{stem}_up.weight`, and optional `{stem}_inject.weight`, or fused
+    /// `{stem}_down_inject.weight`), using 1-centered RMSNorm (`zero_centered_unshifted = false`).
+    pub fn load_from_gguf(
+        archive: &GgufArchive,
+        stem: &str,
+        config: &Qwen4TextConfig,
+        use_combine: bool,
+    ) -> Result<Self, MlxError> {
+        let hc_count = config.hc_count;
+        let hidden_size = config.hidden_size;
+        let hc_lowrank = config.hc_lowrank;
+
+        // GGUF qwen4exp norms are 1-centered (never apply +1 shift!).
+        let norm_cfg = RmsNormConfig {
+            eps: config.rms_norm_eps,
+            zero_centered_unshifted: false,
+            group_size: Some(hidden_size as usize),
+            compute_f32: true,
+        };
+        let hc_norm_w = archive.load_native_float(&format!("{stem}_norm.weight"))?;
+        let hc_norm = RmsNorm::from_weight(hc_norm_w, norm_cfg)?;
+
+        let idx = archive.index();
+        let load_linear = |name: &str, small_dtype: Dtype| -> Result<MaybeQuantizedLinear, MlxError> {
+            let info = idx.tensor(name).ok_or_else(|| {
+                MlxError::InvalidArg(format!("GGUF HC tensor not found: `{name}`"))
+            })?;
+            match rumlx_mlx::gguf::classify_tensor(info) {
+                GgufTensorClass::MdggPlanar
+                    if info.dims.len() == 2
+                        && (info.dims[1] as usize).is_multiple_of(64)
+                        && GgufQuantFormat::from_ggml_type(info.ggml_type, info.dims[0] as usize)
+                            .is_ok() =>
+                {
+                    Ok(MaybeQuantizedLinear::Gguf(archive.load_mdgg_linear(name)?))
+                }
+                GgufTensorClass::SmallQuantDequant => {
+                    let w = archive.load_small_quant_dequant(name, small_dtype)?;
+                    Ok(MaybeQuantizedLinear::Dense(Linear::from_weights(w, None)))
+                }
+                _ => {
+                    let w = archive.load_native_float(name)?;
+                    Ok(MaybeQuantizedLinear::Dense(Linear::from_weights(w, None)))
+                }
+            }
+        };
+
+        let fused_name = format!("{stem}_down_inject.weight");
+        let (input_mix_weight_down, block_inject_weight) = if idx.tensor(&fused_name).is_some() {
+            // Fused llama.cpp tensor: first `hc_lowrank` rows are `down`, last `hc_count` rows are `inject`.
+            let full = match rumlx_mlx::gguf::classify_tensor(idx.tensor(&fused_name).unwrap()) {
+                GgufTensorClass::NativeFloat => archive.load_native_float(&fused_name)?,
+                _ => archive.load_small_quant_dequant(&fused_name, Dtype::Float32)?,
+            };
+            let down_w = full.slice_axis(0, 0, hc_lowrank)?.contiguous()?;
+            let inj = if use_combine {
+                let inj_w = full
+                    .slice_axis(0, hc_lowrank, hc_lowrank + hc_count)?
+                    .contiguous()?;
+                Some(MaybeQuantizedLinear::Dense(Linear::from_weights(inj_w, None)))
+            } else {
+                None
+            };
+            (
+                MaybeQuantizedLinear::Dense(Linear::from_weights(down_w, None)),
+                inj,
+            )
+        } else {
+            let down = load_linear(&format!("{stem}_down.weight"), Dtype::BFloat16)?;
+            let inject = if use_combine {
+                let inj_name = format!("{stem}_inject.weight");
+                if idx.tensor(&inj_name).is_some() {
+                    Some(load_linear(&inj_name, Dtype::Float32)?)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            (down, inject)
+        };
+
+        let input_mix_weight_up = load_linear(&format!("{stem}_up.weight"), Dtype::BFloat16)?;
 
         Ok(Self {
             hc_count,

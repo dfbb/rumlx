@@ -1292,6 +1292,7 @@ fn test_qwen4_boundary_snapshot_materializes_all_kv_layers_and_releases_oversize
                 match &mut qsa.kv {
                     rumlx_llm::QsaKvStorage::Full(c) => c.step = 4096,
                     rumlx_llm::QsaKvStorage::Quantized(c) => c.step = 4096,
+                    rumlx_llm::QsaKvStorage::Nvfp4(c) => c.step = 4096,
                 }
             }
         }
@@ -1299,6 +1300,7 @@ fn test_qwen4_boundary_snapshot_materializes_all_kv_layers_and_releases_oversize
             match &mut c.kv {
                 rumlx_llm::QsaKvStorage::Full(k) => k.step = 4096,
                 rumlx_llm::QsaKvStorage::Quantized(k) => k.step = 4096,
+                rumlx_llm::QsaKvStorage::Nvfp4(k) => k.step = 4096,
             }
         }
 
@@ -7807,4 +7809,1546 @@ fn test_carbon_p1_tune_dflash_causal_stopping_time_no_lookahead() {
         sizer.select_verify_len_causal(&high, 7) >= 3,
         "causal sizer should extend on high-confidence prefixes"
     );
+}
+
+// ============================================================================
+// Phase 2 — Task 7: Extreme Memory Optimization & Qwen3.8-Flash-Next GGUF E2E
+// ============================================================================
+
+#[test]
+fn test_offload_switch_linear_unique_expert_chunking_and_48_64gb_budget_simulation() {
+    use rumlx_mlx::{
+        Dtype, MlxArray, MoeOffloadBudgetPlan, OffloadExpertSource, OffloadSwitchLinear, QuantMode,
+        SwitchLinear, eval, ops, simulate_moe_offload_budget,
+    };
+
+    // 1. Review Focus #2: `slot_capacity = 12`, `M = 16` verify rows routing to `48` distinct
+    //    experts (`top_k = 3`, experts 0..48 disjoint across the 16 rows) -> MUST split into
+    //    `4` unique-expert chunks (12 each) with GPU sync barriers before overwriting slots
+    //    and exact routing-order merge (`max_abs_diff < 1e-4`).
+    let num_experts = 64i32;
+    let in_dims = 128i32;
+    let out_dims = 64i32;
+    let slot_capacity = 12usize;
+    let m_rows = 16usize;
+    let top_k = 3usize;
+
+    let w_dense = ops::random_normal(&[num_experts, out_dims, in_dims], Dtype::Float32, 0.0, 0.12, None)
+        .unwrap()
+        .astype(Dtype::BFloat16)
+        .unwrap();
+    let (w_q, s_q, b_q) = ops::quantize(&w_dense, Some(64), Some(4), QuantMode::Affine.as_str()).unwrap();
+    eval(&[&w_dense, &w_q, &s_q]).unwrap();
+    if let Some(ref b) = b_q {
+        eval(&[b]).unwrap();
+    }
+
+    let ref_switch = SwitchLinear::from_quantized(
+        w_q.clone(),
+        s_q.clone(),
+        b_q.clone(),
+        64,
+        4,
+        QuantMode::Affine,
+    );
+    let offload = OffloadSwitchLinear::new(
+        OffloadExpertSource::InMemoryQuantized {
+            weight: w_q,
+            scales: s_q,
+            biases: b_q,
+            global_scale: None,
+            group_size: 64,
+            bits: 4,
+            mode: QuantMode::Affine,
+        },
+        slot_capacity,
+    )
+    .unwrap();
+    let offload_switch = SwitchLinear::Offload(offload.clone());
+
+    // Build M=16 routes hitting 48 unique experts in scrambled order (0..48) to test exact reorder.
+    let mut route_ids = Vec::with_capacity(m_rows * top_k);
+    for r in 0..m_rows {
+        for k in 0..top_k {
+            // Exact bijection onto 0..48 (`gcd(17, 48) == 1`) in scrambled order.
+            let lin = r * top_k + k;
+            let eid = ((lin * 17 + 5) % 48) as i32;
+            route_ids.push(eid);
+        }
+    }
+    // Verify we genuinely have 48 unique experts (> slot_capacity = 12).
+    let uniq: std::collections::HashSet<i32> = route_ids.iter().copied().collect();
+    assert_eq!(uniq.len(), 48);
+
+    let x = ops::random_normal(&[1, m_rows as i32, 1, 1, in_dims], Dtype::Float32, 0.0, 0.4, None)
+        .unwrap()
+        .astype(Dtype::BFloat16)
+        .unwrap();
+    let idx = MlxArray::from_slice_i32(&route_ids, &[1, m_rows as i32, top_k as i32]).unwrap();
+    eval(&[&x, &idx]).unwrap();
+
+    let ref_out = ref_switch.apply(&x, &idx, false).unwrap();
+    let off_out = offload_switch.apply(&x, &idx, false).unwrap();
+    eval(&[&ref_out, &off_out]).unwrap();
+
+    assert_eq!(off_out.shape(), ref_out.shape());
+    let ref_v = ref_out.astype(Dtype::Float32).unwrap().to_vec_f32().unwrap();
+    let off_v = off_out.astype(Dtype::Float32).unwrap().to_vec_f32().unwrap();
+    let max_diff = ref_v
+        .iter()
+        .zip(off_v.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(
+        max_diff < 1e-4,
+        "OffloadSwitchLinear chunked output mismatch vs resident: max_diff={max_diff:.6e}"
+    );
+
+    let stats = offload.stats();
+    assert!(
+        stats.total_chunks >= 4,
+        "48 unique experts with slot_capacity=12 must split into >=4 chunks, got {}",
+        stats.total_chunks
+    );
+    assert!(
+        stats.sync_barriers >= 4,
+        "every chunk must enforce GPU eval barrier before slot overwrite, got {}",
+        stats.sync_barriers
+    );
+
+    // 2. Also verify GGUF (`MDGG0001`) expert offload source with chunking > slot_capacity.
+    let gguf_experts_n = 32usize;
+    let gguf_k = 128usize;
+    let gguf_n = 64usize;
+    let gguf_slot_cap = 8usize;
+    // Build synthetic Q8_0 raw bytes for 32 experts ([K=128, N=64, E=32]) in a temp file.
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "rumlx_t7_offload_gguf_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let q8_row_bytes = (gguf_k / 32) * 34;
+    let expert_raw_bytes = gguf_n * q8_row_bytes;
+    let mut raw_blob = vec![0u8; gguf_experts_n * expert_raw_bytes];
+    for e in 0..gguf_experts_n {
+        for r in 0..gguf_n {
+            for b in 0..(gguf_k / 32) {
+                let off = e * expert_raw_bytes + r * q8_row_bytes + b * 34;
+                // F16 scale = 0.015625 (0x2400)
+                raw_blob[off] = 0x00;
+                raw_blob[off + 1] = 0x24;
+                for j in 0..32 {
+                    let v = (((e * 13 + r * 5 + b * 3 + j) % 21) as i8) - 10;
+                    raw_blob[off + 2 + j] = v as u8;
+                }
+            }
+        }
+    }
+    let raw_path = tmp_dir.join("experts.bin");
+    std::fs::write(&raw_path, &raw_blob).unwrap();
+    let gguf_offload = OffloadSwitchLinear::from_gguf_file(
+        &raw_path,
+        0,
+        rumlx_core::gguf_meta::GgmlType::Q8_0,
+        gguf_experts_n,
+        gguf_k,
+        gguf_n,
+        gguf_slot_cap,
+    )
+    .unwrap();
+    // Compare against full resident repacked experts for 24 unique experts (3 chunks of 8).
+    let gguf_route_ids: Vec<i32> = (0..24).map(|i| (i * 5 + 3) % 24).collect();
+    let gx = ops::random_normal(&[1, 8, 1, 1, gguf_k as i32], Dtype::Float32, 0.0, 0.3, None)
+        .unwrap()
+        .astype(Dtype::BFloat16)
+        .unwrap();
+    let gidx = MlxArray::from_slice_i32(&gguf_route_ids, &[1, 8, 3]).unwrap();
+    let g_off_out = gguf_offload.apply(&gx, &gidx, false).unwrap();
+    eval(&[&g_off_out]).unwrap();
+    // Reference via expert-by-expert repack
+    let gx_2d = gx.reshape(&[8, gguf_k as i32]).unwrap();
+    let mut ref_rows = Vec::with_capacity(24);
+    for (p, &eid) in gguf_route_ids.iter().enumerate() {
+        let e = eid as usize;
+        let sl = &raw_blob[e * expert_raw_bytes..(e + 1) * expert_raw_bytes];
+        let lin = rumlx_mlx::gguf::repack_raw_rows_to_mdgg(
+            sl,
+            rumlx_core::gguf_meta::GgmlType::Q8_0,
+            gguf_k,
+            gguf_n,
+            rumlx_mlx::MAX_GGUF_STAGING_BYTES,
+        )
+        .unwrap()
+        .0;
+        let tok_x = gx_2d.slice_axis(0, (p / 3) as i32, (p / 3 + 1) as i32).unwrap();
+        let y = lin.forward(&tok_x).unwrap();
+        ref_rows.push(y);
+    }
+    let ref_refs: Vec<&MlxArray> = ref_rows.iter().collect();
+    let g_ref = ops::concatenate(&ref_refs, 0).unwrap().reshape(&[1, 8, 3, 1, gguf_n as i32]).unwrap();
+    eval(&[&g_ref]).unwrap();
+    let g_max_diff = g_ref
+        .astype(Dtype::Float32)
+        .unwrap()
+        .to_vec_f32()
+        .unwrap()
+        .iter()
+        .zip(g_off_out.astype(Dtype::Float32).unwrap().to_vec_f32().unwrap().iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(
+        g_max_diff < 1e-4,
+        "GGUF OffloadSwitchLinear chunked output mismatch: max_diff={g_max_diff:.6e}"
+    );
+    assert!(gguf_offload.stats().total_chunks >= 3);
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+
+    // 3. 48 GB & 64 GB two-tier host budget simulations for Flash-Next (512E, top_k=10, 48L,
+    //    ~50.5 GiB MoE expert payload + ~3.1 GiB non-MoE resident + 2.5 GiB KV/workspace).
+    let non_moe_bytes = (3.1 * (GIB as f64)) as u64;
+    let total_moe_bytes = (50.5 * (GIB as f64)) as u64;
+    let kv_ws_bytes = (2.5 * (GIB as f64)) as u64;
+
+    let plan_48: MoeOffloadBudgetPlan = simulate_moe_offload_budget(
+        48 * GIB,
+        36 * GIB,
+        non_moe_bytes,
+        total_moe_bytes,
+        48,
+        512,
+        10,
+        kv_ws_bytes,
+    )
+    .expect("48 GB Mac budget simulation must admit Flash-Next with MoE offloading");
+    let plan_64: MoeOffloadBudgetPlan = simulate_moe_offload_budget(
+        64 * GIB,
+        48 * GIB,
+        non_moe_bytes,
+        total_moe_bytes,
+        48,
+        512,
+        10,
+        kv_ws_bytes,
+    )
+    .expect("64 GB Mac budget simulation must admit Flash-Next with MoE offloading");
+
+    assert!(plan_48.offload_enabled && plan_64.offload_enabled);
+    assert!(plan_48.slot_capacity >= 10, "48 GB slot_capacity must be >= top_k=10");
+    assert!(plan_64.slot_capacity >= 10, "64 GB slot_capacity must be >= top_k=10");
+    assert!(
+        plan_48.slot_capacity < plan_64.slot_capacity,
+        "64 GB host should keep more resident expert slots than 48 GB host ({} vs {})",
+        plan_64.slot_capacity,
+        plan_48.slot_capacity
+    );
+    assert!(
+        plan_48.total_working_set_bytes <= (36 * GIB * 90) / 100,
+        "48 GB working set must fit within 90% wired cap"
+    );
+    assert!(
+        plan_64.total_working_set_bytes <= (48 * GIB * 90) / 100,
+        "64 GB working set must fit within 90% wired cap"
+    );
+}
+
+#[test]
+fn test_nvfp4_kv_cache_4_5bpw_gqa8_gqa12_paged_ssd_restore_and_sig_isolation() {
+    use rumlx_core::MIB;
+    use rumlx_llm::{
+        BlockPagedPrefixCache, DeltaNetSidecarDtype, KvQuantFormat, QsaCache, QsaKvStorage,
+        Qwen4Cache, Qwen4TextConfig,
+    };
+    use rumlx_mlx::{
+        Dtype, MlxArray, Nvfp4KvCache, eval, fast, nvfp4_kv_gqa8_dispatch_count,
+        nvfp4_kv_gqa12_dispatch_count, ops, reset_nvfp4_kv_dispatch_counts, sparse_gqa_attention,
+    };
+
+    let kv_len = 2560usize; // strictly > 2048 sparse threshold
+    let head_dim = 256i32;
+    let n_kv = 2i32;
+    let scale = (head_dim as f32).sqrt().recip();
+
+    for (label, format, n_q) in [
+        ("GQA8_16Q_2KV_256D", KvQuantFormat::Nvfp4Gqa8, 16i32),
+        ("GQA12_24Q_2KV_256D", KvQuantFormat::Nvfp4Gqa12, 24i32),
+    ] {
+        reset_nvfp4_kv_dispatch_counts();
+        let mut cache = Nvfp4KvCache::new(format).unwrap();
+
+        let k_all = ops::random_normal(&[1, n_kv, kv_len as i32, head_dim], Dtype::Float32, 0.0, 0.5, None)
+            .unwrap()
+            .astype(Dtype::BFloat16)
+            .unwrap();
+        let v_all = ops::random_normal(&[1, n_kv, kv_len as i32, head_dim], Dtype::Float32, 0.0, 0.5, None)
+            .unwrap()
+            .astype(Dtype::BFloat16)
+            .unwrap();
+        let q = ops::random_normal(&[1, n_q, 1, head_dim], Dtype::Float32, 0.0, 0.5, None)
+            .unwrap()
+            .astype(Dtype::BFloat16)
+            .unwrap();
+        eval(&[&k_all, &v_all, &q]).unwrap();
+
+        // Populate in two chunks (2559 + 1) to exercise incremental append + attend.
+        let k_pre = k_all.slice_axis(2, 0, (kv_len - 1) as i32).unwrap();
+        let v_pre = v_all.slice_axis(2, 0, (kv_len - 1) as i32).unwrap();
+        let k_last = k_all.slice_axis(2, (kv_len - 1) as i32, kv_len as i32).unwrap();
+        let v_last = v_all.slice_axis(2, (kv_len - 1) as i32, kv_len as i32).unwrap();
+        let _ = cache.update_and_fetch_nvfp4(&k_pre, &v_pre).unwrap();
+
+        // Verify exact 4.5 bpw storage layout (16 values -> 8B E2M1 codes + 1B E4M3 scale, NO global scale).
+        let stored_bits_per_val = cache.measured_bits_per_weight().unwrap();
+        assert!(
+            (stored_bits_per_val - 4.5).abs() < 1e-6,
+            "{label}: expected exact 4.5 bpw, got {stored_bits_per_val}"
+        );
+
+        // Dense attend on full 2560 tokens
+        let nv_dense = cache.update_and_attend(&q, &k_last, &v_last, scale, false).unwrap();
+        let ref_dense = fast::scaled_dot_product_attention(&q, &k_all, &v_all, scale, "", None, None).unwrap();
+        eval(&[&nv_dense, &ref_dense]).unwrap();
+        let dense_err = nv_dense
+            .astype(Dtype::Float32)
+            .unwrap()
+            .to_vec_f32()
+            .unwrap()
+            .iter()
+            .zip(ref_dense.astype(Dtype::Float32).unwrap().to_vec_f32().unwrap().iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            dense_err < 3e-2,
+            "{label}: NVFP4 dense SDPA max error {dense_err:.5} >= 3e-2"
+        );
+
+        // Sparse attend selecting 512 token indices across [0..2560)
+        let sel_ids: Vec<i32> = (0..512).map(|i| i * 5).collect();
+        let token_indices = MlxArray::from_slice_i32(&sel_ids, &[1, 1, 512]).unwrap();
+        let nv_sparse = cache
+            .attend_sparse_existing(&q, &token_indices, None, scale)
+            .unwrap();
+        let ref_sparse = sparse_gqa_attention(&q, &k_all, &v_all, &token_indices, None, scale, None).unwrap();
+        eval(&[&nv_sparse, &ref_sparse]).unwrap();
+        let sparse_err = nv_sparse
+            .astype(Dtype::Float32)
+            .unwrap()
+            .to_vec_f32()
+            .unwrap()
+            .iter()
+            .zip(ref_sparse.astype(Dtype::Float32).unwrap().to_vec_f32().unwrap().iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            sparse_err < 3e-2,
+            "{label}: NVFP4 sparse SDPA max error {sparse_err:.5} >= 3e-2"
+        );
+
+        // Verify independent GQA8 vs GQA12 kernel dispatch counters
+        if format == KvQuantFormat::Nvfp4Gqa8 {
+            assert!(nvfp4_kv_gqa8_dispatch_count() >= 2, "expected GQA8 kernel dispatches");
+            assert_eq!(nvfp4_kv_gqa12_dispatch_count(), 0, "GQA8 must not dispatch GQA12 kernel");
+        } else {
+            assert!(nvfp4_kv_gqa12_dispatch_count() >= 2, "expected GQA12 kernel dispatches");
+            assert_eq!(nvfp4_kv_gqa8_dispatch_count(), 0, "GQA12 must not dispatch GQA8 kernel");
+        }
+
+        // Verify speculative path commit compacts packed 4.5 bpw slots cleanly
+        let k_spec = ops::random_normal(&[1, n_kv, 4, head_dim], Dtype::Float32, 0.0, 0.5, None)
+            .unwrap()
+            .astype(Dtype::BFloat16)
+            .unwrap();
+        let v_spec = ops::random_normal(&[1, n_kv, 4, head_dim], Dtype::Float32, 0.0, 0.5, None)
+            .unwrap()
+            .astype(Dtype::BFloat16)
+            .unwrap();
+        let _ = cache.update_and_fetch_nvfp4(&k_spec, &v_spec).unwrap();
+        assert_eq!(cache.offset, kv_len + 4);
+        cache.commit_accepted_path(kv_len, &[0, 2]).unwrap();
+        assert_eq!(cache.offset, kv_len + 2);
+    }
+
+    // 2. Paged/SSD persistence + exact NVFP4 restore + strict `compat_sig` cross-format isolation
+    let tmp_ssd = std::env::temp_dir().join(format!("rumlx_t7_nvfp4_ssd_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_ssd);
+    std::fs::create_dir_all(&tmp_ssd).unwrap();
+
+    let mut cfg_gqa8: Qwen4TextConfig = serde_json::from_value(json!({})).unwrap();
+    cfg_gqa8.num_hidden_layers = 1;
+    cfg_gqa8.layer_types = vec![rumlx_llm::LayerType::FullAttention];
+    cfg_gqa8.num_attention_heads = 16;
+    cfg_gqa8.num_key_value_heads = 2;
+    cfg_gqa8.head_dim = 256;
+
+    let mut cfg_gqa12 = cfg_gqa8.clone();
+    cfg_gqa12.num_attention_heads = 24;
+
+    let mut paged_nv8 = BlockPagedPrefixCache::new_with_kv_format(
+        "qwen4-test",
+        &cfg_gqa8,
+        0, // direct write-through to SSD tier so blocks flush immediately for cold-restart reload test
+        KvQuantFormat::Nvfp4Gqa8,
+        None,
+        None,
+        false,
+        DeltaNetSidecarDtype::BFloat16,
+        Some(tmp_ssd.clone()),
+        64 * MIB,
+        &[],
+    );
+    let paged_af4 = BlockPagedPrefixCache::new_with_kv_format(
+        "qwen4-test",
+        &cfg_gqa8,
+        16 * MIB,
+        KvQuantFormat::Affine4,
+        Some(4),
+        Some(4),
+        false,
+        DeltaNetSidecarDtype::BFloat16,
+        Some(tmp_ssd.clone()),
+        64 * MIB,
+        &[],
+    );
+    let paged_nv12 = BlockPagedPrefixCache::new_with_kv_format(
+        "qwen4-test",
+        &cfg_gqa12,
+        16 * MIB,
+        KvQuantFormat::Nvfp4Gqa12,
+        None,
+        None,
+        false,
+        DeltaNetSidecarDtype::BFloat16,
+        Some(tmp_ssd.clone()),
+        64 * MIB,
+        &[],
+    );
+
+    assert_ne!(paged_af4.compat_sig(), paged_nv8.compat_sig());
+    assert_ne!(paged_nv8.compat_sig(), paged_nv12.compat_sig());
+    assert_ne!(paged_af4.compat_sig(), paged_nv12.compat_sig());
+    drop(paged_af4);
+    drop(paged_nv12);
+
+    // Store 256 tokens (16 full blocks) in Nvfp4Gqa8, flush to SSD, cold-reload in fresh cache, verify parity
+    let prompt_tokens: Vec<u32> = (100..360).collect(); // 260 tokens -> 256 prefix + 4 continuation
+    let mut src_cache = Qwen4Cache::new_with_kv_format(&cfg_gqa8, KvQuantFormat::Nvfp4Gqa8, None, None, false);
+    let k_blk = ops::random_normal(&[1, 2, 260, 256], Dtype::Float32, 0.0, 0.5, None)
+        .unwrap()
+        .astype(Dtype::BFloat16)
+        .unwrap();
+    let v_blk = ops::random_normal(&[1, 2, 260, 256], Dtype::Float32, 0.0, 0.5, None)
+        .unwrap()
+        .astype(Dtype::BFloat16)
+        .unwrap();
+    if let rumlx_llm::LayerCache::Full(ref mut qsa) = src_cache.layers[0] {
+        let _ = qsa.kv.update_and_fetch(&k_blk, &v_blk).unwrap();
+        let idx_blocks = ops::random_normal(
+            &[1, 65, cfg_gqa8.indexer_head_dim],
+            Dtype::Float32,
+            0.0,
+            0.25,
+            None,
+        )
+        .unwrap()
+        .astype(Dtype::BFloat16)
+        .unwrap();
+        let _ = qsa.indexer.append_blocks(&idx_blocks).unwrap();
+        qsa.indexer.total_len = 260;
+    }
+    let _ = paged_nv8
+        .store_from_cache(&prompt_tokens[..256], &[], &src_cache, None, None, &cfg_gqa8)
+        .unwrap();
+    paged_nv8.flush_ssd();
+    let blk0_hash = paged_nv8.block_hashes(&prompt_tokens[..256], &[])[0].2;
+    assert!(
+        paged_nv8.ssd_store().unwrap().block_file_path(&blk0_hash).is_file(),
+        "NVFP4 SSD block file must be persisted on disk"
+    );
+    drop(paged_nv8);
+
+    // Cold reload from SSD with matching Nvfp4Gqa8 -> MUST hit and produce identical attention output
+    let mut reloaded_nv8 = BlockPagedPrefixCache::new_with_kv_format(
+        "qwen4-test",
+        &cfg_gqa8,
+        16 * MIB,
+        KvQuantFormat::Nvfp4Gqa8,
+        None,
+        None,
+        false,
+        DeltaNetSidecarDtype::BFloat16,
+        Some(tmp_ssd.clone()),
+        64 * MIB,
+        &[],
+    );
+    let mut dst_cache = Qwen4Cache::new_with_kv_format(&cfg_gqa8, KvQuantFormat::Nvfp4Gqa8, None, None, false);
+    let hit = reloaded_nv8
+        .match_and_restore(&prompt_tokens, &[], &mut dst_cache, None)
+        .unwrap()
+        .expect("matching Nvfp4Gqa8 SSD block must restore");
+    assert_eq!(hit.matched_tokens, 256);
+    assert!(hit.ssd_blocks_loaded >= 1);
+    match &dst_cache.layers[0] {
+        rumlx_llm::LayerCache::Full(QsaCache {
+            kv: QsaKvStorage::Nvfp4(nv),
+            ..
+        }) => {
+            assert_eq!(nv.format, KvQuantFormat::Nvfp4Gqa8);
+            assert_eq!(nv.offset, 256);
+            // Verify restored NVFP4 SSD block produces identical attention output to live NVFP4 cache!
+            let q_chk = ops::random_normal(&[1, 16, 1, 256], Dtype::Float32, 0.0, 0.5, None)
+                .unwrap()
+                .astype(Dtype::BFloat16)
+                .unwrap();
+            let sel = MlxArray::from_slice_i32(&(0..256).collect::<Vec<i32>>(), &[1, 1, 256]).unwrap();
+            let out_restored = nv.attend_sparse_existing(&q_chk, &sel, None, scale).unwrap();
+            let out_orig = match &src_cache.layers[0] {
+                rumlx_llm::LayerCache::Full(QsaCache {
+                    kv: QsaKvStorage::Nvfp4(src_nv),
+                    ..
+                }) => src_nv.attend_sparse_existing(&q_chk, &sel, None, scale).unwrap(),
+                _ => unreachable!(),
+            };
+            eval(&[&out_restored, &out_orig]).unwrap();
+            let restore_diff = out_restored
+                .astype(Dtype::Float32)
+                .unwrap()
+                .to_vec_f32()
+                .unwrap()
+                .iter()
+                .zip(out_orig.astype(Dtype::Float32).unwrap().to_vec_f32().unwrap().iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                restore_diff < 1e-5,
+                "SSD-restored NVFP4 attention output diverged from original: {restore_diff:.6e}"
+            );
+        }
+        other => panic!("expected restored QsaKvStorage::Nvfp4, got {other:?}"),
+    }
+
+    // Attempt to reuse the exact same populated SSD directory with Affine4 or Nvfp4Gqa12 -> STRICT REJECT (None!)
+    let mut reloaded_af4 = BlockPagedPrefixCache::new_with_kv_format(
+        "qwen4-test",
+        &cfg_gqa8,
+        16 * MIB,
+        KvQuantFormat::Affine4,
+        Some(4),
+        Some(4),
+        false,
+        DeltaNetSidecarDtype::BFloat16,
+        Some(tmp_ssd.clone()),
+        64 * MIB,
+        &[],
+    );
+    let mut dst_af4 = Qwen4Cache::new_with_kv_format(&cfg_gqa8, KvQuantFormat::Affine4, Some(4), Some(4), false);
+    let miss_af4 = reloaded_af4
+        .match_and_restore(&prompt_tokens, &[], &mut dst_af4, None)
+        .unwrap();
+    assert!(miss_af4.is_none(), "Affine4 must NEVER reuse Nvfp4Gqa8 SSD blocks");
+
+    let mut reloaded_nv12 = BlockPagedPrefixCache::new_with_kv_format(
+        "qwen4-test",
+        &cfg_gqa12,
+        16 * MIB,
+        KvQuantFormat::Nvfp4Gqa12,
+        None,
+        None,
+        false,
+        DeltaNetSidecarDtype::BFloat16,
+        Some(tmp_ssd.clone()),
+        64 * MIB,
+        &[],
+    );
+    let mut dst_nv12 = Qwen4Cache::new_with_kv_format(&cfg_gqa12, KvQuantFormat::Nvfp4Gqa12, None, None, false);
+    let miss_nv12 = reloaded_nv12
+        .match_and_restore(&prompt_tokens, &[], &mut dst_nv12, None)
+        .unwrap();
+    assert!(miss_nv12.is_none(), "Nvfp4Gqa12 must NEVER reuse Nvfp4Gqa8 SSD blocks");
+
+    let _ = std::fs::remove_dir_all(&tmp_ssd);
+}
+
+#[test]
+fn test_hf_compat_streaming_utf8_cjk_emoji_and_coarse_head_disables_mdgg() {
+    use rumlx_llm::{CoarseDraftHead, IncrementalTokenDecoder, Qwen4Tokenizer};
+    use rumlx_mlx::MaybeQuantizedLinear;
+    use tokenizers::Tokenizer as HfTokenizer;
+    use tokenizers::decoders::byte_level::ByteLevel as DecoderByteLevel;
+    use tokenizers::models::bpe::{BPE, Vocab};
+    use tokenizers::pre_tokenizers::byte_level::ByteLevel as PreByteLevel;
+    use tokenizers::processors::byte_level::ByteLevel as PostByteLevel;
+
+    // 1. Build a real byte-level in-memory HF tokenizer with ONLY the 256 base byte tokens
+    //    (zero merges), forcing EVERY 3-byte CJK character and 4-byte emoji to split into
+    //    3 or 4 separate tokens!
+    let byte_alphabet: Vec<char> = PreByteLevel::alphabet().into_iter().collect();
+    // Use official GPT-2 byte-to-unicode table so DecoderByteLevel decodes exact bytes.
+    let mut bs: Vec<u8> = (b'!'..=b'~')
+        .chain(0xA1u8..=0xACu8)
+        .chain(0xAEu8..=0xFFu8)
+        .collect();
+    let mut cs: Vec<u32> = bs.iter().map(|&b| b as u32).collect();
+    let mut n = 0u32;
+    for b in 0u16..=255u16 {
+        let bu = b as u8;
+        if !bs.contains(&bu) {
+            bs.push(bu);
+            cs.push(256 + n);
+            n += 1;
+        }
+    }
+    let _ = byte_alphabet;
+    let mut vocab: Vocab = Vocab::with_capacity(256);
+    for (idx, &cp) in cs.iter().enumerate() {
+        let ch = char::from_u32(cp).unwrap();
+        vocab.insert(ch.to_string(), idx as u32);
+    }
+    let bpe = BPE::builder().vocab_and_merges(vocab, vec![]).build().unwrap();
+    let mut hf = HfTokenizer::new(bpe);
+    hf.with_pre_tokenizer(Some(PreByteLevel::new(false, false, false)));
+    hf.with_post_processor(Some(PostByteLevel::new(false, false, false)));
+    hf.with_decoder(Some(DecoderByteLevel::new(false, false, false)));
+
+    let tok = Qwen4Tokenizer::from_in_memory(hf).expect("Qwen4Tokenizer::from_in_memory must succeed");
+    let text = "你好，世界！测试中文多字节与表情🚀🎉🧠流式解码 OK!";
+    let ids = tok.encode(text, false).unwrap();
+    // Every CJK char (3B) & emoji (4B) is split across multiple tokens.
+    assert!(ids.len() >= text.len());
+
+    let mut dec = IncrementalTokenDecoder::new();
+    let mut streamed = String::new();
+    for &id in &ids {
+        let chunk = dec.push_token(&tok, id);
+        assert!(
+            !chunk.contains('\u{FFFD}'),
+            "HfCompat streaming emitted U+FFFD replacement char on chunk={chunk:?} (token_id={id})"
+        );
+        streamed.push_str(&chunk);
+    }
+    let tail = dec.finish();
+    assert!(!tail.contains('\u{FFFD}'), "trailing finish emitted U+FFFD: {tail:?}");
+    streamed.push_str(&tail);
+    assert_eq!(streamed, text, "streamed CJK + emoji text must match exact input");
+
+    // 2. CoarseDraftHead::build must explicitly return Ok(None) for MaybeQuantizedLinear::Gguf (MDGG0001)
+    let k = 128usize;
+    let n = 64usize;
+    let raw_q8 = vec![0u8; n * (k / 32) * 34];
+    let (gguf_lin, _) = rumlx_mlx::gguf::repack_raw_rows_to_mdgg(
+        &raw_q8,
+        rumlx_core::gguf_meta::GgmlType::Q8_0,
+        k,
+        n,
+        rumlx_mlx::MAX_GGUF_STAGING_BYTES,
+    )
+    .unwrap();
+    let lm_head = MaybeQuantizedLinear::Gguf(gguf_lin);
+    assert!(
+        CoarseDraftHead::build(&lm_head).unwrap().is_none(),
+        "CoarseDraftHead::build must return Ok(None) for MaybeQuantizedLinear::Gguf"
+    );
+}
+
+#[test]
+fn test_flash_next_gguf_memory_budget_exact_gib_ssd_ple_default_and_qwen4exp_normalization() {
+    use rumlx_core::{
+        ArchitectureId, GIB, HardwareProfile, MIB, ModelCapabilities, ModelEntry, ModelKind,
+        hardware_default_params, inspect_model_dir,
+    };
+    use rumlx_llm::{
+        LlmEffectiveParams, LlmFactory, LlmWeightBreakdown, PLE_ROW_CACHE_MAX_BYTES, PleMode,
+        Qwen4Model, Qwen4TextConfig, ResolvedPleMode, SsdPleRowCache,
+        kv_bytes_per_token_for_config, permute_qwen4exp_gdn_v_heads_grouped,
+    };
+    use rumlx_mlx::{
+        DeltaNetCache, Dtype, GatedDeltaNetConfig, GatedDeltaNetLayer, MaybeQuantizedLinear,
+        MlxArray, OutputGateAct, RmsNormGated, eval, ops,
+    };
+
+    // 1. 128 GB M5 Max host (107.52 GiB Metal wired limit):
+    //    - Flash-Next GGUF (`is_gguf_ssd_ple = true`) MUST default to `ResolvedPleMode::Ssd`
+    //      in BOTH `hardware_default_params` AND `PleMode::Auto`!
+    //    - 35B safetensors (`is_gguf_ssd_ple = false`) MUST remain `ResolvedPleMode::InRam`!
+    let hw_m5_128 = HardwareProfile {
+        chip_name: "Apple M5 Max".to_string(),
+        total_ram_bytes: 128 * GIB,
+        metal_wired_limit_bytes: (107.52 * (GIB as f64)) as u64,
+        has_metal4_nax: true,
+    };
+
+    let flash_next_entry = ModelEntry {
+        id: "qwen38-flash-next-gguf".to_string(),
+        name: "Qwen3.8-Flash-Next-Uncensored-GGUF".to_string(),
+        path: std::path::PathBuf::from("/nonexistent/flash-next-gguf"),
+        kind: ModelKind::Llm,
+        arch: ArchitectureId::Qwen4Moe,
+        capabilities: ModelCapabilities {
+            chat: true,
+            vision_input: true,
+            ..Default::default()
+        },
+        disk_bytes: 86_110_821_312,
+        default_params: json!({
+            "language_only": false,
+            "ple_mode": "ssd",
+            "is_gguf": true,
+            "has_ssd_streaming_ple": true,
+            "max_context": 32768,
+            "enable_mtp": false,
+            "kv_cache_bits": null
+        }),
+    };
+    let hw_params_fn = hardware_default_params(&flash_next_entry, &hw_m5_128);
+    assert_eq!(
+        hw_params_fn.get("ple_mode").and_then(|v| v.as_str()),
+        Some("ssd"),
+        "128 GB M5 Max hardware_default_params must keep GGUF SsdStreamingRows PLE on SSD (never in_ram)"
+    );
+
+    let safetensors_35b_entry = synthetic_qwen4_entry();
+    let hw_params_35b = hardware_default_params(&safetensors_35b_entry, &hw_m5_128);
+    assert_eq!(
+        hw_params_35b.get("ple_mode").and_then(|v| v.as_str()),
+        Some("in_ram"),
+        "128 GB M5 Max hardware_default_params must preserve InRam for 35B safetensors"
+    );
+
+    // Exact GiB memory ledger matching real Flash-Next GGUF (79.351 GiB main + 0.845 GiB mmproj,
+    // 26.822 GiB PLE table -> 53.61 GiB resident baseline including mmproj + 237 MiB PleRowCache).
+    let flash_ple_bytes = 28_800_138_240u64; // 320,001,536 * 90 B = 26.8222 GiB
+    let flash_main_bytes = 85_202_845_696u64; // 79.351 GiB
+    let flash_mmproj_bytes = 907_543_008u64; // 0.845 GiB
+    let flash_ple_small_bytes = 24 * MIB;
+    let flash_breakdown = LlmWeightBreakdown {
+        backbone_bytes: flash_main_bytes - flash_ple_bytes - flash_ple_small_bytes,
+        ple_shards_bytes: flash_ple_bytes,
+        ple_small_bytes: flash_ple_small_bytes,
+        mtp_bytes: 0,
+        vision_bytes: flash_mmproj_bytes,
+        is_gguf_ssd_ple: true,
+    };
+
+    let eff_32k = LlmEffectiveParams {
+        ple_mode: PleMode::Auto,
+        max_context: 32_768,
+        mtp_enabled: false,
+        language_only: false,
+        kv_bits: None,
+        ..Default::default()
+    };
+
+    let factory = LlmFactory::new();
+    let (resolved_fn, budget_fn) = factory
+        .resolve_with_breakdown(&flash_breakdown, &eff_32k, &hw_m5_128)
+        .expect("128 GB M5 Max must admit Flash-Next GGUF 32K BF16 KV");
+    assert_eq!(
+        resolved_fn,
+        ResolvedPleMode::Ssd,
+        "PleMode::Auto must resolve Flash-Next GGUF to Ssd even on 128 GB M5 Max"
+    );
+    assert_eq!(PLE_ROW_CACHE_MAX_BYTES, 237 * 1024 * 1024);
+    let res_gib = budget_fn.resident_weights_bytes as f64 / (GIB as f64);
+    assert!(
+        (res_gib - 53.61).abs() <= 0.5,
+        "Flash-Next resident baseline (with mmproj + 237 MiB cache) must be 53.61 ± 0.5 GiB, got {res_gib:.3} GiB"
+    );
+    let total_32k_gib = budget_fn.hard_ram_cap_bytes as f64 / (GIB as f64);
+    assert!(
+        total_32k_gib <= 58.0,
+        "Flash-Next 32K BF16 KV admission cap must be <= 58.0 GiB, got {total_32k_gib:.3} GiB"
+    );
+
+    // 256K BF16 KV on Flash-Next geometry (48L -> 12 FullAttn layers, 2 KV heads, 256D, no MTP):
+    // 12 * 2 (K+V) * 2 (KV) * 256 (D) * 2 (BF16) * 262144 = 6,442,450,944 B = exact 6.00 GiB!
+    let mut fn_text_cfg: Qwen4TextConfig = serde_json::from_value(json!({})).unwrap();
+    fn_text_cfg.num_hidden_layers = 48;
+    fn_text_cfg.full_attention_interval = 4;
+    fn_text_cfg.layer_types.clear();
+    fn_text_cfg.num_attention_heads = 24;
+    fn_text_cfg.num_key_value_heads = 2;
+    fn_text_cfg.head_dim = 256;
+    fn_text_cfg.mtp = None;
+    fn_text_cfg.mtp_num_hidden_layers = None;
+    let kv_256k_bytes = kv_bytes_per_token_for_config(&fn_text_cfg, None, None, false) * 262_144;
+    let kv_256k_gib = kv_256k_bytes as f64 / (GIB as f64);
+    assert!(
+        (kv_256k_gib - 6.00).abs() < 1e-6,
+        "Flash-Next 256K BF16 KV must be exact 6.00 GiB, got {kv_256k_gib:.6} GiB"
+    );
+
+    // Real Flash-Next directory header-only check (milliseconds, zero weight reads) if present
+    let real_fn_dir = std::path::Path::new("/Volumes/DFBBDISK/ai/local/models/Qwen3.8-Flash-Next-Uncensored-GGUF");
+    if real_fn_dir.is_dir() {
+        let discovered = inspect_model_dir(real_fn_dir)
+            .expect("inspect_model_dir must not error on real Flash-Next GGUF")
+            .expect("inspect_model_dir must discover real Flash-Next GGUF");
+        assert_eq!(discovered.arch, ArchitectureId::Qwen4Moe);
+        assert_eq!(discovered.kind, ModelKind::Llm);
+        assert!(discovered.capabilities.vision_input);
+        let real_wb = LlmWeightBreakdown::inspect_dir(real_fn_dir);
+        assert!(real_wb.is_gguf_ssd_ple);
+        assert!(
+            ((real_wb.ple_shards_bytes as f64 / (GIB as f64)) - 26.822).abs() < 0.05,
+            "real Flash-Next PLE must be ~26.822 GiB, got {:.3} GiB",
+            real_wb.ple_shards_bytes as f64 / (GIB as f64)
+        );
+        let (real_mode, real_budget) = factory
+            .resolve_ple_mode_and_budget(&discovered, &json!({"ple_mode": "auto", "max_context": 32768}), &hw_m5_128)
+            .unwrap();
+        assert_eq!(real_mode, ResolvedPleMode::Ssd);
+        let real_res_gib = real_budget.resident_weights_bytes as f64 / (GIB as f64);
+        assert!(
+            (real_res_gib - 53.61).abs() <= 0.5,
+            "real Flash-Next resident baseline must be 53.61 ± 0.5 GiB, got {real_res_gib:.3} GiB"
+        );
+    }
+
+    // 2. Synthetic `qwen4exp` normalization verification:
+    //    (a) 0-based `ple.layers = [1]` binds Layer 1 (NOT Layer 0!)
+    //    (b) 7-tensor `tiled -> grouped` reverse permute `(h % 3) * 16 + h / 3` + `GDN_TILED_HEADS`
+    //        + `ssm_a` direct pass-through (`a_is_neg_exp = true`) + 1-centered Norm!
+    //    (c) `SsdPleRowCache` 237 MiB LRU cap & `IQ4_NL` 90 B/row direct `pread` + 16-head concat `16*160=2560`.
+    let hk = 16usize;
+    let hv = 48usize;
+    let dk = 32usize;
+    let dv = 32usize;
+    let hidden = 128usize;
+    let conv_k = 4usize;
+    let key_rows = 2 * hk * dk;
+    let val_rows = hv * dv;
+    let conv_dim = key_rows + val_rows;
+
+    // Ground-truth grouped GDN weights (standard safetensors/MLX convention: A_log, grouped V-heads)
+    let qkv_g = ops::random_normal(&[conv_dim as i32, hidden as i32], Dtype::Float32, 0.0, 0.08, None).unwrap();
+    let z_g = ops::random_normal(&[val_rows as i32, hidden as i32], Dtype::Float32, 0.0, 0.08, None).unwrap();
+    let a_w_g = ops::random_normal(&[hv as i32, hidden as i32], Dtype::Float32, 0.0, 0.08, None).unwrap();
+    let b_w_g = ops::random_normal(&[hv as i32, hidden as i32], Dtype::Float32, 0.0, 0.08, None).unwrap();
+    let conv_g = ops::random_normal(&[conv_dim as i32, conv_k as i32], Dtype::Float32, 0.0, 0.1, None).unwrap();
+    let a_log_g = ops::random_normal(&[hv as i32], Dtype::Float32, -1.0, 0.3, None).unwrap();
+    let dt_g = ops::random_normal(&[hv as i32], Dtype::Float32, 0.0, 0.2, None).unwrap();
+    let norm_w = ops::random_normal(&[dv as i32], Dtype::Float32, 1.0, 0.1, None).unwrap();
+    let out_g = ops::random_normal(&[hidden as i32, val_rows as i32], Dtype::Float32, 0.0, 0.08, None).unwrap();
+    eval(&[&qkv_g, &z_g, &a_w_g, &b_w_g, &conv_g, &a_log_g, &dt_g, &norm_w, &out_g]).unwrap();
+
+    // Forward-tile all 7 inputs + out_proj columns into llama.cpp GGUF tiled order,
+    // and precompute GGUF `ssm_a = -exp(A_log)`.
+    let ratio = hv / hk; // 3
+    let mut grouped_to_tiled_head = vec![0i32; hv];
+    for h in 0..hv {
+        let tiled = (h % ratio) * hk + (h / ratio);
+        grouped_to_tiled_head[tiled] = h as i32;
+    }
+    let tile_head_rows = |arr: &MlxArray, prefix_rows: usize, head_rows: usize| -> MlxArray {
+        let mut idx = Vec::with_capacity(prefix_rows + hv * head_rows);
+        for r in 0..prefix_rows {
+            idx.push(r as i32);
+        }
+        for &src_h in &grouped_to_tiled_head {
+            for r in 0..head_rows {
+                idx.push((prefix_rows + (src_h as usize) * head_rows + r) as i32);
+            }
+        }
+        let idx_arr = MlxArray::from_slice_i32(&idx, &[idx.len() as i32]).unwrap();
+        ops::take_axis(arr, &idx_arr, 0).unwrap()
+    };
+    let qkv_gguf = tile_head_rows(&qkv_g, key_rows, dv);
+    let z_gguf = tile_head_rows(&z_g, 0, dv);
+    let a_w_gguf = tile_head_rows(&a_w_g, 0, 1);
+    let b_w_gguf = tile_head_rows(&b_w_g, 0, 1);
+    let conv_gguf = tile_head_rows(&conv_g, key_rows, dv);
+    let ssm_a_gguf = tile_head_rows(&a_log_g.exp().unwrap().neg().unwrap(), 0, 1);
+    let dt_gguf = tile_head_rows(&dt_g, 0, 1);
+    // Tile columns of out_proj (exact mirror of un-permutable IQ3_XXS `ssm_out.weight`)
+    let mut out_col_idx = Vec::with_capacity(val_rows);
+    for &src_h in &grouped_to_tiled_head {
+        for r in 0..dv {
+            out_col_idx.push(((src_h as usize) * dv + r) as i32);
+        }
+    }
+    let out_gguf = ops::take_axis(
+        &out_g,
+        &MlxArray::from_slice_i32(&out_col_idx, &[val_rows as i32]).unwrap(),
+        1,
+    )
+    .unwrap();
+
+    // Now apply our `qwen4exp` 7-tensor reverse permutation `tiled -> grouped`!
+    let qkv_norm = permute_qwen4exp_gdn_v_heads_grouped(&qkv_gguf, key_rows, hk, hv, dv).unwrap();
+    let z_norm = permute_qwen4exp_gdn_v_heads_grouped(&z_gguf, 0, hk, hv, dv).unwrap();
+    let a_w_norm = permute_qwen4exp_gdn_v_heads_grouped(&a_w_gguf, 0, hk, hv, 1).unwrap();
+    let b_w_norm = permute_qwen4exp_gdn_v_heads_grouped(&b_w_gguf, 0, hk, hv, 1).unwrap();
+    let conv_norm = permute_qwen4exp_gdn_v_heads_grouped(&conv_gguf, key_rows, hk, hv, dv).unwrap();
+    let ssm_a_norm = permute_qwen4exp_gdn_v_heads_grouped(&ssm_a_gguf, 0, hk, hv, 1).unwrap();
+    let dt_norm = permute_qwen4exp_gdn_v_heads_grouped(&dt_gguf, 0, hk, hv, 1).unwrap();
+
+    let dn_cfg = GatedDeltaNetConfig {
+        hidden_size: hidden as i32,
+        num_k_heads: hk as i32,
+        num_v_heads: hv as i32,
+        key_head_dim: dk as i32,
+        value_head_dim: dv as i32,
+        conv_kernel_size: conv_k as i32,
+        rms_norm_eps: 1e-6,
+        gate_act: OutputGateAct::Sigmoid,
+    };
+    let ref_gdn = GatedDeltaNetLayer::from_parts_with_options(
+        dn_cfg,
+        MaybeQuantizedLinear::Dense(rumlx_mlx::Linear::from_weights(qkv_g, None)),
+        MaybeQuantizedLinear::Dense(rumlx_mlx::Linear::from_weights(z_g, None)),
+        MaybeQuantizedLinear::Dense(rumlx_mlx::Linear::from_weights(a_w_g, None)),
+        MaybeQuantizedLinear::Dense(rumlx_mlx::Linear::from_weights(b_w_g, None)),
+        conv_g,
+        a_log_g,
+        dt_g,
+        RmsNormGated::from_weight(norm_w.clone(), 1e-6, OutputGateAct::Sigmoid),
+        MaybeQuantizedLinear::Dense(rumlx_mlx::Linear::from_weights(out_g, None)),
+        false,
+        false,
+    )
+    .unwrap();
+    let gguf_gdn = GatedDeltaNetLayer::from_parts_with_options(
+        dn_cfg,
+        MaybeQuantizedLinear::Dense(rumlx_mlx::Linear::from_weights(qkv_norm, None)),
+        MaybeQuantizedLinear::Dense(rumlx_mlx::Linear::from_weights(z_norm, None)),
+        MaybeQuantizedLinear::Dense(rumlx_mlx::Linear::from_weights(a_w_norm, None)),
+        MaybeQuantizedLinear::Dense(rumlx_mlx::Linear::from_weights(b_w_norm, None)),
+        conv_norm,
+        ssm_a_norm,
+        dt_norm,
+        RmsNormGated::from_weight(norm_w, 1e-6, OutputGateAct::Sigmoid),
+        MaybeQuantizedLinear::Dense(rumlx_mlx::Linear::from_weights(out_gguf, None)),
+        true,  // ssm_a pass-through (NO double -exp!)
+        true,  // GDN_TILED_HEADS to match un-permuted ssm_out!
+    )
+    .unwrap();
+
+    let x_gdn = ops::random_normal(&[1, 3, hidden as i32], Dtype::Float32, 0.0, 0.4, None)
+        .unwrap()
+        .astype(Dtype::BFloat16)
+        .unwrap();
+    let mut c_ref = DeltaNetCache::new();
+    let mut c_gguf = DeltaNetCache::new();
+    let y_ref = ref_gdn.forward(&x_gdn, &mut c_ref).unwrap();
+    let y_gguf = gguf_gdn.forward(&x_gdn, &mut c_gguf).unwrap();
+    eval(&[&y_ref, &y_gguf]).unwrap();
+    let gdn_diff = y_ref
+        .astype(Dtype::Float32)
+        .unwrap()
+        .to_vec_f32()
+        .unwrap()
+        .iter()
+        .zip(y_gguf.astype(Dtype::Float32).unwrap().to_vec_f32().unwrap().iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(
+        gdn_diff < 1e-2,
+        "qwen4exp 7-tensor reverse permute + ssm_a + GDN_TILED_HEADS mismatch: {gdn_diff:.6e}"
+    );
+
+    // 3. Synthetic `qwen4exp` GGUF end-to-end `Qwen4Model::load_from_gguf` check:
+    //    - `ple.layers = [1]` -> binds Layer 1 (NOT Layer 0!)
+    //    - 1-centered norm (`zero_centered_unshifted == false`)
+    //    - 16-head `IQ4_NL` 90 B/row `SsdPleRowCache` (concat `16 * 160 = 2560`)
+    //    - Separate BF16 `indexer.{q_proj, k_proj}`, graceful `mtp = None`
+    //    - Dual-frame `mmproj` `v.patch_embd.weight{.1}` loaded & skipped under `language_only = true`.
+    let tmp_gguf = std::env::temp_dir().join(format!("rumlx_t7_synth_qwen4exp_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_gguf);
+    std::fs::create_dir_all(&tmp_gguf).unwrap();
+    write_synthetic_qwen4exp_gguf_dir(&tmp_gguf);
+
+    let synth_entry = inspect_model_dir(&tmp_gguf)
+        .unwrap()
+        .expect("synthetic qwen4exp GGUF dir must be discovered");
+    assert_eq!(synth_entry.arch, ArchitectureId::Qwen4Moe);
+    assert!(synth_entry.capabilities.vision_input);
+
+    let mut model_full = Qwen4Model::load_from_gguf(
+        "synth-qwen4exp",
+        &tmp_gguf,
+        ResolvedPleMode::Ssd,
+        false,
+        false,
+    )
+    .expect("Qwen4Model::load_from_gguf must succeed on synthetic qwen4exp");
+    assert!(model_full.ple_layers.contains_key(&1), "0-based ple.layers=[1] must bind Layer 1");
+    assert!(!model_full.ple_layers.contains_key(&0), "Layer 0 must NOT receive ple.layers=[1]");
+    assert_eq!(model_full.config.text_config.effective_ple_eos_token_id(), 248_044);
+    assert!(!model_full.hyper_connection_mixer.hc_norm.config.zero_centered_unshifted, "GGUF must use 1-centered norms");
+    assert!(model_full.mtp.is_none(), "GGUF without MTP tensors must gracefully set mtp = None");
+    assert!(model_full.vision_tower.is_some(), "mmproj dual-frame vision tower must load when language_only=false");
+
+    let model_lang = Qwen4Model::load_from_gguf(
+        "synth-qwen4exp",
+        &tmp_gguf,
+        ResolvedPleMode::Ssd,
+        true,
+        false,
+    )
+    .unwrap();
+    assert!(model_lang.vision_tower.is_none(), "--language-only must skip mmproj loading");
+
+    // Forward pass through full loaded GGUF model (verifies GDN + PLE + QSA + BF16 Indexer + MoE + HC + LM Head)
+    let mut cache = model_full.make_cache(None);
+    let out = model_full
+        .forward_tokens(&[1, 2, 3], &mut cache, false, None)
+        .unwrap();
+    eval(&[&out.logits]).unwrap();
+    assert_eq!(out.logits.shape(), vec![1, 3, 64]);
+    let logits_v = out.logits.astype(Dtype::Float32).unwrap().to_vec_f32().unwrap();
+    assert!(logits_v.iter().all(|v| v.is_finite()), "GGUF forward logits must be finite");
+
+    // Exercise `SsdPleRowCache` directly on 16-head IQ4_NL `90 B/row` -> `[1, 2, 16*160=2560]` with tight LRU cap
+    let archive = rumlx_mlx::GgufArchive::open(&tmp_gguf).unwrap();
+    let handle = archive.open_ssd_streaming_rows("per_layer_token_embd.weight").unwrap();
+    assert_eq!(handle.row_bytes, 90);
+    let row_cache = SsdPleRowCache::from_gguf(handle, 900); // cap at 10 rows (900 B)
+    let idx_16: Vec<i64> = (0..32).map(|i| (i % 16) as i64).collect();
+    let gathered = row_cache.lookup_16head_concat(&idx_16, 1, 2, 16).unwrap();
+    eval(&[&gathered]).unwrap();
+    assert_eq!(gathered.shape(), vec![1, 2, 2560]);
+    assert!(
+        row_cache.current_bytes() <= 900,
+        "SsdPleRowCache LRU must never exceed max_bytes ({} > 900)",
+        row_cache.current_bytes()
+    );
+    model_full.release_idle_memory().unwrap();
+    let _ = std::fs::remove_dir_all(&tmp_gguf);
+}
+
+#[ignore = "Real 79.35 GiB Qwen3.8-Flash-Next-Uncensored-GGUF E2E (run serially in Phase 2 acceptance)"]
+#[tokio::test]
+async fn test_qwen38_flash_next_gguf_real_e2e_under_58gib() {
+    use rumlx_core::{GIB, hardware_default_params, inspect_model_dir};
+    use rumlx_llm::run_worker;
+    use tokio::sync::watch;
+
+    let model_dir = std::path::Path::new(
+        "/Volumes/DFBBDISK/ai/local/models/Qwen3.8-Flash-Next-Uncensored-GGUF",
+    );
+    assert!(
+        model_dir.is_dir(),
+        "Real Flash-Next GGUF model directory missing: {}",
+        model_dir.display()
+    );
+
+    let entry = inspect_model_dir(model_dir)
+        .expect("inspect_model_dir failed")
+        .expect("Flash-Next GGUF directory not recognized");
+    let hw = rumlx_mlx::probe_hardware_profile().expect("probe_hardware_profile failed");
+    let mut params = hardware_default_params(&entry, &hw);
+    if let Some(obj) = params.as_object_mut() {
+        obj.insert("max_context".into(), json!(32768));
+        obj.insert("kv_bits".into(), Value::Null);
+    }
+
+    // Bind ephemeral port for real worker HTTP server
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let data_dir = std::env::temp_dir().join(format!("rumlx_t7_real_e2e_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&data_dir);
+    let data_dir_w = data_dir.clone();
+    let worker_handle = tokio::spawn(async move {
+        run_worker(
+            entry,
+            params,
+            "127.0.0.1".to_string(),
+            port,
+            58 * GIB,
+            0,
+            data_dir_w,
+            shutdown_rx,
+        )
+        .await
+    });
+
+    let client = reqwest::Client::new();
+    let base = format!("http://127.0.0.1:{port}");
+    // Wait for worker `/health` ready (up to 600s for 53.6 GiB GGUF load)
+    let mut ready = false;
+    for _ in 0..600 {
+        if let Ok(resp) = client.get(format!("{base}/health")).send().await
+            && resp.status().is_success()
+        {
+            ready = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    }
+    assert!(ready, "Flash-Next GGUF worker did not become healthy in time");
+
+    // 1. Verify `/api/graph` reports 48 layers and 512 experts
+    let graph: Value = client
+        .get(format!("{base}/api/graph"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let nodes = graph["nodes"].as_array().unwrap();
+    let decoder_layers: Vec<&Value> = nodes
+        .iter()
+        .filter(|n| n["stage"].as_str() == Some("decoder"))
+        .collect();
+    assert_eq!(decoder_layers.len(), 48, "expected 48 decoder layers in /api/graph");
+    assert_eq!(decoder_layers[0]["num_experts"].as_u64(), Some(512));
+
+    // 2. First hold an active `/api/trace/stream` SSE subscription while generating EN + ZH text
+    let trace_client = client.clone();
+    let trace_url = format!("{base}/api/trace/stream");
+    let (trace_stop_tx, mut trace_stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let trace_task = tokio::spawn(async move {
+        let mut resp = trace_client.get(&trace_url).send().await.unwrap();
+        let mut saw_nonzero_experts = false;
+        let mut buf = String::new();
+        loop {
+            tokio::select! {
+                _ = &mut trace_stop_rx => break,
+                chunk = resp.chunk() => {
+                    match chunk {
+                        Ok(Some(bytes)) => {
+                            buf.push_str(&String::from_utf8_lossy(&bytes));
+                            if buf.contains("\"expert_counts\"") && !buf.contains("\"expert_counts\":{}") {
+                                saw_nonzero_experts = true;
+                            }
+                        }
+                        _ => break,
+                    }
+                }
+            }
+        }
+        saw_nonzero_experts
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+
+    let resp_traced: Value = client
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&json!({
+            "model": "qwen38-flash-next",
+            "messages": [{"role": "user", "content": "用两句中文和一句英文介绍 Rust 内存安全。"}],
+            "max_tokens": 64,
+            "temperature": 0.0
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let text_traced = resp_traced["choices"][0]["message"]["content"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(!text_traced.is_empty(), "traced generation must produce text");
+    assert!(
+        !text_traced.contains('\u{FFFD}'),
+        "traced bilingual output must contain zero U+FFFD replacement chars: {text_traced:?}"
+    );
+    let _ = trace_stop_tx.send(());
+    let saw_nonzero_experts = trace_task.await.unwrap();
+    assert!(
+        saw_nonzero_experts,
+        "SSE /api/trace/stream must observe non-zero 48L/512E expert counts while subscribed"
+    );
+
+    // 3. Close SSE subscription and measure clean unsubscribed decode tok/s
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let t0 = std::time::Instant::now();
+    let resp_bench: Value = client
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&json!({
+            "model": "qwen38-flash-next",
+            "messages": [{"role": "user", "content": "Write a concise paragraph explaining Apple Silicon unified memory."}],
+            "max_tokens": 128,
+            "temperature": 0.0
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let elapsed_s = t0.elapsed().as_secs_f64();
+    let out_text = resp_bench["choices"][0]["message"]["content"]
+        .as_str()
+        .unwrap_or_default();
+    let comp_toks = resp_bench["usage"]["completion_tokens"].as_u64().unwrap_or(0);
+    assert!(comp_toks > 0 && !out_text.is_empty() && !out_text.contains('\u{FFFD}'));
+    let tok_s = comp_toks as f64 / elapsed_s.max(1e-6);
+
+    // 4. Verify peak RSS <= 58 GiB
+    let mut rusage: libc::rusage = unsafe { std::mem::zeroed() };
+    unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut rusage) };
+    // On macOS, ru_maxrss is in bytes.
+    let peak_rss_gib = (rusage.ru_maxrss as f64) / (GIB as f64);
+    eprintln!(
+        "[Flash-Next E2E] peak_rss={peak_rss_gib:.2} GiB, comp_toks={comp_toks}, decode_tok_s={tok_s:.2}, text={out_text:?}"
+    );
+    assert!(
+        peak_rss_gib <= 58.0,
+        "Flash-Next 32K BF16 KV peak RSS {peak_rss_gib:.2} GiB exceeded 58.0 GiB gate"
+    );
+
+    let _ = shutdown_tx.send(true);
+    let _ = worker_handle.await;
+    let _ = std::fs::remove_dir_all(&data_dir);
+}
+
+fn write_synthetic_qwen4exp_gguf_dir(dir: &std::path::Path) {
+    // Minimal valid GGUF v3 writer for a 4-layer synthetic `qwen4exp` model
+    // (3 GDN + 1 QSA FullAttn, PLE on 0-based layer 1, 16-head IQ4_NL `per_layer_token_embd.weight`
+    // with `row_dim=160` -> `90 B/row` and `16*160=2560`, plus paired dual-frame `mmproj.gguf`).
+    fn put_u32(buf: &mut Vec<u8>, v: u32) {
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
+    fn put_u64(buf: &mut Vec<u8>, v: u64) {
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
+    fn put_f32(buf: &mut Vec<u8>, v: f32) {
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
+    fn put_str(buf: &mut Vec<u8>, s: &str) {
+        put_u64(buf, s.len() as u64);
+        buf.extend_from_slice(s.as_bytes());
+    }
+    fn kv_str(buf: &mut Vec<u8>, k: &str, v: &str) {
+        put_str(buf, k);
+        put_u32(buf, 8);
+        put_str(buf, v);
+    }
+    fn kv_u32(buf: &mut Vec<u8>, k: &str, v: u32) {
+        put_str(buf, k);
+        put_u32(buf, 4);
+        put_u32(buf, v);
+    }
+    fn kv_f32(buf: &mut Vec<u8>, k: &str, v: f32) {
+        put_str(buf, k);
+        put_u32(buf, 6);
+        put_f32(buf, v);
+    }
+    fn kv_bool(buf: &mut Vec<u8>, k: &str, v: bool) {
+        put_str(buf, k);
+        put_u32(buf, 7);
+        buf.push(u8::from(v));
+    }
+    fn kv_u32_arr(buf: &mut Vec<u8>, k: &str, vals: &[u32]) {
+        put_str(buf, k);
+        put_u32(buf, 9);
+        put_u32(buf, 4);
+        put_u64(buf, vals.len() as u64);
+        for &v in vals {
+            put_u32(buf, v);
+        }
+    }
+    fn kv_u64_arr(buf: &mut Vec<u8>, k: &str, vals: &[u64]) {
+        put_str(buf, k);
+        put_u32(buf, 9);
+        put_u32(buf, 10);
+        put_u64(buf, vals.len() as u64);
+        for &v in vals {
+            put_u64(buf, v);
+        }
+    }
+    fn kv_f32_arr(buf: &mut Vec<u8>, k: &str, vals: &[f32]) {
+        put_str(buf, k);
+        put_u32(buf, 9);
+        put_u32(buf, 6);
+        put_u64(buf, vals.len() as u64);
+        for &v in vals {
+            put_f32(buf, v);
+        }
+    }
+    fn kv_bool_arr(buf: &mut Vec<u8>, k: &str, vals: &[bool]) {
+        put_str(buf, k);
+        put_u32(buf, 9);
+        put_u32(buf, 7);
+        put_u64(buf, vals.len() as u64);
+        for &v in vals {
+            buf.push(u8::from(v));
+        }
+    }
+    fn f32_bytes(n: usize, val: f32) -> Vec<u8> {
+        let mut out = Vec::with_capacity(n * 4);
+        for i in 0..n {
+            let v = if val == 0.0 {
+                ((i % 7) as f32 - 3.0) * 0.01
+            } else {
+                val
+            };
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out
+    }
+    fn bf16_bytes(n: usize) -> Vec<u8> {
+        let mut out = Vec::with_capacity(n * 2);
+        for i in 0..n {
+            let f = ((i % 9) as f32 - 4.0) * 0.01;
+            let bits = (f.to_bits() >> 16) as u16;
+            out.extend_from_slice(&bits.to_le_bytes());
+        }
+        out
+    }
+    fn q8_0_bytes(k: usize, rows: usize) -> Vec<u8> {
+        let row_b = (k / 32) * 34;
+        let mut out = vec![0u8; rows * row_b];
+        for r in 0..rows {
+            for b in 0..(k / 32) {
+                let off = r * row_b + b * 34;
+                out[off] = 0x00;
+                out[off + 1] = 0x24; // 0.015625
+                for j in 0..32 {
+                    out[off + 2 + j] = (((r + b + j) % 5) as i8 - 2) as u8;
+                }
+            }
+        }
+        out
+    }
+    fn iq4_nl_bytes(k: usize, rows: usize) -> Vec<u8> {
+        let row_b = (k / 32) * 18;
+        let mut out = vec![0u8; rows * row_b];
+        for r in 0..rows {
+            for b in 0..(k / 32) {
+                let off = r * row_b + b * 18;
+                out[off] = 0x00;
+                out[off + 1] = 0x24; // f16 scale
+                for j in 0..16 {
+                    out[off + 2 + j] = 0x88;
+                }
+            }
+        }
+        out
+    }
+    fn write_gguf(path: &std::path::Path, kvs: Vec<Vec<u8>>, tensors: Vec<(String, Vec<u64>, u32, Vec<u8>)>) {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"GGUF");
+        put_u32(&mut buf, 3);
+        put_u64(&mut buf, tensors.len() as u64);
+        put_u64(&mut buf, kvs.len() as u64);
+        for kv in kvs {
+            buf.extend_from_slice(&kv);
+        }
+        let mut data_off = 0u64;
+        let mut offsets = Vec::with_capacity(tensors.len());
+        for (_, _, _, payload) in &tensors {
+            offsets.push(data_off);
+            let aligned = (payload.len() as u64).div_ceil(32) * 32;
+            data_off += aligned;
+        }
+        for ((name, dims, tt, _), off) in tensors.iter().zip(offsets.iter()) {
+            put_str(&mut buf, name);
+            put_u32(&mut buf, dims.len() as u32);
+            for &d in dims {
+                put_u64(&mut buf, d);
+            }
+            put_u32(&mut buf, *tt);
+            put_u64(&mut buf, *off);
+        }
+        while buf.len() % 32 != 0 {
+            buf.push(0);
+        }
+        for (_, _, _, payload) in tensors {
+            buf.extend_from_slice(&payload);
+            while buf.len() % 32 != 0 {
+                buf.push(0);
+            }
+        }
+        std::fs::write(path, buf).unwrap();
+    }
+
+    // Synthetic small qwen4exp dimensions (all aligned to 64 for MDGG0001):
+    // hidden=64, hc=4 (hc_dim=256), hc_lowrank=64, layers=4 (GDN 0,1,2; QSA 3),
+    // GDN: Hk=2, Hv=6 (ratio=3), Dk=32, Dv=32 -> key_rows=128, val_rows=192, conv_dim=320,
+    // QSA: Hq=4, Hkv=2, D=64, rot=32, indexer: H=2, D=64,
+    // MoE: E=4, top_k=2, inter=64, shared=64,
+    // PLE: 0-based layer [1], 16 heads * 160 = 2560, table rows = 32 (IQ4_NL 90 B/row!),
+    // vocab = 64.
+    let hidden = 64u64;
+    let hc = 4u64;
+    let hc_dim = hidden * hc; // 256
+    let hc_rank = 64u64;
+    let vocab = 64u64;
+    let n_layers = 4usize;
+    let n_exp = 4u64;
+    let inter = 64u64;
+    let ple_head_dim = 160u64;
+    let ple_embed_dim = 16 * ple_head_dim; // 2560
+    let ple_rows = 32u64;
+
+    let mut kvs: Vec<Vec<u8>> = Vec::new();
+    let mut push_kv = |f: fn(&mut Vec<u8>)| {
+        let mut b = Vec::new();
+        f(&mut b);
+        kvs.push(b);
+    };
+    let _ = &mut push_kv;
+    macro_rules! add_kv {
+        ($fn:ident, $k:expr, $v:expr) => {{
+            let mut b = Vec::new();
+            $fn(&mut b, $k, $v);
+            kvs.push(b);
+        }};
+    }
+    add_kv!(kv_str, "general.architecture", "qwen4exp");
+    add_kv!(kv_u32, "qwen4exp.block_count", n_layers as u32);
+    add_kv!(kv_u32, "qwen4exp.context_length", 4096);
+    add_kv!(kv_u32, "qwen4exp.embedding_length", hidden as u32);
+    add_kv!(kv_u32, "qwen4exp.attention.head_count", 4);
+    add_kv!(kv_u32, "qwen4exp.attention.head_count_kv", 2);
+    add_kv!(kv_u32, "qwen4exp.attention.key_length", 64);
+    add_kv!(kv_u32, "qwen4exp.attention.value_length", 64);
+    add_kv!(kv_f32, "qwen4exp.rope.freq_base", 10_000_000.0);
+    add_kv!(kv_u32, "qwen4exp.rope.dimension_count", 32);
+    add_kv!(kv_u32_arr, "qwen4exp.rope.dimension_sections", &[6, 5, 5, 0]);
+    add_kv!(kv_f32, "qwen4exp.attention.layer_norm_rms_epsilon", 1e-6);
+    add_kv!(kv_u32, "qwen4exp.expert_count", n_exp as u32);
+    add_kv!(kv_u32, "qwen4exp.expert_used_count", 2);
+    add_kv!(kv_u32, "qwen4exp.expert_feed_forward_length", inter as u32);
+    add_kv!(kv_u32, "qwen4exp.expert_shared_feed_forward_length", inter as u32);
+    add_kv!(kv_u32, "qwen4exp.ssm.conv_kernel", 4);
+    add_kv!(kv_u32, "qwen4exp.ssm.state_size", 32);
+    add_kv!(kv_u32, "qwen4exp.ssm.group_count", 2);
+    add_kv!(kv_u32, "qwen4exp.ssm.time_step_rank", 6);
+    add_kv!(kv_u32, "qwen4exp.ssm.inner_size", 192);
+    add_kv!(kv_u32, "qwen4exp.full_attention_interval", 4);
+    add_kv!(kv_u32, "qwen4exp.hyper_connection.count", hc as u32);
+    add_kv!(kv_u32, "qwen4exp.hyper_connection.low_rank", hc_rank as u32);
+    add_kv!(kv_u32, "qwen4exp.attention.indexer.head_count", 2);
+    add_kv!(kv_u32, "qwen4exp.attention.indexer.key_length", 64);
+    add_kv!(kv_u32, "qwen4exp.attention.indexer.top_k", 16);
+    add_kv!(kv_u32_arr, "qwen4exp.attention.compress_ratios", &[0, 0, 0, 4]);
+    add_kv!(kv_u32_arr, "qwen4exp.ple.layers", &[1]); // 0-based Layer 1!
+    add_kv!(kv_u32, "qwen4exp.ple.ngram_size", 3);
+    add_kv!(kv_u32, "qwen4exp.ple.heads_per_ngram", 8);
+    add_kv!(kv_u32, "qwen4exp.ple.conv_kernel", 4);
+    add_kv!(kv_u32, "qwen4exp.ple.eos_token_id", 248_044);
+    add_kv!(kv_u32, "qwen4exp.ple.image_token_id", 248_056);
+    add_kv!(kv_u32, "qwen4exp.embedding_length_per_layer_input", ple_head_dim as u32);
+    add_kv!(kv_u64_arr, "qwen4exp.ple.layer_multipliers", &[3, 5, 7]);
+    let head_offsets: Vec<u32> = (0..16).map(|h| h * 2).collect();
+    let head_vocabs: Vec<u32> = vec![2; 16];
+    add_kv!(kv_u32_arr, "qwen4exp.ple.head_offsets", &head_offsets);
+    add_kv!(kv_u32_arr, "qwen4exp.ple.head_vocab_sizes", &head_vocabs);
+    add_kv!(kv_u32, "tokenizer.ggml.eos_token_id", 248_046);
+    add_kv!(kv_u32, "tokenizer.ggml.bos_token_id", 248_044);
+
+    let mut tensors = vec![
+        ("token_embd.weight".into(), vec![hidden, vocab], 8, q8_0_bytes(hidden as usize, vocab as usize)),
+        ("output.weight".into(), vec![hidden, vocab], 8, q8_0_bytes(hidden as usize, vocab as usize)),
+        ("output_hc_norm.weight".into(), vec![hc_dim], 0, f32_bytes(hc_dim as usize, 1.0)),
+        ("output_hc_down.weight".into(), vec![hc_dim, hc_rank], 8, q8_0_bytes(hc_dim as usize, hc_rank as usize)),
+        ("output_hc_up.weight".into(), vec![hc_rank, hc_dim], 8, q8_0_bytes(hc_rank as usize, hc_dim as usize)),
+        ("per_layer_token_embd.weight".into(), vec![ple_head_dim, ple_rows], 20, iq4_nl_bytes(ple_head_dim as usize, ple_rows as usize)),
+    ];
+
+    for i in 0..n_layers {
+        let p = format!("blk.{i}");
+        for stem in ["hc_attn", "hc_ffn"] {
+            tensors.push((format!("{p}.{stem}_norm.weight"), vec![hc_dim], 0, f32_bytes(hc_dim as usize, 1.0)));
+            tensors.push((format!("{p}.{stem}_down.weight"), vec![hc_dim, hc_rank], 8, q8_0_bytes(hc_dim as usize, hc_rank as usize)));
+            tensors.push((format!("{p}.{stem}_up.weight"), vec![hc_rank, hc_dim], 8, q8_0_bytes(hc_rank as usize, hc_dim as usize)));
+            tensors.push((format!("{p}.{stem}_inject.weight"), vec![hc_dim, hc], 8, q8_0_bytes(hc_dim as usize, hc as usize)));
+        }
+        if i == 3 {
+            // QSA Full Attention
+            tensors.push((format!("{p}.attn_q.weight"), vec![hidden, 4 * 64 * 2], 8, q8_0_bytes(hidden as usize, 512)));
+            tensors.push((format!("{p}.attn_k.weight"), vec![hidden, 2 * 64], 8, q8_0_bytes(hidden as usize, 128)));
+            tensors.push((format!("{p}.attn_v.weight"), vec![hidden, 2 * 64], 8, q8_0_bytes(hidden as usize, 128)));
+            tensors.push((format!("{p}.attn_output.weight"), vec![4 * 64, hidden], 8, q8_0_bytes(256, hidden as usize)));
+            tensors.push((format!("{p}.attn_q_norm.weight"), vec![64], 0, f32_bytes(64, 1.0)));
+            tensors.push((format!("{p}.attn_k_norm.weight"), vec![64], 0, f32_bytes(64, 1.0)));
+            tensors.push((format!("{p}.indexer.q_proj.weight"), vec![hidden, 2 * 64], 30, bf16_bytes(hidden as usize * 128)));
+            tensors.push((format!("{p}.indexer.k_proj.weight"), vec![hidden, 64], 30, bf16_bytes(hidden as usize * 64)));
+            tensors.push((format!("{p}.indexer.q_norm.weight"), vec![64], 0, f32_bytes(64, 1.0)));
+            tensors.push((format!("{p}.indexer.k_norm.weight"), vec![64], 0, f32_bytes(64, 1.0)));
+        } else {
+            // GDN
+            tensors.push((format!("{p}.attn_qkv.weight"), vec![hidden, 320], 8, q8_0_bytes(hidden as usize, 320)));
+            tensors.push((format!("{p}.attn_gate.weight"), vec![hidden, 192], 8, q8_0_bytes(hidden as usize, 192)));
+            tensors.push((format!("{p}.ssm_alpha.weight"), vec![hidden, 6], 8, q8_0_bytes(hidden as usize, 6)));
+            tensors.push((format!("{p}.ssm_beta.weight"), vec![hidden, 6], 8, q8_0_bytes(hidden as usize, 6)));
+            tensors.push((format!("{p}.ssm_conv1d.weight"), vec![4, 320], 0, f32_bytes(4 * 320, 0.0)));
+            tensors.push((format!("{p}.ssm_a"), vec![6], 0, f32_bytes(6, -0.5)));
+            tensors.push((format!("{p}.ssm_dt.bias"), vec![6], 0, f32_bytes(6, 0.1)));
+            tensors.push((format!("{p}.ssm_norm.weight"), vec![32], 0, f32_bytes(32, 1.0)));
+            tensors.push((format!("{p}.ssm_out.weight"), vec![192, hidden], 8, q8_0_bytes(192, hidden as usize)));
+        }
+        // MoE
+        tensors.push((format!("{p}.ffn_gate_inp.weight"), vec![hidden, n_exp], 0, f32_bytes((hidden * n_exp) as usize, 0.0)));
+        tensors.push((format!("{p}.ffn_gate_exps.weight"), vec![hidden, inter, n_exp], 8, q8_0_bytes(hidden as usize, (inter * n_exp) as usize)));
+        tensors.push((format!("{p}.ffn_up_exps.weight"), vec![hidden, inter, n_exp], 8, q8_0_bytes(hidden as usize, (inter * n_exp) as usize)));
+        tensors.push((format!("{p}.ffn_down_exps.weight"), vec![inter, hidden, n_exp], 8, q8_0_bytes(inter as usize, (hidden * n_exp) as usize)));
+        tensors.push((format!("{p}.ffn_gate_shexp.weight"), vec![hidden, inter], 8, q8_0_bytes(hidden as usize, inter as usize)));
+        tensors.push((format!("{p}.ffn_up_shexp.weight"), vec![hidden, inter], 8, q8_0_bytes(hidden as usize, inter as usize)));
+        tensors.push((format!("{p}.ffn_down_shexp.weight"), vec![inter, hidden], 8, q8_0_bytes(inter as usize, hidden as usize)));
+        tensors.push((format!("{p}.ffn_gate_inp_shexp.weight"), vec![hidden], 0, f32_bytes(hidden as usize, 0.0)));
+
+        if i == 1 {
+            tensors.push((format!("{p}.ple_key.weight"), vec![ple_embed_dim, hc_dim], 8, q8_0_bytes(ple_embed_dim as usize, hc_dim as usize)));
+            tensors.push((format!("{p}.ple_value.weight"), vec![ple_embed_dim, hidden], 8, q8_0_bytes(ple_embed_dim as usize, hidden as usize)));
+            tensors.push((format!("{p}.ple_norm_key.weight"), vec![hc_dim], 0, f32_bytes(hc_dim as usize, 1.0)));
+            tensors.push((format!("{p}.ple_norm_query.weight"), vec![hc_dim], 0, f32_bytes(hc_dim as usize, 1.0)));
+            tensors.push((format!("{p}.ple_norm_conv.weight"), vec![hc_dim], 0, f32_bytes(hc_dim as usize, 1.0)));
+            tensors.push((format!("{p}.ple_conv1d.weight"), vec![4, hc_dim], 0, f32_bytes((4 * hc_dim) as usize, 0.0)));
+        }
+    }
+    write_gguf(&dir.join("synth-qwen4exp.gguf"), kvs, tensors);
+
+    // Paired tiny mmproj GGUF with dual-frame `v.patch_embd.weight` + `v.patch_embd.weight.1`
+    let mut mkvs: Vec<Vec<u8>> = Vec::new();
+    macro_rules! add_mkv {
+        ($fn:ident, $k:expr, $v:expr) => {{
+            let mut b = Vec::new();
+            $fn(&mut b, $k, $v);
+            mkvs.push(b);
+        }};
+    }
+    let vh = 32u64;
+    let vi = 64u64;
+    let vp = 4u64;
+    let vmerge = 2u64;
+    let vmerged = vh * vmerge * vmerge; // 128
+    add_mkv!(kv_str, "general.architecture", "clip");
+    add_mkv!(kv_str, "general.type", "mmproj");
+    add_mkv!(kv_str, "clip.projector_type", "qwen3vl_merger");
+    add_mkv!(kv_bool, "clip.has_vision_encoder", true);
+    add_mkv!(kv_bool, "clip.use_gelu", true);
+    add_mkv!(kv_u32, "clip.vision.projection_dim", hidden as u32);
+    add_mkv!(kv_u32, "clip.vision.patch_size", vp as u32);
+    add_mkv!(kv_u32, "clip.vision.embedding_length", vh as u32);
+    add_mkv!(kv_u32, "clip.vision.feed_forward_length", vi as u32);
+    add_mkv!(kv_u32, "clip.vision.block_count", 1);
+    add_mkv!(kv_u32, "clip.vision.attention.head_count", 2);
+    add_mkv!(kv_u32, "clip.vision.spatial_merge_size", vmerge as u32);
+    add_mkv!(kv_f32, "clip.vision.attention.layer_norm_epsilon", 1e-6);
+    add_mkv!(kv_f32_arr, "clip.vision.image_mean", &[0.5, 0.5, 0.5]);
+    add_mkv!(kv_f32_arr, "clip.vision.image_std", &[0.5, 0.5, 0.5]);
+    add_mkv!(kv_bool_arr, "clip.vision.is_deepstack_layers", &[false]);
+
+    let mtensors = vec![
+        ("v.patch_embd.weight".into(), vec![vp, vp, 3, vh], 0, f32_bytes((vp * vp * 3 * vh) as usize, 0.0)),
+        ("v.patch_embd.weight.1".into(), vec![vp, vp, 3, vh], 0, f32_bytes((vp * vp * 3 * vh) as usize, 0.0)),
+        ("v.patch_embd.bias".into(), vec![vh], 0, f32_bytes(vh as usize, 0.0)),
+        ("v.position_embd.weight".into(), vec![vh, 16], 0, f32_bytes((vh * 16) as usize, 0.0)),
+        ("v.blk.0.ln1.weight".into(), vec![vh], 0, f32_bytes(vh as usize, 1.0)),
+        ("v.blk.0.ln1.bias".into(), vec![vh], 0, f32_bytes(vh as usize, 0.0)),
+        ("v.blk.0.attn_qkv.weight".into(), vec![vh, 3 * vh], 30, bf16_bytes((vh * 3 * vh) as usize)),
+        ("v.blk.0.attn_qkv.bias".into(), vec![3 * vh], 0, f32_bytes((3 * vh) as usize, 0.0)),
+        ("v.blk.0.attn_out.weight".into(), vec![vh, vh], 30, bf16_bytes((vh * vh) as usize)),
+        ("v.blk.0.attn_out.bias".into(), vec![vh], 0, f32_bytes(vh as usize, 0.0)),
+        ("v.blk.0.ln2.weight".into(), vec![vh], 0, f32_bytes(vh as usize, 1.0)),
+        ("v.blk.0.ln2.bias".into(), vec![vh], 0, f32_bytes(vh as usize, 0.0)),
+        ("v.blk.0.ffn_up.weight".into(), vec![vh, vi], 30, bf16_bytes((vh * vi) as usize)),
+        ("v.blk.0.ffn_up.bias".into(), vec![vi], 0, f32_bytes(vi as usize, 0.0)),
+        ("v.blk.0.ffn_down.weight".into(), vec![vi, vh], 30, bf16_bytes((vi * vh) as usize)),
+        ("v.blk.0.ffn_down.bias".into(), vec![vh], 0, f32_bytes(vh as usize, 0.0)),
+        ("v.post_ln.weight".into(), vec![vh], 0, f32_bytes(vh as usize, 1.0)),
+        ("v.post_ln.bias".into(), vec![vh], 0, f32_bytes(vh as usize, 0.0)),
+        ("mm.0.weight".into(), vec![vmerged, vmerged], 30, bf16_bytes((vmerged * vmerged) as usize)),
+        ("mm.0.bias".into(), vec![vmerged], 0, f32_bytes(vmerged as usize, 0.0)),
+        ("mm.2.weight".into(), vec![vmerged, hidden], 30, bf16_bytes((vmerged * hidden) as usize)),
+        ("mm.2.bias".into(), vec![hidden], 0, f32_bytes(hidden as usize, 0.0)),
+    ];
+    write_gguf(&dir.join("mmproj-synth-BF16.gguf"), mkvs, mtensors);
 }

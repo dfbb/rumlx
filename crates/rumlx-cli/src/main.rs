@@ -136,7 +136,7 @@ struct WorkerArgs {
     #[arg(long)]
     kind: ModelKind,
 
-    /// Local model directory path
+    /// Local model directory or GGUF file path
     #[arg(long)]
     model_dir: PathBuf,
 
@@ -171,6 +171,10 @@ struct WorkerArgs {
     /// Inherited anonymous pipe read-end FD monitored for parent-death EOF
     #[arg(long)]
     parent_pipe_fd: Option<i32>,
+
+    /// Skip vision encoder / `mmproj` weights (language-only mode)
+    #[arg(long, default_value_t = false)]
+    language_only: bool,
 
     /// Run as a lightweight mock worker (simulating DAG, SSE trace, progress & validation)
     #[arg(long)]
@@ -343,8 +347,16 @@ async fn cmd_worker(args: WorkerArgs) -> anyhow::Result<()> {
         }
     }
 
-    let effective_params: Value = serde_json::from_str(&args.params_json)
+    let mut effective_params: Value = serde_json::from_str(&args.params_json)
         .with_context(|| format!("invalid --params-json payload: {}", args.params_json))?;
+    if args.language_only {
+        if !effective_params.is_object() {
+            effective_params = json!({});
+        }
+        if let Some(obj) = effective_params.as_object_mut() {
+            obj.insert("language_only".into(), json!(true));
+        }
+    }
     let data_dir = resolve_data_dir(args.data_dir);
 
     let entry = load_or_synthesize_entry(args.kind, &args.model_dir, args.mock)?;
