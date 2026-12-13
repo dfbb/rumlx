@@ -32,9 +32,13 @@ fn advise_mmap(mmap: &Mmap, advice: libc::c_int) {
 
 use crate::array::{Dtype, MlxArray};
 use crate::error::MlxError;
+use crate::kernels::trellis::{TrellisActivation, TrellisCode, trellis_rot_in_for};
 use crate::nn::{
     Embedding, Linear, MaybeQuantizedEmbedding, MaybeQuantizedLinear, QuantizedEmbedding,
     QuantizedLinear, SwitchLinear,
+};
+use crate::oqh::{
+    OqhLinear, OqhSwitchLinear, TrellisExpertStack, TrellisExperts, TrellisLinear, TrellisMoE,
 };
 
 /// Quantization scheme supported by MLX v0.32.5 (`affine`, `mxfp4`, `nvfp4`, `mxfp8`).
@@ -100,7 +104,8 @@ pub struct TensorMeta {
 }
 
 /// Detected runtime representation of a weight module (`<prefix>.weight`, optional
-/// `<prefix>.scales` / `<prefix>.biases` / `<prefix>.bias`).
+/// `<prefix>.scales` / `<prefix>.biases` / `<prefix>.bias`, `oQh v1` rotated weights,
+/// or `oQh v2` FITQ 16x16 Trellis weights `.tq_words`/`.tq_rscale`/`.tq_isign`/`.tq_osign`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LinearWeightKind {
     Dense {
@@ -117,6 +122,19 @@ pub enum LinearWeightKind {
         has_biases: bool,
         has_global_scale: bool,
         has_linear_bias: bool,
+    },
+    OqhV1 {
+        bits: i32,
+        group_size: Option<i32>,
+        block: i32,
+        packed_shape: Vec<i32>,
+        has_linear_bias: bool,
+    },
+    Trellis {
+        code: TrellisCode,
+        out_features: i32,
+        in_features: i32,
+        rot_in: i32,
     },
 }
 
@@ -308,6 +326,39 @@ impl SafetensorsLoader {
         self.tensors.contains_key(&format!("{prefix}.scales"))
     }
 
+    /// Returns `true` if `<prefix>` holds an `oQh v2` FITQ 16x16 Trellis projection
+    /// (`tq_words`, `tq_rscale`, `tq_isign`, `tq_osign`).
+    pub fn has_trellis(&self, prefix: &str) -> bool {
+        self.contains(&format!("{prefix}.tq_words"))
+            && self.contains(&format!("{prefix}.tq_rscale"))
+            && self.contains(&format!("{prefix}.tq_isign"))
+            && self.contains(&format!("{prefix}.tq_osign"))
+    }
+
+    /// Returns `true` if `<prefix>` holds an `oQh v1` Hadamard-rotated projection
+    /// (`weight` + `oqh_signs` + (`rscale` | `oqh_rscale` | `oqh_scales` & `oqh_biases`)).
+    pub fn has_oqh_v1(&self, prefix: &str) -> bool {
+        self.contains(&format!("{prefix}.weight"))
+            && self.contains(&format!("{prefix}.oqh_signs"))
+            && (self.contains(&format!("{prefix}.rscale"))
+                || self.contains(&format!("{prefix}.oqh_rscale"))
+                || (self.contains(&format!("{prefix}.oqh_scales"))
+                    && self.contains(&format!("{prefix}.oqh_biases"))))
+    }
+
+    /// Carrier-agnostic probe for a logical linear projection at `<prefix>`
+    /// (dense `.weight`, MLX-quantized `.weight`+`.scales`, `oQh v1`, or `oQh v2` Trellis `.tq_words`).
+    pub fn has_linear(&self, prefix: &str) -> bool {
+        self.contains(&format!("{prefix}.weight")) || self.has_trellis(prefix)
+    }
+
+    /// Carrier-agnostic probe for a stacked `oQh v2` Trellis MoE expert bank at `<prefix>`
+    /// (`switch_mlp`, `ffn.experts`, or `mlp.experts` containing `gate_up_proj` and `down_proj`).
+    pub fn has_trellis_experts(&self, prefix: &str) -> bool {
+        self.has_trellis(&format!("{prefix}.gate_up_proj"))
+            && self.has_trellis(&format!("{prefix}.down_proj"))
+    }
+
     /// Loads a single tensor by exact key into an [`MlxArray`].
     pub fn load_tensor(&self, key: &str) -> Result<MlxArray, MlxError> {
         let loc = self.tensors.get(key).ok_or_else(|| {
@@ -347,14 +398,82 @@ impl SafetensorsLoader {
         Ok(out)
     }
 
-    /// Inspects `<prefix>.weight` (and optional `<prefix>.scales`, `<prefix>.biases`,
-    /// `<prefix>.bias`) without allocating GPU tensors.
+    /// Inspects `<prefix>` (dense `.weight`, MLX-quantized `.scales`/`.biases`,
+    /// `oQh v1` `.oqh_signs` + `.rscale`/`.oqh_scales`/`.oqh_biases`, or `oQh v2` Trellis
+    /// `.tq_words`/`.tq_rscale`/`.tq_isign`/`.tq_osign`) without allocating GPU tensors.
     pub fn inspect_linear(&self, prefix: &str) -> Result<LinearWeightKind, MlxError> {
+        if self.has_trellis(prefix) {
+            let w_meta = self.tensor_meta(&format!("{prefix}.tq_words")).unwrap();
+            let i_meta = self.tensor_meta(&format!("{prefix}.tq_isign")).unwrap();
+            let ndim = w_meta.shape.len();
+            if ndim < 2 {
+                return Err(MlxError::Safetensors(format!(
+                    "Trellis '{prefix}.tq_words' has rank {ndim} < 2"
+                )));
+            }
+            let out_features = w_meta.shape[ndim - 2];
+            let cols = w_meta.shape[ndim - 1];
+            let i_elems: usize = i_meta.shape.iter().map(|&d| d.max(0) as usize).product();
+            let in_features = if ndim == 3 && i_meta.shape.len() >= 2 && i_meta.shape[0] == w_meta.shape[0] {
+                ((i_elems / (w_meta.shape[0] as usize)) * 32) as i32
+            } else {
+                (i_elems * 32) as i32
+            };
+            let code = TrellisCode::from_repacked_cols(in_features, cols)?;
+            let rot_in = trellis_rot_in_for(in_features);
+            return Ok(LinearWeightKind::Trellis {
+                code,
+                out_features,
+                in_features,
+                rot_in,
+            });
+        }
+
         let w_key = format!("{prefix}.weight");
         let w_meta = self.tensor_meta(&w_key).ok_or_else(|| {
-            MlxError::Safetensors(format!("missing weight tensor '{w_key}'"))
+            MlxError::Safetensors(format!("missing weight tensor '{w_key}' (and no '{prefix}.tq_words')"))
         })?;
         let has_linear_bias = self.contains(&format!("{prefix}.bias"));
+
+        if self.has_oqh_v1(prefix) {
+            let sg_meta = self.tensor_meta(&format!("{prefix}.oqh_signs")).unwrap();
+            let in_features: i32 = sg_meta.shape.iter().copied().product();
+            let packed_last = *w_meta.shape.last().ok_or_else(|| {
+                MlxError::Safetensors(format!("oQh weight '{w_key}' has empty shape"))
+            })?;
+            if in_features <= 0 || (packed_last as i64 * 32) % (in_features as i64) != 0 {
+                return Err(MlxError::Safetensors(format!(
+                    "oQh v1 '{prefix}': packed_last={packed_last} incompatible with in_features={in_features}"
+                )));
+            }
+            let bits = ((packed_last as i64 * 32) / (in_features as i64)) as i32;
+            let block = if sg_meta.shape.len() >= 2 {
+                *sg_meta.shape.last().unwrap()
+            } else if in_features % 256 == 0 {
+                256
+            } else {
+                128
+            };
+            let group_size = if let Some(s_meta) = self.tensor_meta(&format!("{prefix}.oqh_scales"))
+            {
+                let groups = *s_meta.shape.last().unwrap_or(&1);
+                if groups <= 0 || in_features % groups != 0 {
+                    return Err(MlxError::Safetensors(format!(
+                        "oQh v1 '{prefix}': invalid oqh_scales groups={groups} for K={in_features}"
+                    )));
+                }
+                Some(in_features / groups)
+            } else {
+                None
+            };
+            return Ok(LinearWeightKind::OqhV1 {
+                bits,
+                group_size,
+                block,
+                packed_shape: w_meta.shape.clone(),
+                has_linear_bias,
+            });
+        }
 
         let scales_key = format!("{prefix}.scales");
         if let Some(s_meta) = self.tensor_meta(&scales_key) {
@@ -380,8 +499,79 @@ impl SafetensorsLoader {
         }
     }
 
-    /// Loads `<prefix>` as either a [`QuantizedLinear`] or a dense [`Linear`]
-    /// based on actual `.scales` presence and per-module quantization metadata.
+    /// Loads `<prefix>` as a [`TrellisLinear`] (`tq_words`, `tq_rscale`, `tq_isign`, `tq_osign`).
+    pub fn load_trellis_linear(&self, prefix: &str) -> Result<TrellisLinear, MlxError> {
+        let tq_words = self.load_tensor(&format!("{prefix}.tq_words"))?;
+        let tq_rscale = self.load_tensor(&format!("{prefix}.tq_rscale"))?;
+        let tq_isign = self.load_tensor(&format!("{prefix}.tq_isign"))?;
+        let tq_osign = self.load_tensor(&format!("{prefix}.tq_osign"))?;
+        TrellisLinear::from_parts(tq_words, tq_rscale, tq_isign, tq_osign)
+    }
+
+    /// Loads a stacked `oQh v2` Trellis expert bank (`<prefix>.gate_up_proj` with shared 2D
+    /// `tq_isign` + `<prefix>.down_proj` with 3D expert-axis `tq_isign`) covering
+    /// `switch_mlp`, `ffn.experts`, and `mlp.experts`.
+    pub fn load_trellis_experts(
+        &self,
+        prefix: &str,
+        activation: TrellisActivation,
+    ) -> Result<TrellisExperts, MlxError> {
+        let gu_prefix = format!("{prefix}.gate_up_proj");
+        let dn_prefix = format!("{prefix}.down_proj");
+        let gu_stack = TrellisExpertStack::from_parts(
+            self.load_tensor(&format!("{gu_prefix}.tq_words"))?,
+            self.load_tensor(&format!("{gu_prefix}.tq_rscale"))?,
+            self.load_tensor(&format!("{gu_prefix}.tq_isign"))?,
+            self.load_tensor(&format!("{gu_prefix}.tq_osign"))?,
+            true,
+        )?;
+        let dn_stack = TrellisExpertStack::from_parts(
+            self.load_tensor(&format!("{dn_prefix}.tq_words"))?,
+            self.load_tensor(&format!("{dn_prefix}.tq_rscale"))?,
+            self.load_tensor(&format!("{dn_prefix}.tq_isign"))?,
+            self.load_tensor(&format!("{dn_prefix}.tq_osign"))?,
+            false,
+        )?;
+        TrellisExperts::from_parts(gu_stack, dn_stack, activation)
+    }
+
+    /// Loads a full gated `TrellisMoE` block (router + `shared_expert_gate` + routed
+    /// Trellis experts + Trellis `shared_expert`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_trellis_moe(
+        &self,
+        gate_prefix: &str,
+        shared_gate_prefix: &str,
+        experts_prefix: &str,
+        shared_prefix: &str,
+        top_k: i32,
+        norm_topk_prob: bool,
+    ) -> Result<TrellisMoE, MlxError> {
+        let gate = self.load_linear(gate_prefix)?;
+        let shared_expert_gate = self.load_linear(shared_gate_prefix)?;
+        let experts = self.load_trellis_experts(experts_prefix, TrellisActivation::SiLU)?;
+        let shared_gu = if self.has_trellis(&format!("{shared_prefix}.gate_up_proj")) {
+            self.load_trellis_linear(&format!("{shared_prefix}.gate_up_proj"))?
+        } else {
+            let sg = self.load_trellis_linear(&format!("{shared_prefix}.gate_proj"))?;
+            let su = self.load_trellis_linear(&format!("{shared_prefix}.up_proj"))?;
+            TrellisLinear::concat_out_features(&[&sg, &su])?
+        };
+        let shared_dn = self.load_trellis_linear(&format!("{shared_prefix}.down_proj"))?;
+        TrellisMoE::from_parts(
+            gate,
+            shared_expert_gate,
+            experts.gate_up,
+            experts.down,
+            shared_gu,
+            shared_dn,
+            top_k,
+            norm_topk_prob,
+        )
+    }
+
+    /// Loads `<prefix>` as Dense, MLX Quantized, `oQh v1` ([`OqhLinear`]), or `oQh v2`
+    /// Trellis ([`TrellisLinear`]) based on actual carrier keys.
     pub fn load_linear(&self, prefix: &str) -> Result<MaybeQuantizedLinear, MlxError> {
         match self.inspect_linear(prefix)? {
             LinearWeightKind::Dense { has_bias, .. } => {
@@ -434,11 +624,43 @@ impl SafetensorsLoader {
                     ),
                 ))
             }
+            LinearWeightKind::OqhV1 {
+                bits,
+                group_size,
+                has_linear_bias,
+                ..
+            } => {
+                let weight = self.load_tensor(&format!("{prefix}.weight"))?;
+                let signs = self.load_tensor(&format!("{prefix}.oqh_signs"))?;
+                let bias = if has_linear_bias {
+                    Some(self.load_tensor(&format!("{prefix}.bias"))?)
+                } else {
+                    None
+                };
+                let lin = if let Some(gs) = group_size {
+                    let oqh_scales = self.load_tensor(&format!("{prefix}.oqh_scales"))?;
+                    let oqh_biases = self.load_tensor(&format!("{prefix}.oqh_biases"))?;
+                    OqhLinear::from_group_affine(
+                        weight, oqh_scales, oqh_biases, signs, bias, bits, gs,
+                    )?
+                } else {
+                    let rscale = if self.contains(&format!("{prefix}.rscale")) {
+                        self.load_tensor(&format!("{prefix}.rscale"))?
+                    } else {
+                        self.load_tensor(&format!("{prefix}.oqh_rscale"))?
+                    };
+                    OqhLinear::from_row_scale(weight, rscale, signs, bias, bits)?
+                };
+                Ok(MaybeQuantizedLinear::Oqh(lin))
+            }
+            LinearWeightKind::Trellis { .. } => Ok(MaybeQuantizedLinear::Trellis(
+                self.load_trellis_linear(prefix)?,
+            )),
         }
     }
 
     /// Loads a stacked MoE expert projection (`[num_experts, out, in]`) as
-    /// either quantized (`gather_qmm`) or dense (`gather_mm`) [`SwitchLinear`].
+    /// Dense (`gather_mm`), MLX-quantized (`gather_qmm`), or `oQh v1` (`OqhSwitchLinear`).
     pub fn load_switch_linear(&self, prefix: &str) -> Result<SwitchLinear, MlxError> {
         match self.inspect_linear(prefix)? {
             LinearWeightKind::Dense { .. } => {
@@ -475,6 +697,28 @@ impl SafetensorsLoader {
                     mode,
                 ))
             }
+            LinearWeightKind::OqhV1 {
+                bits, group_size, ..
+            } => {
+                let weight = self.load_tensor(&format!("{prefix}.weight"))?;
+                let signs = self.load_tensor(&format!("{prefix}.oqh_signs"))?;
+                let sw = if let Some(gs) = group_size {
+                    let oqh_scales = self.load_tensor(&format!("{prefix}.oqh_scales"))?;
+                    let oqh_biases = self.load_tensor(&format!("{prefix}.oqh_biases"))?;
+                    OqhSwitchLinear::from_group_affine(weight, oqh_scales, oqh_biases, signs, bits, gs)?
+                } else {
+                    let rscale = if self.contains(&format!("{prefix}.rscale")) {
+                        self.load_tensor(&format!("{prefix}.rscale"))?
+                    } else {
+                        self.load_tensor(&format!("{prefix}.oqh_rscale"))?
+                    };
+                    OqhSwitchLinear::from_row_scale(weight, rscale, signs, bits)?
+                };
+                Ok(SwitchLinear::Oqh(sw))
+            }
+            LinearWeightKind::Trellis { .. } => Err(MlxError::InvalidArg(format!(
+                "Trellis expert bank '{prefix}' must be loaded via load_trellis_experts / load_trellis_moe"
+            ))),
         }
     }
 
@@ -517,6 +761,11 @@ impl SafetensorsLoader {
                         mode,
                     ),
                 ))
+            }
+            LinearWeightKind::OqhV1 { .. } | LinearWeightKind::Trellis { .. } => {
+                Err(MlxError::InvalidArg(format!(
+                    "embedding table '{prefix}' cannot use oQh/Trellis carrier"
+                )))
             }
         }
     }

@@ -2116,9 +2116,7 @@ impl Qwen4Model {
             false,
             zero_centered_unshifted,
         )?;
-        let lm_head = if !config.tie_word_embeddings
-            && loader.contains(&format!("{lm_head_prefix}.weight"))
-        {
+        let lm_head = if !config.tie_word_embeddings && loader.has_linear(lm_head_prefix) {
             Some(loader.load_linear(lm_head_prefix)?)
         } else {
             None
@@ -2142,7 +2140,7 @@ impl Qwen4Model {
                 if one_based >= 1 {
                     let layer_idx = (one_based - 1) as usize;
                     let ple_prefix = format!("{model_prefix}.layers.{layer_idx}.ple");
-                    if loader.contains(&format!("{ple_prefix}.key_proj.weight")) {
+                    if loader.has_linear(&format!("{ple_prefix}.key_proj")) {
                         let ple_cfg = PleConfig::from_text_config(tc, layer_idx)?;
                         let ple = Qwen4PleLayer::load(
                             &loader,
@@ -3288,7 +3286,7 @@ fn detect_weight_prefixes(loader: &SafetensorsLoader) -> (&'static str, &'static
         "model"
     };
 
-    let lm_head_prefix = if loader.contains("language_model.lm_head.weight") {
+    let lm_head_prefix = if loader.has_linear("language_model.lm_head") {
         "language_model.lm_head"
     } else {
         "lm_head"

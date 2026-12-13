@@ -5,6 +5,7 @@ use crate::kernels::verify_qmm::{
     grouped_linear_forward, quantized_linear_forward_dispatched, swiglu_mlp_forward_dispatched,
 };
 use crate::ops;
+use crate::oqh::{OqhLinear, TrellisLinear};
 use crate::quant::QuantMode;
 
 /// Dense linear projection `y = x @ weight^T + bias`.
@@ -397,12 +398,15 @@ impl QuantizedLinear {
 }
 
 /// Polymorphic linear layer wrapping dense [`Linear`], MLX [`QuantizedLinear`],
-/// or on-the-fly GGUF `MDGG0001` [`GgufLinear`].
+/// on-the-fly GGUF `MDGG0001` [`GgufLinear`], `oQh v1` [`OqhLinear`], or
+/// `oQh v2` FITQ 16x16 [`TrellisLinear`].
 #[derive(Debug, Clone)]
 pub enum MaybeQuantizedLinear {
     Dense(Linear),
     Quantized(QuantizedLinear),
     Gguf(GgufLinear),
+    Oqh(OqhLinear),
+    Trellis(TrellisLinear),
 }
 
 impl MaybeQuantizedLinear {
@@ -411,13 +415,15 @@ impl MaybeQuantizedLinear {
             Self::Dense(l) => l.forward(x),
             Self::Quantized(ql) => ql.forward(x),
             Self::Gguf(gl) => gl.forward(x),
+            Self::Oqh(ol) => ol.forward(x),
+            Self::Trellis(tl) => tl.forward(x),
         }
     }
 
     /// Projects `x` through multiple linear layers sharing the same input,
     /// fusing compatible quantized subsets into a single Metal launch
     /// (`row_exact_qmv` or `vk_group_sg8`) while safely handling mixed carriers
-    /// (e.g. Dense + Quantized + Gguf or heterogeneous bit-widths / group sizes).
+    /// (e.g. Dense + Quantized + Gguf + Oqh + Trellis or heterogeneous bit-widths / group sizes).
     pub fn grouped_forward(
         layers: &[&MaybeQuantizedLinear],
         x: &MlxArray,
@@ -437,7 +443,10 @@ impl MaybeQuantizedLinear {
     }
 
     pub fn is_quantized(&self) -> bool {
-        matches!(self, Self::Quantized(_) | Self::Gguf(_))
+        matches!(
+            self,
+            Self::Quantized(_) | Self::Gguf(_) | Self::Oqh(_) | Self::Trellis(_)
+        )
     }
 
     pub fn in_features(&self) -> i32 {
@@ -445,6 +454,8 @@ impl MaybeQuantizedLinear {
             Self::Dense(l) => l.in_features(),
             Self::Quantized(ql) => ql.in_features(),
             Self::Gguf(gl) => gl.in_features(),
+            Self::Oqh(ol) => ol.in_features(),
+            Self::Trellis(tl) => tl.in_features(),
         }
     }
 
@@ -453,6 +464,8 @@ impl MaybeQuantizedLinear {
             Self::Dense(l) => l.out_features(),
             Self::Quantized(ql) => ql.out_features(),
             Self::Gguf(gl) => gl.out_features(),
+            Self::Oqh(ol) => ol.out_features(),
+            Self::Trellis(tl) => tl.out_features(),
         }
     }
 
@@ -479,12 +492,14 @@ impl MaybeQuantizedLinear {
                 }
             }
             Self::Gguf(gl) => gl.collect_eval_arrays(out),
+            Self::Oqh(ol) => ol.collect_eval_arrays(out),
+            Self::Trellis(tl) => tl.collect_eval_arrays(out),
         }
     }
 
     /// Evaluates all underlying MLX weight/scale/bias arrays.
     pub fn eval_weights(&self) -> Result<(), MlxError> {
-        let mut refs = Vec::with_capacity(5);
+        let mut refs = Vec::with_capacity(8);
         self.collect_eval_arrays(&mut refs);
         eval(&refs)
     }
@@ -495,10 +510,12 @@ impl MaybeQuantizedLinear {
             Self::Dense(l) => l.weight.dtype(),
             Self::Quantized(ql) => ql.scales.dtype(),
             Self::Gguf(gl) => gl.activation_dtype(),
+            Self::Oqh(ol) => ol.activation_dtype(),
+            Self::Trellis(tl) => tl.activation_dtype(),
         }
     }
 
-    /// Concatenates homogeneous dense, quantized, or GGUF layers along `axis=0` (out_features).
+    /// Concatenates homogeneous dense, quantized, GGUF, oQh v1, or Trellis layers along `axis=0` (out_features).
     pub fn concat_out_features(layers: &[&MaybeQuantizedLinear]) -> Result<Self, MlxError> {
         if layers.is_empty() {
             return Err(MlxError::InvalidArg(
@@ -511,9 +528,9 @@ impl MaybeQuantizedLinear {
                 for l in layers {
                     match l {
                         Self::Dense(d) => dense.push(d),
-                        Self::Quantized(_) | Self::Gguf(_) => {
+                        _ => {
                             return Err(MlxError::InvalidArg(
-                                "cannot concat mixed Dense and Quantized/GGUF linear layers".into(),
+                                "cannot concat mixed Dense and non-Dense linear layers".into(),
                             ));
                         }
                     }
@@ -525,9 +542,10 @@ impl MaybeQuantizedLinear {
                 for l in layers {
                     match l {
                         Self::Quantized(q) => quant.push(q),
-                        Self::Dense(_) | Self::Gguf(_) => {
+                        _ => {
                             return Err(MlxError::InvalidArg(
-                                "cannot concat mixed Quantized and Dense/GGUF linear layers".into(),
+                                "cannot concat mixed Quantized and non-Quantized linear layers"
+                                    .into(),
                             ));
                         }
                     }
@@ -539,14 +557,42 @@ impl MaybeQuantizedLinear {
                 for l in layers {
                     match l {
                         Self::Gguf(g) => gguf.push(g),
-                        Self::Dense(_) | Self::Quantized(_) => {
+                        _ => {
                             return Err(MlxError::InvalidArg(
-                                "cannot concat mixed GGUF and Dense/Quantized linear layers".into(),
+                                "cannot concat mixed GGUF and non-GGUF linear layers".into(),
                             ));
                         }
                     }
                 }
                 Ok(Self::Gguf(GgufLinear::concat_out_features(&gguf)?))
+            }
+            Self::Oqh(_) => {
+                let mut oqh = Vec::with_capacity(layers.len());
+                for l in layers {
+                    match l {
+                        Self::Oqh(o) => oqh.push(o),
+                        _ => {
+                            return Err(MlxError::InvalidArg(
+                                "cannot concat mixed Oqh and non-Oqh linear layers".into(),
+                            ));
+                        }
+                    }
+                }
+                Ok(Self::Oqh(OqhLinear::concat_out_features(&oqh)?))
+            }
+            Self::Trellis(_) => {
+                let mut trellis = Vec::with_capacity(layers.len());
+                for l in layers {
+                    match l {
+                        Self::Trellis(t) => trellis.push(t),
+                        _ => {
+                            return Err(MlxError::InvalidArg(
+                                "cannot concat mixed Trellis and non-Trellis linear layers".into(),
+                            ));
+                        }
+                    }
+                }
+                Ok(Self::Trellis(TrellisLinear::concat_out_features(&trellis)?))
             }
         }
     }

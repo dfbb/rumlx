@@ -1413,6 +1413,12 @@ impl SsdShardedEmbedding {
                     })
                 }
                 rumlx_mlx::LinearWeightKind::Dense { .. } => None,
+                rumlx_mlx::LinearWeightKind::OqhV1 { .. }
+                | rumlx_mlx::LinearWeightKind::Trellis { .. } => {
+                    return Err(MlxError::Safetensors(format!(
+                        "PLE SSD shard '{base}' cannot use oQh/Trellis carrier"
+                    )));
+                }
             };
 
             shard_specs.push(SsdShardSpec {
@@ -2562,6 +2568,12 @@ impl Qwen4PleLayer {
                         rumlx_mlx::LinearWeightKind::Dense { .. } => {
                             let weight = loader.load_tensor(&format!("{base}.weight"))?;
                             shards.push(InRamShard::Dense { weight });
+                        }
+                        rumlx_mlx::LinearWeightKind::OqhV1 { .. }
+                        | rumlx_mlx::LinearWeightKind::Trellis { .. } => {
+                            return Err(MlxError::Safetensors(format!(
+                                "PLE in-RAM shard '{base}' cannot use oQh/Trellis carrier"
+                            )));
                         }
                     }
                 }

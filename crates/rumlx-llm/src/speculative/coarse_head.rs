@@ -17,7 +17,7 @@ use std::cell::Cell;
 
 use rumlx_mlx::{
     Dtype, GpuSamplingConfig, MaybeQuantizedLinear, MlxArray, MlxError, QuantMode, QuantizedLinear,
-    apply_min_p, apply_top_k, apply_top_p, eval, ops,
+    apply_min_p, apply_top_k, apply_top_p, eval, ops, oqh_rotate,
 };
 
 /// Coarse draft projection quantization bit-width (3-bit).
@@ -76,15 +76,19 @@ pub struct CoarseDraftHead {
     coarse: QuantizedLinear,
     vocab_size: i32,
     hidden_size: i32,
+    /// When built from an `oQh v1` head, stores `(oqh_signs, block)` so both coarse screening
+    /// and exact per-request rescoring operate natively in the Hadamard-rotated basis.
+    oqh_rotation: Option<(MlxArray, i32)>,
 }
 
 impl CoarseDraftHead {
     /// Attempts to build a 3-bit GS128 coarse draft copy from `lm_head`.
     ///
-    /// - Returns `Ok(Some(Self))` for unbiased `Dense` and `Quantized(QuantMode::Affine)`
-    ///   heads whose `in_features % 128 == 0`.
-    /// - Returns `Ok(None)` for non-Affine quantization modes (`Nvfp4`, `Mxfp4`, `Mxfp8`),
-    ///   biased heads, or incompatible input dimensions.
+    /// - Returns `Ok(Some(Self))` for unbiased `Dense`, `Quantized(QuantMode::Affine)`,
+    ///   and `Oqh` (`oQh v1` row-scale or group-affine) heads whose `in_features % 128 == 0`.
+    /// - Returns `Ok(None)` for `Trellis` (`oQh v2` FITQ 16x16 Trellis), GGUF, non-Affine
+    ///   quantization modes (`Nvfp4`, `Mxfp4`, `Mxfp8`), biased heads, or incompatible
+    ///   input dimensions.
     pub fn build(lm_head: &MaybeQuantizedLinear) -> Result<Option<Self>, MlxError> {
         let in_features = lm_head.in_features();
         let vocab_size = lm_head.out_features();
@@ -92,7 +96,7 @@ impl CoarseDraftHead {
             return Ok(None);
         }
 
-        match lm_head {
+        let oqh_rotation = match lm_head {
             MaybeQuantizedLinear::Dense(linear) => {
                 if linear.bias.is_some() {
                     return Ok(None);
@@ -103,22 +107,29 @@ impl CoarseDraftHead {
                 ) {
                     return Ok(None);
                 }
+                None
             }
             MaybeQuantizedLinear::Quantized(ql) => {
                 if ql.bias.is_some() {
                     return Ok(None);
                 }
                 match ql.mode {
-                    QuantMode::Affine => {}
+                    QuantMode::Affine => None,
                     QuantMode::Nvfp4 | QuantMode::Mxfp4 | QuantMode::Mxfp8 => {
                         return Ok(None);
                     }
                 }
             }
-            MaybeQuantizedLinear::Gguf(_) => {
+            MaybeQuantizedLinear::Oqh(oqh) => {
+                if oqh.bias.is_some() {
+                    return Ok(None);
+                }
+                Some((oqh.oqh_signs.clone(), oqh.block))
+            }
+            MaybeQuantizedLinear::Gguf(_) | MaybeQuantizedLinear::Trellis(_) => {
                 return Ok(None);
             }
-        }
+        };
 
         let mut w_parts: Vec<MlxArray> = Vec::new();
         let mut s_parts: Vec<MlxArray> = Vec::new();
@@ -153,7 +164,16 @@ impl CoarseDraftHead {
                         None,
                     )?
                 }
-                MaybeQuantizedLinear::Gguf(_) => return Ok(None),
+                MaybeQuantizedLinear::Oqh(oqh) => {
+                    let chunk_dt = match oqh.activation_dtype() {
+                        Dtype::Float16 => Dtype::Float16,
+                        _ => Dtype::BFloat16,
+                    };
+                    oqh.dequantize_rotated_rows(start, end, chunk_dt)?
+                }
+                MaybeQuantizedLinear::Gguf(_) | MaybeQuantizedLinear::Trellis(_) => {
+                    return Ok(None);
+                }
             };
 
             let (cw, cs, cb_opt) = ops::quantize(
@@ -204,6 +224,7 @@ impl CoarseDraftHead {
             coarse,
             vocab_size,
             hidden_size: in_features,
+            oqh_rotation,
         }))
     }
 
@@ -270,8 +291,25 @@ impl CoarseDraftHead {
             ));
         }
 
+        let h_screen = match &self.oqh_rotation {
+            Some((signs, block)) => {
+                let target_dt = if matches!(h_2d.dtype(), Dtype::BFloat16 | Dtype::Float16) {
+                    h_2d.dtype()
+                } else {
+                    Dtype::BFloat16
+                };
+                let h_cast = if h_2d.dtype() == target_dt {
+                    h_2d.clone()
+                } else {
+                    h_2d.astype(target_dt)?
+                };
+                oqh_rotate(&h_cast, signs, *block)?
+            }
+            None => h_2d.clone(),
+        };
+
         let k = (top_k.max(1) as i32).min(self.vocab_size);
-        let approx = self.coarse.forward(&h_2d)?; // [B, V]
+        let approx = self.coarse.forward(&h_screen)?; // [B, V]
         let candidate_ids = if k < self.vocab_size {
             if rumlx_mlx::metal_is_available()
                 && k <= 64
@@ -296,7 +334,7 @@ impl CoarseDraftHead {
 
         let mut rescored_rows: Vec<MlxArray> = Vec::with_capacity(batch as usize);
         for b in 0..batch {
-            let h_row = h_2d.slice_axis(0, b, b + 1)?; // [1, H]
+            let h_row = h_screen.slice_axis(0, b, b + 1)?; // [1, H] (rotated if oQh v1)
             let ids_row = candidate_ids.slice_axis(0, b, b + 1)?.reshape(&[k])?; // [K]
 
             let exact_row = match lm_head {
@@ -351,9 +389,30 @@ impl CoarseDraftHead {
                     COARSE_RESCORE_QUANTIZED_COUNT.with(|c| c.set(c.get() + 1));
                     out.astype(Dtype::Float32)?
                 }
-                MaybeQuantizedLinear::Gguf(_) => {
+                MaybeQuantizedLinear::Oqh(oqh) => {
+                    let h_rot = if self.oqh_rotation.is_some() {
+                        h_row
+                    } else {
+                        let target_dt = if matches!(h_row.dtype(), Dtype::BFloat16 | Dtype::Float16) {
+                            h_row.dtype()
+                        } else {
+                            Dtype::BFloat16
+                        };
+                        let hc = if h_row.dtype() == target_dt {
+                            h_row
+                        } else {
+                            h_row.astype(target_dt)?
+                        };
+                        oqh_rotate(&hc, &oqh.oqh_signs, oqh.block)?
+                    };
+                    let out = oqh.rescore_rotated_rows(&h_rot, &ids_row)?;
+                    COARSE_RESCORE_QUANTIZED_COUNT.with(|c| c.set(c.get() + 1));
+                    out.astype(Dtype::Float32)?
+                }
+                MaybeQuantizedLinear::Gguf(_) | MaybeQuantizedLinear::Trellis(_) => {
                     return Err(MlxError::InvalidArg(
-                        "CoarseDraftHead::rescore_topk does not support GGUF linear weights".into(),
+                        "CoarseDraftHead::rescore_topk does not support GGUF or oQh v2 Trellis weights"
+                            .into(),
                     ));
                 }
             };

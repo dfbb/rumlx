@@ -256,6 +256,12 @@ impl MlxArray {
         self.raw
     }
 
+    /// Returns MLX's unique per-array descriptor identity (`mlx::core::array::id()`).
+    #[inline]
+    pub fn array_id(&self) -> u64 {
+        unsafe { mlx_sys::rumlx_array_id(self.raw) }
+    }
+
     /// Creates an empty placeholder `mlx_array` (used internally as an FFI out-param).
     #[inline]
     pub(crate) fn new_empty_raw() -> mlx_sys::mlx_array {

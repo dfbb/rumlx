@@ -527,6 +527,245 @@ int rumlx_prim_nvfp4_kv_dequant(
     int out_dtype,
     const mlx_stream s);
 
+/**
+ * Returns MLX's unique per-array identity (`mlx::core::array::id()`).
+ */
+uint64_t rumlx_array_id(const mlx_array a);
+
+/**
+ * Registers the embedded Metal 4.0 NAX runtime-JIT shader source for
+ * `oQh v2 Trellis` (`trellis_nax.metal`, plural `execution_simdgroups<4>`).
+ * Only invoked when `has_metal4_nax()` is true.
+ */
+int rumlx_primitives_set_trellis_nax_jit_source(
+    const char* trellis_nax_src,
+    size_t trellis_nax_len);
+
+/* ============================================================================
+ * oQh v1 Primitives (`rumlx_mlx_base.metallib`, `oqh_v1.metal`)
+ * ============================================================================ */
+
+int rumlx_prim_oqh_qmv(
+    mlx_array* res,
+    const mlx_array x,
+    const mlx_array w,
+    const mlx_array rscale,
+    const mlx_array w_b,
+    const mlx_array rscale_b,
+    int bits,
+    bool has_pair,
+    const mlx_stream s);
+
+int rumlx_prim_oqh_gather_qmv(
+    mlx_array* res,
+    const mlx_array x,
+    const mlx_array w,
+    const mlx_array rscale,
+    const mlx_array indices,
+    const mlx_array w_b,
+    const mlx_array rscale_b,
+    int bits,
+    bool has_pair,
+    const mlx_stream s);
+
+int rumlx_prim_oqh_rmsnorm_had(
+    mlx_array* out_rot,
+    mlx_array* out_plain,
+    const mlx_array x,
+    const mlx_array weight,
+    const mlx_array signs,
+    float eps,
+    const mlx_stream s);
+
+int rumlx_prim_oqh_act_had(
+    mlx_array* res,
+    const mlx_array a,
+    const mlx_array b,
+    const mlx_array signs,
+    int block,
+    int mode,
+    bool split,
+    float limit,
+    const mlx_stream s);
+
+int rumlx_prim_oqh_gnorm_had(
+    mlx_array* out_rot,
+    mlx_array* out_plain,
+    const mlx_array x,
+    const mlx_array z,
+    const mlx_array weight,
+    const mlx_array signs,
+    float eps,
+    int block,
+    int gate_act,
+    const mlx_stream s);
+
+/* ============================================================================
+ * oQh v2 FITQ 16x16 Trellis Primitives (`trellis_v2.metal` + `trellis_nax.metal`)
+ * ============================================================================ */
+
+int rumlx_prim_trellis_dense_gemv(
+    mlx_array* res,
+    const mlx_array words,
+    const mlx_array x,
+    const mlx_array isign,
+    const mlx_array osign,
+    const mlx_array rs,
+    int code_id,
+    int n_out,
+    int k_in,
+    int rot_in,
+    const mlx_stream s);
+
+int rumlx_prim_trellis_rotate(
+    mlx_array* out_xr,
+    mlx_array* out_xsum,
+    const mlx_array x,
+    const mlx_array isign,
+    int rot_in,
+    int pad_m,
+    const mlx_stream s);
+
+int rumlx_prim_trellis_dense_gemm(
+    mlx_array* res,
+    const mlx_array words,
+    const mlx_array xr,
+    const mlx_array xsum,
+    const mlx_array rs,
+    const mlx_array osign,
+    int code_id,
+    int m_rows,
+    int n_out,
+    int k_in,
+    int rot_in,
+    bool use_nax,
+    const mlx_stream s);
+
+int rumlx_prim_trellis_dequant(
+    mlx_array* res,
+    const mlx_array words,
+    const mlx_array rs,
+    const mlx_array isign,
+    const mlx_array osign,
+    int code_id,
+    int n_out,
+    int k_in,
+    int rot_in,
+    const mlx_stream s);
+
+int rumlx_prim_trellis_moe_decode_gu(
+    mlx_array* res,
+    const mlx_array w_view1,
+    const mlx_array rs,
+    const mlx_array os,
+    const mlx_array wsh,
+    const mlx_array isg,
+    const mlx_array x,
+    const mlx_array inds,
+    const mlx_array gw,
+    int code_id,
+    int shared_code_id,
+    int hidden,
+    int inter,
+    int num_experts,
+    int top_k,
+    bool has_shared,
+    const mlx_stream s);
+
+int rumlx_prim_trellis_moe_decode_dn(
+    mlx_array* res,
+    const mlx_array w_view1,
+    const mlx_array rs,
+    const mlx_array os,
+    const mlx_array isx,
+    const mlx_array wsh,
+    const mlx_array parts,
+    const mlx_array inds,
+    const mlx_array scores,
+    const mlx_array residual,
+    int code_id,
+    int shared_code_id,
+    int hidden,
+    int inter,
+    int num_experts,
+    int top_k,
+    bool has_shared,
+    bool has_residual,
+    bool sum_slots,
+    int act_kind,
+    float act_p0,
+    float act_p1,
+    int out_dtype,
+    const mlx_stream s);
+
+int rumlx_prim_trellis_moe_plan(
+    mlx_array* out_tiles,
+    mlx_array* out_inv,
+    const mlx_array order,
+    const mlx_array flat,
+    int num_experts,
+    int bm,
+    int p_rows,
+    int tmax,
+    const mlx_stream s);
+
+int rumlx_prim_trellis_moe_act_rotate(
+    mlx_array* out_hr,
+    mlx_array* out_hs,
+    const mlx_array gu,
+    const mlx_array order,
+    const mlx_array flat,
+    const mlx_array isx,
+    int p_rows,
+    int inter,
+    int rot_dn,
+    int num_experts,
+    bool has_shared,
+    int act_kind,
+    float act_p0,
+    float act_p1,
+    const mlx_stream s);
+
+int rumlx_prim_trellis_moe_gemm(
+    mlx_array* res,
+    const mlx_array w_view1,
+    const mlx_array wsh,
+    const mlx_array x,
+    const mlx_array xsum,
+    const mlx_array rs,
+    const mlx_array rssh,
+    const mlx_array os,
+    const mlx_array ossh,
+    const mlx_array tiles,
+    const mlx_array order,
+    const mlx_array scores,
+    const mlx_array sgl,
+    int code_id,
+    int shared_code_id,
+    int n_out,
+    int k_in,
+    int rot_in,
+    int num_experts,
+    int topk1,
+    bool has_shared,
+    bool is_down,
+    int bm,
+    int p_rows,
+    bool use_nax,
+    const mlx_stream s);
+
+int rumlx_prim_trellis_moe_combine(
+    mlx_array* res,
+    const mlx_array residual,
+    const mlx_array contrib,
+    const mlx_array inv,
+    int m_rows,
+    int hidden,
+    int topk1,
+    bool has_residual,
+    int out_dtype,
+    const mlx_stream s);
+
 #ifdef __cplusplus
 }
 #endif

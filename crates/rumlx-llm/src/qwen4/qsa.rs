@@ -864,7 +864,7 @@ impl QsaIndexer {
             group_size: None,
             compute_f32: false,
         };
-        let projection = if loader.contains(&format!("{prefix}.index_qk_proj.weight")) {
+        let projection = if loader.has_linear(&format!("{prefix}.index_qk_proj")) {
             QsaIndexerProjection::Fused(loader.load_linear(&format!("{prefix}.index_qk_proj"))?)
         } else {
             QsaIndexerProjection::Separate {
@@ -2014,9 +2014,9 @@ impl QsaAttention {
         )?;
 
         let idx_prefix = format!("{prefix}.indexer");
-        let indexer = if loader.contains(&format!("{idx_prefix}.index_qk_proj.weight"))
-            || (loader.contains(&format!("{idx_prefix}.q_proj.weight"))
-                && loader.contains(&format!("{idx_prefix}.k_proj.weight")))
+        let indexer = if loader.has_linear(&format!("{idx_prefix}.index_qk_proj"))
+            || (loader.has_linear(&format!("{idx_prefix}.q_proj"))
+                && loader.has_linear(&format!("{idx_prefix}.k_proj")))
         {
             Some(QsaIndexer::load(
                 loader,

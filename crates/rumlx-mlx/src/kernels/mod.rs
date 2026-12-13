@@ -3,9 +3,11 @@ pub mod elementwise;
 pub mod gguf;
 pub mod hc;
 pub mod moe;
+pub mod oqh;
 pub mod qsa;
 pub mod quant_kv;
 pub mod sampling;
+pub mod trellis;
 pub mod verify_qmm;
 
 pub use deltanet::{
@@ -29,6 +31,19 @@ pub use moe::{
     MoeQuantBankView, MoeSharedExpertBundle, make_one_expert_view, moe_routed_decode_verify,
     moe_routed_decode_verify_inline_router, moe_weighted_sum_tiled, qmv_fast_layout, router_gemv,
     router_gemv_topk, router_softmax_topk,
+};
+pub use oqh::{
+    GatedNormAct, oqh_act_pair_had, oqh_act_split_had, oqh_dequantize_group_affine,
+    oqh_dequantize_group_affine_rotated, oqh_dequantize_row_scale,
+    oqh_dequantize_row_scale_rotated, oqh_gather_qmm, oqh_gather_qmv, oqh_gnorm_had, oqh_qmm,
+    oqh_qmv, oqh_rmsnorm_had, oqh_rotate,
+};
+pub use trellis::{
+    TRELLIS_DECODE_MAX_M, TRELLIS_MOE_DECODE_ROWS, TRELLIS_ROT_OUT, TrellisActivation,
+    TrellisCode, reset_trellis_dispatch_counts, trellis_dense_gemm, trellis_dense_gemv,
+    trellis_dequant, trellis_moe_act_rotate, trellis_moe_combine, trellis_moe_decode_dn,
+    trellis_moe_decode_gu, trellis_moe_gemm, trellis_moe_plan, trellis_nax_dispatch_count,
+    trellis_rot_in_for, trellis_rotate, trellis_simd_dispatch_count,
 };
 pub use qsa::{
     QsaPrepRope, QsaTopkSelection, prep_qk_mrope_fused, qsa_indexer_score_topk,

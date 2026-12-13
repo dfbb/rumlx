@@ -33,6 +33,9 @@ pub const RUMLX_M5_GATHER_QMM_NAX_METAL_SRC: &str =
     include_str!("../metal/nax_jit_src/m5_gather_qmm_nax.metal");
 pub const RUMLX_OQ_A8_NAX_METAL_SRC: &str =
     include_str!("../metal/nax_jit_src/oq_a8_nax.metal");
+/// Embedded Metal 4.0 NAX runtime-JIT shader source for oQh v2 Trellis (`execution_simdgroups<4>`).
+pub const RUMLX_TRELLIS_NAX_METAL_SRC: &str =
+    include_str!("../metal/nax_jit_src/trellis_nax.metal");
 
 unsafe extern "C" {
     /// Overrides MLX's default `mlx.metallib` search path.
@@ -438,6 +441,245 @@ unsafe extern "C" {
         res: *mut mlx_array,
         codes: mlx_array,
         scales: mlx_array,
+        out_dtype: c_int,
+        s: mlx_stream,
+    ) -> c_int;
+
+    pub fn rumlx_array_id(a: mlx_array) -> u64;
+
+    pub fn rumlx_primitives_set_trellis_nax_jit_source(
+        trellis_nax_src: *const c_char,
+        trellis_nax_len: usize,
+    ) -> c_int;
+
+    pub fn rumlx_prim_oqh_qmv(
+        res: *mut mlx_array,
+        x: mlx_array,
+        w: mlx_array,
+        rscale: mlx_array,
+        w_b: mlx_array,
+        rscale_b: mlx_array,
+        bits: c_int,
+        has_pair: bool,
+        s: mlx_stream,
+    ) -> c_int;
+
+    pub fn rumlx_prim_oqh_gather_qmv(
+        res: *mut mlx_array,
+        x: mlx_array,
+        w: mlx_array,
+        rscale: mlx_array,
+        indices: mlx_array,
+        w_b: mlx_array,
+        rscale_b: mlx_array,
+        bits: c_int,
+        has_pair: bool,
+        s: mlx_stream,
+    ) -> c_int;
+
+    pub fn rumlx_prim_oqh_rmsnorm_had(
+        out_rot: *mut mlx_array,
+        out_plain: *mut mlx_array,
+        x: mlx_array,
+        weight: mlx_array,
+        signs: mlx_array,
+        eps: f32,
+        s: mlx_stream,
+    ) -> c_int;
+
+    pub fn rumlx_prim_oqh_act_had(
+        res: *mut mlx_array,
+        a: mlx_array,
+        b: mlx_array,
+        signs: mlx_array,
+        block: c_int,
+        mode: c_int,
+        split: bool,
+        limit: f32,
+        s: mlx_stream,
+    ) -> c_int;
+
+    pub fn rumlx_prim_oqh_gnorm_had(
+        out_rot: *mut mlx_array,
+        out_plain: *mut mlx_array,
+        x: mlx_array,
+        z: mlx_array,
+        weight: mlx_array,
+        signs: mlx_array,
+        eps: f32,
+        block: c_int,
+        gate_act: c_int,
+        s: mlx_stream,
+    ) -> c_int;
+
+    pub fn rumlx_prim_trellis_dense_gemv(
+        res: *mut mlx_array,
+        words: mlx_array,
+        x: mlx_array,
+        isign: mlx_array,
+        osign: mlx_array,
+        rs: mlx_array,
+        code_id: c_int,
+        n_out: c_int,
+        k_in: c_int,
+        rot_in: c_int,
+        s: mlx_stream,
+    ) -> c_int;
+
+    pub fn rumlx_prim_trellis_rotate(
+        out_xr: *mut mlx_array,
+        out_xsum: *mut mlx_array,
+        x: mlx_array,
+        isign: mlx_array,
+        rot_in: c_int,
+        pad_m: c_int,
+        s: mlx_stream,
+    ) -> c_int;
+
+    pub fn rumlx_prim_trellis_dense_gemm(
+        res: *mut mlx_array,
+        words: mlx_array,
+        xr: mlx_array,
+        xsum: mlx_array,
+        rs: mlx_array,
+        osign: mlx_array,
+        code_id: c_int,
+        m_rows: c_int,
+        n_out: c_int,
+        k_in: c_int,
+        rot_in: c_int,
+        use_nax: bool,
+        s: mlx_stream,
+    ) -> c_int;
+
+    pub fn rumlx_prim_trellis_dequant(
+        res: *mut mlx_array,
+        words: mlx_array,
+        rs: mlx_array,
+        isign: mlx_array,
+        osign: mlx_array,
+        code_id: c_int,
+        n_out: c_int,
+        k_in: c_int,
+        rot_in: c_int,
+        s: mlx_stream,
+    ) -> c_int;
+
+    pub fn rumlx_prim_trellis_moe_decode_gu(
+        res: *mut mlx_array,
+        w_view1: mlx_array,
+        rs: mlx_array,
+        os: mlx_array,
+        wsh: mlx_array,
+        isg: mlx_array,
+        x: mlx_array,
+        inds: mlx_array,
+        gw: mlx_array,
+        code_id: c_int,
+        shared_code_id: c_int,
+        hidden: c_int,
+        inter: c_int,
+        num_experts: c_int,
+        top_k: c_int,
+        has_shared: bool,
+        s: mlx_stream,
+    ) -> c_int;
+
+    pub fn rumlx_prim_trellis_moe_decode_dn(
+        res: *mut mlx_array,
+        w_view1: mlx_array,
+        rs: mlx_array,
+        os: mlx_array,
+        isx: mlx_array,
+        wsh: mlx_array,
+        parts: mlx_array,
+        inds: mlx_array,
+        scores: mlx_array,
+        residual: mlx_array,
+        code_id: c_int,
+        shared_code_id: c_int,
+        hidden: c_int,
+        inter: c_int,
+        num_experts: c_int,
+        top_k: c_int,
+        has_shared: bool,
+        has_residual: bool,
+        sum_slots: bool,
+        act_kind: c_int,
+        act_p0: f32,
+        act_p1: f32,
+        out_dtype: c_int,
+        s: mlx_stream,
+    ) -> c_int;
+
+    pub fn rumlx_prim_trellis_moe_plan(
+        out_tiles: *mut mlx_array,
+        out_inv: *mut mlx_array,
+        order: mlx_array,
+        flat: mlx_array,
+        num_experts: c_int,
+        bm: c_int,
+        p_rows: c_int,
+        tmax: c_int,
+        s: mlx_stream,
+    ) -> c_int;
+
+    pub fn rumlx_prim_trellis_moe_act_rotate(
+        out_hr: *mut mlx_array,
+        out_hs: *mut mlx_array,
+        gu: mlx_array,
+        order: mlx_array,
+        flat: mlx_array,
+        isx: mlx_array,
+        p_rows: c_int,
+        inter: c_int,
+        rot_dn: c_int,
+        num_experts: c_int,
+        has_shared: bool,
+        act_kind: c_int,
+        act_p0: f32,
+        act_p1: f32,
+        s: mlx_stream,
+    ) -> c_int;
+
+    pub fn rumlx_prim_trellis_moe_gemm(
+        res: *mut mlx_array,
+        w_view1: mlx_array,
+        wsh: mlx_array,
+        x: mlx_array,
+        xsum: mlx_array,
+        rs: mlx_array,
+        rssh: mlx_array,
+        os: mlx_array,
+        ossh: mlx_array,
+        tiles: mlx_array,
+        order: mlx_array,
+        scores: mlx_array,
+        sgl: mlx_array,
+        code_id: c_int,
+        shared_code_id: c_int,
+        n_out: c_int,
+        k_in: c_int,
+        rot_in: c_int,
+        num_experts: c_int,
+        topk1: c_int,
+        has_shared: bool,
+        is_down: bool,
+        bm: c_int,
+        p_rows: c_int,
+        use_nax: bool,
+        s: mlx_stream,
+    ) -> c_int;
+
+    pub fn rumlx_prim_trellis_moe_combine(
+        res: *mut mlx_array,
+        residual: mlx_array,
+        contrib: mlx_array,
+        inv: mlx_array,
+        m_rows: c_int,
+        hidden: c_int,
+        topk1: c_int,
+        has_residual: bool,
         out_dtype: c_int,
         s: mlx_stream,
     ) -> c_int;

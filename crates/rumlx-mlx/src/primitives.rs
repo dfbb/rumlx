@@ -1314,3 +1314,674 @@ pub fn nvfp4_kv_dequant_prim(
     }
     Ok(unsafe { MlxArray::from_raw(res) })
 }
+
+// ============================================================================
+// oQh v1 Primitives (`rumlx_mlx_base.metallib`, `oqh_v1.metal`)
+// ============================================================================
+
+/// Metal 3.2 oQh v1 row-scale QMV (`bits in {2, 3, 4, 5, 6, 8}`, optional fused pair).
+#[allow(clippy::too_many_arguments)]
+pub fn oqh_qmv_prim(
+    x: &MlxArray,
+    w: &MlxArray,
+    rscale: &MlxArray,
+    pair: Option<(&MlxArray, &MlxArray)>,
+    bits: i32,
+) -> Result<MlxArray, MlxError> {
+    let _ = ensure_all_metallibs_loaded()?;
+    let (wb, rsb, has_pair) = match pair {
+        Some((wb, rsb)) => (wb, rsb, true),
+        None => (w, rscale, false),
+    };
+    let mut res = MlxArray::new_empty_raw();
+    clear_last_error();
+    let rc = unsafe {
+        mlx_sys::rumlx_prim_oqh_qmv(
+            &mut res,
+            x.raw(),
+            w.raw(),
+            rscale.raw(),
+            wb.raw(),
+            rsb.raw(),
+            bits as c_int,
+            has_pair,
+            default_gpu_stream(),
+        )
+    };
+    if let Err(e) = check_status(rc, "rumlx_prim_oqh_qmv") {
+        unsafe { mlx_sys::mlx_array_free(res) };
+        return Err(e);
+    }
+    Ok(unsafe { MlxArray::from_raw(res) })
+}
+
+/// Metal 3.2 oQh v1 row-scale routed-expert gather QMV (`bits in {2, 3, 4, 5, 6, 8}`, optional pair).
+#[allow(clippy::too_many_arguments)]
+pub fn oqh_gather_qmv_prim(
+    x: &MlxArray,
+    w: &MlxArray,
+    rscale: &MlxArray,
+    indices: &MlxArray,
+    pair: Option<(&MlxArray, &MlxArray)>,
+    bits: i32,
+) -> Result<MlxArray, MlxError> {
+    let _ = ensure_all_metallibs_loaded()?;
+    let (wb, rsb, has_pair) = match pair {
+        Some((wb, rsb)) => (wb, rsb, true),
+        None => (w, rscale, false),
+    };
+    let mut res = MlxArray::new_empty_raw();
+    clear_last_error();
+    let rc = unsafe {
+        mlx_sys::rumlx_prim_oqh_gather_qmv(
+            &mut res,
+            x.raw(),
+            w.raw(),
+            rscale.raw(),
+            indices.raw(),
+            wb.raw(),
+            rsb.raw(),
+            bits as c_int,
+            has_pair,
+            default_gpu_stream(),
+        )
+    };
+    if let Err(e) = check_status(rc, "rumlx_prim_oqh_gather_qmv") {
+        unsafe { mlx_sys::mlx_array_free(res) };
+        return Err(e);
+    }
+    Ok(unsafe { MlxArray::from_raw(res) })
+}
+
+/// Metal 3.2 oQh v1 row RMSNorm + 256-wide block FWHT (`D % 256 == 0 && D <= 8192`).
+/// Returns `(rotated, plain)`.
+pub fn oqh_rmsnorm_had_prim(
+    x: &MlxArray,
+    weight: &MlxArray,
+    signs: &MlxArray,
+    eps: f32,
+) -> Result<(MlxArray, MlxArray), MlxError> {
+    let _ = ensure_all_metallibs_loaded()?;
+    let mut out_rot = MlxArray::new_empty_raw();
+    let mut out_plain = MlxArray::new_empty_raw();
+    clear_last_error();
+    let rc = unsafe {
+        mlx_sys::rumlx_prim_oqh_rmsnorm_had(
+            &mut out_rot,
+            &mut out_plain,
+            x.raw(),
+            weight.raw(),
+            signs.raw(),
+            eps,
+            default_gpu_stream(),
+        )
+    };
+    if let Err(e) = check_status(rc, "rumlx_prim_oqh_rmsnorm_had") {
+        unsafe {
+            mlx_sys::mlx_array_free(out_rot);
+            mlx_sys::mlx_array_free(out_plain);
+        }
+        return Err(e);
+    }
+    Ok((
+        unsafe { MlxArray::from_raw(out_rot) },
+        unsafe { MlxArray::from_raw(out_plain) },
+    ))
+}
+
+/// Metal 3.2 oQh v1 producer activation / pure rotation + block FWHT (`block in {128, 256}`,
+/// `mode in {0=SwiGLU, 2=ClampedSwiGLU, 3=Rotate}`).
+#[allow(clippy::too_many_arguments)]
+pub fn oqh_act_had_prim(
+    a: &MlxArray,
+    b: Option<&MlxArray>,
+    signs: &MlxArray,
+    block: i32,
+    mode: i32,
+    split: bool,
+    limit: f32,
+) -> Result<MlxArray, MlxError> {
+    let _ = ensure_all_metallibs_loaded()?;
+    let b_ref = b.unwrap_or(a);
+    let mut res = MlxArray::new_empty_raw();
+    clear_last_error();
+    let rc = unsafe {
+        mlx_sys::rumlx_prim_oqh_act_had(
+            &mut res,
+            a.raw(),
+            b_ref.raw(),
+            signs.raw(),
+            block as c_int,
+            mode as c_int,
+            split,
+            limit,
+            default_gpu_stream(),
+        )
+    };
+    if let Err(e) = check_status(rc, "rumlx_prim_oqh_act_had") {
+        unsafe { mlx_sys::mlx_array_free(res) };
+        return Err(e);
+    }
+    Ok(unsafe { MlxArray::from_raw(res) })
+}
+
+/// Metal 3.2 oQh v1 per-head 128 gated RMSNorm + block FWHT.
+/// `gate_act`: `0 = SiLU` (Qwen3.5), `1 = Sigmoid` (Qwen4).
+/// Returns `(rotated, plain)`.
+#[allow(clippy::too_many_arguments)]
+pub fn oqh_gnorm_had_prim(
+    x: &MlxArray,
+    z: &MlxArray,
+    weight: &MlxArray,
+    signs: &MlxArray,
+    eps: f32,
+    block: i32,
+    gate_act: i32,
+) -> Result<(MlxArray, MlxArray), MlxError> {
+    let _ = ensure_all_metallibs_loaded()?;
+    let mut out_rot = MlxArray::new_empty_raw();
+    let mut out_plain = MlxArray::new_empty_raw();
+    clear_last_error();
+    let rc = unsafe {
+        mlx_sys::rumlx_prim_oqh_gnorm_had(
+            &mut out_rot,
+            &mut out_plain,
+            x.raw(),
+            z.raw(),
+            weight.raw(),
+            signs.raw(),
+            eps,
+            block as c_int,
+            gate_act as c_int,
+            default_gpu_stream(),
+        )
+    };
+    if let Err(e) = check_status(rc, "rumlx_prim_oqh_gnorm_had") {
+        unsafe {
+            mlx_sys::mlx_array_free(out_rot);
+            mlx_sys::mlx_array_free(out_plain);
+        }
+        return Err(e);
+    }
+    Ok((
+        unsafe { MlxArray::from_raw(out_rot) },
+        unsafe { MlxArray::from_raw(out_plain) },
+    ))
+}
+
+// ============================================================================
+// oQh v2 FITQ 16x16 Trellis Primitives (`trellis_v2.metal` + `trellis_nax.metal`)
+// ============================================================================
+
+/// Metal 3.2 FITQ 16x16 Trellis dense decode GEMV (`1 <= M <= 4`).
+#[allow(clippy::too_many_arguments)]
+pub fn trellis_dense_gemv_prim(
+    words: &MlxArray,
+    x: &MlxArray,
+    isign: &MlxArray,
+    osign: &MlxArray,
+    rs: &MlxArray,
+    code_id: i32,
+    n_out: i32,
+    k_in: i32,
+    rot_in: i32,
+) -> Result<MlxArray, MlxError> {
+    let _ = ensure_all_metallibs_loaded()?;
+    let mut res = MlxArray::new_empty_raw();
+    clear_last_error();
+    let rc = unsafe {
+        mlx_sys::rumlx_prim_trellis_dense_gemv(
+            &mut res,
+            words.raw(),
+            x.raw(),
+            isign.raw(),
+            osign.raw(),
+            rs.raw(),
+            code_id as c_int,
+            n_out as c_int,
+            k_in as c_int,
+            rot_in as c_int,
+            default_gpu_stream(),
+        )
+    };
+    if let Err(e) = check_status(rc, "rumlx_prim_trellis_dense_gemv") {
+        unsafe { mlx_sys::mlx_array_free(res) };
+        return Err(e);
+    }
+    Ok(unsafe { MlxArray::from_raw(res) })
+}
+
+/// Metal 3.2 FITQ 16x16 Trellis prefill input rotation (`x [M, K] bf16 -> (xr [pad_m, K] fp16, xsum [pad_m, K/XG] f32)`).
+pub fn trellis_rotate_prim(
+    x: &MlxArray,
+    isign: &MlxArray,
+    rot_in: i32,
+    pad_m: i32,
+) -> Result<(MlxArray, MlxArray), MlxError> {
+    let _ = ensure_all_metallibs_loaded()?;
+    let mut out_xr = MlxArray::new_empty_raw();
+    let mut out_xsum = MlxArray::new_empty_raw();
+    clear_last_error();
+    let rc = unsafe {
+        mlx_sys::rumlx_prim_trellis_rotate(
+            &mut out_xr,
+            &mut out_xsum,
+            x.raw(),
+            isign.raw(),
+            rot_in as c_int,
+            pad_m as c_int,
+            default_gpu_stream(),
+        )
+    };
+    if let Err(e) = check_status(rc, "rumlx_prim_trellis_rotate") {
+        unsafe {
+            mlx_sys::mlx_array_free(out_xr);
+            mlx_sys::mlx_array_free(out_xsum);
+        }
+        return Err(e);
+    }
+    Ok((
+        unsafe { MlxArray::from_raw(out_xr) },
+        unsafe { MlxArray::from_raw(out_xsum) },
+    ))
+}
+
+/// FITQ 16x16 Trellis dense prefill GEMM (`use_nax = true` runs Metal 4.0 NAX runtime JIT on M5+;
+/// `use_nax = false` runs Metal 3.2 `trellis_v2.metal`).
+#[allow(clippy::too_many_arguments)]
+pub fn trellis_dense_gemm_prim(
+    words: &MlxArray,
+    xr: &MlxArray,
+    xsum: &MlxArray,
+    rs: &MlxArray,
+    osign: &MlxArray,
+    code_id: i32,
+    m_rows: i32,
+    n_out: i32,
+    k_in: i32,
+    rot_in: i32,
+    use_nax: bool,
+) -> Result<MlxArray, MlxError> {
+    let _ = ensure_all_metallibs_loaded()?;
+    if use_nax && !has_metal4_nax() {
+        return Err(MlxError::InvalidArg(
+            "trellis_dense_gemm_prim(use_nax=true) requires Metal 4 NAX which is unavailable or disabled"
+                .into(),
+        ));
+    }
+    let mut res = MlxArray::new_empty_raw();
+    clear_last_error();
+    let rc = unsafe {
+        mlx_sys::rumlx_prim_trellis_dense_gemm(
+            &mut res,
+            words.raw(),
+            xr.raw(),
+            xsum.raw(),
+            rs.raw(),
+            osign.raw(),
+            code_id as c_int,
+            m_rows as c_int,
+            n_out as c_int,
+            k_in as c_int,
+            rot_in as c_int,
+            use_nax,
+            default_gpu_stream(),
+        )
+    };
+    if let Err(e) = check_status(rc, "rumlx_prim_trellis_dense_gemm") {
+        unsafe { mlx_sys::mlx_array_free(res) };
+        return Err(e);
+    }
+    Ok(unsafe { MlxArray::from_raw(res) })
+}
+
+/// Metal 3.2 FITQ 16x16 Trellis dense weight dequantize (`expand` + `unrotate` -> `[N, K]` BF16).
+#[allow(clippy::too_many_arguments)]
+pub fn trellis_dequant_prim(
+    words: &MlxArray,
+    rs: &MlxArray,
+    isign: &MlxArray,
+    osign: &MlxArray,
+    code_id: i32,
+    n_out: i32,
+    k_in: i32,
+    rot_in: i32,
+) -> Result<MlxArray, MlxError> {
+    let _ = ensure_all_metallibs_loaded()?;
+    let mut res = MlxArray::new_empty_raw();
+    clear_last_error();
+    let rc = unsafe {
+        mlx_sys::rumlx_prim_trellis_dequant(
+            &mut res,
+            words.raw(),
+            rs.raw(),
+            isign.raw(),
+            osign.raw(),
+            code_id as c_int,
+            n_out as c_int,
+            k_in as c_int,
+            rot_in as c_int,
+            default_gpu_stream(),
+        )
+    };
+    if let Err(e) = check_status(rc, "rumlx_prim_trellis_dequant") {
+        unsafe { mlx_sys::mlx_array_free(res) };
+        return Err(e);
+    }
+    Ok(unsafe { MlxArray::from_raw(res) })
+}
+
+/// Metal 3.2 FITQ 16x16 Trellis MoE decode gate+up (`M <= 64`, 1-expert view `w_view1`).
+#[allow(clippy::too_many_arguments)]
+pub fn trellis_moe_decode_gu_prim(
+    w_view1: &MlxArray,
+    rs: &MlxArray,
+    os: &MlxArray,
+    wsh: &MlxArray,
+    isg: &MlxArray,
+    x: &MlxArray,
+    inds: &MlxArray,
+    gw: &MlxArray,
+    code_id: i32,
+    shared_code_id: i32,
+    hidden: i32,
+    inter: i32,
+    num_experts: i32,
+    top_k: i32,
+    has_shared: bool,
+) -> Result<MlxArray, MlxError> {
+    let _ = ensure_all_metallibs_loaded()?;
+    let mut res = MlxArray::new_empty_raw();
+    clear_last_error();
+    let rc = unsafe {
+        mlx_sys::rumlx_prim_trellis_moe_decode_gu(
+            &mut res,
+            w_view1.raw(),
+            rs.raw(),
+            os.raw(),
+            wsh.raw(),
+            isg.raw(),
+            x.raw(),
+            inds.raw(),
+            gw.raw(),
+            code_id as c_int,
+            shared_code_id as c_int,
+            hidden as c_int,
+            inter as c_int,
+            num_experts as c_int,
+            top_k as c_int,
+            has_shared,
+            default_gpu_stream(),
+        )
+    };
+    if let Err(e) = check_status(rc, "rumlx_prim_trellis_moe_decode_gu") {
+        unsafe { mlx_sys::mlx_array_free(res) };
+        return Err(e);
+    }
+    Ok(unsafe { MlxArray::from_raw(res) })
+}
+
+/// Metal 3.2 FITQ 16x16 Trellis MoE decode down (`M <= 64`, 1-expert view `w_view1`).
+#[allow(clippy::too_many_arguments)]
+pub fn trellis_moe_decode_dn_prim(
+    w_view1: &MlxArray,
+    rs: &MlxArray,
+    os: &MlxArray,
+    isx: &MlxArray,
+    wsh: &MlxArray,
+    parts: &MlxArray,
+    inds: &MlxArray,
+    scores: &MlxArray,
+    residual: Option<&MlxArray>,
+    code_id: i32,
+    shared_code_id: i32,
+    hidden: i32,
+    inter: i32,
+    num_experts: i32,
+    top_k: i32,
+    has_shared: bool,
+    sum_slots: bool,
+    act_kind: i32,
+    act_p0: f32,
+    act_p1: f32,
+    out_dtype: i32,
+) -> Result<MlxArray, MlxError> {
+    let _ = ensure_all_metallibs_loaded()?;
+    let res_ref = residual.unwrap_or(scores);
+    let mut res = MlxArray::new_empty_raw();
+    clear_last_error();
+    let rc = unsafe {
+        mlx_sys::rumlx_prim_trellis_moe_decode_dn(
+            &mut res,
+            w_view1.raw(),
+            rs.raw(),
+            os.raw(),
+            isx.raw(),
+            wsh.raw(),
+            parts.raw(),
+            inds.raw(),
+            scores.raw(),
+            res_ref.raw(),
+            code_id as c_int,
+            shared_code_id as c_int,
+            hidden as c_int,
+            inter as c_int,
+            num_experts as c_int,
+            top_k as c_int,
+            has_shared,
+            residual.is_some(),
+            sum_slots,
+            act_kind as c_int,
+            act_p0,
+            act_p1,
+            out_dtype as c_int,
+            default_gpu_stream(),
+        )
+    };
+    if let Err(e) = check_status(rc, "rumlx_prim_trellis_moe_decode_dn") {
+        unsafe { mlx_sys::mlx_array_free(res) };
+        return Err(e);
+    }
+    Ok(unsafe { MlxArray::from_raw(res) })
+}
+
+/// Metal 3.2 FITQ 16x16 Trellis MoE prefill tile plan.
+pub fn trellis_moe_plan_prim(
+    order: &MlxArray,
+    flat: &MlxArray,
+    num_experts: i32,
+    bm: i32,
+    p_rows: i32,
+    tmax: i32,
+) -> Result<(MlxArray, MlxArray), MlxError> {
+    let _ = ensure_all_metallibs_loaded()?;
+    let mut out_tiles = MlxArray::new_empty_raw();
+    let mut out_inv = MlxArray::new_empty_raw();
+    clear_last_error();
+    let rc = unsafe {
+        mlx_sys::rumlx_prim_trellis_moe_plan(
+            &mut out_tiles,
+            &mut out_inv,
+            order.raw(),
+            flat.raw(),
+            num_experts as c_int,
+            bm as c_int,
+            p_rows as c_int,
+            tmax as c_int,
+            default_gpu_stream(),
+        )
+    };
+    if let Err(e) = check_status(rc, "rumlx_prim_trellis_moe_plan") {
+        unsafe {
+            mlx_sys::mlx_array_free(out_tiles);
+            mlx_sys::mlx_array_free(out_inv);
+        }
+        return Err(e);
+    }
+    Ok((
+        unsafe { MlxArray::from_raw(out_tiles) },
+        unsafe { MlxArray::from_raw(out_inv) },
+    ))
+}
+
+/// Metal 3.2 FITQ 16x16 Trellis MoE prefill activation + per-expert input rotation.
+#[allow(clippy::too_many_arguments)]
+pub fn trellis_moe_act_rotate_prim(
+    gu: &MlxArray,
+    order: &MlxArray,
+    flat: &MlxArray,
+    isx: &MlxArray,
+    p_rows: i32,
+    inter: i32,
+    rot_dn: i32,
+    num_experts: i32,
+    has_shared: bool,
+    act_kind: i32,
+    act_p0: f32,
+    act_p1: f32,
+) -> Result<(MlxArray, MlxArray), MlxError> {
+    let _ = ensure_all_metallibs_loaded()?;
+    let mut out_hr = MlxArray::new_empty_raw();
+    let mut out_hs = MlxArray::new_empty_raw();
+    clear_last_error();
+    let rc = unsafe {
+        mlx_sys::rumlx_prim_trellis_moe_act_rotate(
+            &mut out_hr,
+            &mut out_hs,
+            gu.raw(),
+            order.raw(),
+            flat.raw(),
+            isx.raw(),
+            p_rows as c_int,
+            inter as c_int,
+            rot_dn as c_int,
+            num_experts as c_int,
+            has_shared,
+            act_kind as c_int,
+            act_p0,
+            act_p1,
+            default_gpu_stream(),
+        )
+    };
+    if let Err(e) = check_status(rc, "rumlx_prim_trellis_moe_act_rotate") {
+        unsafe {
+            mlx_sys::mlx_array_free(out_hr);
+            mlx_sys::mlx_array_free(out_hs);
+        }
+        return Err(e);
+    }
+    Ok((
+        unsafe { MlxArray::from_raw(out_hr) },
+        unsafe { MlxArray::from_raw(out_hs) },
+    ))
+}
+
+/// FITQ 16x16 Trellis MoE prefill gather GEMM (NAX M5+ or Metal 3.2 SIMD fallback).
+#[allow(clippy::too_many_arguments)]
+pub fn trellis_moe_gemm_prim(
+    w_view1: &MlxArray,
+    wsh: &MlxArray,
+    x: &MlxArray,
+    xsum: &MlxArray,
+    rs: &MlxArray,
+    rssh: &MlxArray,
+    os: &MlxArray,
+    ossh: &MlxArray,
+    tiles: &MlxArray,
+    order: &MlxArray,
+    scores: &MlxArray,
+    sgl: &MlxArray,
+    code_id: i32,
+    shared_code_id: i32,
+    n_out: i32,
+    k_in: i32,
+    rot_in: i32,
+    num_experts: i32,
+    topk1: i32,
+    has_shared: bool,
+    is_down: bool,
+    bm: i32,
+    p_rows: i32,
+    use_nax: bool,
+) -> Result<MlxArray, MlxError> {
+    let _ = ensure_all_metallibs_loaded()?;
+    if use_nax && !has_metal4_nax() {
+        return Err(MlxError::InvalidArg(
+            "trellis_moe_gemm_prim(use_nax=true) requires Metal 4 NAX which is unavailable or disabled"
+                .into(),
+        ));
+    }
+    let mut res = MlxArray::new_empty_raw();
+    clear_last_error();
+    let rc = unsafe {
+        mlx_sys::rumlx_prim_trellis_moe_gemm(
+            &mut res,
+            w_view1.raw(),
+            wsh.raw(),
+            x.raw(),
+            xsum.raw(),
+            rs.raw(),
+            rssh.raw(),
+            os.raw(),
+            ossh.raw(),
+            tiles.raw(),
+            order.raw(),
+            scores.raw(),
+            sgl.raw(),
+            code_id as c_int,
+            shared_code_id as c_int,
+            n_out as c_int,
+            k_in as c_int,
+            rot_in as c_int,
+            num_experts as c_int,
+            topk1 as c_int,
+            has_shared,
+            is_down,
+            bm as c_int,
+            p_rows as c_int,
+            use_nax,
+            default_gpu_stream(),
+        )
+    };
+    if let Err(e) = check_status(rc, "rumlx_prim_trellis_moe_gemm") {
+        unsafe { mlx_sys::mlx_array_free(res) };
+        return Err(e);
+    }
+    Ok(unsafe { MlxArray::from_raw(res) })
+}
+
+/// Metal 3.2 FITQ 16x16 Trellis MoE prefill combine (`residual + sum_k contrib[inv[t, k]]`).
+#[allow(clippy::too_many_arguments)]
+pub fn trellis_moe_combine_prim(
+    residual: Option<&MlxArray>,
+    contrib: &MlxArray,
+    inv: &MlxArray,
+    m_rows: i32,
+    hidden: i32,
+    topk1: i32,
+    out_dtype: i32,
+) -> Result<MlxArray, MlxError> {
+    let _ = ensure_all_metallibs_loaded()?;
+    let res_ref = residual.unwrap_or(contrib);
+    let mut res = MlxArray::new_empty_raw();
+    clear_last_error();
+    let rc = unsafe {
+        mlx_sys::rumlx_prim_trellis_moe_combine(
+            &mut res,
+            res_ref.raw(),
+            contrib.raw(),
+            inv.raw(),
+            m_rows as c_int,
+            hidden as c_int,
+            topk1 as c_int,
+            residual.is_some(),
+            out_dtype as c_int,
+            default_gpu_stream(),
+        )
+    };
+    if let Err(e) = check_status(rc, "rumlx_prim_trellis_moe_combine") {
+        unsafe { mlx_sys::mlx_array_free(res) };
+        return Err(e);
+    }
+    Ok(unsafe { MlxArray::from_raw(res) })
+}

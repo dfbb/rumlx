@@ -161,7 +161,7 @@ impl GatedResidual {
 
         let block_inject_weight = if use_combine {
             let inject_prefix = format!("{prefix}.block_inject_weight");
-            if loader.contains(&format!("{inject_prefix}.weight")) {
+            if loader.has_linear(&inject_prefix) {
                 Some(loader.load_linear(&inject_prefix)?)
             } else {
                 None

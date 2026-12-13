@@ -1997,8 +1997,11 @@ fn cast_linear_for_compute_precision(
             eval_linear_weights(&out)?;
             Ok(out)
         }
-        MaybeQuantizedLinear::Gguf(_) => Err(MlxError::InvalidArg(
-            "rumlx-image compute precision casting does not support GGUF linear weights".into(),
+        MaybeQuantizedLinear::Gguf(_)
+        | MaybeQuantizedLinear::Oqh(_)
+        | MaybeQuantizedLinear::Trellis(_) => Err(MlxError::InvalidArg(
+            "rumlx-image compute precision casting does not support GGUF/oQh/Trellis linear weights"
+                .into(),
         )),
     }
 }

@@ -278,6 +278,10 @@ impl DraftVocabulary {
                         full.slice_axis(-1, rel_start, rel_end)
                     }
                 }
+                MaybeQuantizedLinear::Oqh(_) | MaybeQuantizedLinear::Trellis(_) => {
+                    let full = lm_head.forward(hidden)?;
+                    full.slice_axis(-1, start, end)
+                }
             }
         };
 

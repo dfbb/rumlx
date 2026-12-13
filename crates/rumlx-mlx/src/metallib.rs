@@ -314,6 +314,16 @@ pub fn ensure_all_metallibs_loaded() -> Result<MetallibInventory, MlxError> {
         };
         check_status(rc, "rumlx_primitives_set_nax_jit_sources")?;
 
+        let trellis_nax = mlx_sys::RUMLX_TRELLIS_NAX_METAL_SRC.as_bytes();
+        clear_last_error();
+        let rc = unsafe {
+            mlx_sys::rumlx_primitives_set_trellis_nax_jit_source(
+                trellis_nax.as_ptr().cast(),
+                trellis_nax.len(),
+            )
+        };
+        check_status(rc, "rumlx_primitives_set_trellis_nax_jit_source")?;
+
         let layout = unsafe { mlx_sys::rumlx_primitives_probe_nax_fragment_layout() };
         let _ = NAX_JIT_CONSECUTIVE.set(layout == 1);
     }

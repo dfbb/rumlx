@@ -12,6 +12,7 @@ pub mod kernels;
 pub mod metallib;
 pub mod nn;
 pub mod ops;
+pub mod oqh;
 pub mod primitives;
 pub mod quant;
 pub mod runtime;
@@ -35,32 +36,43 @@ pub use gguf::{
     GgufTiledVHeadRowOrder, MAX_GGUF_STAGING_BYTES,
 };
 pub use kernels::{
-    DELTANET_STEP_METAL_SOURCE, GgufDispatchCounts, GgufKernelKind, GpuSampleResult,
+    DELTANET_STEP_METAL_SOURCE, GatedNormAct, GgufDispatchCounts, GgufKernelKind, GpuSampleResult,
     GpuSamplingConfig, HcQuantDecodeOutput, MoeQuantBankView, MoeSharedExpertBundle,
-    QmmDispatchMode, QsaPrepRope, QsaTopkSelection, VerifyQmmKernelKind, VerifyTree, apply_min_p,
-    apply_presence_frequency_penalty, apply_repetition_penalty, apply_top_k, apply_top_p,
-    current_qmm_dispatch_mode, fused_gated_delta_step, fused_gated_delta_step_with_trace,
-    fused_gdn_decode, fused_gdn_prefill_pipelined, fused_gdn_replay_state,
-    fused_gdn_step_single_launch, fused_gdn_verify_with_replay, fused_hc_grouped_norm_inject,
-    fused_hc_post_combine, fused_hc_pre_mix, fused_hc_quantized_decode, fused_qk_norm_rope,
-    fused_qk_norm_rope_ex, fused_residual_rmsnorm, fused_snake1d, fused_swiglu,
-    fused_topk_logprobs, gated_delta_recurrence_ops, gdn_step_fused_dispatch_count,
-    gguf_embed_gather, gguf_kernel_dispatch_count, gguf_kernel_dispatch_counts,
-    gguf_kernel_last_dispatched, gguf_linear_forward, gpu_sample, gpu_sample_with_density,
-    grouped_linear_forward, m5_gather_qmm_nax_dispatch, make_one_expert_view, mlx_qmv_fast_layout,
-    moe_gguf_switch_apply, moe_routed_decode_verify, moe_routed_decode_verify_inline_router,
-    moe_weighted_sum_tiled, nvfp4_kv_commit, nvfp4_kv_dequant, nvfp4_kv_gqa8_dispatch_count,
-    nvfp4_kv_gqa12_dispatch_count, nvfp4_kv_sdpa, nvfp4_kv_sparse_sdpa, nvfp4_kv_write,
-    prep_qk_mrope_fused, qmv_fast_layout, qsa_indexer_score_topk,
-    qsa_prep_qk_mrope_fused_dispatch_count, qsa_verify_sdpa_fused_dispatch_count,
-    quantized_kv_sdpa, quantized_kv_sdpa_with_visible, quantized_kv_sparse_sdpa_with_visible,
-    quantized_linear_forward_dispatched, reset_gdn_step_fused_dispatch_count,
-    reset_gguf_kernel_dispatch_stats, reset_nvfp4_kv_dispatch_counts,
-    reset_qsa_fused_dispatch_counts,
-    reset_verify_qmm_dispatch_stats, rht_rotate_forward, rht_rotate_inverse, rht_sign_vector,
-    router_gemv, router_gemv_topk, router_softmax_topk, sparse_gqa_attention,
-    swiglu_mlp_forward_dispatched, verify_qmm_dispatch_count, verify_qmm_last_dispatched_kernel,
-    verify_sdpa_fused, with_qmm_dispatch_mode,
+    QmmDispatchMode, QsaPrepRope, QsaTopkSelection, TRELLIS_DECODE_MAX_M,
+    TRELLIS_MOE_DECODE_ROWS, TRELLIS_ROT_OUT, TrellisActivation, TrellisCode, VerifyQmmKernelKind,
+    VerifyTree, apply_min_p, apply_presence_frequency_penalty, apply_repetition_penalty,
+    apply_top_k, apply_top_p, current_qmm_dispatch_mode, fused_gated_delta_step,
+    fused_gated_delta_step_with_trace, fused_gdn_decode, fused_gdn_prefill_pipelined,
+    fused_gdn_replay_state, fused_gdn_step_single_launch, fused_gdn_verify_with_replay,
+    fused_hc_grouped_norm_inject, fused_hc_post_combine, fused_hc_pre_mix,
+    fused_hc_quantized_decode, fused_qk_norm_rope, fused_qk_norm_rope_ex, fused_residual_rmsnorm,
+    fused_snake1d, fused_swiglu, fused_topk_logprobs, gated_delta_recurrence_ops,
+    gdn_step_fused_dispatch_count, gguf_embed_gather, gguf_kernel_dispatch_count,
+    gguf_kernel_dispatch_counts, gguf_kernel_last_dispatched, gguf_linear_forward, gpu_sample,
+    gpu_sample_with_density, grouped_linear_forward, m5_gather_qmm_nax_dispatch,
+    make_one_expert_view, mlx_qmv_fast_layout, moe_gguf_switch_apply, moe_routed_decode_verify,
+    moe_routed_decode_verify_inline_router, moe_weighted_sum_tiled, nvfp4_kv_commit,
+    nvfp4_kv_dequant, nvfp4_kv_gqa8_dispatch_count, nvfp4_kv_gqa12_dispatch_count, nvfp4_kv_sdpa,
+    nvfp4_kv_sparse_sdpa, nvfp4_kv_write, oqh_act_pair_had, oqh_act_split_had,
+    oqh_dequantize_group_affine, oqh_dequantize_group_affine_rotated, oqh_dequantize_row_scale,
+    oqh_dequantize_row_scale_rotated, oqh_gather_qmm, oqh_gather_qmv, oqh_gnorm_had, oqh_qmm,
+    oqh_qmv, oqh_rmsnorm_had, oqh_rotate, prep_qk_mrope_fused, qmv_fast_layout,
+    qsa_indexer_score_topk, qsa_prep_qk_mrope_fused_dispatch_count,
+    qsa_verify_sdpa_fused_dispatch_count, quantized_kv_sdpa, quantized_kv_sdpa_with_visible,
+    quantized_kv_sparse_sdpa_with_visible, quantized_linear_forward_dispatched,
+    reset_gdn_step_fused_dispatch_count, reset_gguf_kernel_dispatch_stats,
+    reset_nvfp4_kv_dispatch_counts, reset_qsa_fused_dispatch_counts,
+    reset_trellis_dispatch_counts, reset_verify_qmm_dispatch_stats, rht_rotate_forward,
+    rht_rotate_inverse, rht_sign_vector, router_gemv, router_gemv_topk, router_softmax_topk,
+    sparse_gqa_attention, swiglu_mlp_forward_dispatched, trellis_dense_gemm, trellis_dense_gemv,
+    trellis_dequant, trellis_moe_act_rotate, trellis_moe_combine, trellis_moe_decode_dn,
+    trellis_moe_decode_gu, trellis_moe_gemm, trellis_moe_plan, trellis_nax_dispatch_count,
+    trellis_rot_in_for, trellis_rotate, trellis_simd_dispatch_count, verify_qmm_dispatch_count,
+    verify_qmm_last_dispatched_kernel, verify_sdpa_fused, with_qmm_dispatch_mode,
+};
+pub use oqh::{
+    OqhLinear, OqhProducerFusion, OqhScaleKind, OqhSwitchLinear, TrellisExpertStack,
+    TrellisExperts, TrellisFoldedMoE, TrellisLinear, TrellisMoE,
 };
 pub use metallib::{
     MLX_METALLIB_BYTES, MetallibArtifact, MetallibInventory, RUMLX_MLX_BASE_METALLIB_BYTES,

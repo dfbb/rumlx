@@ -233,9 +233,9 @@ impl Qwen4MtpModule {
         cfg: &Qwen4TextConfig,
         zero_centered_unshifted: bool,
     ) -> Result<Option<Self>, MlxError> {
-        let prefix = if loader.contains("mtp.fc_embedding.weight") {
+        let prefix = if loader.has_linear("mtp.fc_embedding") {
             "mtp"
-        } else if loader.contains("language_model.mtp.fc_embedding.weight") {
+        } else if loader.has_linear("language_model.mtp.fc_embedding") {
             "language_model.mtp"
         } else {
             return Ok(None);
@@ -472,16 +472,73 @@ pub(crate) fn load_moe_layer(
     top_k: i32,
     norm_topk_prob: bool,
 ) -> Result<MoeLayer, MlxError> {
+    let sp = format!("{prefix}.shared_expert");
+    let has_shared_trellis = loader.has_trellis(&format!("{sp}.down_proj"))
+        && (loader.has_trellis(&format!("{sp}.gate_up_proj"))
+            || (loader.has_trellis(&format!("{sp}.gate_proj"))
+                && loader.has_trellis(&format!("{sp}.up_proj"))));
+
+    // Carrier-agnostic `oQh v2` FITQ 16x16 Trellis MoE fast path (`switch_mlp` or `experts`)
+    let trellis_experts_prefix = if loader.has_trellis_experts(&format!("{prefix}.switch_mlp")) {
+        Some(format!("{prefix}.switch_mlp"))
+    } else if loader.has_trellis_experts(&format!("{prefix}.experts")) {
+        Some(format!("{prefix}.experts"))
+    } else {
+        None
+    };
+
+    if let Some(exp_prefix) = trellis_experts_prefix {
+        if has_shared_trellis && loader.has_linear(&format!("{prefix}.shared_expert_gate")) {
+            let tmoe = loader.load_trellis_moe(
+                &format!("{prefix}.gate"),
+                &format!("{prefix}.shared_expert_gate"),
+                &exp_prefix,
+                &sp,
+                top_k,
+                norm_topk_prob,
+            )?;
+            return Ok(MoeLayer::from_trellis_moe(tmoe));
+        }
+        let gate = loader.load_linear(&format!("{prefix}.gate"))?;
+        let experts =
+            loader.load_trellis_experts(&exp_prefix, rumlx_mlx::TrellisActivation::SiLU)?;
+        let switch_mlp = SwitchGlu::from_trellis_experts(experts);
+        let shared_expert = if loader.has_linear(&format!("{sp}.gate_proj")) {
+            Some(SharedMlp {
+                gate_proj: loader.load_linear(&format!("{sp}.gate_proj"))?,
+                up_proj: loader.load_linear(&format!("{sp}.up_proj"))?,
+                down_proj: loader.load_linear(&format!("{sp}.down_proj"))?,
+            })
+        } else {
+            None
+        };
+        let shared_expert_gate = if loader.has_linear(&format!("{prefix}.shared_expert_gate")) {
+            Some(loader.load_linear(&format!("{prefix}.shared_expert_gate"))?)
+        } else {
+            None
+        };
+        return Ok(MoeLayer::from_parts(
+            num_experts,
+            top_k,
+            norm_topk_prob,
+            gate,
+            switch_mlp,
+            shared_expert,
+            shared_expert_gate,
+        ));
+    }
+
     let gate = loader.load_linear(&format!("{prefix}.gate"))?;
 
-    let switch_mlp = if loader.contains(&format!("{prefix}.switch_mlp.gate_proj.weight")) {
+    let switch_mlp = if loader.has_linear(&format!("{prefix}.switch_mlp.gate_proj")) {
         SwitchGlu {
             gate_proj: loader.load_switch_linear(&format!("{prefix}.switch_mlp.gate_proj"))?,
             up_proj: loader.load_switch_linear(&format!("{prefix}.switch_mlp.up_proj"))?,
             down_proj: loader.load_switch_linear(&format!("{prefix}.switch_mlp.down_proj"))?,
         }
     } else if loader.contains(&format!("{prefix}.experts.gate_up_proj.weight"))
-        && loader.contains(&format!("{prefix}.experts.gate_up_proj.scales"))
+        && (loader.contains(&format!("{prefix}.experts.gate_up_proj.scales"))
+            || loader.has_oqh_v1(&format!("{prefix}.experts.gate_up_proj")))
     {
         // Quantized stacked `experts.gate_up_proj.{weight, scales, biases}` layout
         let gu_prefix = format!("{prefix}.experts.gate_up_proj");
@@ -532,6 +589,71 @@ pub(crate) fn load_moe_layer(
                     down_proj: down_sw,
                 }
             }
+            SwitchLinear::Oqh(oqh_gu) => {
+                let mid = oqh_gu.weight.dim(1) / 2;
+                let gw = oqh_gu.weight.slice_axis(1, 0, mid)?.contiguous()?;
+                let uw = oqh_gu
+                    .weight
+                    .slice_axis(1, mid, oqh_gu.weight.dim(1))?
+                    .contiguous()?;
+                let (gate_proj, up_proj) = match oqh_gu.scale {
+                    rumlx_mlx::OqhScaleKind::RowScale { rscale } => {
+                        let gr = rscale.slice_axis(1, 0, mid)?.contiguous()?;
+                        let ur = rscale.slice_axis(1, mid, rscale.dim(1))?.contiguous()?;
+                        (
+                            SwitchLinear::Oqh(rumlx_mlx::OqhSwitchLinear::from_row_scale(
+                                gw,
+                                gr,
+                                oqh_gu.oqh_signs.clone(),
+                                oqh_gu.bits,
+                            )?),
+                            SwitchLinear::Oqh(rumlx_mlx::OqhSwitchLinear::from_row_scale(
+                                uw,
+                                ur,
+                                oqh_gu.oqh_signs,
+                                oqh_gu.bits,
+                            )?),
+                        )
+                    }
+                    rumlx_mlx::OqhScaleKind::GroupAffine {
+                        oqh_scales,
+                        oqh_biases,
+                        group_size,
+                    } => {
+                        let gs = oqh_scales.slice_axis(1, 0, mid)?.contiguous()?;
+                        let us = oqh_scales
+                            .slice_axis(1, mid, oqh_scales.dim(1))?
+                            .contiguous()?;
+                        let gb = oqh_biases.slice_axis(1, 0, mid)?.contiguous()?;
+                        let ub = oqh_biases
+                            .slice_axis(1, mid, oqh_biases.dim(1))?
+                            .contiguous()?;
+                        (
+                            SwitchLinear::Oqh(rumlx_mlx::OqhSwitchLinear::from_group_affine(
+                                gw,
+                                gs,
+                                gb,
+                                oqh_gu.oqh_signs.clone(),
+                                oqh_gu.bits,
+                                group_size,
+                            )?),
+                            SwitchLinear::Oqh(rumlx_mlx::OqhSwitchLinear::from_group_affine(
+                                uw,
+                                us,
+                                ub,
+                                oqh_gu.oqh_signs,
+                                oqh_gu.bits,
+                                group_size,
+                            )?),
+                        )
+                    }
+                };
+                SwitchGlu {
+                    gate_proj,
+                    up_proj,
+                    down_proj: down_sw,
+                }
+            }
             other => {
                 return Err(MlxError::Safetensors(format!(
                     "unexpected quantized experts.gate_up_proj variant at '{prefix}': {other:?}"
@@ -549,7 +671,7 @@ pub(crate) fn load_moe_layer(
             up_proj: SwitchLinear::from_dense_weight(up_w)?,
             down_proj: SwitchLinear::from_dense_weight(down_w)?,
         }
-    } else if loader.contains(&format!("{prefix}.experts.0.gate_proj.weight")) {
+    } else if loader.has_linear(&format!("{prefix}.experts.0.gate_proj")) {
         // Per-expert HF layout (`experts.{e}.{gate_proj, up_proj, down_proj}`) -> stack along axis 0
         let load_stacked_experts = |proj: &str| -> Result<SwitchLinear, MlxError> {
             let p0 = format!("{prefix}.experts.0.{proj}");
@@ -592,6 +714,44 @@ pub(crate) fn load_moe_layer(
                     let refs: Vec<&MlxArray> = ws.iter().collect();
                     SwitchLinear::from_dense_weight(ops::stack(&refs, 0)?)
                 }
+                rumlx_mlx::LinearWeightKind::OqhV1 {
+                    bits, group_size, ..
+                } => {
+                    let mut ws = Vec::with_capacity(num_experts as usize);
+                    let mut ss = Vec::with_capacity(num_experts as usize);
+                    let mut bs = Vec::with_capacity(num_experts as usize);
+                    let signs = loader.load_tensor(&format!("{p0}.oqh_signs"))?;
+                    for e in 0..num_experts {
+                        let pe = format!("{prefix}.experts.{e}.{proj}");
+                        ws.push(loader.load_tensor(&format!("{pe}.weight"))?);
+                        if group_size.is_some() {
+                            ss.push(loader.load_tensor(&format!("{pe}.oqh_scales"))?);
+                            bs.push(loader.load_tensor(&format!("{pe}.oqh_biases"))?);
+                        } else if loader.contains(&format!("{pe}.rscale")) {
+                            ss.push(loader.load_tensor(&format!("{pe}.rscale"))?);
+                        } else {
+                            ss.push(loader.load_tensor(&format!("{pe}.oqh_rscale"))?);
+                        }
+                    }
+                    let w_refs: Vec<&MlxArray> = ws.iter().collect();
+                    let s_refs: Vec<&MlxArray> = ss.iter().collect();
+                    let w = ops::stack(&w_refs, 0)?;
+                    let s = ops::stack(&s_refs, 0)?;
+                    if let Some(gs) = group_size {
+                        let b_refs: Vec<&MlxArray> = bs.iter().collect();
+                        let b = ops::stack(&b_refs, 0)?;
+                        Ok(SwitchLinear::Oqh(
+                            rumlx_mlx::OqhSwitchLinear::from_group_affine(w, s, b, signs, bits, gs)?,
+                        ))
+                    } else {
+                        Ok(SwitchLinear::Oqh(
+                            rumlx_mlx::OqhSwitchLinear::from_row_scale(w, s, signs, bits)?,
+                        ))
+                    }
+                }
+                rumlx_mlx::LinearWeightKind::Trellis { .. } => Err(MlxError::Safetensors(format!(
+                    "unexpected per-expert Trellis layout at '{p0}'; expected stacked gate_up_proj/down_proj"
+                ))),
             }
         };
         SwitchGlu {
@@ -605,8 +765,7 @@ pub(crate) fn load_moe_layer(
         )));
     };
 
-    let sp = format!("{prefix}.shared_expert");
-    let shared_expert = if loader.contains(&format!("{sp}.gate_proj.weight")) {
+    let shared_expert = if loader.has_linear(&format!("{sp}.gate_proj")) {
         Some(SharedMlp {
             gate_proj: loader.load_linear(&format!("{sp}.gate_proj"))?,
             up_proj: loader.load_linear(&format!("{sp}.up_proj"))?,
@@ -616,7 +775,7 @@ pub(crate) fn load_moe_layer(
         None
     };
 
-    let shared_expert_gate = if loader.contains(&format!("{prefix}.shared_expert_gate.weight")) {
+    let shared_expert_gate = if loader.has_linear(&format!("{prefix}.shared_expert_gate")) {
         Some(loader.load_linear(&format!("{prefix}.shared_expert_gate"))?)
     } else {
         None

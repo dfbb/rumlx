@@ -26,6 +26,7 @@ use crate::kernels::verify_qmm::{
 use crate::metallib::has_nax_jit_consecutive;
 use crate::nn::linear::{Linear, MaybeQuantizedLinear};
 use crate::ops;
+use crate::oqh::{OqhSwitchLinear, TrellisExperts, TrellisMoE};
 use crate::quant::QuantMode;
 
 /// Token * top_k threshold above which tokens are sorted by expert ID for
@@ -1100,6 +1101,10 @@ pub enum SwitchLinear {
     },
     /// GGUF `MDGG0001` expert bank with zero-copy 1-expert views (`moe_gguf_nax`/`moe_gguf_base`).
     Gguf(GgufSwitchLinear),
+    /// `oQh v1` Hadamard-rotated expert projection bank (`OqhSwitchLinear`).
+    Oqh(OqhSwitchLinear),
+    /// `oQh v2` FITQ 16x16 Trellis routed expert bank (`TrellisExperts`, gate_up + down).
+    Trellis(TrellisExperts),
     /// Bounded-slot SSD/streaming MoE expert offload with unique-expert chunking & GPU sync barriers.
     Offload(OffloadSwitchLinear),
     /// Fused dense `[num_experts, in_dims, 2 * intermediate]` `gate_up` weight.
@@ -1343,6 +1348,11 @@ impl SwitchLinear {
                 )
             }
             Self::Gguf(g) => g.apply(x, indices, sorted_indices),
+            Self::Oqh(o) => o.apply(x, indices, sorted_indices),
+            Self::Trellis(_) => Err(MlxError::InvalidArg(
+                "SwitchLinear::apply called directly on fused TrellisExperts; use SwitchGlu / TrellisExperts::forward_*"
+                    .into(),
+            )),
             Self::Offload(o) => o.apply(x, indices, sorted_indices),
             Self::FusedIntoGate => Err(MlxError::InvalidArg(
                 "SwitchLinear::apply called directly on FusedIntoGate placeholder".into(),
@@ -1403,6 +1413,23 @@ impl SwitchGlu {
             up_proj: SwitchLinear::new_dense(num_experts, hidden_size, intermediate_size)?,
             down_proj: SwitchLinear::new_dense(num_experts, intermediate_size, hidden_size)?,
         })
+    }
+
+    /// Wraps a fused `oQh v2` [`TrellisExperts`] bank (`gate_up` + `down`) as a [`SwitchGlu`].
+    pub fn from_trellis_experts(experts: TrellisExperts) -> Self {
+        Self {
+            gate_proj: SwitchLinear::Trellis(experts),
+            up_proj: SwitchLinear::FusedIntoGate,
+            down_proj: SwitchLinear::FusedIntoGate,
+        }
+    }
+
+    /// Returns the underlying [`TrellisExperts`] bank if this `SwitchGlu` is Trellis-backed.
+    pub fn as_trellis_experts(&self) -> Option<&TrellisExperts> {
+        match &self.gate_proj {
+            SwitchLinear::Trellis(te) => Some(te),
+            _ => None,
+        }
     }
 
     /// Returns `true` if `gate_proj` and `up_proj` have been concatenated along
@@ -1520,6 +1547,11 @@ impl SwitchGlu {
             let gu = self.gate_proj.apply(x, indices, sorted_indices)?;
             let parts = ops::split(&gu, 2, -1)?;
             fused_swiglu(&parts[0], &parts[1])
+        } else if let (SwitchLinear::Oqh(g), SwitchLinear::Oqh(u)) = (&self.gate_proj, &self.up_proj)
+        {
+            let gu = g.apply_pair(u, x, indices, sorted_indices)?;
+            let parts = ops::split(&gu, 2, -1)?;
+            fused_swiglu(&parts[0], &parts[1])
         } else {
             let gate = self.gate_proj.apply(x, indices, sorted_indices)?;
             let up = self.up_proj.apply(x, indices, sorted_indices)?;
@@ -1531,6 +1563,9 @@ impl SwitchGlu {
     /// `x: [B, L, D]`, `indices: [B, L, k]` -> `[B, L, k, D]`.
     #[allow(non_snake_case)]
     pub fn forward(&self, x: &MlxArray, indices: &MlxArray) -> Result<MlxArray, MlxError> {
+        if let Some(te) = self.as_trellis_experts() {
+            return te.forward_slots(x, indices);
+        }
         let idx_shape = indices.shape();
         if idx_shape.len() != 3 {
             return Err(MlxError::ShapeMismatch(format!(
@@ -1569,6 +1604,9 @@ impl SwitchGlu {
         indices: &MlxArray,
         scores: &MlxArray,
     ) -> Result<MlxArray, MlxError> {
+        if let Some(te) = self.as_trellis_experts() {
+            return te.forward_weighted(x, indices, scores, None);
+        }
         let idx_shape = indices.shape();
         let (B, L, K) = (idx_shape[0], idx_shape[1], idx_shape[2]);
         let d = x.dim(2);
@@ -1774,6 +1812,8 @@ pub struct MoeLayer {
     pub switch_mlp: SwitchGlu,
     pub shared_expert: Option<SharedMlp>,
     pub shared_expert_gate: Option<MaybeQuantizedLinear>,
+    /// Optional fused `oQh v2` FITQ 16x16 [`TrellisMoE`] (routed + gated shared expert).
+    pub trellis_moe: Option<TrellisMoE>,
 }
 
 impl MoeLayer {
@@ -1807,6 +1847,7 @@ impl MoeLayer {
             switch_mlp,
             shared_expert,
             shared_expert_gate,
+            trellis_moe: None,
         })
     }
 
@@ -1828,12 +1869,38 @@ impl MoeLayer {
             switch_mlp,
             shared_expert,
             shared_expert_gate,
+            trellis_moe: None,
+        }
+    }
+
+    /// Wraps a fused `oQh v2` [`TrellisMoE`] (router + routed experts + gated shared expert).
+    pub fn from_trellis_moe(trellis_moe: TrellisMoE) -> Self {
+        let num_experts = trellis_moe.num_experts;
+        let top_k = trellis_moe.top_k;
+        let norm_topk_prob = trellis_moe.norm_topk_prob;
+        let gate = trellis_moe.gate.clone();
+        Self {
+            num_experts,
+            top_k,
+            norm_topk_prob,
+            gate,
+            switch_mlp: SwitchGlu {
+                gate_proj: SwitchLinear::FusedIntoGate,
+                up_proj: SwitchLinear::FusedIntoGate,
+                down_proj: SwitchLinear::FusedIntoGate,
+            },
+            shared_expert: None,
+            shared_expert_gate: None,
+            trellis_moe: Some(trellis_moe),
         }
     }
 
     /// Fuses `switch_mlp.{gate_proj, up_proj}` along `axis=1` and prepares
     /// verified 1-expert views for 2-launch decode/verify execution.
     pub fn fuse_gate_up(&mut self) -> Result<bool, MlxError> {
+        if self.trellis_moe.is_some() {
+            return Ok(true);
+        }
         self.switch_mlp.fuse_gate_up()
     }
 
@@ -1851,6 +1918,14 @@ impl MoeLayer {
     /// then pass the post-eval indices to [`Self::record_post_eval_experts`].
     #[allow(non_snake_case)]
     pub fn forward_with_indices(&self, x: &MlxArray) -> Result<MoeOutput, MlxError> {
+        if let Some(ref tm) = self.trellis_moe {
+            let (hidden, topk_indices) = tm.forward(x)?;
+            return Ok(MoeOutput {
+                hidden,
+                topk_indices,
+            });
+        }
+
         let shape = x.shape();
         if shape.len() != 3 {
             return Err(MlxError::ShapeMismatch(format!(
@@ -1891,6 +1966,8 @@ impl MoeLayer {
                 MaybeQuantizedLinear::Dense(lin) => lin.forward(x)?,
                 MaybeQuantizedLinear::Quantized(ql) => ql.forward(x)?,
                 MaybeQuantizedLinear::Gguf(gl) => gl.forward(x)?,
+                MaybeQuantizedLinear::Oqh(ol) => ol.forward(x)?,
+                MaybeQuantizedLinear::Trellis(tl) => tl.forward(x)?,
             };
 
             if self.shared_expert.is_none() || shared_bundle.is_some() {
@@ -1950,7 +2027,33 @@ impl MoeLayer {
                 let logits = gl.forward(x)?;
                 router_softmax_topk(&logits, self.top_k, self.norm_topk_prob)?
             }
+            MaybeQuantizedLinear::Oqh(ol) => {
+                let logits = ol.forward(x)?;
+                router_softmax_topk(&logits, self.top_k, self.norm_topk_prob)?
+            }
+            MaybeQuantizedLinear::Trellis(tl) => {
+                let logits = tl.forward(x)?;
+                router_softmax_topk(&logits, self.top_k, self.norm_topk_prob)?
+            }
         };
+
+        // 1b. Standalone `TrellisExperts` (without fused shared expert)
+        if let Some(te) = self.switch_mlp.as_trellis_experts() {
+            let routed = te.forward_weighted(x, &indices, &weights, None)?;
+            let hidden = match (&self.shared_expert, &self.shared_expert_gate) {
+                (Some(shared), Some(gate_lin)) => {
+                    let shared_raw = shared.forward(x)?;
+                    let shared_gate = ops::sigmoid(&gate_lin.forward(x)?)?;
+                    routed.add(&shared_raw.mul(&shared_gate)?)?
+                }
+                (Some(shared), None) => routed.add(&shared.forward(x)?)?,
+                _ => routed,
+            };
+            return Ok(MoeOutput {
+                hidden,
+                topk_indices: indices,
+            });
+        }
 
         // 2. M5/M6 NAX segmented single-expert MoE fast path (`M >= 64`, Prefill only,
         //    never in `VerifyRowExact`):

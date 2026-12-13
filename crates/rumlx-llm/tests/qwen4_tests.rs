@@ -9352,3 +9352,448 @@ fn write_synthetic_qwen4exp_gguf_dir(dir: &std::path::Path) {
     ];
     write_gguf(&dir.join("mmproj-synth-BF16.gguf"), mkvs, mtensors);
 }
+
+#[test]
+fn test_qwen4_synthetic_trellis_safetensors_full_forward_and_coarse_head_oqh_policy() {
+    use std::collections::HashMap;
+    use std::fs;
+    use std::path::PathBuf;
+
+    use half::bf16;
+    use rumlx_llm::{
+        CoarseDraftHead, Qwen4Model, ResolvedPleMode, coarse_rescore_quantized_dispatch_count,
+        reset_coarse_rescore_quantized_dispatch_count,
+    };
+    use rumlx_mlx::{
+        Dtype, MaybeQuantizedLinear, MlxArray, OqhLinear, TrellisCode, TrellisLinear, eval,
+        init_embedded_mlx_runtime, ops, trellis_rot_in_for,
+    };
+
+    init_embedded_mlx_runtime(None, None).unwrap();
+
+    struct Lcg(u64);
+    impl Lcg {
+        fn next_u64(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        }
+        fn next_u32(&mut self) -> u32 {
+            (self.next_u64() >> 32) as u32
+        }
+        fn next_f32(&mut self) -> f32 {
+            let u = ((self.next_u64() >> 40) as f32) / ((1u32 << 24) as f32);
+            u * 2.0 - 1.0
+        }
+    }
+
+    let mut rng = Lcg(0x5452_454C_4C49_5334);
+    let tmp_dir: PathBuf = std::env::temp_dir().join(format!(
+        "rumlx_qwen4_synth_trellis_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&tmp_dir);
+    fs::create_dir_all(&tmp_dir).unwrap();
+
+    // Dimensions chosen so every Trellis projection has N % 128 == 0, K % 128 == 0:
+    // hidden=256, hc_count=4 (hc_dim=1024), hc_lowrank=128, vocab=256,
+    // GDN: 2k/4v heads, d=64 (conv_dim=512, value_dim=256),
+    // QSA: 4q/2kv heads, head_dim=64 (q_proj=512 w/ gate, k/v=128, o_proj=256),
+    // Indexer: 2 heads, head_dim=64 (index_qk_proj=256),
+    // MoE: 4 experts, top_k=2, inter=128, shared_inter=128.
+    let hidden = 256usize;
+    let hc_count = 4usize;
+    let hc_dim = hidden * hc_count; // 1024
+    let hc_lowrank = 128usize;
+    let vocab = 256usize;
+    let num_experts = 4usize;
+    let inter = 128usize;
+
+    let cfg_json = json!({
+        "model_type": "qwen4_moe",
+        "architectures": ["Qwen4MoeForConditionalGeneration"],
+        "tie_word_embeddings": false,
+        "omlx_oqh": { "version": 2 },
+        "text_config": {
+            "model_type": "qwen4_moe_text",
+            "vocab_size": vocab,
+            "hidden_size": hidden,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "head_dim": 64,
+            "rms_norm_eps": 1e-6,
+            "max_position_embeddings": 512,
+            "full_attention_interval": 2,
+            "layer_types": ["linear_attention", "full_attention"],
+            "linear_num_key_heads": 2,
+            "linear_num_value_heads": 4,
+            "linear_key_head_dim": 64,
+            "linear_value_head_dim": 64,
+            "linear_conv_kernel_dim": 4,
+            "num_experts": num_experts,
+            "num_experts_per_tok": 2,
+            "moe_intermediate_size": inter,
+            "shared_expert_intermediate_size": inter,
+            "norm_topk_prob": true,
+            "hc_count": hc_count,
+            "hc_lowrank": hc_lowrank,
+            "indexer_n_heads": 3,
+            "indexer_kv_heads": 1,
+            "indexer_head_dim": 64,
+            "indexer_budget": 128,
+            "indexer_compress_ratio": 4,
+            "ple_layer_ids": [],
+            "rope_parameters": {
+                "rope_theta": 1000000.0,
+                "partial_rotary_factor": 0.5
+            }
+        }
+    });
+    fs::write(
+        tmp_dir.join("config.json"),
+        serde_json::to_string_pretty(&cfg_json).unwrap(),
+    )
+    .unwrap();
+
+    let mut tensors: HashMap<String, (safetensors::Dtype, Vec<usize>, Vec<u8>)> = HashMap::new();
+    let add_bf16 = |map: &mut HashMap<String, (safetensors::Dtype, Vec<usize>, Vec<u8>)>,
+                    name: String,
+                    shape: Vec<usize>,
+                    vals: &[f32]| {
+        let bytes: Vec<u8> = vals
+            .iter()
+            .flat_map(|&v| bf16::from_f32(v).to_le_bytes())
+            .collect();
+        map.insert(name, (safetensors::Dtype::BF16, shape, bytes));
+    };
+    let add_f32 = |map: &mut HashMap<String, (safetensors::Dtype, Vec<usize>, Vec<u8>)>,
+                   name: String,
+                   shape: Vec<usize>,
+                   vals: &[f32]| {
+        let bytes: Vec<u8> = vals.iter().flat_map(|&v| v.to_le_bytes()).collect();
+        map.insert(name, (safetensors::Dtype::F32, shape, bytes));
+    };
+    let add_u32 = |map: &mut HashMap<String, (safetensors::Dtype, Vec<usize>, Vec<u8>)>,
+                   name: String,
+                   shape: Vec<usize>,
+                   vals: &[u32]| {
+        let bytes: Vec<u8> = vals.iter().flat_map(|&v| v.to_le_bytes()).collect();
+        map.insert(name, (safetensors::Dtype::U32, shape, bytes));
+    };
+
+    let make_trellis_raw = |rng: &mut Lcg,
+                            code: TrellisCode,
+                            n: usize,
+                            k: usize,
+                            isign_opt: Option<&[u32]>|
+     -> (Vec<u32>, Vec<f32>, Vec<u32>, Vec<u32>) {
+        let nw = code.words_per_tile() as usize;
+        let fitq: Vec<u32> = (0..((n / 16) * (k / 16) * nw))
+            .map(|_| rng.next_u32())
+            .collect();
+        let rep = code.repack_words(&fitq, n, k);
+        let rscale: Vec<f32> = (0..n)
+            .map(|_| (0.8 + 0.4 * (rng.next_f32() * 0.5 + 0.5)) * 1e-3)
+            .collect();
+        let isign = match isign_opt {
+            Some(s) => s.to_vec(),
+            None => (0..(k / 32)).map(|_| rng.next_u32()).collect(),
+        };
+        let osign: Vec<u32> = (0..(n / 32)).map(|_| rng.next_u32()).collect();
+        (rep, rscale, isign, osign)
+    };
+
+    let add_trellis_linear =
+        |map: &mut HashMap<String, (safetensors::Dtype, Vec<usize>, Vec<u8>)>,
+         rng: &mut Lcg,
+         prefix: &str,
+         code: TrellisCode,
+         n: usize,
+         k: usize,
+         isign_opt: Option<&[u32]>| {
+            let (rep, rscale, isign, osign) = make_trellis_raw(rng, code, n, k, isign_opt);
+            let rot_in = trellis_rot_in_for(k as i32) as usize;
+            let nw = code.words_per_tile() as usize;
+            add_u32(
+                map,
+                format!("{prefix}.tq_words"),
+                vec![n, k * nw / 256],
+                &rep,
+            );
+            add_f32(map, format!("{prefix}.tq_rscale"), vec![n], &rscale);
+            add_u32(
+                map,
+                format!("{prefix}.tq_isign"),
+                vec![k / rot_in, rot_in / 32],
+                &isign,
+            );
+            add_u32(map, format!("{prefix}.tq_osign"), vec![n / 128, 4], &osign);
+        };
+
+    let p = "language_model.model";
+    let rand_bf16 = |rng: &mut Lcg, len: usize, scale: f32| -> Vec<f32> {
+        (0..len).map(|_| rng.next_f32() * scale).collect()
+    };
+
+    // Embedding (dense BF16) + INDEPENDENT Trellis lm_head (NO `.weight` key!)
+    let emb_v = rand_bf16(&mut rng, vocab * hidden, 0.2);
+    add_bf16(&mut tensors, format!("{p}.embed_tokens.weight"), vec![vocab, hidden], &emb_v);
+    add_trellis_linear(&mut tensors, &mut rng, "language_model.lm_head", TrellisCode::T4, vocab, hidden, None);
+
+    // Final hyper_connection_mixer (1-centered norm + dense projections)
+    let add_hc = |map: &mut HashMap<String, (safetensors::Dtype, Vec<usize>, Vec<u8>)>,
+                  rng: &mut Lcg,
+                  hp: &str,
+                  use_combine: bool| {
+        add_bf16(map, format!("{hp}.hc_norm.weight"), vec![hc_dim], &vec![1.0; hc_dim]);
+        let d = rand_bf16(rng, hc_lowrank * hc_dim, 0.05);
+        add_bf16(map, format!("{hp}.input_mix_weight_down.weight"), vec![hc_lowrank, hc_dim], &d);
+        let u = rand_bf16(rng, hc_dim * hc_lowrank, 0.05);
+        add_bf16(map, format!("{hp}.input_mix_weight_up.weight"), vec![hc_dim, hc_lowrank], &u);
+        if use_combine {
+            let inj = rand_bf16(rng, hc_count * hc_dim, 0.05);
+            add_bf16(map, format!("{hp}.block_inject_weight.weight"), vec![hc_count, hc_dim], &inj);
+        }
+    };
+    add_hc(&mut tensors, &mut rng, &format!("{p}.hyper_connection_mixer"), false);
+
+    // Layer 0: GDN (Trellis in_proj_qkv/z/out_proj + dense in_proj_a/b) + TrellisMoE
+    {
+        let lp = format!("{p}.layers.0");
+        add_hc(&mut tensors, &mut rng, &format!("{lp}.attn_hyper_connection"), true);
+        add_hc(&mut tensors, &mut rng, &format!("{lp}.mlp_hyper_connection"), true);
+
+        let gp = format!("{lp}.linear_attn");
+        add_trellis_linear(&mut tensors, &mut rng, &format!("{gp}.in_proj_qkv"), TrellisCode::T4, 512, hidden, None);
+        add_trellis_linear(&mut tensors, &mut rng, &format!("{gp}.in_proj_z"), TrellisCode::T4, 256, hidden, None);
+        let a_w = rand_bf16(&mut rng, 4 * hidden, 0.05);
+        let b_w = rand_bf16(&mut rng, 4 * hidden, 0.05);
+        add_bf16(&mut tensors, format!("{gp}.in_proj_a.weight"), vec![4, hidden], &a_w);
+        add_bf16(&mut tensors, format!("{gp}.in_proj_b.weight"), vec![4, hidden], &b_w);
+        let conv_w = rand_bf16(&mut rng, 512 * 4, 0.1);
+        add_bf16(&mut tensors, format!("{gp}.conv1d.weight"), vec![512, 1, 4], &conv_w);
+        add_f32(&mut tensors, format!("{gp}.A_log"), vec![4], &[-1.0; 4]);
+        add_f32(&mut tensors, format!("{gp}.dt_bias"), vec![4], &[0.0; 4]);
+        add_bf16(&mut tensors, format!("{gp}.norm.weight"), vec![64], &[1.0; 64]);
+        add_trellis_linear(&mut tensors, &mut rng, &format!("{gp}.out_proj"), TrellisCode::T4, hidden, 256, None);
+    }
+
+    // Layer 1: QSA (Trellis q/k/v/o_proj + Trellis Indexer `index_qk_proj` NO `.weight`!) + TrellisMoE
+    {
+        let lp = format!("{p}.layers.1");
+        add_hc(&mut tensors, &mut rng, &format!("{lp}.attn_hyper_connection"), true);
+        add_hc(&mut tensors, &mut rng, &format!("{lp}.mlp_hyper_connection"), true);
+
+        let sp = format!("{lp}.self_attn");
+        add_trellis_linear(&mut tensors, &mut rng, &format!("{sp}.q_proj"), TrellisCode::T4, 512, hidden, None);
+        add_trellis_linear(&mut tensors, &mut rng, &format!("{sp}.k_proj"), TrellisCode::T4, 128, hidden, None);
+        add_trellis_linear(&mut tensors, &mut rng, &format!("{sp}.v_proj"), TrellisCode::T4, 128, hidden, None);
+        add_trellis_linear(&mut tensors, &mut rng, &format!("{sp}.o_proj"), TrellisCode::T4, hidden, 256, None);
+        add_bf16(&mut tensors, format!("{sp}.q_norm.weight"), vec![64], &[1.0; 64]);
+        add_bf16(&mut tensors, format!("{sp}.k_norm.weight"), vec![64], &[1.0; 64]);
+
+        // Indexer uses Trellis `.tq_words` (NO `.weight` key!)
+        let ip = format!("{sp}.indexer");
+        add_trellis_linear(&mut tensors, &mut rng, &format!("{ip}.index_qk_proj"), TrellisCode::T4, 256, hidden, None);
+        add_bf16(&mut tensors, format!("{ip}.q_layernorm.weight"), vec![64], &[1.0; 64]);
+        add_bf16(&mut tensors, format!("{ip}.k_layernorm.weight"), vec![64], &[1.0; 64]);
+    }
+
+    // Both layers' MoE blocks: Trellis `switch_mlp.{gate_up_proj, down_proj}` + `shared_expert.{gate_up_proj, down_proj}`
+    for layer_idx in 0..2 {
+        let mp = format!("{p}.layers.{layer_idx}.mlp");
+        let gate_w = rand_bf16(&mut rng, num_experts * hidden, 0.1);
+        add_bf16(&mut tensors, format!("{mp}.gate.weight"), vec![num_experts, hidden], &gate_w);
+        let sh_gate_w = rand_bf16(&mut rng, hidden, 0.1);
+        add_bf16(&mut tensors, format!("{mp}.shared_expert_gate.weight"), vec![1, hidden], &sh_gate_w);
+
+        let shared_isign: Vec<u32> = (0..(hidden / 32)).map(|_| rng.next_u32()).collect();
+        let rot_gu = trellis_rot_in_for(hidden as i32) as usize;
+        let rot_dn = trellis_rot_in_for(inter as i32) as usize;
+
+        let mut gu_w = Vec::new();
+        let mut gu_r = Vec::new();
+        let mut gu_o = Vec::new();
+        let mut dn_w = Vec::new();
+        let mut dn_r = Vec::new();
+        let mut dn_i = Vec::new();
+        let mut dn_o = Vec::new();
+        for _ in 0..num_experts {
+            let (rep, rs, _, os) =
+                make_trellis_raw(&mut rng, TrellisCode::T3, 2 * inter, hidden, Some(&shared_isign));
+            gu_w.extend_from_slice(&rep);
+            gu_r.extend_from_slice(&rs);
+            gu_o.extend_from_slice(&os);
+
+            let (rep, rs, is, os) = make_trellis_raw(&mut rng, TrellisCode::T3, hidden, inter, None);
+            dn_w.extend_from_slice(&rep);
+            dn_r.extend_from_slice(&rs);
+            dn_i.extend_from_slice(&is);
+            dn_o.extend_from_slice(&os);
+        }
+        let w_t3 = TrellisCode::T3.words_per_tile() as usize;
+        add_u32(&mut tensors, format!("{mp}.switch_mlp.gate_up_proj.tq_words"), vec![num_experts, 2 * inter, hidden * w_t3 / 256], &gu_w);
+        add_f32(&mut tensors, format!("{mp}.switch_mlp.gate_up_proj.tq_rscale"), vec![num_experts, 2 * inter], &gu_r);
+        add_u32(&mut tensors, format!("{mp}.switch_mlp.gate_up_proj.tq_isign"), vec![hidden / rot_gu, rot_gu / 32], &shared_isign);
+        add_u32(&mut tensors, format!("{mp}.switch_mlp.gate_up_proj.tq_osign"), vec![num_experts, (2 * inter) / 128, 4], &gu_o);
+
+        add_u32(&mut tensors, format!("{mp}.switch_mlp.down_proj.tq_words"), vec![num_experts, hidden, inter * w_t3 / 256], &dn_w);
+        add_f32(&mut tensors, format!("{mp}.switch_mlp.down_proj.tq_rscale"), vec![num_experts, hidden], &dn_r);
+        add_u32(&mut tensors, format!("{mp}.switch_mlp.down_proj.tq_isign"), vec![num_experts, inter / rot_dn, rot_dn / 32], &dn_i);
+        add_u32(&mut tensors, format!("{mp}.switch_mlp.down_proj.tq_osign"), vec![num_experts, hidden / 128, 4], &dn_o);
+
+        // Shared expert (T4, sharing gate_up input signs with switch_mlp!)
+        add_trellis_linear(&mut tensors, &mut rng, &format!("{mp}.shared_expert.gate_up_proj"), TrellisCode::T4, 2 * inter, hidden, Some(&shared_isign));
+        add_trellis_linear(&mut tensors, &mut rng, &format!("{mp}.shared_expert.down_proj"), TrellisCode::T4, hidden, inter, None);
+    }
+
+    let views: Vec<(String, safetensors::tensor::TensorView<'_>)> = tensors
+        .iter()
+        .map(|(k, (dt, sh, bytes))| {
+            (
+                k.clone(),
+                safetensors::tensor::TensorView::new(*dt, sh.clone(), bytes).unwrap(),
+            )
+        })
+        .collect();
+    let st_bytes = safetensors::serialize(views, None).unwrap();
+    fs::write(tmp_dir.join("model.safetensors"), st_bytes).unwrap();
+
+    // 1. Load Qwen4Model from synthetic oQh v2 Trellis safetensors (carrier-agnostic probing!)
+    let model = Qwen4Model::load_from_dir(
+        "synth-qwen4-trellis",
+        &tmp_dir,
+        ResolvedPleMode::Off,
+        true,
+        false,
+        false,
+    )
+    .expect("Qwen4Model::load_from_dir must succeed on synthetic oQh v2 Trellis safetensors");
+
+    assert!(
+        matches!(model.lm_head, Some(MaybeQuantizedLinear::Trellis(_))),
+        "independent Trellis lm_head must load as MaybeQuantizedLinear::Trellis"
+    );
+    assert!(
+        model.layers[0].mlp.trellis_moe.is_some() && model.layers[1].mlp.trellis_moe.is_some(),
+        "MoE layers with Trellis switch_mlp + shared_expert must load as TrellisMoE"
+    );
+
+    // Run full prefill + single-token decode forward pass
+    let mut cache = model.make_cache(None);
+    let out_pre = model
+        .forward_tokens(&[1, 5, 17, 42], &mut cache, false, None)
+        .expect("prefill forward on synthetic Trellis Qwen4Model");
+    let out_dec = model
+        .forward_tokens(&[7], &mut cache, false, None)
+        .expect("decode forward on synthetic Trellis Qwen4Model");
+    eval(&[&out_pre.logits, &out_dec.logits]).unwrap();
+    assert_eq!(out_pre.logits.shape(), vec![1, 4, vocab as i32]);
+    assert_eq!(out_dec.logits.shape(), vec![1, 1, vocab as i32]);
+    let pre_vals = out_pre.logits.astype(Dtype::Float32).unwrap().to_vec_f32().unwrap();
+    let dec_vals = out_dec.logits.astype(Dtype::Float32).unwrap().to_vec_f32().unwrap();
+    assert!(pre_vals.iter().all(|v| v.is_finite()), "prefill logits must be finite");
+    assert!(dec_vals.iter().all(|v| v.is_finite()), "decode logits must be finite");
+    assert!(
+        pre_vals.iter().any(|v| v.abs() > 1e-6) && dec_vals.iter().any(|v| v.abs() > 1e-6),
+        "Trellis forward logits must be non-trivial"
+    );
+
+    // 2. CoarseDraftHead policy:
+    //    (a) OqhV2Trellis MUST return Ok(None)
+    let trellis_lm = model.lm_head.as_ref().unwrap();
+    assert!(
+        CoarseDraftHead::build(trellis_lm).unwrap().is_none(),
+        "CoarseDraftHead::build MUST return Ok(None) for MaybeQuantizedLinear::Trellis"
+    );
+    // Double-check standalone TrellisLinear too
+    let (rep, rs, is, os) = make_trellis_raw(&mut rng, TrellisCode::T4, 256, 256, None);
+    let standalone_trellis = MaybeQuantizedLinear::Trellis(
+        TrellisLinear::from_parts(
+            MlxArray::from_slice_u32(&rep, &[256, 256 * 32 / 256]).unwrap(),
+            MlxArray::from_slice_f32(&rs, &[256]).unwrap(),
+            MlxArray::from_slice_u32(&is, &[1, 8]).unwrap(),
+            MlxArray::from_slice_u32(&os, &[2, 4]).unwrap(),
+        )
+        .unwrap(),
+    );
+    assert!(CoarseDraftHead::build(&standalone_trellis).unwrap().is_none());
+
+    //    (b) OqhV1 (both RowScale and GroupAffine) MUST build Ok(Some) and rescore accurately in rotated basis!
+    let signs_vec: Vec<f32> = (0..hidden)
+        .map(|_| if (rng.next_u64() & 1) == 0 { 1.0 } else { -1.0 })
+        .collect();
+    let sg_arr = MlxArray::from_slice_f32(&signs_vec, &[1, hidden as i32])
+        .unwrap()
+        .astype(Dtype::BFloat16)
+        .unwrap();
+    let w_rot_vec: Vec<f32> = (0..(vocab * hidden)).map(|_| rng.next_f32() * 0.15).collect();
+    let w_rot_arr = MlxArray::from_slice_f32(&w_rot_vec, &[vocab as i32, hidden as i32])
+        .unwrap()
+        .astype(Dtype::BFloat16)
+        .unwrap();
+    let (wq, qs, qb_opt) = ops::quantize(&w_rot_arr, Some(128), Some(4), "affine").unwrap();
+    let qb = qb_opt.unwrap();
+    let oqh_affine = MaybeQuantizedLinear::Oqh(
+        OqhLinear::from_group_affine(wq, qs, qb, sg_arr.clone(), None, 4, 128).unwrap(),
+    );
+
+    let rscale_vec: Vec<f32> = (0..vocab)
+        .map(|_| (0.5 + (rng.next_f32() * 0.25 + 0.25)) * 0.02)
+        .collect();
+    let q_words: Vec<u32> = (0..(vocab * hidden * 4 / 32)).map(|_| rng.next_u32()).collect();
+    let oqh_row = MaybeQuantizedLinear::Oqh(
+        OqhLinear::from_row_scale(
+            MlxArray::from_slice_u32(&q_words, &[vocab as i32, (hidden * 4 / 32) as i32]).unwrap(),
+            MlxArray::from_slice_f32(&rscale_vec, &[vocab as i32])
+                .unwrap()
+                .astype(Dtype::BFloat16)
+                .unwrap(),
+            sg_arr,
+            None,
+            4,
+        )
+        .unwrap(),
+    );
+
+    let h_vec: Vec<f32> = (0..(2 * hidden)).map(|_| rng.next_f32() * 0.8).collect();
+    let h_in = MlxArray::from_slice_f32(&h_vec, &[2, hidden as i32])
+        .unwrap()
+        .astype(Dtype::BFloat16)
+        .unwrap();
+
+    for (label, head) in [("oqh_v1_group_affine", &oqh_affine), ("oqh_v1_row_scale", &oqh_row)] {
+        reset_coarse_rescore_quantized_dispatch_count();
+        let coarse = CoarseDraftHead::build(head)
+            .unwrap()
+            .unwrap_or_else(|| panic!("CoarseDraftHead::build must return Ok(Some) for {label}"));
+        let res = coarse.rescore_topk(&h_in, head, 16).unwrap();
+        assert_eq!(
+            coarse_rescore_quantized_dispatch_count(),
+            2,
+            "CoarseDraftHead::rescore_topk must dispatch native rotated rescore per request for {label}"
+        );
+        let full_logits = head.forward(&h_in).unwrap().astype(Dtype::Float32).unwrap();
+        let gathered = ops::take_along_axis(&full_logits, &res.candidate_ids, -1).unwrap();
+        eval(&[&res.exact_logits, &gathered]).unwrap();
+        let got = res.exact_logits.to_vec_f32().unwrap();
+        let want = gathered.to_vec_f32().unwrap();
+        let max_diff = got
+            .iter()
+            .zip(want.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        let max_ref = want.iter().map(|v| v.abs()).fold(1e-6f32, f32::max);
+        let rel = max_diff / max_ref;
+        eprintln!("[qwen4_trellis_test] CoarseDraftHead {label} rel_err={rel:.6e}");
+        assert!(
+            rel < 1e-2,
+            "CoarseDraftHead rotated rescore mismatch for {label}: rel={rel:.6e}"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&tmp_dir);
+}
