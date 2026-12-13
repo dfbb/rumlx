@@ -386,9 +386,14 @@ pub struct PleLayerSnap {
 
 impl PleLayerSnap {
     pub fn from_cache(layer_idx: usize, cache: &PleCache) -> Result<Self, MlxError> {
+        let token_history = match (&cache.token_history, &cache.gpu_token_history) {
+            (Some(h), _) => Some(h.clone()),
+            (None, Some(gpu_h)) => Some(gpu_h.to_vec_i64()?),
+            (None, None) => None,
+        };
         Ok(Self {
             layer_idx,
-            token_history: cache.token_history.clone(),
+            token_history,
             batch_size: cache.batch_size,
             conv_state: match &cache.conv_state {
                 Some(c) => Some(c.deep_copy()?),
@@ -399,6 +404,7 @@ impl PleLayerSnap {
 
     pub fn restore_into(&self, dst: &mut PleCache) -> Result<(), MlxError> {
         dst.token_history = self.token_history.clone();
+        dst.gpu_token_history = None;
         dst.batch_size = self.batch_size;
         dst.conv_state = match &self.conv_state {
             Some(c) => Some(c.deep_copy()?),

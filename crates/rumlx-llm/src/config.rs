@@ -61,6 +61,21 @@ impl LlmWeightBreakdown {
             .saturating_add(self.vision_bytes)
     }
 
+    /// Returns `true` ONLY when full resident PLE exceeds `memory_ceiling` while
+    /// SSD-offloaded PLE fits within `memory_ceiling` (keeps 35B `16.69 GiB` PLE
+    /// resident on 128 GB Apple Silicon hosts).
+    pub const fn force_ssd_offload(&self, memory_ceiling: u64, kv_reserve: u64) -> bool {
+        if self.ple_shards_bytes == 0 || memory_ceiling == 0 {
+            return false;
+        }
+        let in_ram_total = self.total_bytes().saturating_add(kv_reserve);
+        let ssd_total = self
+            .total_bytes()
+            .saturating_sub(self.ple_shards_bytes)
+            .saturating_add(kv_reserve);
+        in_ram_total > memory_ceiling && ssd_total <= memory_ceiling
+    }
+
     /// Inspects actual `.safetensors` shard headers in `model_dir` (zero GPU allocation,
     /// zero tensor reads). Falls back to [`Self::qwen4_oq6e_default`] if the directory
     /// contains no `.safetensors` files (e.g., synthetic test entries).
@@ -1051,6 +1066,10 @@ pub struct Qwen4TextConfig {
     pub split_ngram_parts: usize,
     #[serde(default = "default_ple_seed")]
     pub seed: u64,
+    /// Optional dedicated PLE EOS token ID (e.g. Flash-Next `248044`, distinct from
+    /// tokenizer EOS `248046`). When unset, falls back to `primary_eos_token_id()`.
+    #[serde(default)]
+    pub ple_eos_token_id: Option<i64>,
 
     // MTP
     #[serde(default)]
@@ -1128,6 +1147,13 @@ impl Qwen4TextConfig {
             .as_ref()
             .and_then(EosTokenId::primary)
             .unwrap_or(248_044) as i64
+    }
+
+    /// Returns the dedicated PLE EOS token ID (`ple_eos_token_id` when configured,
+    /// otherwise `primary_eos_token_id()`).
+    pub fn effective_ple_eos_token_id(&self) -> i64 {
+        self.ple_eos_token_id
+            .unwrap_or_else(|| self.primary_eos_token_id())
     }
 
     pub fn effective_output_gate_type(&self) -> &str {

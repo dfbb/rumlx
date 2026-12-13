@@ -9,7 +9,9 @@ pub use cache::{
     DeltaNetSpeculativeSnapshot, KvCache, QuantizedKvCache, QuantizedTensor, RotatingKvCache,
     StaticPrefixKvCache, ladder_capacity,
 };
-pub use deltanet::{GatedDeltaNetConfig, GatedDeltaNetLayer, normalize_conv1d_weight};
+pub use deltanet::{
+    GatedDeltaNetConfig, GatedDeltaNetLayer, GdnStepOptions, normalize_conv1d_weight,
+};
 pub use linear::{
     Embedding, Linear, MaybeQuantizedEmbedding, MaybeQuantizedLinear, QuantizedEmbedding,
     QuantizedLinear,

@@ -9,7 +9,8 @@ pub mod verify_qmm;
 
 pub use deltanet::{
     fused_gdn_decode, fused_gdn_prefill_pipelined, fused_gdn_replay_state,
-    fused_gdn_verify_with_replay,
+    fused_gdn_step_single_launch, fused_gdn_verify_with_replay, gdn_step_fused_dispatch_count,
+    reset_gdn_step_fused_dispatch_count,
 };
 pub use elementwise::{
     fused_qk_norm_rope, fused_qk_norm_rope_ex, fused_residual_rmsnorm, fused_snake1d, fused_swiglu,
@@ -23,7 +24,11 @@ pub use moe::{
     moe_routed_decode_verify_inline_router, moe_weighted_sum_tiled, qmv_fast_layout, router_gemv,
     router_gemv_topk, router_softmax_topk,
 };
-pub use qsa::{QsaTopkSelection, qsa_indexer_score_topk, sparse_gqa_attention};
+pub use qsa::{
+    QsaPrepRope, QsaTopkSelection, prep_qk_mrope_fused, qsa_indexer_score_topk,
+    qsa_prep_qk_mrope_fused_dispatch_count, qsa_verify_sdpa_fused_dispatch_count,
+    reset_qsa_fused_dispatch_counts, sparse_gqa_attention, verify_sdpa_fused,
+};
 pub use quant_kv::{
     quantized_kv_sdpa, quantized_kv_sdpa_with_visible, quantized_kv_sparse_sdpa_with_visible,
     rht_rotate_forward, rht_rotate_inverse, rht_sign_vector,
@@ -47,6 +52,125 @@ use crate::error::MlxError;
 use crate::fast::{MetalKernel, TemplateArg};
 use crate::metallib::metal_is_available;
 use crate::ops;
+
+/// Shared speculative verification tree topology consumed by `rumlx-mlx` fused
+/// GDN/QSA kernels and `rumlx-llm` tree verifiers (Tasks 4 & 9).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifyTree {
+    /// Immediate parent row index for each row `r in 0..valid_rows` (`-1` for anchor/root).
+    pub parent: Vec<i32>,
+    /// Depth of each row from root (`0` for root, `depth[parent[r]] + 1` for children).
+    pub depth: Vec<i32>,
+    /// 32-bit ancestor bitmask per row (bit `j` is 1 iff row `j` is an ancestor of `r`, including `r`).
+    pub ancestors: Vec<u32>,
+    /// Number of active/valid rows in the tree (`<= parent.len()`).
+    pub valid_rows: usize,
+}
+
+impl VerifyTree {
+    /// Builds a linear chain verify tree `0 -> 1 -> ... -> len - 1`.
+    pub fn chain(len: usize) -> Self {
+        let mut parent = Vec::with_capacity(len);
+        let mut depth = Vec::with_capacity(len);
+        let mut ancestors = Vec::with_capacity(len);
+        for r in 0..len {
+            parent.push(if r == 0 { -1 } else { (r - 1) as i32 });
+            depth.push(r as i32);
+            let mask = if r >= 31 {
+                u32::MAX
+            } else {
+                (1u32 << (r + 1)) - 1
+            };
+            ancestors.push(mask);
+        }
+        Self {
+            parent,
+            depth,
+            ancestors,
+            valid_rows: len,
+        }
+    }
+
+    /// Constructs a validated [`VerifyTree`] from topologically ordered parent indices
+    /// (`parent[0] == -1`, `parent[r] < r as i32`).
+    pub fn from_parents(parent: Vec<i32>) -> Result<Self, MlxError> {
+        let n = parent.len();
+        if n > 32 {
+            return Err(MlxError::InvalidArg(format!(
+                "VerifyTree supports at most 32 rows for 32-bit ancestor masks, got {n}"
+            )));
+        }
+        let mut depth = vec![0i32; n];
+        let mut ancestors = vec![0u32; n];
+        for r in 0..n {
+            let p = parent[r];
+            if p < -1 || p >= r as i32 {
+                return Err(MlxError::InvalidArg(format!(
+                    "VerifyTree invalid parent[{r}] = {p} (must be -1 or in 0..{r})"
+                )));
+            }
+            if p < 0 {
+                depth[r] = 0;
+                ancestors[r] = 1u32 << r;
+            } else {
+                let pu = p as usize;
+                depth[r] = depth[pu] + 1;
+                ancestors[r] = (1u32 << r) | ancestors[pu];
+            }
+        }
+        Ok(Self {
+            parent,
+            depth,
+            ancestors,
+            valid_rows: n,
+        })
+    }
+
+    /// Validates internal consistency for a verify block of `seq_len` rows.
+    pub fn validate(&self, seq_len: usize) -> Result<(), MlxError> {
+        if self.valid_rows == 0 || self.valid_rows > seq_len || self.valid_rows > 32 {
+            return Err(MlxError::InvalidArg(format!(
+                "VerifyTree valid_rows ({}) invalid for seq_len ({seq_len})",
+                self.valid_rows
+            )));
+        }
+        if self.parent.len() < self.valid_rows
+            || self.depth.len() < self.valid_rows
+            || self.ancestors.len() < self.valid_rows
+        {
+            return Err(MlxError::InvalidArg(format!(
+                "VerifyTree metadata shorter than valid_rows ({})",
+                self.valid_rows
+            )));
+        }
+        for (r, &p) in self.parent.iter().enumerate().take(self.valid_rows) {
+            if p < -1 || p >= r as i32 {
+                return Err(MlxError::InvalidArg(format!(
+                    "VerifyTree non-topological parent[{r}] = {p}"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Returns `true` iff every active row `r in 0..valid_rows` forms a single linear chain.
+    pub fn is_linear_chain(&self) -> bool {
+        for r in 0..self.valid_rows {
+            let expected_parent = if r == 0 { -1 } else { (r - 1) as i32 };
+            let expected_anc = if r >= 31 {
+                u32::MAX
+            } else {
+                (1u32 << (r + 1)) - 1
+            };
+            if self.parent.get(r).copied() != Some(expected_parent)
+                || self.ancestors.get(r).copied() != Some(expected_anc)
+            {
+                return false;
+            }
+        }
+        true
+    }
+}
 
 /// Metal kernel body for the fused GatedDeltaNet delta-rule recurrence step.
 pub const DELTANET_STEP_METAL_SOURCE: &str = include_str!("deltanet_step.metal");

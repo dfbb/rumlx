@@ -405,3 +405,339 @@ pub fn m5_gather_qmm_nax(
     }
     Ok(unsafe { MlxArray::from_raw(res) })
 }
+
+/// Flags for [`gdn_step_fused_prim`].
+pub const GDN_FUSED_FLAG_SIGMOID_GATE: u32 = 1 << 0;
+pub const GDN_FUSED_FLAG_TILED_V_HEADS: u32 = 1 << 1;
+pub const GDN_FUSED_FLAG_IS_TREE: u32 = 1 << 2;
+pub const GDN_FUSED_FLAG_DEFERRED: u32 = 1 << 3;
+
+/// Output of [`gdn_step_fused_prim`].
+#[derive(Debug, Clone)]
+pub struct GdnStepFusedOutputs {
+    pub gated_out: MlxArray,
+    pub state_out: MlxArray,
+    pub conv_state_out: MlxArray,
+    pub step_k: Option<MlxArray>,
+    pub step_v: Option<MlxArray>,
+    pub step_decay: Option<MlxArray>,
+    pub step_beta: Option<MlxArray>,
+}
+
+/// Metal 3.2 single-launch fused GDN step primitive (`rumlx_mlx_base.metallib`).
+#[allow(clippy::too_many_arguments)]
+pub fn gdn_step_fused_prim(
+    qkv: &MlxArray,
+    z: &MlxArray,
+    a: &MlxArray,
+    b: &MlxArray,
+    conv_w: &MlxArray,
+    conv_state_in: &MlxArray,
+    a_scale: &MlxArray,
+    dt_bias: &MlxArray,
+    norm_w: &MlxArray,
+    state_in: &MlxArray,
+    tree_parent: &MlxArray,
+    tree_ancestors: &MlxArray,
+    prev_k: &MlxArray,
+    prev_v: &MlxArray,
+    prev_decay: &MlxArray,
+    prev_beta: &MlxArray,
+    num_k_heads: i32,
+    num_v_heads: i32,
+    key_head_dim: i32,
+    value_head_dim: i32,
+    keep_steps: i32,
+    rms_norm_eps: f32,
+    flags: u32,
+) -> Result<GdnStepFusedOutputs, MlxError> {
+    let _ = ensure_all_metallibs_loaded()?;
+    let deferred = (flags & GDN_FUSED_FLAG_DEFERRED) != 0;
+
+    let mut out_gated = MlxArray::new_empty_raw();
+    let mut out_state = MlxArray::new_empty_raw();
+    let mut out_conv_state = MlxArray::new_empty_raw();
+    let mut out_step_k = MlxArray::new_empty_raw();
+    let mut out_step_v = MlxArray::new_empty_raw();
+    let mut out_step_decay = MlxArray::new_empty_raw();
+    let mut out_step_beta = MlxArray::new_empty_raw();
+
+    clear_last_error();
+    let rc = unsafe {
+        mlx_sys::rumlx_prim_gdn_step_fused(
+            &mut out_gated,
+            &mut out_state,
+            &mut out_conv_state,
+            &mut out_step_k,
+            &mut out_step_v,
+            &mut out_step_decay,
+            &mut out_step_beta,
+            qkv.raw(),
+            z.raw(),
+            a.raw(),
+            b.raw(),
+            conv_w.raw(),
+            conv_state_in.raw(),
+            a_scale.raw(),
+            dt_bias.raw(),
+            norm_w.raw(),
+            state_in.raw(),
+            tree_parent.raw(),
+            tree_ancestors.raw(),
+            prev_k.raw(),
+            prev_v.raw(),
+            prev_decay.raw(),
+            prev_beta.raw(),
+            num_k_heads as c_int,
+            num_v_heads as c_int,
+            key_head_dim as c_int,
+            value_head_dim as c_int,
+            keep_steps as c_int,
+            rms_norm_eps,
+            flags,
+            default_gpu_stream(),
+        )
+    };
+    if let Err(e) = check_status(rc, "rumlx_prim_gdn_step_fused") {
+        unsafe {
+            mlx_sys::mlx_array_free(out_gated);
+            mlx_sys::mlx_array_free(out_state);
+            mlx_sys::mlx_array_free(out_conv_state);
+            mlx_sys::mlx_array_free(out_step_k);
+            mlx_sys::mlx_array_free(out_step_v);
+            mlx_sys::mlx_array_free(out_step_decay);
+            mlx_sys::mlx_array_free(out_step_beta);
+        }
+        return Err(e);
+    }
+
+    if !deferred {
+        unsafe {
+            mlx_sys::mlx_array_free(out_step_k);
+            mlx_sys::mlx_array_free(out_step_v);
+            mlx_sys::mlx_array_free(out_step_decay);
+            mlx_sys::mlx_array_free(out_step_beta);
+        }
+        return Ok(GdnStepFusedOutputs {
+            gated_out: unsafe { MlxArray::from_raw(out_gated) },
+            state_out: unsafe { MlxArray::from_raw(out_state) },
+            conv_state_out: unsafe { MlxArray::from_raw(out_conv_state) },
+            step_k: None,
+            step_v: None,
+            step_decay: None,
+            step_beta: None,
+        });
+    }
+
+    Ok(GdnStepFusedOutputs {
+        gated_out: unsafe { MlxArray::from_raw(out_gated) },
+        state_out: unsafe { MlxArray::from_raw(out_state) },
+        conv_state_out: unsafe { MlxArray::from_raw(out_conv_state) },
+        step_k: Some(unsafe { MlxArray::from_raw(out_step_k) }),
+        step_v: Some(unsafe { MlxArray::from_raw(out_step_v) }),
+        step_decay: Some(unsafe { MlxArray::from_raw(out_step_decay) }),
+        step_beta: Some(unsafe { MlxArray::from_raw(out_step_beta) }),
+    })
+}
+
+/// Flags for [`qsa_prep_qk_mrope_prim`].
+pub const QSA_PREP_FLAG_HAS_GATE: u32 = 1 << 0;
+pub const QSA_PREP_FLAG_USE_COS_SIN: u32 = 1 << 1;
+
+/// Metal 3.2 single-launch fused QSA Q/K RMSNorm + gate split + RoPE / 3D M-RoPE.
+#[allow(clippy::too_many_arguments)]
+pub fn qsa_prep_qk_mrope_prim(
+    q_proj: &MlxArray,
+    k_proj: &MlxArray,
+    q_norm_w: &MlxArray,
+    k_norm_w: &MlxArray,
+    positions: &MlxArray,
+    inv_freq: &MlxArray,
+    cos_buf: &MlxArray,
+    sin_buf: &MlxArray,
+    n_heads: i32,
+    n_kv_heads: i32,
+    head_dim: i32,
+    rotary_dim: i32,
+    rms_norm_eps: f32,
+    flags: u32,
+) -> Result<(MlxArray, MlxArray, Option<MlxArray>), MlxError> {
+    let _ = ensure_all_metallibs_loaded()?;
+    let has_gate = (flags & QSA_PREP_FLAG_HAS_GATE) != 0;
+    let mut out_q = MlxArray::new_empty_raw();
+    let mut out_k = MlxArray::new_empty_raw();
+    let mut out_gate = MlxArray::new_empty_raw();
+
+    clear_last_error();
+    let rc = unsafe {
+        mlx_sys::rumlx_prim_qsa_prep_qk_mrope(
+            &mut out_q,
+            &mut out_k,
+            &mut out_gate,
+            q_proj.raw(),
+            k_proj.raw(),
+            q_norm_w.raw(),
+            k_norm_w.raw(),
+            positions.raw(),
+            inv_freq.raw(),
+            cos_buf.raw(),
+            sin_buf.raw(),
+            n_heads as c_int,
+            n_kv_heads as c_int,
+            head_dim as c_int,
+            rotary_dim as c_int,
+            rms_norm_eps,
+            flags,
+            default_gpu_stream(),
+        )
+    };
+    if let Err(e) = check_status(rc, "rumlx_prim_qsa_prep_qk_mrope") {
+        unsafe {
+            mlx_sys::mlx_array_free(out_q);
+            mlx_sys::mlx_array_free(out_k);
+            mlx_sys::mlx_array_free(out_gate);
+        }
+        return Err(e);
+    }
+
+    let q = unsafe { MlxArray::from_raw(out_q) };
+    let k = unsafe { MlxArray::from_raw(out_k) };
+    let gate = if has_gate {
+        Some(unsafe { MlxArray::from_raw(out_gate) })
+    } else {
+        unsafe { mlx_sys::mlx_array_free(out_gate) };
+        None
+    };
+    Ok((q, k, gate))
+}
+
+/// Metal 3.2 zero-copy QSA verify SDPA primitive with inline causal or `VerifyTree` ancestors mask.
+pub fn qsa_verify_sdpa_prim(
+    queries: &MlxArray,
+    keys: &MlxArray,
+    values: &MlxArray,
+    ancestors: &MlxArray,
+    kv_len: i32,
+    scale: f32,
+    use_ancestors_mask: bool,
+) -> Result<MlxArray, MlxError> {
+    let _ = ensure_all_metallibs_loaded()?;
+    let mut out = MlxArray::new_empty_raw();
+    clear_last_error();
+    let rc = unsafe {
+        mlx_sys::rumlx_prim_qsa_verify_sdpa(
+            &mut out,
+            queries.raw(),
+            keys.raw(),
+            values.raw(),
+            ancestors.raw(),
+            kv_len as c_int,
+            scale,
+            use_ancestors_mask,
+            default_gpu_stream(),
+        )
+    };
+    if let Err(e) = check_status(rc, "rumlx_prim_qsa_verify_sdpa") {
+        unsafe { mlx_sys::mlx_array_free(out) };
+        return Err(e);
+    }
+    Ok(unsafe { MlxArray::from_raw(out) })
+}
+
+/// Metal 3.2 16-head GPU Resident PLE hash + multi-shard windowed gather & concat primitive.
+#[allow(clippy::too_many_arguments)]
+pub fn ple_hash_gather_16head_prim(
+    prev_history: &MlxArray,
+    input_ids: &MlxArray,
+    layer_multipliers: &MlxArray,
+    head_vocab_sizes: &MlxArray,
+    head_offsets: &MlxArray,
+    weight_scale: &MlxArray,
+    shard_weights: &[&MlxArray],
+    shard_scales: Option<&[&MlxArray]>,
+    shard_biases: Option<&[&MlxArray]>,
+    shard_offsets: &[i64],
+    ngram_size: i32,
+    heads_per_ngram: i32,
+    head_dim: i32,
+    ple_eos_token_id: i64,
+    bits: i32,
+    group_size: i32,
+    has_biases: bool,
+    has_weight_scale: bool,
+) -> Result<(MlxArray, MlxArray, MlxArray), MlxError> {
+    let num_shards = shard_weights.len();
+    if num_shards == 0 || shard_offsets.len() != num_shards + 1 {
+        return Err(MlxError::InvalidArg(format!(
+            "ple_hash_gather_16head_prim invalid shards ({num_shards}) / offsets ({})",
+            shard_offsets.len()
+        )));
+    }
+    let _ = ensure_all_metallibs_loaded()?;
+
+    let is_quantized = shard_scales.is_some();
+    let w_raws: Vec<mlx_sys::mlx_array> = shard_weights.iter().map(|a| a.raw()).collect();
+    let sc_raws: Vec<mlx_sys::mlx_array> = shard_scales
+        .map(|s| s.iter().map(|a| a.raw()).collect())
+        .unwrap_or_default();
+    let bi_raws: Vec<mlx_sys::mlx_array> = shard_biases
+        .map(|b| b.iter().map(|a| a.raw()).collect())
+        .unwrap_or_default();
+
+    let mut out_embeds = MlxArray::new_empty_raw();
+    let mut out_rows = MlxArray::new_empty_raw();
+    let mut out_next = MlxArray::new_empty_raw();
+
+    clear_last_error();
+    let rc = unsafe {
+        mlx_sys::rumlx_prim_ple_hash_gather_16head(
+            &mut out_embeds,
+            &mut out_rows,
+            &mut out_next,
+            prev_history.raw(),
+            input_ids.raw(),
+            layer_multipliers.raw(),
+            head_vocab_sizes.raw(),
+            head_offsets.raw(),
+            weight_scale.raw(),
+            w_raws.as_ptr(),
+            if is_quantized {
+                sc_raws.as_ptr()
+            } else {
+                std::ptr::null()
+            },
+            if is_quantized {
+                bi_raws.as_ptr()
+            } else {
+                std::ptr::null()
+            },
+            shard_offsets.as_ptr(),
+            num_shards as c_int,
+            ngram_size as c_int,
+            heads_per_ngram as c_int,
+            head_dim as c_int,
+            ple_eos_token_id,
+            is_quantized,
+            bits as c_int,
+            group_size as c_int,
+            has_biases,
+            has_weight_scale,
+            default_gpu_stream(),
+        )
+    };
+    if let Err(e) = check_status(rc, "rumlx_prim_ple_hash_gather_16head") {
+        unsafe {
+            mlx_sys::mlx_array_free(out_embeds);
+            mlx_sys::mlx_array_free(out_rows);
+            mlx_sys::mlx_array_free(out_next);
+        }
+        return Err(e);
+    }
+    Ok(unsafe {
+        (
+            MlxArray::from_raw(out_embeds),
+            MlxArray::from_raw(out_rows),
+            MlxArray::from_raw(out_next),
+        )
+    })
+}

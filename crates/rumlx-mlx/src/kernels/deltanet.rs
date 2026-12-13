@@ -7,13 +7,238 @@
 //! - [`fused_gdn_replay_state`] & [`fused_gdn_verify_with_replay`]: MTP verify with deferred
 //!   state commit and in-register replay, eliminating 300-480 MB/verify `state_trace` writes.
 
+use std::cell::Cell;
 use std::sync::OnceLock;
 
 use crate::array::{Dtype, MlxArray};
 use crate::error::MlxError;
 use crate::fast::{MetalKernel, TemplateArg};
+use crate::kernels::VerifyTree;
 use crate::metallib::metal_is_available;
 use crate::ops;
+use crate::primitives::{
+    GDN_FUSED_FLAG_DEFERRED, GDN_FUSED_FLAG_IS_TREE, GDN_FUSED_FLAG_SIGMOID_GATE,
+    GDN_FUSED_FLAG_TILED_V_HEADS, GdnStepFusedOutputs, gdn_step_fused_prim,
+};
+
+thread_local! {
+    static GDN_STEP_FUSED_DISPATCH_COUNT: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Resets the thread-local dispatch counter for the single-launch Metal 3.2
+/// `rumlx_gdn_step_fused_*` primitive.
+pub fn reset_gdn_step_fused_dispatch_count() {
+    GDN_STEP_FUSED_DISPATCH_COUNT.with(|c| c.set(0));
+}
+
+/// Returns how many times the compiled `rumlx_gdn_step_fused_*` primitive was
+/// dispatched on the current thread since the last reset.
+pub fn gdn_step_fused_dispatch_count() -> u64 {
+    GDN_STEP_FUSED_DISPATCH_COUNT.with(Cell::get)
+}
+
+/// Dispatches the offline-compiled Metal 3.2 single-launch fused GDN step
+/// (`metal/base/gdn_qsa_fused.metal` in `rumlx_mlx_base.metallib`), fusing:
+/// `conv1d(K=4, linear or VerifyTree parent backtrack) + SiLU + Q/K/V split +
+/// L2 norm + decay + beta + optional pending replay + delta-rule recurrence +
+/// 1-centered RmsNormGated (Sigmoid or SiLU) + optional `tiled_v_heads` output
+/// permutation `(h % ratio) * Hk + h / ratio`.
+///
+/// Never mutates any non-donated input buffer.
+#[allow(non_snake_case, clippy::too_many_arguments)]
+pub fn fused_gdn_step_single_launch(
+    qkv: &MlxArray,
+    z: &MlxArray,
+    a: &MlxArray,
+    b: &MlxArray,
+    conv_w_f32: &MlxArray,
+    conv_state_in: &MlxArray,
+    a_scale_f32: &MlxArray,
+    dt_bias_f32: &MlxArray,
+    norm_w_f32: &MlxArray,
+    state_in_f32: &MlxArray,
+    num_k_heads: i32,
+    num_v_heads: i32,
+    key_head_dim: i32,
+    value_head_dim: i32,
+    rms_norm_eps: f32,
+    output_gate_sigmoid: bool,
+    tiled_v_heads: bool,
+    deferred: bool,
+    tree: Option<&VerifyTree>,
+    pending_replay: Option<(&MlxArray, &MlxArray, &MlxArray, &MlxArray, i32)>,
+) -> Result<GdnStepFusedOutputs, MlxError> {
+    let qkv_shape = qkv.shape();
+    if qkv_shape.len() != 3 {
+        return Err(MlxError::ShapeMismatch(format!(
+            "fused_gdn_step_single_launch expects 3D qkv [B, L, conv_dim], got {qkv_shape:?}"
+        )));
+    }
+    let L = qkv_shape[1];
+    let in_dtype = qkv.dtype();
+    if !matches!(in_dtype, Dtype::BFloat16 | Dtype::Float16 | Dtype::Float32) {
+        return Err(MlxError::InvalidArg(format!(
+            "fused_gdn_step_single_launch unsupported dtype {in_dtype:?}"
+        )));
+    }
+    if L <= 0 || L > 16 || (L > 8 && in_dtype == Dtype::Float32) {
+        return Err(MlxError::InvalidArg(format!(
+            "fused_gdn_step_single_launch unsupported L={L} for dtype {in_dtype:?}"
+        )));
+    }
+    if key_head_dim <= 0
+        || key_head_dim > 128
+        || key_head_dim % 32 != 0
+        || value_head_dim <= 0
+        || value_head_dim > 128
+        || value_head_dim % 32 != 0
+        || num_v_heads % num_k_heads != 0
+    {
+        return Err(MlxError::ShapeMismatch(format!(
+            "fused_gdn_step_single_launch unsupported head geometry Hk={num_k_heads}, Hv={num_v_heads}, Dk={key_head_dim}, Dv={value_head_dim}"
+        )));
+    }
+
+    let z_c = if z.dtype() == in_dtype {
+        z.clone()
+    } else {
+        z.astype(in_dtype)?
+    };
+    let a_c = if a.dtype() == in_dtype {
+        a.clone()
+    } else {
+        a.astype(in_dtype)?
+    };
+    let b_c = if b.dtype() == in_dtype {
+        b.clone()
+    } else {
+        b.astype(in_dtype)?
+    };
+    let csi_c = if conv_state_in.dtype() == in_dtype {
+        conv_state_in.clone()
+    } else {
+        conv_state_in.astype(in_dtype)?
+    };
+    let conv_w_c = if conv_w_f32.dtype() == Dtype::Float32 {
+        conv_w_f32.clone()
+    } else {
+        conv_w_f32.astype(Dtype::Float32)?
+    };
+    let a_sc_c = if a_scale_f32.dtype() == Dtype::Float32 {
+        a_scale_f32.clone()
+    } else {
+        a_scale_f32.astype(Dtype::Float32)?
+    };
+    let dt_c = if dt_bias_f32.dtype() == Dtype::Float32 {
+        dt_bias_f32.clone()
+    } else {
+        dt_bias_f32.astype(Dtype::Float32)?
+    };
+    let nw_c = if norm_w_f32.dtype() == Dtype::Float32 {
+        norm_w_f32.clone()
+    } else {
+        norm_w_f32.astype(Dtype::Float32)?
+    };
+    let st_c = if state_in_f32.dtype() == Dtype::Float32 {
+        state_in_f32.clone()
+    } else {
+        state_in_f32.astype(Dtype::Float32)?
+    };
+
+    let (is_tree, parent_vec, anc_vec): (bool, Vec<i32>, Vec<u32>) = match tree {
+        Some(t) => {
+            t.validate(L as usize)?;
+            let is_non_linear = !t.is_linear_chain();
+            let mut p = t.parent[..t.valid_rows].to_vec();
+            let mut a_m = t.ancestors[..t.valid_rows].to_vec();
+            while p.len() < L as usize {
+                let r = p.len();
+                p.push(if r == 0 { -1 } else { (r - 1) as i32 });
+                a_m.push(if r >= 31 { u32::MAX } else { (1u32 << (r + 1)) - 1 });
+            }
+            (is_non_linear, p, a_m)
+        }
+        None => {
+            let chain = VerifyTree::chain(L as usize);
+            (false, chain.parent, chain.ancestors)
+        }
+    };
+    let tree_parent_arr = MlxArray::from_slice_i32(&parent_vec, &[L])?;
+    let anc_u32_arr = MlxArray::from_slice_u32(&anc_vec, &[L])?;
+
+    let (prev_k, prev_v, prev_decay, prev_beta, keep_steps) = match pending_replay {
+        Some((pk, pv, pd, pb, keep)) if keep > 0 => (
+            if pk.dtype() == in_dtype {
+                pk.clone()
+            } else {
+                pk.astype(in_dtype)?
+            },
+            if pv.dtype() == in_dtype {
+                pv.clone()
+            } else {
+                pv.astype(in_dtype)?
+            },
+            if pd.dtype() == Dtype::Float32 {
+                pd.clone()
+            } else {
+                pd.astype(Dtype::Float32)?
+            },
+            if pb.dtype() == Dtype::Float32 {
+                pb.clone()
+            } else {
+                pb.astype(Dtype::Float32)?
+            },
+            keep.min(pk.dim(1)),
+        ),
+        _ => {
+            let dummy_t = MlxArray::zeros(&[1], in_dtype)?;
+            let dummy_f = MlxArray::zeros(&[1], Dtype::Float32)?;
+            (dummy_t.clone(), dummy_t, dummy_f.clone(), dummy_f, 0)
+        }
+    };
+
+    let mut flags = 0u32;
+    if output_gate_sigmoid {
+        flags |= GDN_FUSED_FLAG_SIGMOID_GATE;
+    }
+    if tiled_v_heads {
+        flags |= GDN_FUSED_FLAG_TILED_V_HEADS;
+    }
+    if is_tree {
+        flags |= GDN_FUSED_FLAG_IS_TREE;
+    }
+    if deferred {
+        flags |= GDN_FUSED_FLAG_DEFERRED;
+    }
+
+    let out = gdn_step_fused_prim(
+        qkv,
+        &z_c,
+        &a_c,
+        &b_c,
+        &conv_w_c,
+        &csi_c,
+        &a_sc_c,
+        &dt_c,
+        &nw_c,
+        &st_c,
+        &tree_parent_arr,
+        &anc_u32_arr,
+        &prev_k,
+        &prev_v,
+        &prev_decay,
+        &prev_beta,
+        num_k_heads,
+        num_v_heads,
+        key_head_dim,
+        value_head_dim,
+        keep_steps,
+        rms_norm_eps,
+        flags,
+    )?;
+    GDN_STEP_FUSED_DISPATCH_COUNT.with(|c| c.set(c.get() + 1));
+    Ok(out)
+}
 
 // ============================================================================
 // Shared decay / beta helpers (precise softplus & overflow-safe sigmoid)

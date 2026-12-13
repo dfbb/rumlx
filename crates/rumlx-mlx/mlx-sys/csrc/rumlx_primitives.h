@@ -205,6 +205,117 @@ int rumlx_prim_m5_gather_qmm_nax(
     bool use_row_map,
     const mlx_stream s);
 
+/**
+ * Metal 3.2 single-launch fused GDN step (`rumlx_mlx_base.metallib`):
+ * conv1d(K=4, linear or VerifyTree parent backtrack) + SiLU + split + L2 +
+ * decay + beta + optional pending replay + recurrence (chain or VerifyTree) +
+ * 1-centered RmsNormGated (Sigmoid/SiLU) + optional `tiled_v_heads` permutation.
+ *
+ * When `deferred` is true, `out_step_k/v/decay/beta` must be valid `mlx_array`
+ * handles and receive the step's post-conv/norm tensors for deferred commit.
+ */
+int rumlx_prim_gdn_step_fused(
+    mlx_array* out_gated,
+    mlx_array* out_state,
+    mlx_array* out_conv_state,
+    mlx_array* out_step_k,
+    mlx_array* out_step_v,
+    mlx_array* out_step_decay,
+    mlx_array* out_step_beta,
+    const mlx_array qkv,
+    const mlx_array z,
+    const mlx_array a,
+    const mlx_array b,
+    const mlx_array conv_w,
+    const mlx_array conv_state_in,
+    const mlx_array a_scale,
+    const mlx_array dt_bias,
+    const mlx_array norm_w,
+    const mlx_array state_in,
+    const mlx_array tree_parent,
+    const mlx_array tree_ancestors,
+    const mlx_array prev_k,
+    const mlx_array prev_v,
+    const mlx_array prev_decay,
+    const mlx_array prev_beta,
+    int num_k_heads,
+    int num_v_heads,
+    int key_head_dim,
+    int value_head_dim,
+    int keep_steps,
+    float rms_norm_eps,
+    uint32_t flags,
+    const mlx_stream s);
+
+/**
+ * Metal 3.2 single-launch fused QSA Q/K RMSNorm + optional gate split +
+ * partial NeoX RoPE (1D positions) or 3D M-RoPE (cos/sin) + transpose `[B,H,S,D]`.
+ */
+int rumlx_prim_qsa_prep_qk_mrope(
+    mlx_array* out_q,
+    mlx_array* out_k,
+    mlx_array* out_gate,
+    const mlx_array q_proj,
+    const mlx_array k_proj,
+    const mlx_array q_norm_w,
+    const mlx_array k_norm_w,
+    const mlx_array positions,
+    const mlx_array inv_freq,
+    const mlx_array cos_buf,
+    const mlx_array sin_buf,
+    int n_heads,
+    int n_kv_heads,
+    int head_dim,
+    int rotary_dim,
+    float rms_norm_eps,
+    uint32_t flags,
+    const mlx_stream s);
+
+/**
+ * Metal 3.2 zero-copy QSA verify SDPA reading strided KV cache directly
+ * with inline causal or 32-bit `VerifyTree` `ancestors_mask` sibling masking.
+ */
+int rumlx_prim_qsa_verify_sdpa(
+    mlx_array* out,
+    const mlx_array queries,
+    const mlx_array keys,
+    const mlx_array values,
+    const mlx_array ancestors,
+    int kv_len,
+    float scale,
+    bool use_ancestors_mask,
+    const mlx_stream s);
+
+/**
+ * Metal 3.2 16-head GPU Resident PLE N-gram hashing + windowed multi-shard
+ * gather & concat (supports dense & affine-quantized multi-shard tables).
+ */
+int rumlx_prim_ple_hash_gather_16head(
+    mlx_array* out_embeddings,
+    mlx_array* out_row_indices,
+    mlx_array* out_next_history,
+    const mlx_array prev_history,
+    const mlx_array input_ids,
+    const mlx_array layer_multipliers,
+    const mlx_array head_vocab_sizes,
+    const mlx_array head_offsets,
+    const mlx_array weight_scale,
+    const mlx_array* shard_weights,
+    const mlx_array* shard_scales,
+    const mlx_array* shard_biases,
+    const int64_t* shard_offsets,
+    int num_shards,
+    int ngram_size,
+    int heads_per_ngram,
+    int head_dim,
+    int64_t ple_eos_token_id,
+    bool is_quantized,
+    int bits,
+    int group_size,
+    bool has_biases,
+    bool has_weight_scale,
+    const mlx_stream s);
+
 #ifdef __cplusplus
 }
 #endif

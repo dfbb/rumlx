@@ -17,7 +17,7 @@ use std::sync::OnceLock;
 use rumlx_mlx::{
     Dtype, GpuSamplingConfig, Linear, MaybeQuantizedLinear, MetalKernel, MlxArray, MlxError,
     RmsNorm, RmsNormConfig, RotatingKvCache, SafetensorsLoader, TemplateArg, apply_min_p,
-    apply_top_k, apply_top_p, fast, fused_swiglu, metal_is_available, ops,
+    apply_top_k, apply_top_p, fast, metal_is_available, ops,
 };
 
 use crate::config::DFlash2Config;
@@ -876,9 +876,7 @@ impl DFlash2Layer {
         } else {
             None
         };
-        let gate = self.gate_proj.forward(&n2)?;
-        let up = self.up_proj.forward(&n2)?;
-        let mlp_h = fused_swiglu(&gate, &up)?;
+        let mlp_h = MaybeQuantizedLinear::swiglu_mlp_forward(&self.gate_proj, &self.up_proj, &n2)?;
         let mut mlp_out = self.down_proj.forward(&mlp_h)?;
         if let (Some(conv), Some(dyn_k)) = (&self.mlp_conv, mlp_conv_dyn.as_ref()) {
             mlp_out = conv.finish(&mlp_out, dyn_k)?;

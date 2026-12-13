@@ -29,22 +29,26 @@ pub use error::MlxError;
 pub use fast::{MetalKernel, TemplateArg};
 pub use kernels::{
     DELTANET_STEP_METAL_SOURCE, GpuSampleResult, GpuSamplingConfig, HcQuantDecodeOutput,
-    MoeQuantBankView, MoeSharedExpertBundle, QmmDispatchMode, QsaTopkSelection,
-    VerifyQmmKernelKind, apply_min_p, apply_presence_frequency_penalty, apply_repetition_penalty,
-    apply_top_k, apply_top_p, current_qmm_dispatch_mode, fused_gated_delta_step,
-    fused_gated_delta_step_with_trace, fused_gdn_decode, fused_gdn_prefill_pipelined,
-    fused_gdn_replay_state, fused_gdn_verify_with_replay, fused_hc_grouped_norm_inject,
-    fused_hc_post_combine, fused_hc_pre_mix, fused_hc_quantized_decode, fused_qk_norm_rope,
-    fused_qk_norm_rope_ex, fused_residual_rmsnorm, fused_snake1d, fused_swiglu,
-    fused_topk_logprobs, gated_delta_recurrence_ops, gpu_sample, gpu_sample_with_density,
-    grouped_linear_forward, m5_gather_qmm_nax_dispatch, make_one_expert_view, mlx_qmv_fast_layout,
-    moe_routed_decode_verify, moe_routed_decode_verify_inline_router, moe_weighted_sum_tiled,
-    qmv_fast_layout, qsa_indexer_score_topk, quantized_kv_sdpa, quantized_kv_sdpa_with_visible,
+    MoeQuantBankView, MoeSharedExpertBundle, QmmDispatchMode, QsaPrepRope, QsaTopkSelection,
+    VerifyQmmKernelKind, VerifyTree, apply_min_p, apply_presence_frequency_penalty,
+    apply_repetition_penalty, apply_top_k, apply_top_p, current_qmm_dispatch_mode,
+    fused_gated_delta_step, fused_gated_delta_step_with_trace, fused_gdn_decode,
+    fused_gdn_prefill_pipelined, fused_gdn_replay_state, fused_gdn_step_single_launch,
+    fused_gdn_verify_with_replay, fused_hc_grouped_norm_inject, fused_hc_post_combine,
+    fused_hc_pre_mix, fused_hc_quantized_decode, fused_qk_norm_rope, fused_qk_norm_rope_ex,
+    fused_residual_rmsnorm, fused_snake1d, fused_swiglu, fused_topk_logprobs,
+    gated_delta_recurrence_ops, gdn_step_fused_dispatch_count, gpu_sample,
+    gpu_sample_with_density, grouped_linear_forward, m5_gather_qmm_nax_dispatch,
+    make_one_expert_view, mlx_qmv_fast_layout, moe_routed_decode_verify,
+    moe_routed_decode_verify_inline_router, moe_weighted_sum_tiled, prep_qk_mrope_fused,
+    qmv_fast_layout, qsa_indexer_score_topk, qsa_prep_qk_mrope_fused_dispatch_count,
+    qsa_verify_sdpa_fused_dispatch_count, quantized_kv_sdpa, quantized_kv_sdpa_with_visible,
     quantized_kv_sparse_sdpa_with_visible, quantized_linear_forward_dispatched,
+    reset_gdn_step_fused_dispatch_count, reset_qsa_fused_dispatch_counts,
     reset_verify_qmm_dispatch_stats, rht_rotate_forward, rht_rotate_inverse, rht_sign_vector,
     router_gemv, router_gemv_topk, router_softmax_topk, sparse_gqa_attention,
     swiglu_mlp_forward_dispatched, verify_qmm_dispatch_count, verify_qmm_last_dispatched_kernel,
-    with_qmm_dispatch_mode,
+    verify_sdpa_fused, with_qmm_dispatch_mode,
 };
 pub use metallib::{
     MLX_METALLIB_BYTES, MetallibArtifact, MetallibInventory, RUMLX_MLX_BASE_METALLIB_BYTES,
@@ -55,11 +59,12 @@ pub use metallib::{
 };
 pub use nn::{
     ArraysCache, BatchKvCache, DeltaNetCache, DeltaNetDeferredVerify, DeltaNetPendingReplay,
-    DeltaNetSpeculativeSnapshot, Embedding, GatedDeltaNetConfig, GatedDeltaNetLayer, KvCache,
-    LayerNorm, Linear, MaybeQuantizedEmbedding, MaybeQuantizedLinear, MoeLayer, MoeOutput,
-    OneExpertQuantViews, OutputGateAct, QuantizedEmbedding, QuantizedKvCache, QuantizedLinear,
-    QuantizedTensor, RmsNorm, RmsNormConfig, RmsNormGated, RotatingKvCache, SharedMlp,
-    StaticPrefixKvCache, SwitchGlu, SwitchLinear, ladder_capacity, normalize_conv1d_weight,
+    DeltaNetSpeculativeSnapshot, Embedding, GatedDeltaNetConfig, GatedDeltaNetLayer,
+    GdnStepOptions, KvCache, LayerNorm, Linear, MaybeQuantizedEmbedding, MaybeQuantizedLinear,
+    MoeLayer, MoeOutput, OneExpertQuantViews, OutputGateAct, QuantizedEmbedding, QuantizedKvCache,
+    QuantizedLinear, QuantizedTensor, RmsNorm, RmsNormConfig, RmsNormGated, RotatingKvCache,
+    SharedMlp, StaticPrefixKvCache, SwitchGlu, SwitchLinear, ladder_capacity,
+    normalize_conv1d_weight,
 };
 pub use quant::{LinearWeightKind, QuantConfig, QuantMode, SafetensorsLoader, TensorMeta};
 pub use runtime::{

@@ -15,8 +15,9 @@ use std::sync::OnceLock;
 
 use rumlx_mlx::{
     BatchKvCache, CompiledFn, Dtype, KvCache, Linear, MaybeQuantizedLinear, MlxArray, MlxError,
-    QuantizedKvCache, RmsNorm, RmsNormConfig, SafetensorsLoader, fast, ladder_capacity, ops,
-    qsa_indexer_score_topk, sparse_gqa_attention,
+    QsaPrepRope, QuantizedKvCache, RmsNorm, RmsNormConfig, SafetensorsLoader, fast,
+    ladder_capacity, ops, prep_qk_mrope_fused, qsa_indexer_score_topk, sparse_gqa_attention,
+    verify_sdpa_fused,
 };
 
 use crate::config::Qwen4TextConfig;
@@ -600,6 +601,17 @@ pub struct QsaSelection {
     pub token_counts: Option<MlxArray>,
 }
 
+/// Indexer Q/K projection layout supporting both safetensors fused `index_qk_proj`
+/// and GGUF separated (often BF16) `indexer.{q_proj, k_proj}`.
+#[derive(Debug, Clone)]
+pub enum QsaIndexerProjection {
+    Fused(MaybeQuantizedLinear),
+    Separate {
+        q_proj: MaybeQuantizedLinear,
+        k_proj: MaybeQuantizedLinear,
+    },
+}
+
 /// MQA Lightning Indexer (`self_attn.indexer`).
 #[derive(Debug, Clone)]
 pub struct QsaIndexer {
@@ -612,7 +624,7 @@ pub struct QsaIndexer {
     pub rotary_dim: i32,
     pub rope_theta: f32,
 
-    pub index_qk_proj: MaybeQuantizedLinear,
+    pub projection: QsaIndexerProjection,
     pub q_layernorm: RmsNorm,
     pub k_layernorm: RmsNorm,
 }
@@ -645,7 +657,7 @@ impl QsaIndexer {
             block_topk,
             rotary_dim,
             rope_theta,
-            index_qk_proj,
+            projection: QsaIndexerProjection::Fused(index_qk_proj),
             q_layernorm,
             k_layernorm,
         })
@@ -672,7 +684,14 @@ impl QsaIndexer {
             group_size: None,
             compute_f32: false,
         };
-        let index_qk_proj = loader.load_linear(&format!("{prefix}.index_qk_proj"))?;
+        let projection = if loader.contains(&format!("{prefix}.index_qk_proj.weight")) {
+            QsaIndexerProjection::Fused(loader.load_linear(&format!("{prefix}.index_qk_proj"))?)
+        } else {
+            QsaIndexerProjection::Separate {
+                q_proj: loader.load_linear(&format!("{prefix}.q_proj"))?,
+                k_proj: loader.load_linear(&format!("{prefix}.k_proj"))?,
+            }
+        };
         let q_layernorm = RmsNorm::from_weight(
             loader.load_tensor(&format!("{prefix}.q_layernorm.weight"))?,
             norm_cfg,
@@ -691,7 +710,7 @@ impl QsaIndexer {
             block_topk,
             rotary_dim,
             rope_theta,
-            index_qk_proj,
+            projection,
             q_layernorm,
             k_layernorm,
         })
@@ -853,19 +872,53 @@ impl QsaIndexer {
     ) -> Result<Option<QsaSelection>, MlxError> {
         let shape = x.shape();
         let (B, S) = (shape[0], shape[1]);
+        let (q_raw, raw_k) = match &self.projection {
+            QsaIndexerProjection::Fused(qk_proj) => {
+                let qk = qk_proj.forward(x)?; // [B, S, (n_heads + 1) * head_dim]
+                let split = self.n_heads * self.head_dim;
+                let q = qk
+                    .slice_axis(2, 0, split)?
+                    .reshape(&[B, S, self.n_heads, self.head_dim])?;
+                let k = qk
+                    .slice_axis(2, split, qk.dim(2))?
+                    .reshape(&[B, S, self.head_dim])?;
+                (q, k)
+            }
+            QsaIndexerProjection::Separate { q_proj, k_proj } => {
+                let mut outs = MaybeQuantizedLinear::grouped_forward(&[q_proj, k_proj], x)?;
+                let k = outs.pop().unwrap().reshape(&[B, S, self.head_dim])?;
+                let q = outs
+                    .pop()
+                    .unwrap()
+                    .reshape(&[B, S, self.n_heads, self.head_dim])?;
+                (q, k)
+            }
+        };
+        self.forward_from_projected(
+            &q_raw,
+            &raw_k,
+            cache,
+            rope_input,
+            rope_pos_delta,
+            capture_snapshot,
+        )
+    }
+
+    #[allow(non_snake_case)]
+    pub fn forward_from_projected(
+        &self,
+        q_raw: &MlxArray,
+        raw_k: &MlxArray,
+        cache: &mut QsaIndexerCache,
+        rope_input: QsaRopeInput<'_>,
+        rope_pos_delta: i32,
+        capture_snapshot: bool,
+    ) -> Result<Option<QsaSelection>, MlxError> {
+        let shape = raw_k.shape();
+        let (B, _S) = (shape[0], shape[1]);
         cache.speculative_snapshot = None;
 
-        // 1. Project fused indexer Q and K
-        let qk = self.index_qk_proj.forward(x)?; // [B, S, (n_heads + 1) * head_dim]
-        let split = self.n_heads * self.head_dim;
-        let q_raw = qk
-            .slice_axis(2, 0, split)?
-            .reshape(&[B, S, self.n_heads, self.head_dim])?;
-        let raw_k = qk
-            .slice_axis(2, split, qk.dim(2))?
-            .reshape(&[B, S, self.head_dim])?;
-
-        // 2. Capture pre-verify snapshot if requested, then ingest raw keys
+        // 1. Capture pre-verify snapshot if requested, then ingest raw keys
         let offset = cache.total_len;
         if capture_snapshot {
             cache.speculative_snapshot = Some(QsaIndexerSpeculativeSnapshot {
@@ -880,22 +933,22 @@ impl QsaIndexer {
             QsaRopeInput::MRope { cos, sin } => Some((cos, sin)),
             QsaRopeInput::Offset(_) => None,
         };
-        self.ingest_raw_keys(&raw_k, cache, mrope_cs, rope_pos_delta)?;
+        self.ingest_raw_keys(raw_k, cache, mrope_cs, rope_pos_delta)?;
         let kv_len = cache.total_len;
 
-        // 3. Fast path: all visible tokens fit within token_budget
+        // 2. Fast path: all visible tokens fit within token_budget
         if kv_len <= self.token_budget {
             return Ok(None);
         }
 
-        // 4. Score complete compressed blocks + GPU 4-pass Radix Top-K (`qsa_indexer_score_topk`)
+        // 3. Score complete compressed blocks + GPU 4-pass Radix Top-K (`qsa_indexer_score_topk`)
         let block_keys = cache.active_blocks()?.ok_or_else(|| {
             MlxError::InvalidArg("QsaIndexer expected compressed blocks when kv_len > budget".into())
         })?;
 
         let q_normed = self
             .q_layernorm
-            .forward(&q_raw)?
+            .forward(q_raw)?
             .transpose_axes(&[0, 2, 1, 3])?; // [B, n_heads, S, D]
         let q = match rope_input {
             QsaRopeInput::Offset(pos_offset) => fast::rope(
@@ -1052,7 +1105,10 @@ impl QsaAttention {
         )?;
 
         let idx_prefix = format!("{prefix}.indexer");
-        let indexer = if loader.contains(&format!("{idx_prefix}.index_qk_proj.weight")) {
+        let indexer = if loader.contains(&format!("{idx_prefix}.index_qk_proj.weight"))
+            || (loader.contains(&format!("{idx_prefix}.q_proj.weight"))
+                && loader.contains(&format!("{idx_prefix}.k_proj.weight")))
+        {
             Some(QsaIndexer::load(
                 loader,
                 &idx_prefix,
@@ -1091,85 +1147,131 @@ impl QsaAttention {
         rope_pos_delta: i32,
         capture_snapshot: bool,
     ) -> Result<MlxArray, MlxError> {
+        self.forward_with_tree(
+            x,
+            cache,
+            rope_input,
+            rope_pos_delta,
+            capture_snapshot,
+            None,
+        )
+    }
+
+    /// QSA forward with optional `ancestors_mask` (`VerifyTree` 32-bit ancestor bitmask),
+    /// carrier-safe `MaybeQuantizedLinear::grouped_forward` across Q/K/V + fused or separated
+    /// BF16 `indexer.{q_proj, k_proj}`, single-launch [`prep_qk_mrope_fused`], and zero-copy
+    /// [`verify_sdpa_fused`].
+    #[allow(non_snake_case)]
+    pub fn forward_with_tree(
+        &self,
+        x: &MlxArray,
+        cache: &mut QsaCache,
+        rope_input: QsaRopeInput<'_>,
+        rope_pos_delta: i32,
+        capture_snapshot: bool,
+        ancestors_mask: Option<&MlxArray>,
+    ) -> Result<MlxArray, MlxError> {
         let shape = x.shape();
         let (B, S) = (shape[0], shape[1]);
         let offset = cache.kv.offset() as i32;
 
-        // 1. Q (+ output gate), K, V projections
-        let q_and_gate = self
-            .q_proj
-            .forward(x)?
-            .reshape(&[B, S, self.n_heads, self.head_dim * 2])?;
-        let q_raw = q_and_gate.slice_axis(3, 0, self.head_dim)?;
-        let gate = q_and_gate
-            .slice_axis(3, self.head_dim, self.head_dim * 2)?
-            .reshape(&[B, S, self.n_heads * self.head_dim])?;
+        // 1. Carrier-safe grouped Q (+ output gate), K, V, and optional Indexer projections
+        //    (fuses compatible quantized Q/K/V into 1 launch while safely handling separated
+        //    BF16 `indexer.{q_proj, k_proj}`!).
+        let (q_proj_out, k_proj_out, v_proj_out, idx_proj_outs) = match &self.indexer {
+            None => {
+                let mut outs = MaybeQuantizedLinear::grouped_forward(
+                    &[&self.q_proj, &self.k_proj, &self.v_proj],
+                    x,
+                )?;
+                let v = outs.pop().unwrap();
+                let k = outs.pop().unwrap();
+                let q = outs.pop().unwrap();
+                (q, k, v, None)
+            }
+            Some(idx) => match &idx.projection {
+                QsaIndexerProjection::Fused(idx_qk) => {
+                    let mut outs = MaybeQuantizedLinear::grouped_forward(
+                        &[&self.q_proj, &self.k_proj, &self.v_proj, idx_qk],
+                        x,
+                    )?;
+                    let idx_out = outs.pop().unwrap();
+                    let v = outs.pop().unwrap();
+                    let k = outs.pop().unwrap();
+                    let q = outs.pop().unwrap();
+                    let split = idx.n_heads * idx.head_dim;
+                    let idx_q = idx_out
+                        .slice_axis(2, 0, split)?
+                        .reshape(&[B, S, idx.n_heads, idx.head_dim])?;
+                    let idx_k = idx_out
+                        .slice_axis(2, split, idx_out.dim(2))?
+                        .reshape(&[B, S, idx.head_dim])?;
+                    (q, k, v, Some((idx_q, idx_k)))
+                }
+                QsaIndexerProjection::Separate { q_proj, k_proj } => {
+                    let mut outs = MaybeQuantizedLinear::grouped_forward(
+                        &[&self.q_proj, &self.k_proj, &self.v_proj, q_proj, k_proj],
+                        x,
+                    )?;
+                    let idx_k = outs.pop().unwrap().reshape(&[B, S, idx.head_dim])?;
+                    let idx_q = outs
+                        .pop()
+                        .unwrap()
+                        .reshape(&[B, S, idx.n_heads, idx.head_dim])?;
+                    let v = outs.pop().unwrap();
+                    let k = outs.pop().unwrap();
+                    let q = outs.pop().unwrap();
+                    (q, k, v, Some((idx_q, idx_k)))
+                }
+            },
+        };
 
-        let k_raw = self
-            .k_proj
-            .forward(x)?
-            .reshape(&[B, S, self.n_kv_heads, self.head_dim])?;
-        let v = self
-            .v_proj
-            .forward(x)?
+        let v = v_proj_out
             .reshape(&[B, S, self.n_kv_heads, self.head_dim])?
             .transpose_axes(&[0, 2, 1, 3])?; // [B, n_kv_heads, S, D]
 
-        // 2. Per-head Q/K RMSNorm
-        let q = self.q_norm.forward(&q_raw)?.transpose_axes(&[0, 2, 1, 3])?;
-        let k = self.k_norm.forward(&k_raw)?.transpose_axes(&[0, 2, 1, 3])?;
-
-        // 3. Partial NeoX RoPE or 3D M-RoPE
-        let (q, k) = match rope_input {
-            QsaRopeInput::Offset(pos_offset) => {
-                let q = fast::rope(
-                    &q,
-                    self.rotary_dim,
-                    false,
-                    Some(self.rope_theta),
-                    1.0,
-                    pos_offset,
-                    None,
-                )?;
-                let k = fast::rope(
-                    &k,
-                    self.rotary_dim,
-                    false,
-                    Some(self.rope_theta),
-                    1.0,
-                    pos_offset,
-                    None,
-                )?;
-                (q, k)
-            }
-            QsaRopeInput::MRope { cos, sin } => {
-                let (q, k_opt) = apply_partial_mrope(&q, Some(&k), cos, sin)?;
-                (q, k_opt.expect("k passed to apply_partial_mrope"))
-            }
+        // 2. Single-launch fused Q/K RMSNorm + Gate split + Partial NeoX RoPE / 3D M-RoPE + Transpose
+        let prep_rope = match rope_input {
+            QsaRopeInput::Offset(pos_offset) => QsaPrepRope::Offset {
+                offset: pos_offset,
+                rope_theta: self.rope_theta,
+            },
+            QsaRopeInput::MRope { cos, sin } => QsaPrepRope::MRope { cos, sin },
         };
+        let (q, k, gate_opt) = prep_qk_mrope_fused(
+            &q_proj_out,
+            &k_proj_out,
+            &self.q_norm.weight,
+            &self.k_norm.weight,
+            self.n_heads,
+            self.n_kv_heads,
+            self.head_dim,
+            self.rotary_dim,
+            self.q_norm.config.eps,
+            true,
+            prep_rope,
+        )?;
+        let gate = gate_opt.expect("QSA q_has_gate=true must return gate");
 
-        // 4. Run MQA Lightning Indexer first (depends only on `x`, lets Quantized KV avoid
-        //    full-history BF16 dequantization via 2-pass `update_and_attend`!)
-        let selection = match &self.indexer {
-            Some(indexer) => indexer.forward_with_options(
-                x,
+        // 3. Run MQA Lightning Indexer from pre-projected Q/K
+        let selection = match (&self.indexer, idx_proj_outs) {
+            (Some(indexer), Some((idx_q, idx_k))) => indexer.forward_from_projected(
+                &idx_q,
+                &idx_k,
                 &mut cache.indexer,
                 rope_input,
                 rope_pos_delta,
                 capture_snapshot,
             )?,
-            None => None,
+            _ => None,
         };
 
-        // 5. Update KV cache & execute optimal dense / 2-pass quantized / direct-index sparse SDPA
+        // 4. Update KV cache & execute optimal dense / 2-pass quantized / direct-index sparse /
+        //    zero-copy verify SDPA
         let attn_out = match (&mut cache.kv, selection) {
-            // Fast Path 1 (P0-9): Quantized KV without sparse masking -> 2-Pass Fused Quantized SDPA!
-            // Reads packed codes directly in Metal; NEVER dequantizes historical KV back to BF16!
             (QsaKvStorage::Quantized(q_kv), None) => {
                 q_kv.update_and_attend(&q, &k, &v, self.scale, S > 1)?
             }
-            // Fast Path 2 (P0-9 + P0-5): Quantized KV WITH sparse QSA selection ->
-            // Direct-index 2-pass fused quantized sparse SDPA (ZERO take_axis copy, ZERO full dequantize!)
             (QsaKvStorage::Quantized(q_kv), Some(sel)) => q_kv.update_and_attend_sparse(
                 &q,
                 &k,
@@ -1178,11 +1280,15 @@ impl QsaAttention {
                 sel.token_counts.as_ref(),
                 self.scale,
             )?,
-            // Fast Path 3: Full-precision KV without sparse masking -> stock Metal SDPA
             (QsaKvStorage::Full(kv), None) => {
                 let (keys, values) = kv.update_and_fetch(&k, &v)?;
                 let kv_len = keys.dim(2);
-                if S == 1 {
+                if (S <= 32 || ancestors_mask.is_some())
+                    && (32..=256).contains(&self.head_dim)
+                    && self.head_dim % 32 == 0
+                {
+                    verify_sdpa_fused(&q, &keys, &values, kv_len, self.scale, ancestors_mask)?
+                } else if S == 1 {
                     fast::scaled_dot_product_attention(
                         &q, &keys, &values, self.scale, "", None, None,
                     )?
@@ -1203,8 +1309,6 @@ impl QsaAttention {
                     )?
                 }
             }
-            // Fast Path 4 (P0-5): Full-precision KV WITH sparse selection ->
-            // Direct-index 2-launch Metal `sparse_gqa_attention` (ZERO gather copies, ZERO dense mask!)
             (QsaKvStorage::Full(kv), Some(sel)) => {
                 let (keys, values) = kv.update_and_fetch(&k, &v)?;
                 sparse_gqa_attention(
@@ -1219,7 +1323,7 @@ impl QsaAttention {
             }
         };
 
-        // 6. Output gate (shapeless-compiled `out * sigmoid(gate)`) & projection
+        // 5. Output gate (shapeless-compiled `out * sigmoid(gate)`) & projection
         let out = attn_out
             .transpose_axes(&[0, 2, 1, 3])?
             .reshape(&[B, S, self.n_heads * self.head_dim])?;
@@ -1229,8 +1333,8 @@ impl QsaAttention {
 
     /// Batched `B >= 1` decode forward backed by [`rumlx_mlx::BatchKvCache`] (Continuous Batching, P0-13).
     ///
-    /// Supports heterogeneous per-row sequence lengths via `BatchKvCache::left_padding`,
-    /// per-row GPU RoPE offsets (`rope_offsets[b]`), and masked causal+padding SDPA.
+    /// Uses carrier-safe `MaybeQuantizedLinear::grouped_forward` for Q/K/V and single-launch
+    /// [`prep_qk_mrope_fused`] for heterogeneous per-row GPU RoPE offsets (`rope_offsets[b]`).
     #[allow(non_snake_case)]
     pub fn forward_batched(
         &self,
@@ -1247,62 +1351,41 @@ impl QsaAttention {
             )));
         }
 
-        let q_and_gate = self
-            .q_proj
-            .forward(x)?
-            .reshape(&[B, S, self.n_heads, self.head_dim * 2])?;
-        let q_raw = q_and_gate.slice_axis(3, 0, self.head_dim)?;
-        let gate = q_and_gate
-            .slice_axis(3, self.head_dim, self.head_dim * 2)?
-            .reshape(&[B, S, self.n_heads * self.head_dim])?;
-        let k_raw = self
-            .k_proj
-            .forward(x)?
-            .reshape(&[B, S, self.n_kv_heads, self.head_dim])?;
-        let v = self
-            .v_proj
-            .forward(x)?
+        let mut outs = MaybeQuantizedLinear::grouped_forward(
+            &[&self.q_proj, &self.k_proj, &self.v_proj],
+            x,
+        )?;
+        let v_proj_out = outs.pop().unwrap();
+        let k_proj_out = outs.pop().unwrap();
+        let q_proj_out = outs.pop().unwrap();
+        let v = v_proj_out
             .reshape(&[B, S, self.n_kv_heads, self.head_dim])?
             .transpose_axes(&[0, 2, 1, 3])?;
 
-        let q = self.q_norm.forward(&q_raw)?.transpose_axes(&[0, 2, 1, 3])?;
-        let k = self.k_norm.forward(&k_raw)?.transpose_axes(&[0, 2, 1, 3])?;
-
-        // Exact heterogeneous per-row RoPE (falls back to fast::rope when all rows share an offset)
-        let all_equal = rope_offsets.windows(2).all(|w| w[0] == w[1]);
-        let (q, k) = if all_equal {
-            let off = rope_offsets[0];
-            (
-                fast::rope(
-                    &q,
-                    self.rotary_dim,
-                    false,
-                    Some(self.rope_theta),
-                    1.0,
-                    off,
-                    None,
-                )?,
-                fast::rope(
-                    &k,
-                    self.rotary_dim,
-                    false,
-                    Some(self.rope_theta),
-                    1.0,
-                    off,
-                    None,
-                )?,
-            )
-        } else {
-            let (cos, sin) = compute_batched_rope_cos_sin(
-                rope_offsets,
-                S,
-                1,
-                self.rotary_dim,
-                self.rope_theta,
-            )?;
-            let (qr, kr) = apply_partial_mrope(&q, Some(&k), &cos, &sin)?;
-            (qr, kr.unwrap())
-        };
+        let mut pos_vals = Vec::with_capacity((B * S) as usize);
+        for &off in rope_offsets {
+            for s in 0..S {
+                pos_vals.push(off + s);
+            }
+        }
+        let positions = MlxArray::from_slice_i32(&pos_vals, &[B, S])?;
+        let (q, k, gate_opt) = prep_qk_mrope_fused(
+            &q_proj_out,
+            &k_proj_out,
+            &self.q_norm.weight,
+            &self.k_norm.weight,
+            self.n_heads,
+            self.n_kv_heads,
+            self.head_dim,
+            self.rotary_dim,
+            self.q_norm.config.eps,
+            true,
+            QsaPrepRope::Positions {
+                positions: &positions,
+                rope_theta: self.rope_theta,
+            },
+        )?;
+        let gate = gate_opt.expect("QSA q_has_gate=true must return gate");
 
         let (keys, values) = batch_kv.update_and_fetch(&k, &v)?;
         let mask = batch_kv.make_attention_mask(S as usize)?;

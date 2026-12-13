@@ -12,6 +12,7 @@
 //!   state length `9`) + SiLU
 //! - Exact speculative rollback via [`PleSpeculativeSnapshot`] / [`PleCache::rollback`].
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::fs::File;
 use std::hash::{Hash, Hasher};
@@ -26,11 +27,39 @@ use memmap2::Mmap;
 use parking_lot::Mutex;
 use rumlx_mlx::{
     CompiledFn, Dtype, Linear, MaybeQuantizedLinear, MlxArray, MlxError, QuantMode, RmsNorm,
-    RmsNormConfig, SafetensorsLoader, normalize_conv1d_weight, ops,
+    RmsNormConfig, SafetensorsLoader, metal_is_available, normalize_conv1d_weight, ops, primitives,
 };
 use safetensors::SafeTensors;
 
 use crate::config::{Qwen4TextConfig, ResolvedPleMode};
+
+thread_local! {
+    static PLE_GPU_HASH_GATHER_DISPATCH_COUNT: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Resets the thread-local dispatch counter for [`gpu_hash_and_gather_16head`].
+pub fn reset_ple_gpu_hash_gather_dispatch_count() {
+    PLE_GPU_HASH_GATHER_DISPATCH_COUNT.with(|c| c.set(0));
+}
+
+/// Returns how many times the compiled Metal 3.2 `ple_gpu_hash_gather_16head`
+/// primitive was dispatched on the current thread since the last reset.
+pub fn ple_gpu_hash_gather_dispatch_count() -> u64 {
+    PLE_GPU_HASH_GATHER_DISPATCH_COUNT.with(Cell::get)
+}
+
+/// Output of [`gpu_hash_and_gather_16head`].
+#[derive(Debug, Clone)]
+pub struct PleGpuGatherOutput {
+    /// Concatenated per-head embeddings `[B, L, ngram_heads * head_dim]`
+    /// (e.g. `16 * 128 = 2048` for Qwen4-35B, `16 * 160 = 2560` for Flash-Next).
+    pub embeddings: MlxArray,
+    /// Exact 64-bit hashed table row indices `[B, L, ngram_heads]` (`Int64`),
+    /// 100% bit-identical to CPU [`compute_ngram_indices`].
+    pub row_indices: MlxArray,
+    /// Updated trailing token context `[B, ngram_size - 1]` (`Int64`) kept resident on GPU.
+    pub next_history: MlxArray,
+}
 
 /// Maximum byte gap between sorted SSD PLE row offsets merged into a single `pread` call (64 KiB).
 const PLE_PREAD_MAX_GAP: usize = 64 * 1024;
@@ -263,7 +292,7 @@ impl PleConfig {
             make_ngram_vocab_size_divisible_by: cfg.make_ngram_vocab_size_divisible_by,
             split_ngram_parts: cfg.split_ngram_parts,
             unigram_vocab_size: cfg.vocab_size as usize,
-            eos_token_id: cfg.primary_eos_token_id(),
+            eos_token_id: cfg.effective_ple_eos_token_id(),
             seed: cfg.seed,
             rms_norm_eps: cfg.rms_norm_eps,
         };
@@ -350,6 +379,10 @@ impl PleConfig {
 pub struct PleSpeculativeSnapshot {
     pub history: Vec<i64>,
     pub input_ids: Vec<i64>,
+    /// Pre-verify GPU token history `[B, context_len]` (`Int64`) for zero-sync GPU PLE rollback.
+    pub gpu_history: Option<MlxArray>,
+    /// Verify window GPU token IDs `[B, window]` (`Int64`) for zero-sync GPU PLE rollback.
+    pub gpu_input_ids: Option<MlxArray>,
     pub batch: usize,
     pub context_len: usize,
     pub window: usize,
@@ -359,10 +392,14 @@ pub struct PleSpeculativeSnapshot {
     pub conv_inputs: MlxArray,
 }
 
-/// Recurrent cache for Layer-1 PLE (`token_history` + `dilation = 3` len-9 `conv_state`).
+/// Recurrent cache for Layer-1 PLE (`token_history` + GPU `gpu_token_history` +
+/// `dilation = 3` len-9 `conv_state`).
 #[derive(Debug, Clone, Default)]
 pub struct PleCache {
     pub token_history: Option<Vec<i64>>,
+    /// GPU-resident trailing token context `[B, context_len]` (`Int64`) eliminating
+    /// draft->verify CPU synchronization on resident PLE.
+    pub gpu_token_history: Option<MlxArray>,
     pub batch_size: usize,
     pub conv_state: Option<MlxArray>,
     pub speculative_snapshot: Option<PleSpeculativeSnapshot>,
@@ -373,8 +410,18 @@ impl PleCache {
         Self::default()
     }
 
+    pub fn collect_eval_arrays<'a>(&'a self, out: &mut Vec<&'a MlxArray>) {
+        if let Some(h) = &self.gpu_token_history {
+            out.push(h);
+        }
+        if let Some(c) = &self.conv_state {
+            out.push(c);
+        }
+    }
+
     pub fn reset(&mut self) {
         self.token_history = None;
+        self.gpu_token_history = None;
         self.batch_size = 0;
         self.conv_state = None;
         self.speculative_snapshot = None;
@@ -383,6 +430,10 @@ impl PleCache {
     pub fn deep_copy(&self) -> Result<Self, MlxError> {
         Ok(Self {
             token_history: self.token_history.clone(),
+            gpu_token_history: match &self.gpu_token_history {
+                Some(h) => Some(h.deep_copy()?),
+                None => None,
+            },
             batch_size: self.batch_size,
             conv_state: match &self.conv_state {
                 Some(c) => Some(c.deep_copy()?),
@@ -397,6 +448,7 @@ impl PleCache {
             .token_history
             .as_ref()
             .map(|h| (h.len() * std::mem::size_of::<i64>()) as u64)
+            .or_else(|| self.gpu_token_history.as_ref().map(|h| h.nbytes() as u64))
             .unwrap_or(0);
         let conv_b = self
             .conv_state
@@ -406,8 +458,8 @@ impl PleCache {
         hist_b + conv_b
     }
 
-    /// Rolls back `token_history` and dilated `conv_state` after accepting `accepted`
-    /// draft tokens out of a verify window of length `W` (retaining `accepted + 1` tokens).
+    /// Rolls back `token_history`, `gpu_token_history`, and dilated `conv_state` after
+    /// accepting `accepted` draft tokens out of a verify window of length `W` (retaining `accepted + 1`).
     pub fn rollback(&mut self, accepted: usize) -> Result<(), MlxError> {
         let snap = self.speculative_snapshot.take().ok_or_else(|| {
             MlxError::InvalidArg("PleCache::rollback called without active speculative snapshot".into())
@@ -420,14 +472,31 @@ impl PleCache {
         }
         let retained = accepted + 1;
 
-        let mut restored_history = Vec::with_capacity(snap.batch * snap.context_len);
-        for b in 0..snap.batch {
-            let mut full = Vec::with_capacity(snap.context_len + snap.window);
-            full.extend_from_slice(&snap.history[b * snap.context_len..(b + 1) * snap.context_len]);
-            full.extend_from_slice(&snap.input_ids[b * snap.window..(b + 1) * snap.window]);
-            restored_history.extend_from_slice(&full[retained..retained + snap.context_len]);
+        if !snap.history.is_empty() && !snap.input_ids.is_empty() {
+            let mut restored_history = Vec::with_capacity(snap.batch * snap.context_len);
+            for b in 0..snap.batch {
+                let mut full = Vec::with_capacity(snap.context_len + snap.window);
+                full.extend_from_slice(
+                    &snap.history[b * snap.context_len..(b + 1) * snap.context_len],
+                );
+                full.extend_from_slice(&snap.input_ids[b * snap.window..(b + 1) * snap.window]);
+                restored_history.extend_from_slice(&full[retained..retained + snap.context_len]);
+            }
+            self.token_history = Some(restored_history);
+        } else {
+            self.token_history = None;
         }
-        self.token_history = Some(restored_history);
+
+        if let (Some(gpu_hist), Some(gpu_ids)) = (&snap.gpu_history, &snap.gpu_input_ids) {
+            let full_gpu = ops::concatenate(&[gpu_hist, gpu_ids], 1)?;
+            self.gpu_token_history = Some(full_gpu.slice_axis(
+                1,
+                retained as i32,
+                (retained + snap.context_len) as i32,
+            )?);
+        } else {
+            self.gpu_token_history = None;
+        }
         self.batch_size = snap.batch;
 
         let state_len = snap.conv_state.dim(1) as usize;
@@ -1516,6 +1585,266 @@ fn mlx_i64_to_vec(arr: &MlxArray) -> Result<Vec<i64>, MlxError> {
     Ok(out)
 }
 
+/// GPU 16-head Resident PLE N-gram hashing + windowed multi-shard gather & **concat**
+/// (`metal/base/ple_gpu_hash.metal` in `rumlx_mlx_base.metallib`).
+///
+/// Strictly hashes all `(ngram_size - 1) * heads_per_ngram` heads (16 heads for
+/// `ngram_size = 3, heads_per_ngram = 8`) using checkpoint `layer_multipliers`,
+/// `head_vocab_sizes`, `head_offsets`, and dedicated `ple_eos_token_id` (NEVER
+/// hardcoded tokenizer EOS), producing:
+/// - `row_indices [B, L, ngram_heads]` (`Int64`): 100% bit-identical to CPU [`compute_ngram_indices`]
+/// - `embeddings [B, L, ngram_heads * head_dim]`: per-head gathered & concatenated
+///   (`16 * 128 = 2048` for Qwen4-35B, `16 * 160 = 2560` for Flash-Next)
+/// - `next_history [B, ngram_size - 1]` (`Int64`): updated GPU context with zero CPU sync.
+#[allow(clippy::too_many_arguments)]
+pub fn gpu_hash_and_gather_16head(
+    prev_history: &MlxArray,
+    input_ids: &MlxArray,
+    layer_multipliers: &MlxArray,
+    head_vocab_sizes: &MlxArray,
+    head_offsets: &MlxArray,
+    ngram_size: usize,
+    heads_per_ngram: usize,
+    ple_eos_token_id: i64,
+    table: &InRamShardedEmbedding,
+) -> Result<PleGpuGatherOutput, MlxError> {
+    let prev_sh = prev_history.shape();
+    let ids_sh = input_ids.shape();
+    let ctx_len = ngram_size.saturating_sub(1);
+    let ngram_heads = ctx_len * heads_per_ngram;
+    if prev_sh.len() != 2 || ids_sh.len() != 2 || prev_sh[0] != ids_sh[0] || prev_sh[1] as usize != ctx_len {
+        return Err(MlxError::ShapeMismatch(format!(
+            "gpu_hash_and_gather_16head expects prev_history=[B,{ctx_len}] and input_ids=[B,L], got prev={prev_sh:?}, ids={ids_sh:?}"
+        )));
+    }
+    let batch = ids_sh[0] as usize;
+    let seq_len = ids_sh[1] as usize;
+    if !(2..=8).contains(&ngram_size) || heads_per_ngram == 0 {
+        return Err(MlxError::InvalidArg(format!(
+            "gpu_hash_and_gather_16head invalid ngram_size={ngram_size}, heads_per_ngram={heads_per_ngram}"
+        )));
+    }
+
+    let prev_i64 = if prev_history.dtype() == Dtype::Int64 {
+        prev_history.clone()
+    } else {
+        prev_history.astype(Dtype::Int64)?
+    };
+    let ids_c = match input_ids.dtype() {
+        Dtype::Int64 | Dtype::Int32 => input_ids.clone(),
+        _ => input_ids.astype(Dtype::Int64)?,
+    };
+    let mults_i64 = if layer_multipliers.dtype() == Dtype::Int64 {
+        layer_multipliers.clone()
+    } else {
+        layer_multipliers.astype(Dtype::Int64)?
+    };
+    let sizes_i64 = if head_vocab_sizes.dtype() == Dtype::Int64 {
+        head_vocab_sizes.clone()
+    } else {
+        head_vocab_sizes.astype(Dtype::Int64)?
+    };
+    let offs_i64 = if head_offsets.dtype() == Dtype::Int64 {
+        head_offsets.clone()
+    } else {
+        head_offsets.astype(Dtype::Int64)?
+    };
+
+    if metal_is_available() && !table.shards.is_empty() && batch > 0 && seq_len > 0 {
+        let shard_offsets_i64: Vec<i64> = table.shard_offsets.iter().map(|&o| o as i64).collect();
+        let (has_weight_scale, w_scale_f32) = match &table.weight_scale {
+            Some(s) => (true, s.astype(Dtype::Float32)?.reshape(&[1])?),
+            None => (false, MlxArray::from_slice_f32(&[1.0], &[1])?),
+        };
+
+        // Check uniform Dense layout
+        let all_dense = match &table.shards[0] {
+            InRamShard::Dense { weight }
+                if matches!(weight.dtype(), Dtype::BFloat16 | Dtype::Float16 | Dtype::Float32) =>
+            {
+                let dt = weight.dtype();
+                table
+                    .shards
+                    .iter()
+                    .all(|s| matches!(s, InRamShard::Dense { weight: w } if w.dtype() == dt))
+            }
+            _ => false,
+        };
+        if all_dense {
+            let weights: Vec<&MlxArray> = table
+                .shards
+                .iter()
+                .map(|s| match s {
+                    InRamShard::Dense { weight } => weight,
+                    _ => unreachable!(),
+                })
+                .collect();
+            let (mut embeddings, row_indices, next_history) =
+                primitives::ple_hash_gather_16head_prim(
+                    &prev_i64,
+                    &ids_c,
+                    &mults_i64,
+                    &sizes_i64,
+                    &offs_i64,
+                    &w_scale_f32,
+                    &weights,
+                    None,
+                    None,
+                    &shard_offsets_i64,
+                    ngram_size as i32,
+                    heads_per_ngram as i32,
+                    table.head_dim as i32,
+                    ple_eos_token_id,
+                    0,
+                    0,
+                    false,
+                    has_weight_scale,
+                )?;
+            if let Some(sc) = &table.weight_scale
+                && embeddings.dtype() != sc.dtype()
+            {
+                embeddings = embeddings.astype(sc.dtype())?;
+            }
+            PLE_GPU_HASH_GATHER_DISPATCH_COUNT.with(|c| c.set(c.get() + 1));
+            return Ok(PleGpuGatherOutput {
+                embeddings,
+                row_indices,
+                next_history,
+            });
+        }
+
+        // Check uniform AffineQuantized layout (`bits in {2,3,4,5,6,8}`, `group_size in {32,64,128}`)
+        if let InRamShard::AffineQuantized {
+            scales: first_sc,
+            biases: first_bi,
+            bits,
+            group_size,
+            mode,
+            ..
+        } = &table.shards[0]
+            && *mode == QuantMode::Affine
+            && matches!(*bits, 2 | 3 | 4 | 5 | 6 | 8)
+            && matches!(*group_size, 32 | 64 | 128)
+            && matches!(
+                first_sc.dtype(),
+                Dtype::BFloat16 | Dtype::Float16 | Dtype::Float32
+            )
+        {
+            let sc_dt = first_sc.dtype();
+            let has_biases = first_bi.is_some();
+            let all_quant = table.shards.iter().all(|s| {
+                matches!(
+                    s,
+                    InRamShard::AffineQuantized {
+                        scales,
+                        biases,
+                        bits: b,
+                        group_size: gs,
+                        mode: m,
+                        ..
+                    } if *b == *bits
+                        && *gs == *group_size
+                        && *m == QuantMode::Affine
+                        && scales.dtype() == sc_dt
+                        && biases.is_some() == has_biases
+                )
+            });
+            if all_quant {
+                let mut weights = Vec::with_capacity(table.shards.len());
+                let mut scales = Vec::with_capacity(table.shards.len());
+                let mut biases = Vec::with_capacity(table.shards.len());
+                for s in &table.shards {
+                    if let InRamShard::AffineQuantized {
+                        weight: w,
+                        scales: sc,
+                        biases: bi,
+                        ..
+                    } = s
+                    {
+                        weights.push(w);
+                        scales.push(sc);
+                        biases.push(bi.as_ref().unwrap_or(sc));
+                    }
+                }
+                let (mut embeddings, row_indices, next_history) =
+                    primitives::ple_hash_gather_16head_prim(
+                        &prev_i64,
+                        &ids_c,
+                        &mults_i64,
+                        &sizes_i64,
+                        &offs_i64,
+                        &w_scale_f32,
+                        &weights,
+                        Some(&scales),
+                        Some(&biases),
+                        &shard_offsets_i64,
+                        ngram_size as i32,
+                        heads_per_ngram as i32,
+                        table.head_dim as i32,
+                        ple_eos_token_id,
+                        *bits,
+                        *group_size,
+                        has_biases,
+                        has_weight_scale,
+                    )?;
+                if let Some(sc) = &table.weight_scale
+                    && embeddings.dtype() != sc.dtype()
+                {
+                    embeddings = embeddings.astype(sc.dtype())?;
+                }
+                PLE_GPU_HASH_GATHER_DISPATCH_COUNT.with(|c| c.set(c.get() + 1));
+                return Ok(PleGpuGatherOutput {
+                    embeddings,
+                    row_indices,
+                    next_history,
+                });
+            }
+        }
+    }
+
+    // Reference CPU fallback (heterogeneous shards or non-Metal)
+    let prev_vec = prev_i64.to_vec_i64()?;
+    let ids_vec = ids_c.astype(Dtype::Int64)?.to_vec_i64()?;
+    let mults_vec = mults_i64.to_vec_i64()?;
+    let sizes_vec = sizes_i64.to_vec_i64()?;
+    let offs_vec = offs_i64.to_vec_i64()?;
+
+    let hist_len = ctx_len + seq_len;
+    let mut full_hist = Vec::with_capacity(batch * hist_len);
+    let mut next_vec = Vec::with_capacity(batch * ctx_len);
+    for b in 0..batch {
+        let start = full_hist.len();
+        full_hist.extend_from_slice(&prev_vec[b * ctx_len..(b + 1) * ctx_len]);
+        full_hist.extend_from_slice(&ids_vec[b * seq_len..(b + 1) * seq_len]);
+        next_vec.extend_from_slice(&full_hist[start + hist_len - ctx_len..start + hist_len]);
+    }
+    let rows = compute_ngram_indices(
+        &full_hist,
+        batch,
+        hist_len,
+        seq_len,
+        ngram_size,
+        heads_per_ngram,
+        ple_eos_token_id,
+        &mults_vec,
+        &sizes_vec,
+        &offs_vec,
+    );
+    let embeddings = table.lookup_flat(&rows)?.reshape(&[
+        batch as i32,
+        seq_len as i32,
+        (ngram_heads * table.head_dim) as i32,
+    ])?;
+    let row_indices =
+        MlxArray::from_slice_i64(&rows, &[batch as i32, seq_len as i32, ngram_heads as i32])?;
+    let next_history = MlxArray::from_slice_i64(&next_vec, &[batch as i32, ctx_len as i32])?;
+    Ok(PleGpuGatherOutput {
+        embeddings,
+        row_indices,
+        next_history,
+    })
+}
+
 // ============================================================================
 // Qwen4PleLayer
 // ============================================================================
@@ -1526,6 +1855,10 @@ pub struct Qwen4PleLayer {
     pub layer_multipliers: Vec<i64>,
     pub head_vocab_sizes: Vec<i64>,
     pub head_offsets: Vec<i64>,
+    /// Pre-uploaded GPU hash parameter arrays (`Int64`, zero per-step upload).
+    gpu_layer_multipliers: MlxArray,
+    gpu_head_vocab_sizes: MlxArray,
+    gpu_head_offsets: MlxArray,
     pub backend: NgramEmbeddingBackend,
     pub key_proj: MaybeQuantizedLinear,
     pub value_proj: MaybeQuantizedLinear,
@@ -1539,6 +1872,12 @@ pub struct Qwen4PleLayer {
 }
 
 impl Qwen4PleLayer {
+    /// Returns `true` when this PLE layer's n-gram shards are resident in GPU/RAM.
+    #[inline]
+    pub fn is_resident(&self) -> bool {
+        matches!(self.backend, NgramEmbeddingBackend::InRam(_))
+    }
+
     /// Creates a tiny dense synthetic PLE layer (ideal for fast unit tests).
     pub fn new_synthetic(config: PleConfig) -> Result<Self, MlxError> {
         config.validate()?;
@@ -1549,6 +1888,13 @@ impl Qwen4PleLayer {
             config.ple_layer_index,
             config.seed,
         );
+        let gpu_layer_multipliers =
+            MlxArray::from_slice_i64(&layer_multipliers, &[layer_multipliers.len() as i32])?;
+        let gpu_head_vocab_sizes =
+            MlxArray::from_slice_i64(&head_vocab_sizes, &[head_vocab_sizes.len() as i32])?;
+        let gpu_head_offsets =
+            MlxArray::from_slice_i64(&head_offsets, &[head_offsets.len() as i32])?;
+
         let head_dim = config.head_dim() as i32;
         let mut shards = Vec::with_capacity(shard_sizes.len());
         for &rows in &shard_sizes {
@@ -1588,6 +1934,9 @@ impl Qwen4PleLayer {
             layer_multipliers,
             head_vocab_sizes,
             head_offsets,
+            gpu_layer_multipliers,
+            gpu_head_vocab_sizes,
+            gpu_head_offsets,
             backend: NgramEmbeddingBackend::InRam(ram),
             key_proj,
             value_proj,
@@ -1736,11 +2085,21 @@ impl Qwen4PleLayer {
             1,
         ])?;
 
+        let gpu_layer_multipliers =
+            MlxArray::from_slice_i64(&layer_multipliers, &[layer_multipliers.len() as i32])?;
+        let gpu_head_vocab_sizes =
+            MlxArray::from_slice_i64(&head_vocab_sizes, &[head_vocab_sizes.len() as i32])?;
+        let gpu_head_offsets =
+            MlxArray::from_slice_i64(&head_offsets, &[head_offsets.len() as i32])?;
+
         Ok(Self {
             config,
             layer_multipliers,
             head_vocab_sizes,
             head_offsets,
+            gpu_layer_multipliers,
+            gpu_head_vocab_sizes,
+            gpu_head_offsets,
             backend,
             key_proj,
             value_proj,
@@ -1790,21 +2149,202 @@ impl Qwen4PleLayer {
         self.backend.prefetch_async(ngram_indices);
     }
 
+    /// Returns `true` when this PLE layer is backed by resident RAM/GPU shards
+    /// (`InRam`), enabling zero-CPU-sync GPU hashing & gathering during draft→verify.
+    pub fn is_gpu_resident(&self) -> bool {
+        matches!(self.backend, NgramEmbeddingBackend::InRam(_))
+    }
+
     /// Returns `(prefetch_hits, prefetch_misses)` for SSD-backed PLE lookups.
     pub fn prefetch_stats(&self) -> (u64, u64) {
         self.backend.prefetch_stats()
     }
 
-    fn previous_context(&self, batch: usize, cache: Option<&PleCache>) -> Vec<i64> {
+    fn previous_context(&self, batch: usize, cache: Option<&PleCache>) -> Result<Vec<i64>, MlxError> {
         let ctx_len = self.config.context_len();
-        if let Some(c) = cache
-            && let Some(hist) = &c.token_history
-            && c.batch_size == batch
-            && hist.len() == batch * ctx_len
-        {
-            return hist.clone();
+        if let Some(c) = cache {
+            if let Some(hist) = &c.token_history
+                && c.batch_size == batch
+                && hist.len() == batch * ctx_len
+            {
+                return Ok(hist.clone());
+            }
+            if let Some(gpu_hist) = &c.gpu_token_history
+                && gpu_hist.ndim() == 2
+                && gpu_hist.dim(0) as usize == batch
+                && gpu_hist.dim(1) as usize == ctx_len
+            {
+                let v = gpu_hist.astype(Dtype::Int64)?.to_vec_i64()?;
+                if v.len() == batch * ctx_len {
+                    return Ok(v);
+                }
+            }
         }
-        vec![self.config.eos_token_id; batch * ctx_len]
+        Ok(vec![self.config.eos_token_id; batch * ctx_len])
+    }
+
+    fn previous_gpu_context(
+        &self,
+        batch: usize,
+        cache: Option<&PleCache>,
+    ) -> Result<MlxArray, MlxError> {
+        let ctx_len = self.config.context_len();
+        if let Some(c) = cache {
+            if let Some(gpu_hist) = &c.gpu_token_history
+                && gpu_hist.ndim() == 2
+                && gpu_hist.dim(0) as usize == batch
+                && gpu_hist.dim(1) as usize == ctx_len
+            {
+                return Ok(gpu_hist.clone());
+            }
+            if let Some(host_hist) = &c.token_history
+                && c.batch_size == batch
+                && host_hist.len() == batch * ctx_len
+            {
+                return MlxArray::from_slice_i64(host_hist, &[batch as i32, ctx_len as i32]);
+            }
+        }
+        let fill = vec![self.config.eos_token_id; batch * ctx_len];
+        MlxArray::from_slice_i64(&fill, &[batch as i32, ctx_len as i32])
+    }
+
+    /// Runs the shared post-embedding PLE projection, signed-sqrt gating, and dilated conv1d.
+    fn finish_ple_from_embeddings(
+        &self,
+        hidden_states: &MlxArray,
+        embeddings: &MlxArray,
+        cache: Option<&mut PleCache>,
+    ) -> Result<(MlxArray, MlxArray, MlxArray), MlxError> {
+        let shape = hidden_states.shape();
+        let batch = shape[0];
+        let seq_len = shape[1];
+        let hc_count = self.config.hc_count as i32;
+        let hidden_size = self.config.hidden_size as i32;
+
+        // Grouped key + value projections via carrier-safe `MaybeQuantizedLinear::grouped_forward`
+        let mut proj_outs =
+            MaybeQuantizedLinear::grouped_forward(&[&self.key_proj, &self.value_proj], embeddings)?;
+        let values = proj_outs.pop().unwrap(); // [B, L, H]
+        let keys_flat = proj_outs.pop().unwrap();
+        let keys = self
+            .norm_key
+            .forward(&keys_flat)?
+            .reshape(&[batch, seq_len, hc_count, hidden_size])?;
+        let queries = self
+            .norm_query
+            .forward(hidden_states)?
+            .reshape(&[batch, seq_len, hc_count, hidden_size])?;
+
+        // Per-stream signed-sqrt sigmoid gate (shapeless-compiled MLX subgraph, P0-6)
+        let inv_sqrt_h = MlxArray::from_f32((self.config.hidden_size as f32).sqrt().recip());
+        let values_exp = values.expand_dims(2)?; // [B, L, 1, H]
+        let gated_values = compiled_ple_signed_sqrt_gate_fn()?
+            .call_one(&[&keys, &queries, &values_exp, &inv_sqrt_h])?
+            .reshape(&shape)?;
+
+        // Normalize gated values + dilated causal conv1d (dilation = 3, K = 4) + SiLU
+        let normed = self.norm_conv.forward(&gated_values)?;
+        let (conv_out, prev_conv_state) = self.short_conv(&normed, cache)?;
+        let delta = gated_values.add(&conv_out)?;
+        Ok((delta, prev_conv_state, normed))
+    }
+
+    /// Computes PLE residual delta `[B, L, hc_count * hidden_size]` directly from GPU-resident
+    /// `gpu_ids: [B, L]` (`Int32` or `Int64`) with **ZERO CPU synchronization** when backed by
+    /// resident `InRam` shards (eliminating draft->verify host stalls!).
+    ///
+    /// Falls back cleanly to `forward_with_host_ids` for SSD-offloaded PLE tables.
+    pub fn forward_with_gpu_ids(
+        &self,
+        hidden_states: &MlxArray,
+        gpu_ids: &MlxArray,
+        mut cache: Option<&mut PleCache>,
+        target_verify: bool,
+    ) -> Result<MlxArray, MlxError> {
+        let shape = hidden_states.shape();
+        if shape.len() != 3 || shape[2] as usize != self.config.hc_hidden_size() {
+            return Err(MlxError::ShapeMismatch(format!(
+                "PLE expects hidden_states [B, L, {}], got {shape:?}",
+                self.config.hc_hidden_size()
+            )));
+        }
+        let batch = shape[0] as usize;
+        let seq_len = shape[1] as usize;
+        let ids_2d = if gpu_ids.ndim() == 2 {
+            gpu_ids.clone()
+        } else {
+            gpu_ids.reshape(&[batch as i32, seq_len as i32])?
+        };
+        if ids_2d.dim(0) as usize != batch || ids_2d.dim(1) as usize != seq_len {
+            return Err(MlxError::ShapeMismatch(format!(
+                "PLE gpu_ids shape {:?} != [{batch}, {seq_len}]",
+                ids_2d.shape()
+            )));
+        }
+
+        let NgramEmbeddingBackend::InRam(ref ram) = self.backend else {
+            // SSD backend requires host row indices for NVMe `pread`.
+            let host_ids = ids_2d.astype(Dtype::Int64)?.to_vec_i64()?;
+            return self.forward_with_host_ids(hidden_states, &host_ids, cache, target_verify);
+        };
+
+        let capture_spec = target_verify && seq_len > 1;
+        if let Some(c) = cache.as_deref_mut() {
+            c.speculative_snapshot = None;
+        }
+
+        let ctx_len = self.config.context_len();
+        let prev_gpu = self.previous_gpu_context(batch, cache.as_deref())?;
+        let gpu_out = gpu_hash_and_gather_16head(
+            &prev_gpu,
+            &ids_2d,
+            &self.gpu_layer_multipliers,
+            &self.gpu_head_vocab_sizes,
+            &self.gpu_head_offsets,
+            self.config.ngram_size,
+            self.config.heads_per_ngram,
+            self.config.eos_token_id,
+            ram,
+        )?;
+
+        if let Some(c) = cache.as_deref_mut() {
+            c.gpu_token_history = Some(gpu_out.next_history);
+            // Clear stale host history so any future snapshot lazily reads the up-to-date GPU history.
+            c.token_history = None;
+            c.batch_size = batch;
+        }
+
+        let embeddings = if gpu_out.embeddings.dtype() == hidden_states.dtype() {
+            gpu_out.embeddings
+        } else {
+            gpu_out.embeddings.astype(hidden_states.dtype())?
+        };
+
+        let (delta, prev_conv_state, normed) =
+            self.finish_ple_from_embeddings(hidden_states, &embeddings, cache.as_deref_mut())?;
+
+        if capture_spec
+            && let Some(c) = cache
+        {
+            let ids_i64 = if ids_2d.dtype() == Dtype::Int64 {
+                ids_2d
+            } else {
+                ids_2d.astype(Dtype::Int64)?
+            };
+            c.speculative_snapshot = Some(PleSpeculativeSnapshot {
+                history: Vec::new(),
+                input_ids: Vec::new(),
+                gpu_history: Some(prev_gpu),
+                gpu_input_ids: Some(ids_i64),
+                batch,
+                context_len: ctx_len,
+                window: seq_len,
+                conv_state: prev_conv_state,
+                conv_inputs: normed,
+            });
+        }
+
+        Ok(delta)
     }
 
     fn short_conv(
@@ -1863,8 +2403,8 @@ impl Qwen4PleLayer {
 
     /// Computes PLE residual delta `[B, L, hc_count * hidden_size]` to add to `hidden_states`.
     ///
-    /// Pass host token IDs directly (`host_ids` flattened `[B * L]`) to avoid forcing an
-    /// unnecessary GPU->CPU `eval()` inside Layer 1!
+    /// For resident (`InRam`) PLE tables on GPU, routes through the compiled Metal 3.2
+    /// [`gpu_hash_and_gather_16head`] kernel while maintaining host history parity.
     pub fn forward_with_host_ids(
         &self,
         hidden_states: &MlxArray,
@@ -1889,81 +2429,120 @@ impl Qwen4PleLayer {
             )));
         }
 
-        let hc_count = self.config.hc_count as i32;
-        let hidden_size = self.config.hidden_size as i32;
         let capture_spec = target_verify && seq_len > 1;
-
         if let Some(c) = cache.as_deref_mut() {
             c.speculative_snapshot = None;
         }
 
-        // 1. N-gram hashing & sharded table lookup
         let ctx_len = self.config.context_len();
-        let prev_ctx = self.previous_context(batch, cache.as_deref());
-        let hist_len = ctx_len + seq_len;
-        let mut token_history = Vec::with_capacity(batch * hist_len);
-        for b in 0..batch {
-            token_history.extend_from_slice(&prev_ctx[b * ctx_len..(b + 1) * ctx_len]);
-            token_history.extend_from_slice(&host_ids[b * seq_len..(b + 1) * seq_len]);
-        }
+        let (embeddings, prev_ctx_snap, prev_gpu_snap, ids_gpu_snap) =
+            if let NgramEmbeddingBackend::InRam(ref ram) = self.backend
+                && metal_is_available()
+            {
+                let prev_gpu = self.previous_gpu_context(batch, cache.as_deref())?;
+                let ids_gpu =
+                    MlxArray::from_slice_i64(host_ids, &[batch as i32, seq_len as i32])?;
+                let gpu_out = gpu_hash_and_gather_16head(
+                    &prev_gpu,
+                    &ids_gpu,
+                    &self.gpu_layer_multipliers,
+                    &self.gpu_head_vocab_sizes,
+                    &self.gpu_head_offsets,
+                    self.config.ngram_size,
+                    self.config.heads_per_ngram,
+                    self.config.eos_token_id,
+                    ram,
+                )?;
+                let existing_host_ctx = cache.as_deref().and_then(|c| {
+                    if c.batch_size == batch {
+                        c.token_history
+                            .as_ref()
+                            .filter(|h| h.len() == batch * ctx_len)
+                            .cloned()
+                    } else {
+                        None
+                    }
+                });
+                let next_host_ctx = if let Some(ref prev_h) = existing_host_ctx {
+                    let hist_len = ctx_len + seq_len;
+                    let mut next = Vec::with_capacity(batch * ctx_len);
+                    for b in 0..batch {
+                        let mut row = Vec::with_capacity(hist_len);
+                        row.extend_from_slice(&prev_h[b * ctx_len..(b + 1) * ctx_len]);
+                        row.extend_from_slice(&host_ids[b * seq_len..(b + 1) * seq_len]);
+                        next.extend_from_slice(&row[hist_len - ctx_len..]);
+                    }
+                    Some(next)
+                } else if seq_len >= ctx_len {
+                    let mut next = Vec::with_capacity(batch * ctx_len);
+                    for b in 0..batch {
+                        let row = &host_ids[b * seq_len..(b + 1) * seq_len];
+                        next.extend_from_slice(&row[seq_len - ctx_len..]);
+                    }
+                    Some(next)
+                } else {
+                    None
+                };
+                if let Some(c) = cache.as_deref_mut() {
+                    c.token_history = next_host_ctx;
+                    c.gpu_token_history = Some(gpu_out.next_history);
+                    c.batch_size = batch;
+                }
+                let emb = if gpu_out.embeddings.dtype() == hidden_states.dtype() {
+                    gpu_out.embeddings
+                } else {
+                    gpu_out.embeddings.astype(hidden_states.dtype())?
+                };
+                (emb, existing_host_ctx.unwrap_or_default(), Some(prev_gpu), Some(ids_gpu))
+            } else {
+                let prev_ctx = self.previous_context(batch, cache.as_deref())?;
+                let hist_len = ctx_len + seq_len;
+                let mut token_history = Vec::with_capacity(batch * hist_len);
+                for b in 0..batch {
+                    token_history.extend_from_slice(&prev_ctx[b * ctx_len..(b + 1) * ctx_len]);
+                    token_history.extend_from_slice(&host_ids[b * seq_len..(b + 1) * seq_len]);
+                }
 
-        if let Some(c) = cache.as_deref_mut() {
-            let mut next_ctx = Vec::with_capacity(batch * ctx_len);
-            for b in 0..batch {
-                let row = &token_history[b * hist_len..(b + 1) * hist_len];
-                next_ctx.extend_from_slice(&row[hist_len - ctx_len..]);
-            }
-            c.token_history = Some(next_ctx);
-            c.batch_size = batch;
-        }
+                let mut next_ctx = Vec::with_capacity(batch * ctx_len);
+                for b in 0..batch {
+                    let row = &token_history[b * hist_len..(b + 1) * hist_len];
+                    next_ctx.extend_from_slice(&row[hist_len - ctx_len..]);
+                }
+                if let Some(c) = cache.as_deref_mut() {
+                    c.token_history = Some(next_ctx);
+                    c.gpu_token_history = None;
+                    c.batch_size = batch;
+                }
+                let ngram_indices = compute_ngram_indices(
+                    &token_history,
+                    batch,
+                    hist_len,
+                    seq_len,
+                    self.config.ngram_size,
+                    self.config.heads_per_ngram,
+                    self.config.eos_token_id,
+                    &self.layer_multipliers,
+                    &self.head_vocab_sizes,
+                    &self.head_offsets,
+                );
+                let flat_embeds = self.backend.lookup_flat(&ngram_indices)?;
+                let emb = flat_embeds
+                    .reshape(&[batch as i32, seq_len as i32, self.config.ple_embed_dim as i32])?
+                    .astype(hidden_states.dtype())?;
+                (emb, prev_ctx, None, None)
+            };
 
-        let ngram_indices = compute_ngram_indices(
-            &token_history,
-            batch,
-            hist_len,
-            seq_len,
-            self.config.ngram_size,
-            self.config.heads_per_ngram,
-            self.config.eos_token_id,
-            &self.layer_multipliers,
-            &self.head_vocab_sizes,
-            &self.head_offsets,
-        );
-
-        let flat_embeds = self.backend.lookup_flat(&ngram_indices)?;
-        let embeddings = flat_embeds
-            .reshape(&[batch as i32, seq_len as i32, self.config.ple_embed_dim as i32])?
-            .astype(hidden_states.dtype())?;
-
-        // 2. Key / value / query projections + grouped F32 RMSNorms
-        let keys_flat = self.key_proj.forward(&embeddings)?;
-        let keys = self
-            .norm_key
-            .forward(&keys_flat)?
-            .reshape(&[batch as i32, seq_len as i32, hc_count, hidden_size])?;
-        let values = self.value_proj.forward(&embeddings)?; // [B, L, H]
-        let queries = self
-            .norm_query
-            .forward(hidden_states)?
-            .reshape(&[batch as i32, seq_len as i32, hc_count, hidden_size])?;
-
-        // 3. Per-stream signed-sqrt sigmoid gate (shapeless-compiled MLX subgraph, P0-6)
-        let inv_sqrt_h = MlxArray::from_f32((self.config.hidden_size as f32).sqrt().recip());
-        let values_exp = values.expand_dims(2)?; // [B, L, 1, H]
-        let gated_values = compiled_ple_signed_sqrt_gate_fn()?
-            .call_one(&[&keys, &queries, &values_exp, &inv_sqrt_h])?
-            .reshape(&shape)?;
-
-        // 4. Normalize gated values + dilated causal conv1d (dilation = 3, K = 4) + SiLU
-        let normed = self.norm_conv.forward(&gated_values)?;
-        let (conv_out, prev_conv_state) = self.short_conv(&normed, cache.as_deref_mut())?;
+        let (delta, prev_conv_state, normed) =
+            self.finish_ple_from_embeddings(hidden_states, &embeddings, cache.as_deref_mut())?;
 
         if capture_spec
             && let Some(c) = cache
         {
             c.speculative_snapshot = Some(PleSpeculativeSnapshot {
-                history: prev_ctx,
+                history: prev_ctx_snap,
                 input_ids: host_ids.to_vec(),
+                gpu_history: prev_gpu_snap,
+                gpu_input_ids: ids_gpu_snap,
                 batch,
                 context_len: ctx_len,
                 window: seq_len,
@@ -1972,6 +2551,6 @@ impl Qwen4PleLayer {
             });
         }
 
-        gated_values.add(&conv_out)
+        Ok(delta)
     }
 }

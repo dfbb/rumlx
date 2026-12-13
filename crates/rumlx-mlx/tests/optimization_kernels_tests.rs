@@ -3,19 +3,20 @@ use std::sync::Mutex;
 
 use rumlx_mlx::{
     BatchKvCache, CompileMode, CompiledFn, DeltaNetCache, Dtype, GatedDeltaNetConfig,
-    GatedDeltaNetLayer, GpuSamplingConfig, KvCache, Linear, MaybeQuantizedLinear, MlxArray,
-    MoeLayer, OutputGateAct, QmmDispatchMode, QuantMode, QuantizedKvCache, QuantizedLinear,
-    RmsNorm, RmsNormConfig, RotatingKvCache, SafetensorsLoader, SharedMlp, StaticPrefixKvCache,
-    SwitchGlu, SwitchLinear, VerifyQmmKernelKind, active_memory, apply_min_p,
-    apply_presence_frequency_penalty, apply_repetition_penalty, apply_top_k, apply_top_p,
-    cache_memory, clear_compile_cache, disable_compile, enable_compile, eval, eval_with_retry,
-    fast, fused_gdn_decode, fused_gdn_prefill_pipelined, fused_hc_grouped_norm_inject,
-    fused_hc_post_combine, fused_hc_pre_mix, fused_hc_quantized_decode, fused_qk_norm_rope,
-    fused_qk_norm_rope_ex, fused_residual_rmsnorm, fused_snake1d, fused_swiglu,
-    fused_topk_logprobs, gated_delta_recurrence_ops, gpu_sample, gpu_sample_with_density,
-    has_metal4_nax, init_embedded_mlx_runtime, ladder_capacity, make_one_expert_view,
-    moe_weighted_sum_tiled, ops, peak_memory, qsa_indexer_score_topk,
-    quantized_kv_sparse_sdpa_with_visible, recommended_safe_wired_limit,
+    GatedDeltaNetLayer, GdnStepOptions, GpuSamplingConfig, KvCache, Linear, MaybeQuantizedLinear,
+    MlxArray, MoeLayer, OutputGateAct, QmmDispatchMode, QuantMode, QuantizedKvCache,
+    QuantizedLinear, RmsNorm, RmsNormConfig, RmsNormGated, RotatingKvCache, SafetensorsLoader,
+    SharedMlp, StaticPrefixKvCache, SwitchGlu, SwitchLinear, VerifyQmmKernelKind, VerifyTree,
+    active_memory, apply_min_p, apply_presence_frequency_penalty, apply_repetition_penalty,
+    apply_top_k, apply_top_p, cache_memory, clear_compile_cache, disable_compile, enable_compile,
+    eval, eval_with_retry, fast, fused_gdn_decode, fused_gdn_prefill_pipelined,
+    fused_hc_grouped_norm_inject, fused_hc_post_combine, fused_hc_pre_mix,
+    fused_hc_quantized_decode, fused_qk_norm_rope, fused_qk_norm_rope_ex, fused_residual_rmsnorm,
+    fused_snake1d, fused_swiglu, fused_topk_logprobs, gated_delta_recurrence_ops,
+    gdn_step_fused_dispatch_count, gpu_sample, gpu_sample_with_density, has_metal4_nax,
+    init_embedded_mlx_runtime, ladder_capacity, make_one_expert_view, moe_weighted_sum_tiled, ops,
+    peak_memory, qsa_indexer_score_topk, quantized_kv_sparse_sdpa_with_visible,
+    recommended_safe_wired_limit, reset_gdn_step_fused_dispatch_count,
     reset_verify_qmm_dispatch_stats, rht_rotate_forward, rht_rotate_inverse, rht_sign_vector,
     router_gemv, router_gemv_topk, router_softmax_topk, safe_clear_cache, safe_clear_cache_on,
     set_chunk_memory_limit, set_compile_mode, sparse_gqa_attention, synchronize_default_gpu_stream,
@@ -2602,4 +2603,496 @@ fn test_m5_gather_qmm_nax_swiglu_row_map_and_oq_a8_whitelist_parity() {
         );
         assert!(max_abs_diff(&got, &ref_y) < 2e-2);
     }
+}
+
+/// Independent pure-ops reference for `GatedDeltaNetLayer` supporting:
+/// - `a_is_neg_exp = false` (`-exp(a_log)`) and `a_is_neg_exp = true` (direct `ssm_a`)
+/// - `tiled_v_heads = false/true` (`(h % ratio) * Hk + h / ratio` output head permutation)
+/// - `output_gate_sigmoid = true` (Qwen4 Sigmoid) and `false` (Qwen3.5/3.6/3.8 SiLU).
+fn gdn_ops_reference(
+    layer: &GatedDeltaNetLayer,
+    x: &MlxArray,
+    conv_state_in: &MlxArray,
+    state_in: &MlxArray,
+    opts: GdnStepOptions,
+) -> (MlxArray, MlxArray, MlxArray) {
+    let shape = x.shape();
+    let (b, l) = (shape[0], shape[1]);
+    let cfg = layer.config;
+    let hk = cfg.num_k_heads;
+    let hv = cfg.num_v_heads;
+    let dk = cfg.key_head_dim;
+    let dv = cfg.value_head_dim;
+    let key_dim = cfg.key_dim();
+    let val_dim = cfg.value_dim();
+    let conv_dim = cfg.conv_dim();
+    let k_size = cfg.conv_kernel_size;
+    let state_len = k_size - 1;
+    let in_dtype = x.dtype();
+
+    let qkv = layer.in_proj_qkv.forward(x).unwrap();
+    let z = layer.in_proj_z.forward(x).unwrap();
+    let a = layer.in_proj_a.forward(x).unwrap();
+    let b_proj = layer.in_proj_b.forward(x).unwrap();
+
+    let combined = ops::concatenate(&[conv_state_in, &qkv], 1).unwrap();
+    let next_conv_state = combined
+        .slice_axis(1, l, l + state_len)
+        .unwrap()
+        .contiguous()
+        .unwrap();
+
+    let conv_w_nlc = layer
+        .conv1d_weight
+        .astype(Dtype::Float32)
+        .unwrap()
+        .reshape(&[conv_dim, k_size, 1])
+        .unwrap();
+    let conv_out = ops::conv1d(
+        &combined.astype(Dtype::Float32).unwrap(),
+        &conv_w_nlc,
+        1,
+        0,
+        1,
+        conv_dim,
+    )
+    .unwrap();
+    let qkv_silu = ops::silu(&conv_out).unwrap();
+
+    let q_raw = qkv_silu
+        .slice_axis(2, 0, key_dim)
+        .unwrap()
+        .reshape(&[b, l, hk, dk])
+        .unwrap();
+    let k_raw = qkv_silu
+        .slice_axis(2, key_dim, key_dim * 2)
+        .unwrap()
+        .reshape(&[b, l, hk, dk])
+        .unwrap();
+    let v = qkv_silu
+        .slice_axis(2, key_dim * 2, conv_dim)
+        .unwrap()
+        .reshape(&[b, l, hv, dv])
+        .unwrap();
+
+    let q_norm_denom = ops::sqrt(
+        &q_raw
+            .square()
+            .unwrap()
+            .sum_axis(-1, true)
+            .unwrap()
+            .add(&MlxArray::from_f32(1e-6))
+            .unwrap(),
+    )
+    .unwrap();
+    let q = q_raw
+        .div(&q_norm_denom)
+        .unwrap()
+        .mul(&MlxArray::from_f32(1.0 / (dk as f32).sqrt()))
+        .unwrap();
+
+    let k_norm_denom = ops::sqrt(
+        &k_raw
+            .square()
+            .unwrap()
+            .sum_axis(-1, true)
+            .unwrap()
+            .add(&MlxArray::from_f32(1e-6))
+            .unwrap(),
+    )
+    .unwrap();
+    let k = k_raw.div(&k_norm_denom).unwrap();
+
+    let a_scale = if opts.a_is_neg_exp {
+        layer.a_log.astype(Dtype::Float32).unwrap()
+    } else {
+        layer
+            .a_log
+            .astype(Dtype::Float32)
+            .unwrap()
+            .exp()
+            .unwrap()
+            .neg()
+            .unwrap()
+    };
+    let sp = ops::softplus(
+        &a.astype(Dtype::Float32)
+            .unwrap()
+            .add(&layer.dt_bias.astype(Dtype::Float32).unwrap())
+            .unwrap(),
+    )
+    .unwrap();
+    let decay = a_scale.mul(&sp).unwrap().exp().unwrap();
+    let beta = ops::sigmoid(&b_proj.astype(Dtype::Float32).unwrap()).unwrap();
+
+    let (y, next_state, _) =
+        gated_delta_recurrence_ops(&q, &k, &v, &decay, &beta, state_in, false).unwrap();
+
+    let z_4d = z.reshape(&[b, l, hv, dv]).unwrap();
+    let gate_act = if opts.output_gate_sigmoid {
+        OutputGateAct::Sigmoid
+    } else {
+        OutputGateAct::Silu
+    };
+    let norm = RmsNormGated::from_weight(layer.norm.weight.clone(), cfg.rms_norm_eps, gate_act);
+    let gated = norm.forward(&y, &z_4d.astype(Dtype::Float32).unwrap()).unwrap();
+
+    let gated_ordered = if opts.tiled_v_heads {
+        let ratio = hv / hk;
+        // Permute grouped head `h = hk * ratio + sub` -> output slot `sub * hk + hk = (h % ratio) * hk + h / ratio`.
+        gated
+            .reshape(&[b, l, hk, ratio, dv])
+            .unwrap()
+            .transpose_axes(&[0, 1, 3, 2, 4])
+            .unwrap()
+            .reshape(&[b, l, val_dim])
+            .unwrap()
+    } else {
+        gated.reshape(&[b, l, val_dim]).unwrap()
+    };
+
+    let out = layer
+        .out_proj
+        .forward(&gated_ordered.astype(in_dtype).unwrap())
+        .unwrap();
+    (out, next_state, next_conv_state)
+}
+
+#[test]
+fn test_gdn_single_launch_fused_matches_ops_for_sigmoid_silu_neg_exp_and_tiled_heads() {
+    let _guard = init_test_mlx();
+    let mut rng = DetRng::new(2026_0301);
+
+    // 1. Test 16K/48V geometry (`(h % 3) * 16 + h / 3`) across M=1,4,8,
+    //    a_is_neg_exp=false/true, tiled_v_heads=false/true, output_gate_sigmoid=true/false.
+    let cfg_16_48 = GatedDeltaNetConfig {
+        hidden_size: 256,
+        num_k_heads: 16,
+        num_v_heads: 48,
+        key_head_dim: 64,
+        value_head_dim: 64,
+        conv_kernel_size: 4,
+        rms_norm_eps: 1e-6,
+        gate_act: OutputGateAct::Sigmoid,
+    };
+    let hidden = cfg_16_48.hidden_size;
+    let conv_dim = cfg_16_48.conv_dim();
+    let val_dim = cfg_16_48.value_dim();
+    let hv = cfg_16_48.num_v_heads;
+    let dk = cfg_16_48.key_head_dim;
+    let dv = cfg_16_48.value_head_dim;
+
+    let make_linear = |rng: &mut DetRng, out_f: i32, in_f: i32| -> MaybeQuantizedLinear {
+        let scale = (1.0 / (in_f as f32)).sqrt() * 0.5;
+        let w = rng.tensor(&[out_f, in_f], -scale, scale, Dtype::BFloat16);
+        MaybeQuantizedLinear::Dense(Linear::from_weights(w, None))
+    };
+
+    let in_qkv = make_linear(&mut rng, conv_dim, hidden);
+    let in_z = make_linear(&mut rng, val_dim, hidden);
+    let in_a = make_linear(&mut rng, hv, hidden);
+    let in_b = make_linear(&mut rng, hv, hidden);
+    let out_proj = make_linear(&mut rng, hidden, val_dim);
+    let conv_w = rng.tensor(&[conv_dim, 4], -0.35, 0.35, Dtype::Float32);
+    let a_log = rng.tensor(&[hv], -2.0, -0.2, Dtype::Float32);
+    // Precomputed GGUF `ssm_a = -exp(a_log)` (strictly negative; MUST NOT be exponentiated again!)
+    let ssm_a = a_log.exp().unwrap().neg().unwrap();
+    let dt_bias = rng.tensor(&[hv], -0.5, 0.8, Dtype::Float32);
+    let norm_w = rng.tensor(&[dv], 0.5, 1.5, Dtype::Float32);
+    eval(&[&conv_w, &a_log, &ssm_a, &dt_bias, &norm_w]).unwrap();
+
+    let layer_a_log = GatedDeltaNetLayer::from_parts_with_options(
+        cfg_16_48,
+        in_qkv.clone(),
+        in_z.clone(),
+        in_a.clone(),
+        in_b.clone(),
+        conv_w.clone(),
+        a_log.clone(),
+        dt_bias.clone(),
+        RmsNormGated::from_weight(norm_w.clone(), cfg_16_48.rms_norm_eps, OutputGateAct::Sigmoid),
+        out_proj.clone(),
+        false,
+        false,
+    )
+    .unwrap();
+
+    let layer_ssm_a = GatedDeltaNetLayer::from_parts_with_options(
+        cfg_16_48,
+        in_qkv.clone(),
+        in_z.clone(),
+        in_a.clone(),
+        in_b.clone(),
+        conv_w.clone(),
+        ssm_a.clone(),
+        dt_bias.clone(),
+        RmsNormGated::from_weight(norm_w.clone(), cfg_16_48.rms_norm_eps, OutputGateAct::Sigmoid),
+        out_proj.clone(),
+        true,
+        true,
+    )
+    .unwrap();
+
+    // Constructor-time invariant: `a_is_neg_exp = true` passes through `ssm_a` verbatim without `-exp`.
+    let neg_exp_diff = max_abs_diff(layer_a_log.neg_exp_a_log_f32(), layer_ssm_a.neg_exp_a_log_f32());
+    assert!(
+        neg_exp_diff < 1e-6,
+        "a_is_neg_exp=true constructor must pass through ssm_a verbatim without double -exp (diff={neg_exp_diff})"
+    );
+    let double_exp = ssm_a.exp().unwrap().neg().unwrap();
+    assert!(
+        max_abs_diff(layer_ssm_a.neg_exp_a_log_f32(), &double_exp) > 0.1,
+        "test must distinguish ssm_a passthrough from erroneous double -exp"
+    );
+
+    let init_conv = rng.tensor(&[1, 3, conv_dim], -0.4, 0.4, Dtype::BFloat16);
+    let init_state = rng.tensor(&[1, hv, dv, dk], -0.25, 0.25, Dtype::Float32);
+    eval(&[&init_conv, &init_state]).unwrap();
+    let init_conv_orig = init_conv.deep_copy().unwrap();
+    let init_state_orig = init_state.deep_copy().unwrap();
+    eval(&[&init_conv_orig, &init_state_orig]).unwrap();
+
+    for &m in &[1i32, 4, 8] {
+        let x = rng.tensor(&[1, m, hidden], -0.6, 0.6, Dtype::BFloat16);
+        eval(&[&x]).unwrap();
+
+        let mut untiled_out_for_check: Option<MlxArray> = None;
+
+        for &a_is_neg_exp in &[false, true] {
+            for &tiled_v_heads in &[false, true] {
+                for &output_gate_sigmoid in &[true, false] {
+                    let layer = if a_is_neg_exp { &layer_ssm_a } else { &layer_a_log };
+                    let opts = GdnStepOptions {
+                        a_is_neg_exp,
+                        tiled_v_heads,
+                        output_gate_sigmoid,
+                    };
+
+                    let mut cache = DeltaNetCache::new();
+                    cache.conv_state = Some(init_conv.clone());
+                    cache.state = Some(init_state.clone());
+
+                    reset_gdn_step_fused_dispatch_count();
+                    let got = layer.forward_step_fused(&x, &mut cache, opts, None).unwrap();
+                    let got_state = cache.state.as_ref().unwrap().clone();
+                    let got_conv = cache.conv_state.as_ref().unwrap().clone();
+                    eval(&[&got, &got_state, &got_conv]).unwrap();
+
+                    assert!(
+                        gdn_step_fused_dispatch_count() >= 1,
+                        "forward_step_fused MUST dispatch compiled Metal 3.2 gdn_step_fused kernel (M={m})"
+                    );
+
+                    let (ref_out, ref_state, ref_conv) =
+                        gdn_ops_reference(layer, &x, &init_conv, &init_state, opts);
+                    eval(&[&ref_out, &ref_state, &ref_conv]).unwrap();
+
+                    let out_diff = max_abs_diff(&got, &ref_out);
+                    let st_diff = max_abs_diff(&got_state, &ref_state);
+                    let conv_diff = max_abs_diff(&got_conv, &ref_conv);
+                    assert!(
+                        out_diff < 1e-2,
+                        "GDN fused output mismatch (M={m}, a_is_neg_exp={a_is_neg_exp}, tiled={tiled_v_heads}, sig={output_gate_sigmoid}): diff={out_diff:.4e}"
+                    );
+                    assert!(
+                        st_diff < 1e-2,
+                        "GDN fused state mismatch (M={m}, a_is_neg_exp={a_is_neg_exp}, tiled={tiled_v_heads}, sig={output_gate_sigmoid}): diff={st_diff:.4e}"
+                    );
+                    assert!(
+                        conv_diff < 1e-4,
+                        "GDN fused conv_state mismatch (M={m}): diff={conv_diff:.4e}"
+                    );
+
+                    if !a_is_neg_exp && output_gate_sigmoid {
+                        if !tiled_v_heads {
+                            untiled_out_for_check = Some(got.clone());
+                        } else if let Some(ref untiled) = untiled_out_for_check {
+                            assert!(
+                                max_abs_diff(&got, untiled) > 1e-3,
+                                "tiled_v_heads=true (16K/48V permutation) must produce distinct output from untiled"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Verify non-donated input state & conv_state buffers were NEVER mutated in-place!
+    assert_eq!(
+        max_abs_diff(&init_conv, &init_conv_orig),
+        0.0,
+        "non-donated conv_state input MUST NOT be mutated in-place"
+    );
+    assert_eq!(
+        max_abs_diff(&init_state, &init_state_orig),
+        0.0,
+        "non-donated state_in input MUST NOT be mutated in-place"
+    );
+
+    // 2. Verify `VerifyTree` branching parent backtracking (conv1d K=4 + delta-rule recurrence)
+    //    on real Qwen4 head_dim=128 geometry (`Hk=4, Hv=12, Dk=128, Dv=128`, 1:3 ratio).
+    let cfg_tree = GatedDeltaNetConfig {
+        hidden_size: 256,
+        num_k_heads: 4,
+        num_v_heads: 12,
+        key_head_dim: 128,
+        value_head_dim: 128,
+        conv_kernel_size: 4,
+        rms_norm_eps: 1e-6,
+        gate_act: OutputGateAct::Sigmoid,
+    };
+    let layer_tree = GatedDeltaNetLayer::new(cfg_tree).unwrap();
+    let tree_conv = rng.tensor(&[1, 3, cfg_tree.conv_dim()], -0.35, 0.35, Dtype::BFloat16);
+    let tree_state = rng.tensor(&[1, 12, 128, 128], -0.2, 0.2, Dtype::Float32);
+    eval(&[&tree_conv, &tree_state]).unwrap();
+
+    // Branching 6-row tree:
+    //       0
+    //      / \
+    //     1   2
+    //    / \   \
+    //   3   5   4
+    let tree = VerifyTree {
+        parent: vec![-1, 0, 0, 1, 2, 1],
+        depth: vec![0, 1, 1, 2, 2, 2],
+        ancestors: vec![
+            0b000001, // 0: [0]
+            0b000011, // 1: [0, 1]
+            0b000101, // 2: [0, 2]
+            0b001011, // 3: [0, 1, 3]
+            0b010101, // 4: [0, 2, 4]
+            0b100011, // 5: [0, 1, 5]
+        ],
+        valid_rows: 6,
+    };
+    let x_tree = rng.tensor(&[1, 6, cfg_tree.hidden_size], -0.5, 0.5, Dtype::BFloat16);
+    eval(&[&x_tree]).unwrap();
+
+    let mut tree_cache = DeltaNetCache::new();
+    tree_cache.conv_state = Some(tree_conv.clone());
+    tree_cache.state = Some(tree_state.clone());
+
+    let tree_opts = GdnStepOptions {
+        a_is_neg_exp: false,
+        tiled_v_heads: true,
+        output_gate_sigmoid: true,
+    };
+    reset_gdn_step_fused_dispatch_count();
+    let tree_out = layer_tree
+        .forward_step_fused(&x_tree, &mut tree_cache, tree_opts, Some(&tree))
+        .unwrap();
+    eval(&[&tree_out]).unwrap();
+    assert!(
+        gdn_step_fused_dispatch_count() >= 1,
+        "VerifyTree path MUST hit compiled gdn_step_fused Metal kernel"
+    );
+
+    // Each tree row `r` MUST match running ONLY its root-to-r path serially through op-by-op reference!
+    let paths: [&[i32]; 6] = [
+        &[0],
+        &[0, 1],
+        &[0, 2],
+        &[0, 1, 3],
+        &[0, 2, 4],
+        &[0, 1, 5],
+    ];
+    for (row_idx, path) in paths.iter().enumerate() {
+        let path_idx = MlxArray::from_slice_i32(path, &[path.len() as i32]).unwrap();
+        let x_path = ops::take_axis(&x_tree, &path_idx, 1).unwrap();
+        let (ref_path_out, _, _) =
+            gdn_ops_reference(&layer_tree, &x_path, &tree_conv, &tree_state, tree_opts);
+        let ref_row = ref_path_out
+            .slice_axis(1, (path.len() - 1) as i32, path.len() as i32)
+            .unwrap();
+        let got_row = tree_out
+            .slice_axis(1, row_idx as i32, (row_idx + 1) as i32)
+            .unwrap();
+        eval(&[&ref_row, &got_row]).unwrap();
+        let diff = max_abs_diff(&got_row, &ref_row);
+        assert!(
+            diff < 1e-2,
+            "VerifyTree row {row_idx} (path {path:?}) mismatch vs independent serial path: diff={diff:.4e}"
+        );
+    }
+
+    // 3. Verify 4-way quantized grouped_forward + deferred replay inside GatedDeltaNetLayer
+    //    hits BOTH `VkGroupSg8` and `gdn_step_fused` in `VerifyFast` mode (`M=4`).
+    let cfg_q = GatedDeltaNetConfig {
+        hidden_size: 256,
+        num_k_heads: 4,
+        num_v_heads: 8,
+        key_head_dim: 64,
+        value_head_dim: 64,
+        conv_kernel_size: 4,
+        rms_norm_eps: 1e-6,
+        gate_act: OutputGateAct::Sigmoid,
+    };
+    let q_layer = GatedDeltaNetLayer::from_parts_with_options(
+        cfg_q,
+        MaybeQuantizedLinear::Quantized(make_quant_linear_gpu(cfg_q.conv_dim(), 256, 64, 4)),
+        MaybeQuantizedLinear::Quantized(make_quant_linear_gpu(cfg_q.value_dim(), 256, 64, 4)),
+        MaybeQuantizedLinear::Quantized(make_quant_linear_gpu(cfg_q.num_v_heads, 256, 64, 4)),
+        MaybeQuantizedLinear::Quantized(make_quant_linear_gpu(cfg_q.num_v_heads, 256, 64, 4)),
+        rng.tensor(&[cfg_q.conv_dim(), 4], -0.3, 0.3, Dtype::Float32),
+        rng.tensor(&[cfg_q.num_v_heads], -1.5, -0.3, Dtype::Float32),
+        rng.tensor(&[cfg_q.num_v_heads], -0.4, 0.4, Dtype::Float32),
+        RmsNormGated::from_weight(
+            rng.tensor(&[64], 0.8, 1.2, Dtype::Float32),
+            cfg_q.rms_norm_eps,
+            OutputGateAct::Sigmoid,
+        ),
+        MaybeQuantizedLinear::Quantized(make_quant_linear_gpu(256, cfg_q.value_dim(), 64, 4)),
+        false,
+        false,
+    )
+    .unwrap();
+
+    let x_w1 = rng.tensor(&[1, 4, 256], -0.4, 0.4, Dtype::BFloat16);
+    let x_w2 = rng.tensor(&[1, 4, 256], -0.4, 0.4, Dtype::BFloat16);
+    eval(&[&x_w1, &x_w2]).unwrap();
+
+    let mut def_cache = DeltaNetCache::new();
+    reset_verify_qmm_dispatch_stats();
+    reset_gdn_step_fused_dispatch_count();
+    let def_y1 = with_qmm_dispatch_mode(QmmDispatchMode::VerifyFast, || {
+        q_layer.forward_verify_deferred(&x_w1, &mut def_cache)
+    })
+    .unwrap();
+    eval(&[&def_y1]).unwrap();
+    assert!(
+        verify_qmm_dispatch_count(VerifyQmmKernelKind::VkGroupSg8) >= 1,
+        "GatedDeltaNetLayer 4-way projections in VerifyFast M=4 must hit VkGroupSg8"
+    );
+    assert!(
+        gdn_step_fused_dispatch_count() >= 1,
+        "GatedDeltaNetLayer::forward_verify_deferred must hit 1-launch gdn_step_fused"
+    );
+
+    // Commit accepted=1 (retaining 2 tokens) and run second verify window (exercises in-register replay!)
+    def_cache.commit_deferred(1).unwrap();
+    reset_gdn_step_fused_dispatch_count();
+    let def_y2 = with_qmm_dispatch_mode(QmmDispatchMode::VerifyFast, || {
+        q_layer.forward_verify_deferred(&x_w2, &mut def_cache)
+    })
+    .unwrap();
+    eval(&[&def_y2]).unwrap();
+    assert!(
+        gdn_step_fused_dispatch_count() >= 1,
+        "second forward_verify_deferred with pending_replay must hit 1-launch gdn_step_fused"
+    );
+
+    // Compare against serial ground truth (2 accepted tokens from w1 + 4 tokens from w2)
+    let x_serial = ops::concatenate(&[&x_w1.slice_axis(1, 0, 2).unwrap(), &x_w2], 1).unwrap();
+    let zero_conv = MlxArray::zeros(&[1, 3, cfg_q.conv_dim()], Dtype::BFloat16).unwrap();
+    let zero_st = MlxArray::zeros(&[1, 8, 64, 64], Dtype::Float32).unwrap();
+    let (ref_all, _, _) =
+        gdn_ops_reference(&q_layer, &x_serial, &zero_conv, &zero_st, GdnStepOptions::default());
+    let ref_y2 = ref_all.slice_axis(1, 2, 6).unwrap();
+    eval(&[&ref_y2]).unwrap();
+    let replay_diff = max_abs_diff(&def_y2, &ref_y2);
+    assert!(
+        replay_diff < 1e-2,
+        "GDN fused deferred replay round-2 mismatch vs serial reference: diff={replay_diff:.4e}"
+    );
 }

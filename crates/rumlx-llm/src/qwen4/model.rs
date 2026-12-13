@@ -26,8 +26,13 @@ use rumlx_core::{GraphEdge, GraphNode, ModelGraphSpec, TraceRegistry};
 use rumlx_mlx::{
     BatchKvCache, DeltaNetCache, Dtype, Embedding, GatedDeltaNetConfig, GatedDeltaNetLayer, Linear,
     MaybeQuantizedEmbedding, MaybeQuantizedLinear, MlxArray, MlxError, MoeLayer, OutputGateAct,
-    RmsNormGated, SafetensorsLoader, eval, ops, safe_clear_cache,
+    QmmDispatchMode, RmsNormGated, SafetensorsLoader, async_eval, current_qmm_dispatch_mode, eval,
+    ops, safe_clear_cache, with_qmm_dispatch_mode,
 };
+
+/// Lightweight inter-layer `async_eval` cadence across the 40-layer Qwen4 backbone so
+/// Metal GPU starts executing earlier layers while CPU encodes later layers.
+const BACKBONE_ASYNC_EVAL_INTERVAL: usize = 8;
 
 use crate::config::{
     LayerType, PreprocessorConfig, Qwen4MoeConfig, Qwen4TextConfig, ResolvedPleMode,
@@ -410,10 +415,8 @@ impl Qwen4Cache {
                 LayerCache::Full(qsa) => qsa.collect_eval_arrays(out),
                 LayerCache::Linear(dn) => {
                     dn.deltanet.collect_eval_arrays(out);
-                    if let Some(p) = &dn.ple
-                        && let Some(c) = &p.conv_state
-                    {
-                        out.push(c);
+                    if let Some(p) = &dn.ple {
+                        p.collect_eval_arrays(out);
                     }
                 }
             }
@@ -597,6 +600,7 @@ impl BatchQwen4Cache {
                             } else {
                                 Some(ple_hists)
                             },
+                            gpu_token_history: None,
                             batch_size: b_cnt,
                             conv_state,
                             speculative_snapshot: None,
@@ -669,6 +673,9 @@ impl BatchQwen4Cache {
                             }
                             p.token_history = Some(next_h);
                         }
+                        if let Some(gh) = &p.gpu_token_history {
+                            p.gpu_token_history = Some(ops::take_axis(gh, &idx_arr, 0)?);
+                        }
                         if let Some(pc) = &p.conv_state {
                             p.conv_state = Some(ops::take_axis(pc, &idx_arr, 0)?);
                         }
@@ -724,6 +731,11 @@ impl BatchQwen4Cache {
                                 let ctx_len = h.len() / old_b.max(1);
                                 h[idx * ctx_len..(idx + 1) * ctx_len].to_vec()
                             });
+                            let gpu_hist = p
+                                .gpu_token_history
+                                .as_ref()
+                                .map(|g| g.slice_axis(0, i32_idx, i32_idx + 1)?.contiguous())
+                                .transpose()?;
                             let pc = p
                                 .conv_state
                                 .as_ref()
@@ -731,6 +743,7 @@ impl BatchQwen4Cache {
                                 .transpose()?;
                             Some(PleCache {
                                 token_history: hist,
+                                gpu_token_history: gpu_hist,
                                 batch_size: 1,
                                 conv_state: pc,
                                 speculative_snapshot: None,
@@ -766,10 +779,8 @@ impl BatchQwen4Cache {
                 BatchLayerCache::Full(kv) => kv.collect_eval_arrays(out),
                 BatchLayerCache::Linear(dn) => {
                     dn.deltanet.collect_eval_arrays(out);
-                    if let Some(p) = &dn.ple
-                        && let Some(c) = &p.conv_state
-                    {
-                        out.push(c);
+                    if let Some(p) = &dn.ple {
+                        p.collect_eval_arrays(out);
                     }
                 }
             }
@@ -961,31 +972,86 @@ impl DecoderLayer {
         layer_node_id: usize,
         ple_node_id: Option<usize>,
     ) -> Result<(MlxArray, MlxArray, MlxArray, Option<MlxArray>, Option<MlxArray>), MlxError> {
+        self.forward_with_deferred_and_gpu_ple(
+            hidden_states,
+            incoming_pending,
+            ple_host_ids,
+            None,
+            ple_layer,
+            cache,
+            mrope_cos_sin,
+            mrope_position_delta,
+            capture_verify,
+            capture_attn_in,
+            trace,
+            layer_node_id,
+            ple_node_id,
+        )
+    }
+
+    /// Executes one Qwen4 decoder layer with cross-subblock `defer_write` HC fusion (P0-3),
+    /// 1-launch fused GDN (`forward_step_fused` / `forward_verify_deferred`), QSA fused
+    /// `prep_qk_mrope_fused` + `verify_sdpa_fused`, and zero-sync GPU resident PLE when
+    /// `ple_gpu_ids` is provided and PLE shards are resident in GPU/RAM.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    pub fn forward_with_deferred_and_gpu_ple(
+        &self,
+        hidden_states: &MlxArray,
+        incoming_pending: Option<(&MlxArray, &MlxArray)>,
+        ple_host_ids: Option<&[i64]>,
+        ple_gpu_ids: Option<&MlxArray>,
+        ple_layer: Option<&Qwen4PleLayer>,
+        cache: &mut LayerCache,
+        mrope_cos_sin: Option<(&MlxArray, &MlxArray)>,
+        mrope_position_delta: i32,
+        capture_verify: bool,
+        capture_attn_in: bool,
+        trace: Option<&TraceRegistry>,
+        layer_node_id: usize,
+        ple_node_id: Option<usize>,
+    ) -> Result<(MlxArray, MlxArray, MlxArray, Option<MlxArray>, Option<MlxArray>), MlxError> {
         // 1. Optional PLE residual before attn_hyper_connection (Layer 1): must materialize
         //    any incoming pending write before feeding PLE query norm.
-        let (h_for_attn, pending_for_attn) =
-            if let (Some(ple), Some(ids)) = (ple_layer, ple_host_ids) {
-                let h_mat = match incoming_pending {
-                    Some((blk, beta)) => inject_residual(hidden_states, blk, beta)?,
-                    None => hidden_states.clone(),
-                };
-                if let (Some(tr), Some(pid)) = (trace, ple_node_id) {
-                    tr.inc_node(pid);
-                }
-                let ple_cache = match cache {
-                    LayerCache::Linear(c) => c.ple.get_or_insert_with(PleCache::new),
-                    LayerCache::Full(_) => {
-                        return Err(MlxError::InvalidArg(
-                            "PLE is only supported on linear_attention layers".into(),
-                        ));
-                    }
-                };
-                let delta =
-                    ple.forward_with_host_ids(&h_mat, ids, Some(ple_cache), capture_verify)?;
-                (h_mat.add(&delta)?, None)
-            } else {
-                (hidden_states.clone(), incoming_pending)
+        let (h_for_attn, pending_for_attn) = if let Some(ple) = ple_layer
+            && (ple_gpu_ids.is_some() || ple_host_ids.is_some())
+        {
+            let h_mat = match incoming_pending {
+                Some((blk, beta)) => inject_residual(hidden_states, blk, beta)?,
+                None => hidden_states.clone(),
             };
+            if let (Some(tr), Some(pid)) = (trace, ple_node_id) {
+                tr.inc_node(pid);
+            }
+            let ple_cache = match cache {
+                LayerCache::Linear(c) => c.ple.get_or_insert_with(PleCache::new),
+                LayerCache::Full(_) => {
+                    return Err(MlxError::InvalidArg(
+                        "PLE is only supported on linear_attention layers".into(),
+                    ));
+                }
+            };
+            // Prefer zero-sync GPU resident PLE whenever GPU token IDs are available and
+            // PLE shards are resident in GPU/RAM; fall back to host IDs for SSD PLE or
+            // callers that only supply host IDs.
+            let delta = if let Some(gpu_ids) = ple_gpu_ids
+                && ple.is_resident()
+                && ple_host_ids.is_none()
+            {
+                ple.forward_with_gpu_ids(&h_mat, gpu_ids, Some(ple_cache), capture_verify)?
+            } else if let Some(ids) = ple_host_ids {
+                ple.forward_with_host_ids(&h_mat, ids, Some(ple_cache), capture_verify)?
+            } else {
+                ple.forward_with_gpu_ids(
+                    &h_mat,
+                    ple_gpu_ids.expect("checked is_some above"),
+                    Some(ple_cache),
+                    capture_verify,
+                )?
+            };
+            (h_mat.add(&delta)?, None)
+        } else {
+            (hidden_states.clone(), incoming_pending)
+        };
 
         if let Some(tr) = trace {
             tr.inc_node(layer_node_id);
@@ -1552,9 +1618,49 @@ impl Qwen4Model {
             tr.inc_node(self.graph_ids.embed);
         }
         let inputs_embeds = self.embed_tokens(&ids_arr)?;
-        self.forward_embeddings_with_logits_mode(
+        self.forward_embeddings_with_ple_ids(
             &inputs_embeds,
             Some(&ids_i64),
+            Some(&ids_arr),
+            cache,
+            None,
+            capture_verify,
+            logits_mode,
+            trace,
+        )
+    }
+
+    /// Returns `true` when every configured PLE layer on this model is GPU-resident
+    /// (`InRam`, or no PLE layers), allowing draft→verify loops to skip the host
+    /// token readback completely.
+    pub fn all_ple_gpu_resident(&self) -> bool {
+        self.ple_layers.values().all(Qwen4PleLayer::is_gpu_resident)
+    }
+
+    /// Zero-CPU-sync forward pass directly from GPU-resident token IDs `[B, L]`
+    /// (`Int32` or `Int64`): feeds `token_ids` straight into `embed_tokens` AND
+    /// GPU resident 16-head PLE without forcing any draft->verify CPU readback.
+    pub fn forward_gpu_tokens_with_logits_mode(
+        &self,
+        token_ids: &MlxArray,
+        cache: &mut Qwen4Cache,
+        capture_verify: bool,
+        logits_mode: LogitsMode,
+        trace: Option<&TraceRegistry>,
+    ) -> Result<ForwardOutput, MlxError> {
+        if let Some(tr) = trace {
+            tr.inc_node(self.graph_ids.embed);
+        }
+        let ids_i32 = if token_ids.dtype() == Dtype::Int32 {
+            token_ids.clone()
+        } else {
+            token_ids.astype(Dtype::Int32)?
+        };
+        let inputs_embeds = self.embed_tokens(&ids_i32)?;
+        self.forward_embeddings_with_ple_ids(
+            &inputs_embeds,
+            None,
+            Some(token_ids),
             cache,
             None,
             capture_verify,
@@ -1587,71 +1693,88 @@ impl Qwen4Model {
                 self.layers.len()
             )));
         }
-        let ids_i32: Vec<i32> = token_ids.iter().map(|&t| t as i32).collect();
-        let ids_i64: Vec<i64> = token_ids.iter().map(|&t| t as i64).collect();
-        let ids_arr = MlxArray::from_slice_i32(&ids_i32, &[b as i32, 1])?;
-        if let Some(tr) = trace {
-            tr.inc_node(self.graph_ids.embed);
-        }
-        let inputs_embeds = self.embed_tokens(&ids_arr)?;
-        let rope_offsets: Vec<i32> = batch_cache
-            .row_offsets
-            .iter()
-            .zip(batch_cache.mrope_position_deltas.iter())
-            .map(|(&off, &delta)| off as i32 + delta)
-            .collect();
-
-        let mut h = expand_streams(&inputs_embeds, self.config.text_config.hc_count)?;
-        let mut pending: Option<(MlxArray, MlxArray)> = None;
-        let mut expert_indices = Vec::new();
-
-        for (i, (layer, layer_cache)) in self
-            .layers
-            .iter()
-            .zip(batch_cache.layers.iter_mut())
-            .enumerate()
-        {
-            let ple = self.ple_layers.get(&i);
-            let node_id = self.graph_ids.layers[i];
-            let (h_after_attn, mlp_out, mlp_beta, topk_opt) = layer.forward_batched(
-                &h,
-                pending.as_ref().map(|(o, b)| (o, b)),
-                Some(&ids_i64),
-                ple,
-                layer_cache,
-                &rope_offsets,
-                trace,
-                node_id,
-                self.graph_ids.ple,
-            )?;
-            h = h_after_attn;
-            pending = Some((mlp_out, mlp_beta));
-            if let Some(topk) = topk_opt {
-                expert_indices.push((node_id, topk));
+        let arm_verify_fast =
+            (2..=48).contains(&b) && current_qmm_dispatch_mode() == QmmDispatchMode::Normal;
+        let mut run_batched = || -> Result<ForwardOutput, MlxError> {
+            let ids_i32: Vec<i32> = token_ids.iter().map(|&t| t as i32).collect();
+            let ids_i64: Vec<i64> = token_ids.iter().map(|&t| t as i64).collect();
+            let ids_arr = MlxArray::from_slice_i32(&ids_i32, &[b as i32, 1])?;
+            if let Some(tr) = trace {
+                tr.inc_node(self.graph_ids.embed);
             }
-        }
+            let inputs_embeds = self.embed_tokens(&ids_arr)?;
+            let rope_offsets: Vec<i32> = batch_cache
+                .row_offsets
+                .iter()
+                .zip(batch_cache.mrope_position_deltas.iter())
+                .map(|(&off, &delta)| off as i32 + delta)
+                .collect();
 
-        if let Some(tr) = trace {
-            tr.inc_node(self.graph_ids.lm_head);
-        }
-        let (hidden_states, hc_hidden) = self.hyper_connection_mixer.forward_mix_with_deferred(
-            &h,
-            pending.as_ref().map(|(o, _)| o),
-            pending.as_ref().map(|(_, b)| b),
-        )?;
-        let logits = self.apply_lm_head(&hidden_states)?;
+            let mut h = expand_streams(&inputs_embeds, self.config.text_config.hc_count)?;
+            let mut pending: Option<(MlxArray, MlxArray)> = None;
+            let mut expert_indices = Vec::new();
+            let n_layers = self.layers.len();
 
-        for off in &mut batch_cache.row_offsets {
-            *off += 1;
-        }
+            for (i, (layer, layer_cache)) in self
+                .layers
+                .iter()
+                .zip(batch_cache.layers.iter_mut())
+                .enumerate()
+            {
+                let ple = self.ple_layers.get(&i);
+                let node_id = self.graph_ids.layers[i];
+                let (h_after_attn, mlp_out, mlp_beta, topk_opt) = layer.forward_batched(
+                    &h,
+                    pending.as_ref().map(|(o, b)| (o, b)),
+                    Some(&ids_i64),
+                    ple,
+                    layer_cache,
+                    &rope_offsets,
+                    trace,
+                    node_id,
+                    self.graph_ids.ple,
+                )?;
+                h = h_after_attn;
+                pending = Some((mlp_out, mlp_beta));
+                if let Some(topk) = topk_opt {
+                    expert_indices.push((node_id, topk));
+                }
+                if (i + 1) % BACKBONE_ASYNC_EVAL_INTERVAL == 0 && i + 1 < n_layers {
+                    if let Some((ref blk, ref beta)) = pending {
+                        async_eval(&[&h, blk, beta])?;
+                    } else {
+                        async_eval(&[&h])?;
+                    }
+                }
+            }
 
-        Ok(ForwardOutput {
-            logits,
-            hidden_states,
-            hc_hidden,
-            dflash_target_hiddens: None,
-            expert_indices,
-        })
+            if let Some(tr) = trace {
+                tr.inc_node(self.graph_ids.lm_head);
+            }
+            let (hidden_states, hc_hidden) = self.hyper_connection_mixer.forward_mix_with_deferred(
+                &h,
+                pending.as_ref().map(|(o, _)| o),
+                pending.as_ref().map(|(_, b)| b),
+            )?;
+            let logits = self.apply_lm_head(&hidden_states)?;
+
+            for off in &mut batch_cache.row_offsets {
+                *off += 1;
+            }
+
+            Ok(ForwardOutput {
+                logits,
+                hidden_states,
+                hc_hidden,
+                dflash_target_hiddens: None,
+                expert_indices,
+            })
+        };
+        if arm_verify_fast {
+            with_qmm_dispatch_mode(QmmDispatchMode::VerifyFast, run_batched)
+        } else {
+            run_batched()
+        }
     }
 
     /// Forward pass from pre-computed `inputs_embeds` `[B, L, H]` returning full-window logits
@@ -1677,13 +1800,38 @@ impl Qwen4Model {
     }
 
     /// Forward pass from pre-computed `inputs_embeds` `[B, L, H]` with explicit [`LogitsMode`],
-    /// cross-subblock `defer_write` HC fusion, deferred GDN verify, optional DFlash2 target-layer
+    /// cross-subblock `defer_write` HC fusion, 1-launch fused GDN, QSA fused prep/SDPA,
+    /// shared MLP `vk_swiglu_sg8`, inter-layer every-8 `async_eval`, optional DFlash2 target-layer
     /// hidden state capture, and pre-write physical KV capacity enforcement.
     #[allow(clippy::too_many_arguments)]
     pub fn forward_embeddings_with_logits_mode(
         &self,
         inputs_embeds: &MlxArray,
         ple_host_ids: Option<&[i64]>,
+        cache: &mut Qwen4Cache,
+        mrope_cos_sin: Option<(&MlxArray, &MlxArray)>,
+        capture_verify: bool,
+        logits_mode: LogitsMode,
+        trace: Option<&TraceRegistry>,
+    ) -> Result<ForwardOutput, MlxError> {
+        self.forward_embeddings_with_ple_ids(
+            inputs_embeds,
+            ple_host_ids,
+            None,
+            cache,
+            mrope_cos_sin,
+            capture_verify,
+            logits_mode,
+            trace,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_embeddings_with_ple_ids(
+        &self,
+        inputs_embeds: &MlxArray,
+        ple_host_ids: Option<&[i64]>,
+        ple_gpu_ids: Option<&MlxArray>,
         cache: &mut Qwen4Cache,
         mrope_cos_sin: Option<(&MlxArray, &MlxArray)>,
         capture_verify: bool,
@@ -1701,95 +1849,128 @@ impl Qwen4Model {
         let seq_len = inputs_embeds.dim(1);
         cache.check_capacity(seq_len as usize)?;
 
-        let mut h = expand_streams(inputs_embeds, self.config.text_config.hc_count)?;
-        let mut pending: Option<(MlxArray, MlxArray)> = None;
-        let mut captured_pre_mixer: Option<MlxArray> = None;
-        let dflash_ids: Option<&[usize]> = self.dflash.as_ref().map(|d| d.target_layer_ids.as_slice());
-        let mut dflash_by_layer: BTreeMap<usize, MlxArray> = BTreeMap::new();
+        // Automatically arm VerifyFast on speculative verification windows (or narrow verify-shape
+        // calls) unless the caller already explicitly selected VerifyRowExact or VerifyFast.
+        let m_rows = batch * seq_len;
+        let arm_verify_fast = current_qmm_dispatch_mode() == QmmDispatchMode::Normal
+            && (capture_verify || (2..=48).contains(&m_rows));
 
-        let mrope_delta = cache.mrope_position_delta;
-        let mut expert_indices = Vec::new();
-        let hidden_size = self.config.text_config.hidden_size;
+        let mut run_backbone = || -> Result<ForwardOutput, MlxError> {
+            let mut h = expand_streams(inputs_embeds, self.config.text_config.hc_count)?;
+            let mut pending: Option<(MlxArray, MlxArray)> = None;
+            let mut captured_pre_mixer: Option<MlxArray> = None;
+            let dflash_ids: Option<&[usize]> =
+                self.dflash.as_ref().map(|d| d.target_layer_ids.as_slice());
+            let mut dflash_by_layer: BTreeMap<usize, MlxArray> = BTreeMap::new();
 
-        for (i, (layer, layer_cache)) in self.layers.iter().zip(cache.layers.iter_mut()).enumerate()
-        {
-            let ple = self.ple_layers.get(&i);
-            let node_id = self.graph_ids.layers[i];
-            // On Qwen4 MoE, the DFlash2 target feature for layer `i - 1` is layer `i`'s
-            // mixed attention input `[B, L, H]` after optional PLE & `attn_hyper_connection`
-            // (`qwen4_exp/language.py:5528-5564`).
-            let capture_prev_dflash = i > 0 && dflash_ids.is_some_and(|ids| ids.contains(&(i - 1)));
-            let (h_after_attn, mlp_out, mlp_beta, topk_opt, captured_attn_in) = layer
-                .forward_with_deferred(
-                    &h,
-                    pending.as_ref().map(|(o, b)| (o, b)),
-                    ple_host_ids,
-                    ple,
-                    layer_cache,
-                    mrope_cos_sin,
-                    mrope_delta,
-                    capture_verify,
-                    capture_prev_dflash,
-                    trace,
-                    node_id,
-                    self.graph_ids.ple,
-                )?;
-            h = h_after_attn;
-            pending = Some((mlp_out, mlp_beta));
-            if let Some(topk) = topk_opt {
-                expert_indices.push((node_id, topk));
-            }
-            if let Some(mixed_attn_in) = captured_attn_in {
-                dflash_by_layer.insert(i - 1, mixed_attn_in);
-            }
+            let mrope_delta = cache.mrope_position_delta;
+            let mut expert_indices = Vec::new();
+            let hidden_size = self.config.text_config.hidden_size;
+            let n_layers = self.layers.len();
 
-            if self.mtp_hidden_layer_idx == Some(i) {
-                if let Some((blk, beta)) = pending.take() {
-                    h = inject_residual(&h, &blk, &beta)?;
-                }
-                captured_pre_mixer = Some(h.clone());
-            }
-        }
-
-        let last_layer_idx = self.layers.len().saturating_sub(1);
-        let need_last_layer_dflash =
-            !self.layers.is_empty() && dflash_ids.is_some_and(|ids| ids.contains(&last_layer_idx));
-
-        let (hidden_states, logits, final_h) = match logits_mode {
-            LogitsMode::AllTokens => {
-                if let Some(tr) = trace {
-                    tr.inc_node(self.graph_ids.lm_head);
-                }
-                // Fuse final layer MLP residual injection into `hyper_connection_mixer`!
-                let (hidden_states, final_h) =
-                    self.hyper_connection_mixer.forward_mix_with_deferred(
+            for (i, (layer, layer_cache)) in
+                self.layers.iter().zip(cache.layers.iter_mut()).enumerate()
+            {
+                let ple = self.ple_layers.get(&i);
+                let node_id = self.graph_ids.layers[i];
+                let capture_prev_dflash =
+                    i > 0 && dflash_ids.is_some_and(|ids| ids.contains(&(i - 1)));
+                let (h_after_attn, mlp_out, mlp_beta, topk_opt, captured_attn_in) = layer
+                    .forward_with_deferred_and_gpu_ple(
                         &h,
-                        pending.as_ref().map(|(o, _)| o),
-                        pending.as_ref().map(|(_, b)| b),
+                        pending.as_ref().map(|(o, b)| (o, b)),
+                        ple_host_ids,
+                        ple_gpu_ids,
+                        ple,
+                        layer_cache,
+                        mrope_cos_sin,
+                        mrope_delta,
+                        capture_verify,
+                        capture_prev_dflash,
+                        trace,
+                        node_id,
+                        self.graph_ids.ple,
                     )?;
-                if need_last_layer_dflash {
-                    dflash_by_layer.insert(last_layer_idx, hidden_states.clone());
+                h = h_after_attn;
+                pending = Some((mlp_out, mlp_beta));
+                if let Some(topk) = topk_opt {
+                    expert_indices.push((node_id, topk));
                 }
-                let logits = self.apply_lm_head(&hidden_states)?;
-                (hidden_states, logits, final_h)
+                if let Some(mixed_attn_in) = captured_attn_in {
+                    dflash_by_layer.insert(i - 1, mixed_attn_in);
+                }
+
+                if self.mtp_hidden_layer_idx == Some(i) {
+                    if let Some((blk, beta)) = pending.take() {
+                        h = inject_residual(&h, &blk, &beta)?;
+                    }
+                    captured_pre_mixer = Some(h.clone());
+                }
+
+                // Every 8 layers, kick off lightweight asynchronous Metal execution so GPU
+                // processes earlier layers while CPU encodes the remainder of the backbone.
+                if (i + 1) % BACKBONE_ASYNC_EVAL_INTERVAL == 0 && i + 1 < n_layers {
+                    if let Some((ref blk, ref beta)) = pending {
+                        async_eval(&[&h, blk, beta])?;
+                    } else {
+                        async_eval(&[&h])?;
+                    }
+                }
             }
-            LogitsMode::LastTokenOnly => {
-                if let Some(tr) = trace {
-                    tr.inc_node(self.graph_ids.lm_head);
-                }
-                if seq_len == 1 {
-                    let (hidden_last, final_h) =
+
+            let last_layer_idx = self.layers.len().saturating_sub(1);
+            let need_last_layer_dflash = !self.layers.is_empty()
+                && dflash_ids.is_some_and(|ids| ids.contains(&last_layer_idx));
+
+            let (hidden_states, logits, final_h) = match logits_mode {
+                LogitsMode::AllTokens => {
+                    if let Some(tr) = trace {
+                        tr.inc_node(self.graph_ids.lm_head);
+                    }
+                    let (hidden_states, final_h) =
                         self.hyper_connection_mixer.forward_mix_with_deferred(
                             &h,
                             pending.as_ref().map(|(o, _)| o),
                             pending.as_ref().map(|(_, b)| b),
                         )?;
                     if need_last_layer_dflash {
-                        dflash_by_layer.insert(last_layer_idx, hidden_last.clone());
+                        dflash_by_layer.insert(last_layer_idx, hidden_states.clone());
                     }
-                    let logits = self.apply_lm_head(&hidden_last)?;
-                    (hidden_last, logits, final_h)
-                } else {
+                    let logits = self.apply_lm_head(&hidden_states)?;
+                    (hidden_states, logits, final_h)
+                }
+                LogitsMode::LastTokenOnly => {
+                    if let Some(tr) = trace {
+                        tr.inc_node(self.graph_ids.lm_head);
+                    }
+                    if seq_len == 1 {
+                        let (hidden_last, final_h) =
+                            self.hyper_connection_mixer.forward_mix_with_deferred(
+                                &h,
+                                pending.as_ref().map(|(o, _)| o),
+                                pending.as_ref().map(|(_, b)| b),
+                            )?;
+                        if need_last_layer_dflash {
+                            dflash_by_layer.insert(last_layer_idx, hidden_last.clone());
+                        }
+                        let logits = self.apply_lm_head(&hidden_last)?;
+                        (hidden_last, logits, final_h)
+                    } else {
+                        let final_h = match pending.take() {
+                            Some((blk, beta)) => inject_residual(&h, &blk, &beta)?,
+                            None => h,
+                        };
+                        if need_last_layer_dflash {
+                            let mixed_all = self.hyper_connection_mixer.forward_mix(&final_h)?;
+                            dflash_by_layer.insert(last_layer_idx, mixed_all);
+                        }
+                        let h_last = final_h.slice_axis(1, seq_len - 1, seq_len)?;
+                        let hidden_last = self.hyper_connection_mixer.forward_mix(&h_last)?;
+                        let logits = self.apply_lm_head(&hidden_last)?;
+                        (hidden_last, logits, final_h)
+                    }
+                }
+                LogitsMode::Skip => {
                     let final_h = match pending.take() {
                         Some((blk, beta)) => inject_residual(&h, &blk, &beta)?,
                         None => h,
@@ -1798,60 +1979,53 @@ impl Qwen4Model {
                         let mixed_all = self.hyper_connection_mixer.forward_mix(&final_h)?;
                         dflash_by_layer.insert(last_layer_idx, mixed_all);
                     }
-                    let h_last = final_h.slice_axis(1, seq_len - 1, seq_len)?;
-                    let hidden_last = self.hyper_connection_mixer.forward_mix(&h_last)?;
-                    let logits = self.apply_lm_head(&hidden_last)?;
-                    (hidden_last, logits, final_h)
+                    let dt = final_h.dtype();
+                    let empty_h = MlxArray::zeros(&[batch, 0, hidden_size], dt)?;
+                    let empty_l =
+                        MlxArray::zeros(&[batch, 0, self.config.text_config.vocab_size], dt)?;
+                    (empty_h, empty_l, final_h)
                 }
-            }
-            LogitsMode::Skip => {
-                let final_h = match pending.take() {
-                    Some((blk, beta)) => inject_residual(&h, &blk, &beta)?,
-                    None => h,
-                };
-                if need_last_layer_dflash {
-                    let mixed_all = self.hyper_connection_mixer.forward_mix(&final_h)?;
-                    dflash_by_layer.insert(last_layer_idx, mixed_all);
-                }
-                let dt = final_h.dtype();
-                let empty_h = MlxArray::zeros(&[batch, 0, hidden_size], dt)?;
-                let empty_l = MlxArray::zeros(&[batch, 0, self.config.text_config.vocab_size], dt)?;
-                (empty_h, empty_l, final_h)
-            }
-        };
+            };
 
-        let dflash_target_hiddens = if let Some(ids) = dflash_ids {
-            let mut ordered = Vec::with_capacity(ids.len());
-            for &id in ids {
-                let feat = dflash_by_layer.get(&id).ok_or_else(|| {
-                    MlxError::InvalidArg(format!(
-                        "DFlash2 target_layer_id {id} was not captured (model has {} layers)",
-                        self.layers.len()
-                    ))
-                })?;
-                ordered.push(feat.clone());
-            }
-            if ordered.is_empty() {
-                None
-            } else if ordered.len() == 1 {
-                Some(ordered.pop().unwrap())
+            let dflash_target_hiddens = if let Some(ids) = dflash_ids {
+                let mut ordered = Vec::with_capacity(ids.len());
+                for &id in ids {
+                    let feat = dflash_by_layer.get(&id).ok_or_else(|| {
+                        MlxError::InvalidArg(format!(
+                            "DFlash2 target_layer_id {id} was not captured (model has {} layers)",
+                            self.layers.len()
+                        ))
+                    })?;
+                    ordered.push(feat.clone());
+                }
+                if ordered.is_empty() {
+                    None
+                } else if ordered.len() == 1 {
+                    Some(ordered.pop().unwrap())
+                } else {
+                    let refs: Vec<&MlxArray> = ordered.iter().collect();
+                    Some(ops::concatenate(&refs, -1)?)
+                }
             } else {
-                let refs: Vec<&MlxArray> = ordered.iter().collect();
-                Some(ops::concatenate(&refs, -1)?)
-            }
-        } else {
-            None
+                None
+            };
+
+            let hc_hidden = captured_pre_mixer.unwrap_or(final_h);
+
+            Ok(ForwardOutput {
+                logits,
+                hidden_states,
+                hc_hidden,
+                dflash_target_hiddens,
+                expert_indices,
+            })
         };
 
-        let hc_hidden = captured_pre_mixer.unwrap_or(final_h);
-
-        Ok(ForwardOutput {
-            logits,
-            hidden_states,
-            hc_hidden,
-            dflash_target_hiddens,
-            expert_indices,
-        })
+        if arm_verify_fast {
+            with_qmm_dispatch_mode(QmmDispatchMode::VerifyFast, run_backbone)
+        } else {
+            run_backbone()
+        }
     }
 
     /// Rolls back all backbone layer caches (30 DeltaNet via zero-trace `commit_deferred` +

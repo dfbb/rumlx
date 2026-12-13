@@ -45,12 +45,13 @@ pub use qwen4::model::{
 };
 pub use qwen4::mtp::{MtpStep0Snapshot, Qwen4MtpLayer, Qwen4MtpModule};
 pub use qwen4::ple::{
-    InRamShardedEmbedding, NgramEmbeddingBackend, PleCache, PleConfig, PleSpeculativeSnapshot,
-    Qwen4PleLayer, SsdShardedEmbedding,
+    InRamShardedEmbedding, NgramEmbeddingBackend, PleCache, PleConfig, PleGpuGatherOutput,
+    PleSpeculativeSnapshot, Qwen4PleLayer, SsdShardedEmbedding, gpu_hash_and_gather_16head,
+    ple_gpu_hash_gather_dispatch_count, reset_ple_gpu_hash_gather_dispatch_count,
 };
 pub use qwen4::qsa::{
-    QsaAttention, QsaCache, QsaIndexer, QsaIndexerCache, QsaIndexerSpeculativeSnapshot,
-    QsaKvStorage, QsaRopeInput, QsaSelection,
+    QsaAttention, QsaCache, QsaIndexer, QsaIndexerCache, QsaIndexerProjection,
+    QsaIndexerSpeculativeSnapshot, QsaKvStorage, QsaRopeInput, QsaSelection,
 };
 pub use qwen4::vision::{MRopePrefillData, PreprocessedImage, Qwen4VisionTower};
 pub use scheduler::{

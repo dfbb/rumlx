@@ -547,6 +547,34 @@ impl MlxArray {
         Ok(unsafe { std::slice::from_raw_parts(ptr, len) }.to_vec())
     }
 
+    /// Evaluates and reads back all elements as `Vec<i64>` (converting dtype if needed).
+    pub fn to_vec_i64(&self) -> Result<Vec<i64>, MlxError> {
+        let arr = if self.dtype() == Dtype::Int64 {
+            self.eval()?;
+            if self.is_row_contiguous().unwrap_or(false) {
+                self.clone()
+            } else {
+                let contig = crate::ops::contiguous(self, false)?;
+                contig.eval()?;
+                contig
+            }
+        } else {
+            let cast = crate::ops::astype(self, Dtype::Int64)?;
+            let contig = crate::ops::contiguous(&cast, false)?;
+            contig.eval()?;
+            contig
+        };
+        let len = arr.size();
+        if len == 0 {
+            return Ok(Vec::new());
+        }
+        let ptr = unsafe { mlx_sys::mlx_array_data_int64(arr.raw) };
+        if ptr.is_null() {
+            return Err(MlxError::CApi("mlx_array_data_int64 returned null".into()));
+        }
+        Ok(unsafe { std::slice::from_raw_parts(ptr, len) }.to_vec())
+    }
+
     /// Evaluates and reads back all elements as `Vec<u32>` (converting dtype if needed).
     pub fn to_vec_u32(&self) -> Result<Vec<u32>, MlxError> {
         let arr = if self.dtype() == Dtype::UInt32 {

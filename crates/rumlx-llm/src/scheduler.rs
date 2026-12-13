@@ -2952,28 +2952,48 @@ fn step_async_mtp_round(
         _ => unreachable!(),
     };
 
-    // Read back the tiny `draft_k * 4` byte int32 draft token IDs (already executing via `async_eval`!)
-    // so `verify_target` can feed PLE host IDs.
-    eval_and_record_experts(
-        &[&pending_draft.draft_toks_cat],
-        &pending_draft.expert_indices,
-        trace,
-    )?;
-    let draft_tokens: Vec<u32> = pending_draft
-        .draft_toks_cat
-        .to_vec_i32()?
-        .into_iter()
-        .map(|x| x as u32)
-        .collect();
     let draft_k = pending_draft.draft_k;
 
     // 2. Verify `[last_tok, d_0..d_{K-1}]` on target model + pure-GPU verify in ONE `eval()`!
-    let window = Qwen4SpeculativeWindow {
-        num_drafts: draft_k,
-        draft_tokens: draft_tokens.clone(),
-        mtp_step0_snap: pending_draft.step0_snap,
+    //    When all PLE layers are GPU-resident (`InRam`), eliminate the draft->verify CPU sync
+    //    completely by feeding GPU `draft_toks_cat` straight into `forward_gpu_tokens_with_logits_mode`.
+    let (verify_out, mut all_verify_experts, pre_read_draft_tokens) = if model.all_ple_gpu_resident()
+    {
+        let last_arr = MlxArray::from_slice_i32(&[req.last_tok as i32], &[1])?;
+        let verify_ids_gpu = ops::concatenate(&[&last_arr, &pending_draft.draft_toks_cat], 0)?
+            .reshape(&[1, (draft_k + 1) as i32])?;
+        let out = model.forward_gpu_tokens_with_logits_mode(
+            &verify_ids_gpu,
+            &mut req.cache,
+            true,
+            LogitsMode::AllTokens,
+            Some(trace),
+        )?;
+        let mut ex = pending_draft.expert_indices;
+        ex.extend(out.expert_indices.clone());
+        (out, ex, None)
+    } else {
+        // SSD-offloaded PLE requires host token IDs for NVMe `pread`.
+        eval_and_record_experts(
+            &[&pending_draft.draft_toks_cat],
+            &pending_draft.expert_indices,
+            trace,
+        )?;
+        let draft_tokens: Vec<u32> = pending_draft
+            .draft_toks_cat
+            .to_vec_i32()?
+            .into_iter()
+            .map(|x| x as u32)
+            .collect();
+        let tmp_window = Qwen4SpeculativeWindow {
+            num_drafts: draft_k,
+            draft_tokens: draft_tokens.clone(),
+            mtp_step0_snap: pending_draft.step0_snap.clone(),
+        };
+        let out = tmp_window.verify_target(model, &mut req.cache, req.last_tok, Some(trace))?;
+        let ex = out.expert_indices.clone();
+        (out, ex, Some(draft_tokens))
     };
-    let verify_out = window.verify_target(model, &mut req.cache, req.last_tok, Some(trace))?;
 
     let verify_summary_arr = gpu_verify_speculative_round(
         &verify_out.logits,
@@ -2983,11 +3003,38 @@ fn step_async_mtp_round(
         &req.sampling,
         &mut req.key_gen,
     )?;
-    eval_and_record_experts(
-        &[&verify_summary_arr, &verify_out.hc_hidden],
-        &verify_out.expert_indices,
-        trace,
-    )?;
+    if pre_read_draft_tokens.is_some() {
+        eval_and_record_experts(
+            &[&verify_summary_arr, &verify_out.hc_hidden],
+            &all_verify_experts,
+            trace,
+        )?;
+    } else {
+        eval_and_record_experts(
+            &[
+                &verify_summary_arr,
+                &pending_draft.draft_toks_cat,
+                &verify_out.hc_hidden,
+            ],
+            &all_verify_experts,
+            trace,
+        )?;
+    }
+    all_verify_experts.clear();
+    let draft_tokens: Vec<u32> = match pre_read_draft_tokens {
+        Some(v) => v,
+        None => pending_draft
+            .draft_toks_cat
+            .to_vec_i32()?
+            .into_iter()
+            .map(|x| x as u32)
+            .collect(),
+    };
+    let window = Qwen4SpeculativeWindow {
+        num_drafts: draft_k,
+        draft_tokens: draft_tokens.clone(),
+        mtp_step0_snap: pending_draft.step0_snap,
+    };
     let summary = verify_summary_arr.to_vec_i32()?;
     let accepted = (summary[0].max(0) as usize).min(draft_k);
     let final_tok = summary[1] as u32;
@@ -3411,18 +3458,33 @@ fn step_dflash_round(
             .reshape(&[draft_k as i32])?
             .astype(Dtype::Int32)?
     };
-    eval_with_retry(&[&draft_toks_cat], 2)?;
-    let draft_tokens: Vec<u32> = draft_toks_cat
-        .to_vec_i32()?
-        .into_iter()
-        .map(|x| x as u32)
-        .collect();
-
     // 2. Verify `[last_tok, d_0..d_{K-1}]` on target model + GPU verification!
-    let mut verify_ids = Vec::with_capacity(draft_k + 1);
-    verify_ids.push(req.last_tok);
-    verify_ids.extend_from_slice(&draft_tokens);
-    let verify_out = model.forward_tokens(&verify_ids, &mut req.cache, true, Some(trace))?;
+    //    When all PLE layers are GPU-resident (`InRam`), eliminate the draft->verify CPU sync!
+    let (verify_out, pre_read_draft_tokens) = if model.all_ple_gpu_resident() {
+        let last_arr = MlxArray::from_slice_i32(&[req.last_tok as i32], &[1])?;
+        let verify_ids_gpu = ops::concatenate(&[&last_arr, &draft_toks_cat], 0)?
+            .reshape(&[1, (draft_k + 1) as i32])?;
+        let out = model.forward_gpu_tokens_with_logits_mode(
+            &verify_ids_gpu,
+            &mut req.cache,
+            true,
+            LogitsMode::AllTokens,
+            Some(trace),
+        )?;
+        (out, None)
+    } else {
+        eval_with_retry(&[&draft_toks_cat], 2)?;
+        let draft_tokens: Vec<u32> = draft_toks_cat
+            .to_vec_i32()?
+            .into_iter()
+            .map(|x| x as u32)
+            .collect();
+        let mut verify_ids = Vec::with_capacity(draft_k + 1);
+        verify_ids.push(req.last_tok);
+        verify_ids.extend_from_slice(&draft_tokens);
+        let out = model.forward_tokens(&verify_ids, &mut req.cache, true, Some(trace))?;
+        (out, Some(draft_tokens))
+    };
 
     let summary_arr = gpu_verify_speculative_round(
         &verify_out.logits,
@@ -3433,10 +3495,21 @@ fn step_dflash_round(
         &mut req.key_gen,
     )?;
     let mut to_eval: Vec<&MlxArray> = vec![&summary_arr];
+    if pre_read_draft_tokens.is_none() {
+        to_eval.push(&draft_toks_cat);
+    }
     if let Some(ref df_h) = verify_out.dflash_target_hiddens {
         to_eval.push(df_h);
     }
     eval_and_record_experts(&to_eval, &verify_out.expert_indices, trace)?;
+    let draft_tokens: Vec<u32> = match pre_read_draft_tokens {
+        Some(v) => v,
+        None => draft_toks_cat
+            .to_vec_i32()?
+            .into_iter()
+            .map(|x| x as u32)
+            .collect(),
+    };
     let summary = summary_arr.to_vec_i32()?;
     let accepted = (summary[0].max(0) as usize).min(draft_k);
     let final_tok = summary[1] as u32;

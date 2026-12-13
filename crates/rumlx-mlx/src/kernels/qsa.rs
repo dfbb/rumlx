@@ -7,13 +7,370 @@
 //! 3. `take_axis` KV gather copies & `[B, 1, S, kv_len]` dense bool masks via direct-index
 //!    2-launch online-softmax [`sparse_gqa_attention`] (supporting GQA 1:1..16:1 and MTP `QRows <= 8`).
 
+use std::cell::Cell;
 use std::sync::OnceLock;
 
 use crate::array::{Dtype, MlxArray};
 use crate::error::MlxError;
-use crate::fast::{MetalKernel, TemplateArg};
+use crate::fast::{self, MetalKernel, TemplateArg};
 use crate::metallib::metal_is_available;
 use crate::ops;
+use crate::primitives::{
+    QSA_PREP_FLAG_HAS_GATE, QSA_PREP_FLAG_USE_COS_SIN, qsa_prep_qk_mrope_prim,
+    qsa_verify_sdpa_prim,
+};
+
+thread_local! {
+    static QSA_PREP_FUSED_COUNT: Cell<u64> = const { Cell::new(0) };
+    static QSA_VERIFY_SDPA_FUSED_COUNT: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Resets the thread-local dispatch counters for `prep_qk_mrope_fused` and `verify_sdpa_fused`.
+pub fn reset_qsa_fused_dispatch_counts() {
+    QSA_PREP_FUSED_COUNT.with(|c| c.set(0));
+    QSA_VERIFY_SDPA_FUSED_COUNT.with(|c| c.set(0));
+}
+
+/// Returns how many times `prep_qk_mrope_fused` dispatched the compiled Metal 3.2 primitive.
+pub fn qsa_prep_qk_mrope_fused_dispatch_count() -> u64 {
+    QSA_PREP_FUSED_COUNT.with(Cell::get)
+}
+
+/// Returns how many times `verify_sdpa_fused` dispatched the compiled Metal 3.2 primitive.
+pub fn qsa_verify_sdpa_fused_dispatch_count() -> u64 {
+    QSA_VERIFY_SDPA_FUSED_COUNT.with(Cell::get)
+}
+
+/// RoPE parameterization for [`prep_qk_mrope_fused`].
+#[derive(Debug, Clone, Copy)]
+pub enum QsaPrepRope<'a> {
+    /// 1D NeoX RoPE with constant starting offset (`pos[b, s] = offset + s`).
+    Offset { offset: i32, rope_theta: f32 },
+    /// 1D NeoX RoPE with explicit per-token positions `[B, S]` (`Int32`),
+    /// supporting heterogeneous batched offsets and `VerifyTree` depths (`base + depth[r]`).
+    Positions {
+        positions: &'a MlxArray,
+        rope_theta: f32,
+    },
+    /// Precomputed 3D interleaved M-RoPE `(cos, sin)` each `[B, S, rotary_dim]`.
+    MRope {
+        cos: &'a MlxArray,
+        sin: &'a MlxArray,
+    },
+}
+
+/// Fused single-launch QSA Q/K RMSNorm + optional gate split + partial NeoX RoPE /
+/// 3D M-RoPE + transpose `[B, S, H, D] -> [B, H, S, D]` (`metal/base/gdn_qsa_fused.metal`).
+///
+/// - `q_proj_out`: `[B, S, n_heads * 2 * head_dim]` when `q_has_gate == true`
+///   (Qwen4 interleaved Q + gate), or `[B, S, n_heads * head_dim]` when `false`.
+/// - `k_proj_out`: `[B, S, n_kv_heads * head_dim]`.
+/// - `q_norm_weight`, `k_norm_weight`: `[head_dim]` effective RMSNorm weights (already `+1`-folded).
+///
+/// Returns `(queries [B, n_heads, S, head_dim], keys [B, n_kv_heads, S, head_dim], gate Option<[B, S, n_heads * head_dim]>)`.
+#[allow(non_snake_case, clippy::too_many_arguments)]
+pub fn prep_qk_mrope_fused(
+    q_proj_out: &MlxArray,
+    k_proj_out: &MlxArray,
+    q_norm_weight: &MlxArray,
+    k_norm_weight: &MlxArray,
+    n_heads: i32,
+    n_kv_heads: i32,
+    head_dim: i32,
+    rotary_dim: i32,
+    rms_norm_eps: f32,
+    q_has_gate: bool,
+    rope: QsaPrepRope<'_>,
+) -> Result<(MlxArray, MlxArray, Option<MlxArray>), MlxError> {
+    let q_sh = q_proj_out.shape();
+    let k_sh = k_proj_out.shape();
+    if q_sh.len() != 3 || k_sh.len() != 3 || q_sh[0] != k_sh[0] || q_sh[1] != k_sh[1] {
+        return Err(MlxError::ShapeMismatch(format!(
+            "prep_qk_mrope_fused expects 3D q_proj={q_sh:?}, k_proj={k_sh:?}"
+        )));
+    }
+    let (B, S) = (q_sh[0], q_sh[1]);
+    let dtype = q_proj_out.dtype();
+
+    if metal_is_available()
+        && head_dim > 0
+        && head_dim <= 512
+        && rotary_dim >= 0
+        && rotary_dim <= head_dim
+        && rotary_dim % 2 == 0
+        && matches!(dtype, Dtype::BFloat16 | Dtype::Float16 | Dtype::Float32)
+    {
+        let k_c = if k_proj_out.dtype() == dtype {
+            k_proj_out.clone()
+        } else {
+            k_proj_out.astype(dtype)?
+        };
+        let qn_f32 = if q_norm_weight.dtype() == Dtype::Float32 {
+            q_norm_weight.clone()
+        } else {
+            q_norm_weight.astype(Dtype::Float32)?
+        };
+        let kn_f32 = if k_norm_weight.dtype() == Dtype::Float32 {
+            k_norm_weight.clone()
+        } else {
+            k_norm_weight.astype(Dtype::Float32)?
+        };
+
+        let mut flags = if q_has_gate {
+            QSA_PREP_FLAG_HAS_GATE
+        } else {
+            0u32
+        };
+
+        let (positions, inv_freq, cos_buf, sin_buf) = match rope {
+            QsaPrepRope::Offset { offset, rope_theta } => {
+                let mut pos_vals = Vec::with_capacity((B * S) as usize);
+                for _ in 0..B {
+                    for s in 0..S {
+                        pos_vals.push(offset + s);
+                    }
+                }
+                let pos_arr = MlxArray::from_slice_i32(&pos_vals, &[B, S])?;
+                let half_rot = (rotary_dim / 2).max(1);
+                let inv_vals: Vec<f32> = (0..half_rot)
+                    .map(|i| {
+                        let exp = (2 * i) as f64 / (rotary_dim.max(2) as f64);
+                        (1.0 / (rope_theta as f64).powf(exp)) as f32
+                    })
+                    .collect();
+                let inv_arr = MlxArray::from_slice_f32(&inv_vals, &[half_rot])?;
+                let dummy = MlxArray::zeros(&[1], Dtype::Float32)?;
+                (pos_arr, inv_arr, dummy.clone(), dummy)
+            }
+            QsaPrepRope::Positions {
+                positions,
+                rope_theta,
+            } => {
+                let pos_arr = positions.astype(Dtype::Int32)?.reshape(&[B, S])?;
+                let half_rot = (rotary_dim / 2).max(1);
+                let inv_vals: Vec<f32> = (0..half_rot)
+                    .map(|i| {
+                        let exp = (2 * i) as f64 / (rotary_dim.max(2) as f64);
+                        (1.0 / (rope_theta as f64).powf(exp)) as f32
+                    })
+                    .collect();
+                let inv_arr = MlxArray::from_slice_f32(&inv_vals, &[half_rot])?;
+                let dummy = MlxArray::zeros(&[1], Dtype::Float32)?;
+                (pos_arr, inv_arr, dummy.clone(), dummy)
+            }
+            QsaPrepRope::MRope { cos, sin } => {
+                flags |= QSA_PREP_FLAG_USE_COS_SIN;
+                let cos_f32 = if cos.dtype() == Dtype::Float32 {
+                    cos.clone()
+                } else {
+                    cos.astype(Dtype::Float32)?
+                };
+                let sin_f32 = if sin.dtype() == Dtype::Float32 {
+                    sin.clone()
+                } else {
+                    sin.astype(Dtype::Float32)?
+                };
+                let dummy_i = MlxArray::zeros(&[1], Dtype::Int32)?;
+                let dummy_f = MlxArray::zeros(&[1], Dtype::Float32)?;
+                (dummy_i, dummy_f, cos_f32, sin_f32)
+            }
+        };
+
+        let res = qsa_prep_qk_mrope_prim(
+            q_proj_out,
+            &k_c,
+            &qn_f32,
+            &kn_f32,
+            &positions,
+            &inv_freq,
+            &cos_buf,
+            &sin_buf,
+            n_heads,
+            n_kv_heads,
+            head_dim,
+            rotary_dim,
+            rms_norm_eps,
+            flags,
+        )?;
+        QSA_PREP_FUSED_COUNT.with(|c| c.set(c.get() + 1));
+        return Ok(res);
+    }
+
+    // Reference MLX ops fallback (e.g. non-Metal or D > 512)
+    let (q_raw, gate_opt) = if q_has_gate {
+        let qg = q_proj_out.reshape(&[B, S, n_heads, head_dim * 2])?;
+        let qr = qg.slice_axis(3, 0, head_dim)?;
+        let g = qg
+            .slice_axis(3, head_dim, head_dim * 2)?
+            .reshape(&[B, S, n_heads * head_dim])?;
+        (qr, Some(g))
+    } else {
+        (q_proj_out.reshape(&[B, S, n_heads, head_dim])?, None)
+    };
+    let k_raw = k_proj_out.reshape(&[B, S, n_kv_heads, head_dim])?;
+    let qn_w = q_norm_weight.astype(dtype)?;
+    let kn_w = k_norm_weight.astype(dtype)?;
+    let q_n = fast::rms_norm(&q_raw, Some(&qn_w), rms_norm_eps)?.transpose_axes(&[0, 2, 1, 3])?;
+    let k_n = fast::rms_norm(&k_raw, Some(&kn_w), rms_norm_eps)?.transpose_axes(&[0, 2, 1, 3])?;
+
+    let apply_cos_sin = |x: &MlxArray, cos: &MlxArray, sin: &MlxArray| -> Result<MlxArray, MlxError> {
+        let orig_dt = x.dtype();
+        let xf = x.astype(Dtype::Float32)?;
+        let cos_b = cos.astype(Dtype::Float32)?.reshape(&[B, 1, S, rotary_dim])?;
+        let sin_b = sin.astype(Dtype::Float32)?.reshape(&[B, 1, S, rotary_dim])?;
+        let parts = ops::split_sections(&xf, &[rotary_dim], -1)?;
+        let xr = &parts[0];
+        let half = ops::split(xr, 2, -1)?;
+        let rot_half = ops::concatenate(&[&half[1].neg()?, &half[0]], -1)?;
+        let x_rot = xr.mul(&cos_b)?.add(&rot_half.mul(&sin_b)?)?;
+        if rotary_dim == head_dim {
+            x_rot.astype(orig_dt)
+        } else {
+            ops::concatenate(&[&x_rot, &parts[1]], -1)?.astype(orig_dt)
+        }
+    };
+
+    let (q_rot, k_rot) = match rope {
+        QsaPrepRope::Offset { offset, rope_theta } => (
+            fast::rope(&q_n, rotary_dim, false, Some(rope_theta), 1.0, offset, None)?,
+            fast::rope(&k_n, rotary_dim, false, Some(rope_theta), 1.0, offset, None)?,
+        ),
+        QsaPrepRope::Positions {
+            positions,
+            rope_theta,
+        } => {
+            let half_rot = rotary_dim / 2;
+            let inv_vals: Vec<f32> = (0..half_rot)
+                .map(|i| {
+                    let exp = (2 * i) as f64 / (rotary_dim as f64);
+                    (1.0 / (rope_theta as f64).powf(exp)) as f32
+                })
+                .collect();
+            let inv = MlxArray::from_slice_f32(&inv_vals, &[1, 1, half_rot])?;
+            let pos = positions.astype(Dtype::Float32)?.reshape(&[B, S, 1])?;
+            let half_ang = pos.mul(&inv)?;
+            let ang = ops::concatenate(&[&half_ang, &half_ang], -1)?;
+            let c = ops::cos(&ang)?;
+            let sn = ops::sin(&ang)?;
+            (apply_cos_sin(&q_n, &c, &sn)?, apply_cos_sin(&k_n, &c, &sn)?)
+        }
+        QsaPrepRope::MRope { cos, sin } => {
+            (apply_cos_sin(&q_n, cos, sin)?, apply_cos_sin(&k_n, cos, sin)?)
+        }
+    };
+    Ok((q_rot, k_rot, gate_opt))
+}
+
+/// Zero-copy Metal 3.2 QSA verify SDPA (`metal/base/gdn_qsa_fused.metal`),
+/// reading strided KV cache buffers `[B, Hkv, kv_cap, D]` directly without dense
+/// causal mask allocation or KV copies, and supporting native 32-bit `VerifyTree`
+/// `ancestors_mask` sibling masking.
+///
+/// - `queries`: `[B, Hq, S, D]` (`F16` / `BF16` / `F32`)
+/// - `keys`, `values`: `[B, Hkv, kv_cap, D]` (`kv_len <= kv_cap`)
+/// - `kv_len`: visible KV length (`prefix_len + S`)
+/// - `scale`: attention scale (`1 / sqrt(D)`)
+/// - `ancestors_mask`: optional `[S]` (`UInt32` or `Int32`) 32-bit ancestor bitmask per
+///   verify row (`bit k == 1` iff verify row `k` is an ancestor of or equal to row `r`).
+#[allow(non_snake_case)]
+pub fn verify_sdpa_fused(
+    queries: &MlxArray,
+    keys: &MlxArray,
+    values: &MlxArray,
+    kv_len: i32,
+    scale: f32,
+    ancestors_mask: Option<&MlxArray>,
+) -> Result<MlxArray, MlxError> {
+    let q_sh = queries.shape();
+    let k_sh = keys.shape();
+    let v_sh = values.shape();
+    if q_sh.len() != 4 || k_sh.len() != 4 || v_sh.len() != 4 {
+        return Err(MlxError::ShapeMismatch(format!(
+            "verify_sdpa_fused expects 4D q={q_sh:?}, k={k_sh:?}, v={v_sh:?}"
+        )));
+    }
+    let (B, Hq, S, D) = (q_sh[0], q_sh[1], q_sh[2], q_sh[3]);
+    let Hkv = k_sh[1];
+    if k_sh[0] != B || k_sh[3] != D || v_sh != k_sh || Hq % Hkv != 0 || kv_len > k_sh[2] {
+        return Err(MlxError::ShapeMismatch(format!(
+            "verify_sdpa_fused incompatible shapes q={q_sh:?}, k={k_sh:?}, v={v_sh:?}, kv_len={kv_len}"
+        )));
+    }
+    let dtype = queries.dtype();
+    if B == 0 || S == 0 || kv_len <= 0 {
+        return MlxArray::zeros(&[B, Hq, S, D], dtype);
+    }
+
+    if metal_is_available()
+        && (32..=256).contains(&D)
+        && D % 32 == 0
+        && matches!(dtype, Dtype::BFloat16 | Dtype::Float16 | Dtype::Float32)
+    {
+        let k_same = if keys.dtype() == dtype {
+            keys.clone()
+        } else {
+            keys.astype(dtype)?
+        };
+        let v_same = if values.dtype() == dtype {
+            values.clone()
+        } else {
+            values.astype(dtype)?
+        };
+        let (anc_u32, use_anc) = match ancestors_mask {
+            Some(m) => (m.astype(Dtype::UInt32)?.reshape(&[S])?, true),
+            None => (MlxArray::zeros(&[1], Dtype::UInt32)?, false),
+        };
+        let out = qsa_verify_sdpa_prim(
+            queries, &k_same, &v_same, &anc_u32, kv_len, scale, use_anc,
+        )?;
+        QSA_VERIFY_SDPA_FUSED_COUNT.with(|c| c.set(c.get() + 1));
+        return Ok(out);
+    }
+
+    // Reference fallback for tiny D < 32 or non-Metal
+    let k_vis = if keys.dim(2) == kv_len {
+        keys.clone()
+    } else {
+        keys.slice_axis(2, 0, kv_len)?
+    };
+    let v_vis = if values.dim(2) == kv_len {
+        values.clone()
+    } else {
+        values.slice_axis(2, 0, kv_len)?
+    };
+    let prefix = (kv_len - S).max(0);
+    if let Some(anc) = ancestors_mask {
+        let anc_u32: Vec<u32> = anc
+            .astype(Dtype::UInt32)?
+            .reshape(&[S])?
+            .to_vec_u32()?;
+        let mut mask_vals = vec![false; (S * kv_len) as usize];
+        for r in 0..S as usize {
+            for j in 0..kv_len as usize {
+                if (j as i32) < prefix {
+                    mask_vals[r * kv_len as usize + j] = true;
+                } else {
+                    let rel = j - prefix as usize;
+                    mask_vals[r * kv_len as usize + j] =
+                        rel < 32 && ((anc_u32[r] >> rel) & 1) != 0;
+                }
+            }
+        }
+        let mask = MlxArray::from_slice_bool(&mask_vals, &[1, 1, S, kv_len])?;
+        fast::scaled_dot_product_attention(queries, &k_vis, &v_vis, scale, "array", Some(&mask), None)
+    } else if S == 1 {
+        fast::scaled_dot_product_attention(queries, &k_vis, &v_vis, scale, "", None, None)
+    } else if prefix == 0 {
+        fast::scaled_dot_product_attention(queries, &k_vis, &v_vis, scale, "causal", None, None)
+    } else {
+        let q_pos = MlxArray::arange(prefix as f64, (prefix + S) as f64, 1.0, Dtype::Int32)?
+            .reshape(&[1, 1, S, 1])?;
+        let k_pos = MlxArray::arange(0.0, kv_len as f64, 1.0, Dtype::Int32)?
+            .reshape(&[1, 1, 1, kv_len])?;
+        let mask = ops::less_equal(&k_pos, &q_pos)?;
+        fast::scaled_dot_product_attention(queries, &k_vis, &v_vis, scale, "array", Some(&mask), None)
+    }
+}
 
 // ============================================================================
 // 1. QSA Indexer Block Scoring + 4-Pass GPU Radix Top-K Selection

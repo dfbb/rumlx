@@ -115,6 +115,7 @@ fn tiny_qwen4_config(indexer_budget: i32) -> Qwen4MoeConfig {
         make_ngram_vocab_size_divisible_by: 16,
         split_ngram_parts: 2,
         seed: 42,
+        ple_eos_token_id: None,
         mtp: Some(MtpConfig {
             hybrid: true,
             layer_types: vec![rumlx_llm::LayerType::FullAttention],
@@ -4102,5 +4103,783 @@ async fn test_r2_dflash2_conv_sliding_window_selector_validation_and_hc_capture(
             fin.mtp_drafted > 0,
             "dflash_enabled=true, mtp_enabled=false MUST activate DFlash2 drafting (temp={temp}, top_k={top_k})"
         );
+    }
+}
+
+#[test]
+fn test_ple_16head_gpu_hash_concat_matches_cpu_with_dedicated_ple_eos() {
+    let _lock = mlx_lock();
+
+    use rumlx_llm::qwen4::ple::{
+        InRamShard, InRamShardedEmbedding, PleCache, PleConfig, Qwen4PleLayer,
+        build_layer_multipliers, compute_ngram_indices, gpu_hash_and_gather_16head,
+        ple_gpu_hash_gather_dispatch_count, reset_ple_gpu_hash_gather_dispatch_count,
+    };
+    use rumlx_llm::qwen4::qsa::{QsaAttention, QsaCache, QsaIndexer, QsaIndexerProjection, QsaRopeInput};
+    use rumlx_llm::qwen4::vision::apply_partial_mrope;
+    use rumlx_mlx::kernels::qsa::{
+        QsaPrepRope, prep_qk_mrope_fused, qsa_prep_qk_mrope_fused_dispatch_count,
+        qsa_verify_sdpa_fused_dispatch_count, reset_qsa_fused_dispatch_counts, verify_sdpa_fused,
+    };
+    use rumlx_mlx::{
+        Dtype, QmmDispatchMode, QuantMode, QuantizedLinear, RmsNorm, RmsNormConfig,
+        VerifyQmmKernelKind, VerifyTree, fast, reset_verify_qmm_dispatch_stats,
+        verify_qmm_dispatch_count, with_qmm_dispatch_mode,
+    };
+
+    ops::random_seed(2026_0302).unwrap();
+
+    // 1. Test 16-head (`ngram_size=3, heads_per_ngram=8`) GPU PLE hash + concat for BOTH:
+    //    - 35B layout: `16 * 128 = 2048` (dense & multi-shard 4-bit GS64 affine)
+    //    - Flash-Next layout: `16 * 160 = 2560` (dense & multi-shard 4-bit GS32 affine)
+    //    using dedicated `ple_eos_token_id = 248_044 != tokenizer_eos = 248_046`.
+    let ple_eos_id: i64 = 248_044;
+    let tokenizer_eos_id: i64 = 248_046;
+
+    for &(head_dim, quant_gs, expected_embed_dim) in &[
+        (128usize, 64i32, 2048usize), // Qwen4-35B: 16 * 128 = 2048
+        (160usize, 32i32, 2560usize), // Flash-Next: 16 * 160 = 2560
+    ] {
+        let ngram_size = 3usize;
+        let heads_per_ngram = 8usize;
+        let ngram_heads = (ngram_size - 1) * heads_per_ngram;
+        assert_eq!(ngram_heads, 16);
+        assert_eq!(ngram_heads * head_dim, expected_embed_dim);
+
+        let ple_cfg = PleConfig {
+            layer_idx: 1,
+            ple_layer_index: 0,
+            hidden_size: 64,
+            hc_count: 4,
+            ple_embed_dim: expected_embed_dim,
+            conv_kernel_size: 4,
+            ngram_size,
+            heads_per_ngram,
+            ngram_vocab_size_base: 41,
+            make_ngram_vocab_size_divisible_by: 16,
+            split_ngram_parts: 12, // Multi-shard (> 8 shards) exercises windowed GPU gather!
+            unigram_vocab_size: 248_320,
+            eos_token_id: ple_eos_id,
+            seed: 42,
+            rms_norm_eps: 1e-6,
+        };
+        ple_cfg.validate().unwrap();
+        let (head_vocab_sizes, head_offsets, _, _, shard_sizes) = ple_cfg.table_layout().unwrap();
+        let layer_multipliers = build_layer_multipliers(
+            ple_cfg.unigram_vocab_size,
+            ngram_size,
+            ple_cfg.ple_layer_index,
+            ple_cfg.seed,
+        );
+
+        let gpu_mults =
+            MlxArray::from_slice_i64(&layer_multipliers, &[ngram_size as i32]).unwrap();
+        let gpu_sizes =
+            MlxArray::from_slice_i64(&head_vocab_sizes, &[ngram_heads as i32]).unwrap();
+        let gpu_offsets =
+            MlxArray::from_slice_i64(&head_offsets, &[ngram_heads as i32]).unwrap();
+
+        // Build both dense BF16 multi-shard AND 4-bit affine-quantized multi-shard tables.
+        let mut dense_shards = Vec::with_capacity(shard_sizes.len());
+        let mut quant_shards = Vec::with_capacity(shard_sizes.len());
+        for &rows in &shard_sizes {
+            let w_bf16 = ops::random_normal(
+                &[rows as i32, head_dim as i32],
+                Dtype::Float32,
+                0.0,
+                0.25,
+                None,
+            )
+            .unwrap()
+            .astype(Dtype::BFloat16)
+            .unwrap();
+            let (wq, sq, bq) = ops::quantize(&w_bf16, Some(quant_gs), Some(4), "affine").unwrap();
+            eval(&[&w_bf16, &wq, &sq]).unwrap();
+            if let Some(ref b) = bq {
+                eval(&[b]).unwrap();
+            }
+            dense_shards.push(InRamShard::Dense { weight: w_bf16 });
+            quant_shards.push(InRamShard::AffineQuantized {
+                weight: wq,
+                scales: sq,
+                biases: bq,
+                bits: 4,
+                group_size: quant_gs,
+                mode: QuantMode::Affine,
+            });
+        }
+        let weight_scale = MlxArray::from_slice_f32(&[0.75], &[1])
+            .unwrap()
+            .astype(Dtype::BFloat16)
+            .unwrap();
+        let dense_table =
+            InRamShardedEmbedding::new(dense_shards, head_dim, Some(weight_scale.clone())).unwrap();
+        let quant_table =
+            InRamShardedEmbedding::new(quant_shards, head_dim, Some(weight_scale)).unwrap();
+
+        // Batch=2, ctx_len=2, seq_len=5 containing BOTH `ple_eos_id` (248044) and `tokenizer_eos_id` (248046)!
+        let batch = 2usize;
+        let ctx_len = 2usize;
+        let seq_len = 5usize;
+        let prev_ctx: Vec<i64> = vec![
+            100, ple_eos_id,       // batch 0: prior EOS at t=1 resets segment before seq[0]
+            tokenizer_eos_id, 512, // batch 1: tokenizer EOS must NOT reset PLE segment!
+        ];
+        let input_ids: Vec<i64> = vec![
+            17, tokenizer_eos_id, 900, ple_eos_id, 77, // batch 0: mixes both EOS IDs
+            ple_eos_id, 42, 43, tokenizer_eos_id, 44,  // batch 1: PLE EOS at seq[0]
+        ];
+        let hist_len = ctx_len + seq_len;
+        let mut full_history = Vec::with_capacity(batch * hist_len);
+        for b in 0..batch {
+            full_history.extend_from_slice(&prev_ctx[b * ctx_len..(b + 1) * ctx_len]);
+            full_history.extend_from_slice(&input_ids[b * seq_len..(b + 1) * seq_len]);
+        }
+
+        let cpu_rows_ple_eos = compute_ngram_indices(
+            &full_history,
+            batch,
+            hist_len,
+            seq_len,
+            ngram_size,
+            heads_per_ngram,
+            ple_eos_id,
+            &layer_multipliers,
+            &head_vocab_sizes,
+            &head_offsets,
+        );
+        let cpu_rows_tok_eos = compute_ngram_indices(
+            &full_history,
+            batch,
+            hist_len,
+            seq_len,
+            ngram_size,
+            heads_per_ngram,
+            tokenizer_eos_id,
+            &layer_multipliers,
+            &head_vocab_sizes,
+            &head_offsets,
+        );
+        assert_ne!(
+            cpu_rows_ple_eos, cpu_rows_tok_eos,
+            "test sequence must distinguish ple_eos_token_id ({ple_eos_id}) from tokenizer_eos ({tokenizer_eos_id})"
+        );
+
+        let gpu_prev =
+            MlxArray::from_slice_i64(&prev_ctx, &[batch as i32, ctx_len as i32]).unwrap();
+        let gpu_ids =
+            MlxArray::from_slice_i64(&input_ids, &[batch as i32, seq_len as i32]).unwrap();
+
+        for (label, table) in [("dense", &dense_table), ("quant4", &quant_table)] {
+            reset_ple_gpu_hash_gather_dispatch_count();
+            let gpu_out = gpu_hash_and_gather_16head(
+                &gpu_prev,
+                &gpu_ids,
+                &gpu_mults,
+                &gpu_sizes,
+                &gpu_offsets,
+                ngram_size,
+                heads_per_ngram,
+                ple_eos_id,
+                table,
+            )
+            .unwrap();
+            eval(&[
+                &gpu_out.embeddings,
+                &gpu_out.row_indices,
+                &gpu_out.next_history,
+            ])
+            .unwrap();
+
+            assert!(
+                ple_gpu_hash_gather_dispatch_count() >= 1,
+                "gpu_hash_and_gather_16head ({label}, dim={expected_embed_dim}) must hit Metal kernel"
+            );
+            assert_eq!(
+                gpu_out.embeddings.shape(),
+                vec![batch as i32, seq_len as i32, expected_embed_dim as i32],
+                "16-head PLE output must concat to [B, L, {expected_embed_dim}]"
+            );
+            assert_eq!(
+                gpu_out.row_indices.shape(),
+                vec![batch as i32, seq_len as i32, 16]
+            );
+
+            // 100% bit-identical row indices between GPU kernel and CPU reference!
+            let gpu_rows_vec = gpu_out.row_indices.to_vec_i64().unwrap();
+            assert_eq!(
+                gpu_rows_vec, cpu_rows_ple_eos,
+                "GPU 16-head PLE row indices must be 100% bit-identical to CPU ({label}, dim={expected_embed_dim})"
+            );
+
+            // Verify updated `next_history` matches trailing `ctx_len` tokens.
+            let expected_next_hist: Vec<i64> = (0..batch)
+                .flat_map(|b| {
+                    full_history[b * hist_len + hist_len - ctx_len..(b + 1) * hist_len]
+                        .iter()
+                        .copied()
+                })
+                .collect();
+            assert_eq!(
+                gpu_out.next_history.to_vec_i64().unwrap(),
+                expected_next_hist
+            );
+
+            // Verify concatenated embedding values match CPU `lookup_flat` to `< 1e-3`.
+            let cpu_embeds = table
+                .lookup_flat(&cpu_rows_ple_eos)
+                .unwrap()
+                .reshape(&[batch as i32, seq_len as i32, expected_embed_dim as i32])
+                .unwrap();
+            eval(&[&cpu_embeds]).unwrap();
+            let diff = max_abs_diff(&gpu_out.embeddings, &cpu_embeds);
+            assert!(
+                diff < 1e-3,
+                "16-head GPU PLE concat mismatch vs CPU ({label}, dim={expected_embed_dim}): diff={diff:.4e}"
+            );
+        }
+    }
+
+    // 2. Verify `Qwen4PleLayer::forward_with_gpu_ids` eliminates draft->verify CPU sync
+    //    and matches `forward_with_host_ids` including speculative rollback + 128 GB InRam residency.
+    let mut cfg = tiny_qwen4_config(64);
+    cfg.text_config.ple_eos_token_id = Some(ple_eos_id);
+    cfg.text_config.eos_token_id = Some(rumlx_llm::EosTokenId::Single(tokenizer_eos_id as i32));
+    let ple_cfg = PleConfig::from_text_config(&cfg.text_config, 1).unwrap();
+    assert_eq!(
+        ple_cfg.eos_token_id, ple_eos_id,
+        "PleConfig must honor dedicated ple_eos_token_id != tokenizer eos_token_id"
+    );
+    let ple_layer = Qwen4PleLayer::new_synthetic(ple_cfg).unwrap();
+    let h_in = ops::random_normal(
+        &[1, 4, cfg.text_config.hc_count * cfg.text_config.hidden_size],
+        Dtype::Float32,
+        0.0,
+        0.3,
+        None,
+    )
+    .unwrap();
+    let host_seq: Vec<i64> = vec![5, 11, ple_eos_id, 19];
+    let gpu_seq = MlxArray::from_slice_i64(&host_seq, &[1, 4]).unwrap();
+    eval(&[&h_in, &gpu_seq]).unwrap();
+
+    let mut host_cache = PleCache::new();
+    let mut gpu_cache = PleCache::new();
+    let out_host = ple_layer
+        .forward_with_host_ids(&h_in, &host_seq, Some(&mut host_cache), true)
+        .unwrap();
+    reset_ple_gpu_hash_gather_dispatch_count();
+    let out_gpu = ple_layer
+        .forward_with_gpu_ids(&h_in, &gpu_seq, Some(&mut gpu_cache), true)
+        .unwrap();
+    eval(&[&out_host, &out_gpu]).unwrap();
+    assert!(ple_gpu_hash_gather_dispatch_count() >= 1);
+    assert!(
+        max_abs_diff(&out_host, &out_gpu) < 1e-3,
+        "forward_with_gpu_ids must match forward_with_host_ids"
+    );
+
+    // Speculative rollback on GPU PLE cache followed by next step must match host path!
+    host_cache.rollback(1).unwrap();
+    gpu_cache.rollback(1).unwrap();
+    let h_next = ops::random_normal(
+        &[1, 2, cfg.text_config.hc_count * cfg.text_config.hidden_size],
+        Dtype::Float32,
+        0.0,
+        0.3,
+        None,
+    )
+    .unwrap();
+    let next_ids = vec![33i64, 44];
+    let next_gpu = MlxArray::from_slice_i64(&next_ids, &[1, 2]).unwrap();
+    let next_host_out = ple_layer
+        .forward_with_host_ids(&h_next, &next_ids, Some(&mut host_cache), false)
+        .unwrap();
+    let next_gpu_out = ple_layer
+        .forward_with_gpu_ids(&h_next, &next_gpu, Some(&mut gpu_cache), false)
+        .unwrap();
+    eval(&[&next_host_out, &next_gpu_out]).unwrap();
+    assert!(
+        max_abs_diff(&next_host_out, &next_gpu_out) < 1e-3,
+        "post-rollback GPU PLE must match host PLE"
+    );
+
+    // 128 GB M5 Max residency check: 35B (`16.69 GiB` PLE) MUST stay `ResolvedPleMode::InRam`!
+    let hw_128g = HardwareProfile {
+        chip_name: "Apple M5 Max".to_string(),
+        total_ram_bytes: 128 * GIB,
+        metal_wired_limit_bytes: 96 * GIB,
+        has_metal4_nax: true,
+    };
+    let factory = LlmFactory::new();
+    let (resolved_mode, _budget) = factory
+        .resolve_ple_mode_and_budget(&synthetic_qwen4_entry(), &json!({"ple_mode": "auto"}), &hw_128g)
+        .unwrap();
+    assert_eq!(
+        resolved_mode,
+        ResolvedPleMode::InRam,
+        "128 GB host MUST keep 35B 16.69 GiB PLE resident in RAM (never silently offload to SSD)"
+    );
+
+    // 3. Test QSA fused kernels: `prep_qk_mrope_fused` & `verify_sdpa_fused` (< 1e-2)
+    let (b, s, hq, hkv, d, rot) = (1i32, 6i32, 8i32, 2i32, 128i32, 64i32);
+    let q_proj_out = ops::random_normal(&[b, s, hq * 2 * d], Dtype::Float32, 0.0, 0.4, None)
+        .unwrap()
+        .astype(Dtype::BFloat16)
+        .unwrap();
+    let k_proj_out = ops::random_normal(&[b, s, hkv * d], Dtype::Float32, 0.0, 0.4, None)
+        .unwrap()
+        .astype(Dtype::BFloat16)
+        .unwrap();
+    let q_norm = RmsNorm::from_weight(
+        ops::random_normal(&[d], Dtype::Float32, 0.0, 0.2, None).unwrap(),
+        RmsNormConfig::qwen4(1e-6, None),
+    )
+    .unwrap();
+    let k_norm = RmsNorm::from_weight(
+        ops::random_normal(&[d], Dtype::Float32, 0.0, 0.2, None).unwrap(),
+        RmsNormConfig::qwen4(1e-6, None),
+    )
+    .unwrap();
+    eval(&[&q_proj_out, &k_proj_out, &q_norm.weight, &k_norm.weight]).unwrap();
+
+    // 3a. 1D offset RoPE
+    let q_and_gate = q_proj_out.reshape(&[b, s, hq, 2 * d]).unwrap();
+    let q_raw = q_and_gate.slice_axis(3, 0, d).unwrap();
+    let ref_gate = q_and_gate
+        .slice_axis(3, d, 2 * d)
+        .unwrap()
+        .reshape(&[b, s, hq * d])
+        .unwrap();
+    let k_raw = k_proj_out.reshape(&[b, s, hkv, d]).unwrap();
+    let q_normed = q_norm
+        .forward(&q_raw)
+        .unwrap()
+        .transpose_axes(&[0, 2, 1, 3])
+        .unwrap();
+    let k_normed = k_norm
+        .forward(&k_raw)
+        .unwrap()
+        .transpose_axes(&[0, 2, 1, 3])
+        .unwrap();
+    let ref_q_1d = fast::rope(&q_normed, rot, false, Some(10_000_000.0), 1.0, 17, None).unwrap();
+    let ref_k_1d = fast::rope(&k_normed, rot, false, Some(10_000_000.0), 1.0, 17, None).unwrap();
+
+    reset_qsa_fused_dispatch_counts();
+    let (got_q_1d, got_k_1d, got_gate) = prep_qk_mrope_fused(
+        &q_proj_out,
+        &k_proj_out,
+        &q_norm.weight,
+        &k_norm.weight,
+        hq,
+        hkv,
+        d,
+        rot,
+        1e-6,
+        true,
+        QsaPrepRope::Offset {
+            offset: 17,
+            rope_theta: 10_000_000.0,
+        },
+    )
+    .unwrap();
+    let got_gate = got_gate.expect("q_has_gate=true must return gate");
+    eval(&[&got_q_1d, &got_k_1d, &got_gate, &ref_q_1d, &ref_k_1d, &ref_gate]).unwrap();
+    assert!(
+        qsa_prep_qk_mrope_fused_dispatch_count() >= 1,
+        "prep_qk_mrope_fused 1D offset must hit Metal kernel"
+    );
+    assert!(
+        max_abs_diff(&got_q_1d, &ref_q_1d) < 1e-2,
+        "prep_qk_mrope_fused Q 1D mismatch: {}",
+        max_abs_diff(&got_q_1d, &ref_q_1d)
+    );
+    assert!(
+        max_abs_diff(&got_k_1d, &ref_k_1d) < 1e-2,
+        "prep_qk_mrope_fused K 1D mismatch: {}",
+        max_abs_diff(&got_k_1d, &ref_k_1d)
+    );
+    assert!(max_abs_diff(&got_gate, &ref_gate) < 1e-4);
+
+    // 3b. 3D M-RoPE `(cos, sin)`
+    let angles = ops::random_normal(&[b, s, rot / 2], Dtype::Float32, 0.0, 1.5, None).unwrap();
+    let half_cos = ops::cos(&angles).unwrap();
+    let half_sin = ops::sin(&angles).unwrap();
+    let cos = ops::concatenate(&[&half_cos, &half_cos], -1).unwrap();
+    let sin = ops::concatenate(&[&half_sin, &half_sin], -1).unwrap();
+    let (ref_q_mr, ref_k_mr) = apply_partial_mrope(&q_normed, Some(&k_normed), &cos, &sin).unwrap();
+    let ref_k_mr = ref_k_mr.unwrap();
+
+    reset_qsa_fused_dispatch_counts();
+    let (got_q_mr, got_k_mr, _) = prep_qk_mrope_fused(
+        &q_proj_out,
+        &k_proj_out,
+        &q_norm.weight,
+        &k_norm.weight,
+        hq,
+        hkv,
+        d,
+        rot,
+        1e-6,
+        true,
+        QsaPrepRope::MRope {
+            cos: &cos,
+            sin: &sin,
+        },
+    )
+    .unwrap();
+    eval(&[&got_q_mr, &got_k_mr, &ref_q_mr, &ref_k_mr]).unwrap();
+    assert!(qsa_prep_qk_mrope_fused_dispatch_count() >= 1);
+    assert!(
+        max_abs_diff(&got_q_mr, &ref_q_mr) < 1e-2,
+        "prep_qk_mrope_fused Q M-RoPE mismatch: {}",
+        max_abs_diff(&got_q_mr, &ref_q_mr)
+    );
+    assert!(
+        max_abs_diff(&got_k_mr, &ref_k_mr) < 1e-2,
+        "prep_qk_mrope_fused K M-RoPE mismatch: {}",
+        max_abs_diff(&got_k_mr, &ref_k_mr)
+    );
+
+    // 3c. `verify_sdpa_fused`: test BOTH 1-pass (`kv_len=64`) and 2-pass (`kv_len=320`)
+    //     on strided sliced KV buffers, with causal (`None`) AND branching `VerifyTree` `ancestors_mask`.
+    let tree = VerifyTree {
+        parent: vec![-1, 0, 0, 1, 2, 1],
+        depth: vec![0, 1, 1, 2, 2, 2],
+        ancestors: vec![
+            0b000001,
+            0b000011,
+            0b000101,
+            0b001011,
+            0b010101,
+            0b100011,
+        ],
+        valid_rows: 6,
+    };
+    let anc_i32: Vec<i32> = tree.ancestors.iter().map(|&m| m as i32).collect();
+    let anc_arr = MlxArray::from_slice_i32(&anc_i32, &[s]).unwrap();
+    let scale = (d as f32).sqrt().recip();
+
+    for &(kv_cap, kv_len) in &[(128i32, 64i32), (512i32, 320i32)] {
+        let k_buf = ops::random_normal(&[b, hkv, kv_cap, d], Dtype::Float32, 0.0, 0.35, None)
+            .unwrap()
+            .astype(Dtype::BFloat16)
+            .unwrap();
+        let v_buf = ops::random_normal(&[b, hkv, kv_cap, d], Dtype::Float32, 0.0, 0.35, None)
+            .unwrap()
+            .astype(Dtype::BFloat16)
+            .unwrap();
+        let k_view = k_buf.slice_axis(2, 0, kv_len).unwrap();
+        let v_view = v_buf.slice_axis(2, 0, kv_len).unwrap();
+        eval(&[&k_buf, &v_buf]).unwrap();
+
+        let prefix = kv_len - s;
+        // Causal mask reference
+        let mut causal_mask = vec![false; (s * kv_len) as usize];
+        let mut tree_mask = vec![false; (s * kv_len) as usize];
+        for r in 0..s as usize {
+            for j in 0..kv_len as usize {
+                if (j as i32) < prefix {
+                    causal_mask[r * kv_len as usize + j] = true;
+                    tree_mask[r * kv_len as usize + j] = true;
+                } else {
+                    let rel = j - prefix as usize;
+                    causal_mask[r * kv_len as usize + j] = rel <= r;
+                    tree_mask[r * kv_len as usize + j] = ((tree.ancestors[r] >> rel) & 1) != 0;
+                }
+            }
+        }
+        let causal_mask_arr = MlxArray::from_slice_bool(&causal_mask, &[1, 1, s, kv_len]).unwrap();
+        let tree_mask_arr = MlxArray::from_slice_bool(&tree_mask, &[1, 1, s, kv_len]).unwrap();
+
+        let ref_causal = fast::scaled_dot_product_attention(
+            &got_q_1d,
+            &k_view,
+            &v_view,
+            scale,
+            "array",
+            Some(&causal_mask_arr),
+            None,
+        )
+        .unwrap();
+        let ref_tree = fast::scaled_dot_product_attention(
+            &got_q_1d,
+            &k_view,
+            &v_view,
+            scale,
+            "array",
+            Some(&tree_mask_arr),
+            None,
+        )
+        .unwrap();
+
+        reset_qsa_fused_dispatch_counts();
+        let got_causal = verify_sdpa_fused(&got_q_1d, &k_view, &v_view, kv_len, scale, None).unwrap();
+        let got_tree =
+            verify_sdpa_fused(&got_q_1d, &k_view, &v_view, kv_len, scale, Some(&anc_arr)).unwrap();
+        eval(&[&got_causal, &got_tree, &ref_causal, &ref_tree]).unwrap();
+
+        assert!(
+            qsa_verify_sdpa_fused_dispatch_count() >= 2,
+            "verify_sdpa_fused (kv_len={kv_len}) must hit Metal kernel"
+        );
+        let diff_c = max_abs_diff(&got_causal, &ref_causal);
+        let diff_t = max_abs_diff(&got_tree, &ref_tree);
+        assert!(
+            diff_c < 1e-2,
+            "verify_sdpa_fused causal mismatch (kv_len={kv_len}): diff={diff_c:.4e}"
+        );
+        assert!(
+            diff_t < 1e-2,
+            "verify_sdpa_fused VerifyTree ancestors mismatch (kv_len={kv_len}): diff={diff_t:.4e}"
+        );
+    }
+
+    // 4. Test `QsaAttention` mixed-carrier safe `grouped_forward` (4-bit quantized Q/K/V +
+    //    separated BF16 Dense `indexer.{q_proj, k_proj}`) in `VerifyFast` (`M=4`).
+    let make_ql = |n: i32, k: i32| -> MaybeQuantizedLinear {
+        let wf = ops::random_normal(&[n, k], Dtype::Float32, 0.0, 0.08, None)
+            .unwrap()
+            .astype(Dtype::BFloat16)
+            .unwrap();
+        let (w, sc, bi) = ops::quantize(&wf, Some(64), Some(4), "affine").unwrap();
+        MaybeQuantizedLinear::Quantized(QuantizedLinear::from_parts(
+            w,
+            sc,
+            bi,
+            None,
+            64,
+            4,
+            QuantMode::Affine,
+        ))
+    };
+    let make_bf16_dense = |n: i32, k: i32| -> MaybeQuantizedLinear {
+        let wf = ops::random_normal(&[n, k], Dtype::Float32, 0.0, 0.08, None)
+            .unwrap()
+            .astype(Dtype::BFloat16)
+            .unwrap();
+        MaybeQuantizedLinear::Dense(Linear::from_weights(wf, None))
+    };
+    let h_qsa = 256i32;
+    let qsa_cfg = {
+        let mut c = tiny_qwen4_config(32).text_config;
+        c.hidden_size = h_qsa;
+        c.num_attention_heads = 4;
+        c.num_key_value_heads = 2;
+        c.head_dim = 128;
+        c.indexer_n_heads = 4;
+        c.indexer_kv_heads = 1;
+        c.indexer_head_dim = 64;
+        c
+    };
+    let sep_indexer = QsaIndexer {
+        n_heads: qsa_cfg.indexer_n_heads,
+        kv_heads: qsa_cfg.indexer_kv_heads,
+        head_dim: qsa_cfg.indexer_head_dim,
+        token_budget: qsa_cfg.indexer_budget,
+        compress_ratio: qsa_cfg.indexer_compress_ratio,
+        block_topk: (qsa_cfg.indexer_budget / qsa_cfg.indexer_compress_ratio).max(1),
+        rotary_dim: 32,
+        rope_theta: 10_000_000.0,
+        projection: QsaIndexerProjection::Separate {
+            q_proj: make_bf16_dense(qsa_cfg.indexer_n_heads * qsa_cfg.indexer_head_dim, h_qsa),
+            k_proj: make_bf16_dense(qsa_cfg.indexer_head_dim, h_qsa),
+        },
+        q_layernorm: RmsNorm::new(qsa_cfg.indexer_head_dim as usize, RmsNormConfig::qwen4(1e-6, None)).unwrap(),
+        k_layernorm: RmsNorm::new(qsa_cfg.indexer_head_dim as usize, RmsNormConfig::qwen4(1e-6, None)).unwrap(),
+    };
+    let qsa_mixed = QsaAttention {
+        n_heads: qsa_cfg.num_attention_heads,
+        n_kv_heads: qsa_cfg.num_key_value_heads,
+        head_dim: qsa_cfg.head_dim,
+        rotary_dim: 32,
+        rope_theta: 10_000_000.0,
+        scale: (qsa_cfg.head_dim as f32).sqrt().recip(),
+        sparse_prefill_min_context: 32_768,
+        q_proj: make_ql(qsa_cfg.num_attention_heads * qsa_cfg.head_dim * 2, h_qsa),
+        k_proj: make_ql(qsa_cfg.num_key_value_heads * qsa_cfg.head_dim, h_qsa),
+        v_proj: make_ql(qsa_cfg.num_key_value_heads * qsa_cfg.head_dim, h_qsa),
+        o_proj: make_ql(h_qsa, qsa_cfg.num_attention_heads * qsa_cfg.head_dim),
+        q_norm: RmsNorm::new(qsa_cfg.head_dim as usize, RmsNormConfig::qwen4(1e-6, None)).unwrap(),
+        k_norm: RmsNorm::new(qsa_cfg.head_dim as usize, RmsNormConfig::qwen4(1e-6, None)).unwrap(),
+        indexer: Some(sep_indexer),
+    };
+    let x_qsa = ops::random_normal(&[1, 4, h_qsa], Dtype::Float32, 0.0, 0.3, None)
+        .unwrap()
+        .astype(Dtype::BFloat16)
+        .unwrap();
+    eval(&[&x_qsa]).unwrap();
+    let mut qsa_cache = QsaCache::new(None);
+    reset_verify_qmm_dispatch_stats();
+    reset_qsa_fused_dispatch_counts();
+    let y_qsa = with_qmm_dispatch_mode(QmmDispatchMode::VerifyFast, || {
+        qsa_mixed.forward_with_options(&x_qsa, &mut qsa_cache, QsaRopeInput::Offset(0), 0, true)
+    })
+    .unwrap();
+    eval(&[&y_qsa]).unwrap();
+    assert!(
+        verify_qmm_dispatch_count(VerifyQmmKernelKind::VkGroupSg8) >= 1,
+        "mixed-carrier QSA (quant Q/K/V + BF16 separate indexer.{{q,k}}_proj) must fuse Q/K/V into VkGroupSg8"
+    );
+    assert!(
+        qsa_prep_qk_mrope_fused_dispatch_count() >= 1,
+        "QsaAttention::forward_with_options must hit prep_qk_mrope_fused"
+    );
+    assert!(
+        qsa_verify_sdpa_fused_dispatch_count() >= 1,
+        "QsaAttention::forward_with_options must hit verify_sdpa_fused"
+    );
+
+    // 4. End-to-end `Qwen4Model` full-entry closure check (9 layers => triggers every-8-layer
+    //    `async_eval`; quantized GDN 4-proj & shared MLP => hits `VkGroupSg8` + `VkSwigluSg8`;
+    //    hits 1-launch `gdn_step_fused`, `prep_qk_mrope_fused`, `verify_sdpa_fused`, and
+    //    16-head GPU Resident PLE across decode, deferred verify, zero-sync GPU verify, and batched).
+    {
+        use rumlx_llm::{BatchQwen4Cache, LayerType};
+        use rumlx_mlx::{
+            gdn_step_fused_dispatch_count, reset_gdn_step_fused_dispatch_count,
+        };
+
+        let mut mcfg = tiny_qwen4_config(128);
+        mcfg.text_config.hidden_size = 128;
+        mcfg.text_config.num_hidden_layers = 9;
+        mcfg.text_config.layer_types = vec![
+            LayerType::LinearAttention,
+            LayerType::LinearAttention,
+            LayerType::LinearAttention,
+            LayerType::FullAttention,
+            LayerType::LinearAttention,
+            LayerType::LinearAttention,
+            LayerType::LinearAttention,
+            LayerType::FullAttention,
+            LayerType::LinearAttention,
+        ];
+        mcfg.text_config.num_attention_heads = 4;
+        mcfg.text_config.num_key_value_heads = 2;
+        mcfg.text_config.head_dim = 32;
+        mcfg.text_config.linear_num_key_heads = 4;
+        mcfg.text_config.linear_num_value_heads = 8;
+        mcfg.text_config.linear_key_head_dim = 32;
+        mcfg.text_config.linear_value_head_dim = 32;
+        mcfg.text_config.shared_expert_intermediate_size = 128;
+        mcfg.text_config.ple_eos_token_id = Some(ple_eos_id);
+        let mut model = Qwen4Model::new_synthetic("t3-full-entry-closure", mcfg.clone(), true, false)
+            .unwrap();
+        // Cast embeddings to BF16 and quantize layer 0's shared MLP + GDN projections to 4-bit
+        // so `Qwen4Model` exercises real `VkSwigluSg8` + `VkGroupSg8` paths end-to-end.
+        let emb_bf16 = ops::random_normal(
+            &[mcfg.text_config.vocab_size, mcfg.text_config.hidden_size],
+            Dtype::Float32,
+            0.0,
+            0.05,
+            None,
+        )
+        .unwrap()
+        .astype(Dtype::BFloat16)
+        .unwrap();
+        eval(&[&emb_bf16]).unwrap();
+        model.embed_tokens =
+            rumlx_mlx::MaybeQuantizedEmbedding::Dense(rumlx_mlx::Embedding::from_weight(emb_bf16));
+        if let Some(ref mut shared) = model.layers[0].mlp.shared_expert {
+            shared.gate_proj = make_ql(128, 128);
+            shared.up_proj = make_ql(128, 128);
+        }
+        if let AttentionBlock::Linear(ref mut dn) = model.layers[0].attention {
+            dn.in_proj_qkv = make_ql(dn.config.conv_dim(), 128);
+            dn.in_proj_z = make_ql(dn.config.value_dim(), 128);
+            dn.in_proj_a = make_ql(dn.config.num_v_heads, 128);
+            dn.in_proj_b = make_ql(dn.config.num_v_heads, 128);
+        }
+        assert!(
+            model.all_ple_gpu_resident(),
+            "synthetic InRam PLE model must report all_ple_gpu_resident() == true"
+        );
+
+        // 4a. Normal decode (`forward_tokens_last_logits`, L=1)
+        let mut cache_host = model.make_cache(None);
+        reset_gdn_step_fused_dispatch_count();
+        reset_qsa_fused_dispatch_counts();
+        reset_ple_gpu_hash_gather_dispatch_count();
+        let dec = model
+            .forward_tokens_last_logits(&[7u32], &mut cache_host, None)
+            .unwrap();
+        eval(&[&dec.logits]).unwrap();
+        assert!(gdn_step_fused_dispatch_count() >= 1);
+        assert!(qsa_prep_qk_mrope_fused_dispatch_count() >= 1);
+        assert!(qsa_verify_sdpa_fused_dispatch_count() >= 1);
+        assert!(ple_gpu_hash_gather_dispatch_count() >= 1);
+
+        // 4b. Deferred verify (`capture_verify=true`, L=4): compare host-ID vs zero-sync GPU-ID entry!
+        let mut cache_gpu = model.make_cache(None);
+        let dec_gpu = model
+            .forward_tokens_last_logits(&[7u32], &mut cache_gpu, None)
+            .unwrap();
+        eval(&[&dec_gpu.logits]).unwrap();
+        let verify_toks = [11u32, 23, 37, 41];
+        reset_verify_qmm_dispatch_stats();
+        reset_gdn_step_fused_dispatch_count();
+        reset_qsa_fused_dispatch_counts();
+        reset_ple_gpu_hash_gather_dispatch_count();
+        let v_host = model
+            .forward_tokens(&verify_toks, &mut cache_host, true, None)
+            .unwrap();
+        eval(&[&v_host.logits]).unwrap();
+        assert!(
+            verify_qmm_dispatch_count(VerifyQmmKernelKind::VkSwigluSg8) >= 1,
+            "Qwen4Model verify entry must hit VkSwigluSg8 on quantized shared MLP"
+        );
+        assert!(
+            verify_qmm_dispatch_count(VerifyQmmKernelKind::VkGroupSg8) >= 1,
+            "Qwen4Model verify entry must hit VkGroupSg8 on quantized GDN 4-way projections"
+        );
+        assert!(gdn_step_fused_dispatch_count() >= 1);
+        assert!(qsa_prep_qk_mrope_fused_dispatch_count() >= 1);
+        assert!(qsa_verify_sdpa_fused_dispatch_count() >= 1);
+        assert!(ple_gpu_hash_gather_dispatch_count() >= 1);
+
+        let verify_gpu_ids =
+            MlxArray::from_slice_i32(&verify_toks.map(|t| t as i32), &[1, 4]).unwrap();
+        reset_ple_gpu_hash_gather_dispatch_count();
+        let v_gpu = model
+            .forward_gpu_tokens_with_logits_mode(
+                &verify_gpu_ids,
+                &mut cache_gpu,
+                true,
+                LogitsMode::AllTokens,
+                None,
+            )
+            .unwrap();
+        eval(&[&v_gpu.logits]).unwrap();
+        assert!(ple_gpu_hash_gather_dispatch_count() >= 1);
+        let gpu_vs_host_diff = max_abs_diff(&v_gpu.logits, &v_host.logits);
+        assert!(
+            gpu_vs_host_diff < 1e-4,
+            "forward_gpu_tokens_with_logits_mode must match forward_tokens: diff={gpu_vs_host_diff:.4e}"
+        );
+
+        // 4c. Batched decode (`forward_tokens_batched`, B=4)
+        let mut batch_singles = Vec::with_capacity(4);
+        for tok in [5u32, 9, 13, 19] {
+            let mut c = model.make_cache(None);
+            let o = model.forward_tokens_last_logits(&[tok], &mut c, None).unwrap();
+            eval(&[&o.logits]).unwrap();
+            batch_singles.push(c);
+        }
+        let mut bcache = BatchQwen4Cache::merge(batch_singles).unwrap();
+        reset_verify_qmm_dispatch_stats();
+        reset_gdn_step_fused_dispatch_count();
+        reset_qsa_fused_dispatch_counts();
+        reset_ple_gpu_hash_gather_dispatch_count();
+        let b_out = model
+            .forward_tokens_batched(&[5u32, 9, 13, 19], &mut bcache, None)
+            .unwrap();
+        eval(&[&b_out.logits]).unwrap();
+        assert!(
+            verify_qmm_dispatch_count(VerifyQmmKernelKind::VkSwigluSg8) >= 1,
+            "Qwen4Model::forward_tokens_batched must hit VkSwigluSg8"
+        );
+        assert!(gdn_step_fused_dispatch_count() >= 1);
+        assert!(qsa_prep_qk_mrope_fused_dispatch_count() >= 1);
+        assert!(ple_gpu_hash_gather_dispatch_count() >= 1);
     }
 }
