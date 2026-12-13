@@ -1430,6 +1430,10 @@ impl DFlashConfidenceSizer {
 
     /// Selects the optimal verify prefix length `k* in [min(2, max_k)..=max_k]` from
     /// per-position selector confidence probabilities `confs` (`P_draft(token_i)`).
+    ///
+    /// Uses full-block lookahead — ONLY valid for deterministic greedy decoding
+    /// (`temperature <= 0.0`). For stochastic sampling (`temperature > 0.0`), call
+    /// [`Self::select_verify_len_causal`] to preserve Leviathan rejection-sampling unbiasedness.
     pub fn select_verify_len(&self, confs: &[f32], max_len: usize) -> usize {
         let max_k = confs.len().min(max_len).min(self.max_block);
         if max_k <= 2 {
@@ -1459,6 +1463,54 @@ impl DFlashConfidenceSizer {
             }
         }
         best_k
+    }
+
+    /// Strictly causal (no-lookahead) predictable stopping rule for stochastic sampling
+    /// (`temperature > 0.0`).
+    ///
+    /// In `rumlx_dflash2_select_impl`, `confs[i] = max_c q_i(c)` is computed strictly BEFORE
+    /// sampling `X_i`, so `confs[i]` is measurable w.r.t. `sigma(X_0, ..., X_{i-1})` and
+    /// independent of `X_i`. Deciding whether to include slot `i` (`{K* >= i + 1}`) by
+    /// inspecting ONLY `confs[0..=i]` and stopping immediately at the first rejection ensures
+    /// `{K* >= i + 1} ⊥ X_i | X_{<i}`, keeping Leviathan rejection + residual sampling
+    /// mathematically unbiased for all `temperature > 0.0`.
+    pub fn select_verify_len_causal(&self, confs: &[f32], max_len: usize) -> usize {
+        let max_k = confs.len().min(max_len).min(self.max_block);
+        if max_k <= 1 {
+            return max_k.max(1);
+        }
+        let mut cum = 1.0f64;
+        let mut expected_toks = 1.0f64; // bonus token is always emitted
+        let mut k_keep = 0usize;
+
+        for (i, &c_raw) in confs.iter().take(max_k).enumerate() {
+            let p = if c_raw.is_finite() {
+                ((c_raw as f64) * self.conf_calibration).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let prev_toks = expected_toks;
+            cum *= p;
+            expected_toks += cum;
+            let k = i + 1;
+
+            // Always include at least slot 0 (`k == 1`), which depends only on committed anchor.
+            if k == 1 {
+                k_keep = 1;
+                continue;
+            }
+            // Amortized marginal time per extra draft token from `k - 1` to `k`, smoothed so
+            // we never need to peek ahead at `confs[k..]` (which depend on `X_{k-1}`).
+            let prev_score = prev_toks / Self::est_round_ms(k - 1);
+            let next_score = expected_toks / Self::est_round_ms(k);
+            if next_score >= prev_score {
+                k_keep = k;
+            } else {
+                // Stop immediately without inspecting any subsequent `confs[k..]`.
+                break;
+            }
+        }
+        k_keep.max(1)
     }
 
     /// Updates online acceptance statistics and smooth confidence calibration factor

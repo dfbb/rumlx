@@ -4234,7 +4234,14 @@ fn step_dflash_round(
                 && cap_k > 2
             {
                 let conf_vec = conf_arr.reshape(&[-1])?.to_vec_f32()?;
-                let verify_k = sizer.select_verify_len(&conf_vec, cap_k);
+                let verify_k = if sampling_cfg.temperature <= 0.0 {
+                    sizer.select_verify_len(&conf_vec, cap_k)
+                } else {
+                    // Strictly causal predictable stopping rule for temperature > 0.0:
+                    // `{K* >= i + 1}` inspects ONLY `confs[0..=i]` (independent of `X_i`),
+                    // preserving exact Leviathan rejection-sampling unbiasedness.
+                    sizer.select_verify_len_causal(&conf_vec, cap_k)
+                };
                 if verify_k < draft.draft_k {
                     draft.truncate_to(verify_k)?;
                 }

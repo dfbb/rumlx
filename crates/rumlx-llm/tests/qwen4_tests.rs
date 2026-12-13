@@ -7774,3 +7774,28 @@ fn test_dflash2_dynamic_ring_block8_conf_sizer_and_metal_topk() {
         "P1-1: CoarseDraftHead::rescore_topk must dispatch Metal rumlx_topk_indices"
     );
 }
+
+#[test]
+fn test_carbon_p1_tune_dflash_causal_stopping_time_no_lookahead() {
+    use rumlx_llm::qwen4::dflash::DFlashConfidenceSizer;
+
+    let sizer = DFlashConfidenceSizer::new(7);
+    // Exact counterexample from Carbon audit: slot 2 dips (0.25), while slots 3..6 differ
+    // depending on the random sample X_2. A causal stopping rule MUST NOT peek at confs[3..].
+    let branch_a = [1.0f32, 1.0, 0.25, 1.0, 1.0, 1.0, 1.0];
+    let branch_b = [1.0f32, 1.0, 0.25, 0.1, 0.1, 0.1, 0.1];
+    let k_a = sizer.select_verify_len_causal(&branch_a, 7);
+    let k_b = sizer.select_verify_len_causal(&branch_b, 7);
+    assert_eq!(
+        k_a, k_b,
+        "causal stopping time must not peek past first stop (branch_a={k_a}, branch_b={k_b})"
+    );
+    assert_eq!(k_a, 2);
+
+    // High confidence chain should still extend cleanly without lookahead.
+    let high = [0.98f32, 0.96, 0.95, 0.94, 0.93, 0.92, 0.90];
+    assert!(
+        sizer.select_verify_len_causal(&high, 7) >= 3,
+        "causal sizer should extend on high-confidence prefixes"
+    );
+}
