@@ -247,6 +247,7 @@ fn main() {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
     let metal_base_dir = manifest_dir.join("metal/base");
     let metal_nax_dir = manifest_dir.join("metal/nax");
+    let metal_nax_jit_dir = manifest_dir.join("metal/nax_jit_src");
 
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=csrc/metallib_shim.cpp");
@@ -262,6 +263,7 @@ fn main() {
     println!("cargo:rerun-if-changed=csrc/mlx-c/mlx/c/ops.cpp");
     emit_rerun_for_dir(&metal_base_dir);
     emit_rerun_for_dir(&metal_nax_dir);
+    emit_rerun_for_dir(&metal_nax_jit_dir);
     println!("cargo:rerun-if-env-changed=MLX_MACOSX_DEPLOYMENT_TARGET");
     println!("cargo:rerun-if-env-changed=MACOSX_DEPLOYMENT_TARGET");
     println!("cargo:rerun-if-env-changed=RUMLX_MLX_METAL_JIT");

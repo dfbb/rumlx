@@ -21,6 +21,7 @@ pub const RUMLX_MLX_NAX_METALLIB_BYTES: &[u8] = mlx_sys::RUMLX_MLX_NAX_METALLIB_
 
 static INITIALIZED_METALLIB_PATH: OnceLock<PathBuf> = OnceLock::new();
 static METALLIB_INVENTORY: OnceLock<MetallibInventory> = OnceLock::new();
+static NAX_JIT_CONSECUTIVE: OnceLock<bool> = OnceLock::new();
 
 /// Extracted on-disk metadata for a single embedded `.metallib` artifact.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -277,6 +278,27 @@ pub fn ensure_all_metallibs_loaded() -> Result<MetallibInventory, MlxError> {
         clear_last_error();
         let rc = unsafe { mlx_sys::rumlx_primitives_preload_library(c_nax_name.as_ptr()) };
         check_status(rc, "rumlx_primitives_preload_library(rumlx_mlx_nax)")?;
+
+        // Register embedded Metal 4.0 NAX runtime-JIT sources (singular
+        // `execution_simdgroup` kernels) and run the live `FragmentLayout` probe once.
+        let skinny = mlx_sys::RUMLX_NAX_SKINNY_QMM_METAL_SRC.as_bytes();
+        let gather = mlx_sys::RUMLX_M5_GATHER_QMM_NAX_METAL_SRC.as_bytes();
+        let oq_a8 = mlx_sys::RUMLX_OQ_A8_NAX_METAL_SRC.as_bytes();
+        clear_last_error();
+        let rc = unsafe {
+            mlx_sys::rumlx_primitives_set_nax_jit_sources(
+                skinny.as_ptr().cast(),
+                skinny.len(),
+                gather.as_ptr().cast(),
+                gather.len(),
+                oq_a8.as_ptr().cast(),
+                oq_a8.len(),
+            )
+        };
+        check_status(rc, "rumlx_primitives_set_nax_jit_sources")?;
+
+        let layout = unsafe { mlx_sys::rumlx_primitives_probe_nax_fragment_layout() };
+        let _ = NAX_JIT_CONSECUTIVE.set(layout == 1);
     }
 
     info!(
@@ -284,11 +306,31 @@ pub fn ensure_all_metallibs_loaded() -> Result<MetallibInventory, MlxError> {
         base_sha256 = %inv.rumlx_mlx_base.sha256,
         nax_sha256 = %inv.rumlx_mlx_nax.sha256,
         nax_preloaded = crate::runtime::has_metal4_nax(),
+        nax_jit_consecutive = NAX_JIT_CONSECUTIVE.get().copied().unwrap_or(false),
         "Loaded embedded MLX and rumlx custom metallib inventory"
     );
 
     let _ = METALLIB_INVENTORY.set(inv.clone());
     Ok(inv)
+}
+
+/// Returns `true` when Metal 4.0 NAX runtime-JIT (`execution_simdgroup`) kernels
+/// are available on this host (`has_metal4_nax() == true` and the live
+/// `FragmentLayout` probe verified M5/M6 `Consecutive` layout).
+///
+/// Under `RUMLX_FORCE_DISABLE_NAX=1`, this returns `false` immediately without
+/// touching Metal 4 NAX JIT compilation or probing.
+pub fn has_nax_jit_consecutive() -> bool {
+    if !crate::runtime::has_metal4_nax() {
+        return false;
+    }
+    if let Some(&ok) = NAX_JIT_CONSECUTIVE.get() {
+        return ok;
+    }
+    if ensure_all_metallibs_loaded().is_err() {
+        return false;
+    }
+    NAX_JIT_CONSECUTIVE.get().copied().unwrap_or(false)
 }
 
 /// Returns the override path currently registered with MLX's Metal backend.

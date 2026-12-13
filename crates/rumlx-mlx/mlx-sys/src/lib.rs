@@ -25,6 +25,15 @@ pub const RUMLX_MLX_BASE_METALLIB_BYTES: &[u8] =
 pub const RUMLX_MLX_NAX_METALLIB_BYTES: &[u8] =
     include_bytes!(env!("RUMLX_MLX_NAX_METALLIB_PATH"));
 
+/// Embedded Metal 4.0 NAX runtime-JIT shader sources (singular `execution_simdgroup`
+/// kernels compiled online via `newLibraryWithSource:`, never placed in offline `metal/nax/`).
+pub const RUMLX_NAX_SKINNY_QMM_METAL_SRC: &str =
+    include_str!("../metal/nax_jit_src/nax_skinny_qmm.metal");
+pub const RUMLX_M5_GATHER_QMM_NAX_METAL_SRC: &str =
+    include_str!("../metal/nax_jit_src/m5_gather_qmm_nax.metal");
+pub const RUMLX_OQ_A8_NAX_METAL_SRC: &str =
+    include_str!("../metal/nax_jit_src/oq_a8_nax.metal");
+
 unsafe extern "C" {
     /// Overrides MLX's default `mlx.metallib` search path.
     ///
@@ -57,12 +66,137 @@ unsafe extern "C" {
     /// Preloads `"rumlx_mlx_base"` or `"rumlx_mlx_nax"` into MLX's Metal device library cache.
     pub fn rumlx_primitives_preload_library(lib_name: *const c_char) -> c_int;
 
+    /// Registers the embedded Metal 4.0 NAX runtime-JIT shader sources.
+    pub fn rumlx_primitives_set_nax_jit_sources(
+        nax_skinny_src: *const c_char,
+        nax_skinny_len: usize,
+        m5_gather_src: *const c_char,
+        m5_gather_len: usize,
+        oq_a8_src: *const c_char,
+        oq_a8_len: usize,
+    ) -> c_int;
+
+    /// Dynamically probes `mpp::tensor_ops` `FragmentLayout` (0=Unknown, 1=Consecutive, 2=Pairs).
+    pub fn rumlx_primitives_probe_nax_fragment_layout() -> u32;
+
     /// Smoke-test `RumlxMetalPrimitive` computing `a + b` (float32).
     pub fn rumlx_prim_smoke_add(
         res: *mut mlx_array,
         a: mlx_array,
         b: mlx_array,
         use_nax: bool,
+        s: mlx_stream,
+    ) -> c_int;
+
+    pub fn rumlx_prim_verify_msg(
+        res: *mut mlx_array,
+        x: mlx_array,
+        w: mlx_array,
+        scales: mlx_array,
+        biases: mlx_array,
+        group_size: c_int,
+        bits: c_int,
+        s: mlx_stream,
+    ) -> c_int;
+
+    pub fn rumlx_prim_verify_sg8(
+        res: *mut mlx_array,
+        x: mlx_array,
+        w: mlx_array,
+        scales: mlx_array,
+        biases: mlx_array,
+        group_size: c_int,
+        bits: c_int,
+        s: mlx_stream,
+    ) -> c_int;
+
+    pub fn rumlx_prim_verify_swiglu_sg8(
+        res: *mut mlx_array,
+        x: mlx_array,
+        wg: mlx_array,
+        sg: mlx_array,
+        bg: mlx_array,
+        wu: mlx_array,
+        su: mlx_array,
+        bu: mlx_array,
+        group_size: c_int,
+        bits: c_int,
+        s: mlx_stream,
+    ) -> c_int;
+
+    pub fn rumlx_prim_verify_group_sg8(
+        out_res: *mut mlx_array,
+        count: c_int,
+        x: mlx_array,
+        ws: *const mlx_array,
+        ss: *const mlx_array,
+        bs: *const mlx_array,
+        bits_arr: *const c_int,
+        group_size: c_int,
+        s: mlx_stream,
+    ) -> c_int;
+
+    pub fn rumlx_prim_row_exact_qmv(
+        out_res: *mut mlx_array,
+        count: c_int,
+        x: mlx_array,
+        ws: *const mlx_array,
+        ss: *const mlx_array,
+        bs: *const mlx_array,
+        group_size: c_int,
+        bits: c_int,
+        fast_layout: bool,
+        s: mlx_stream,
+    ) -> c_int;
+
+    pub fn rumlx_prim_oq_a8_quantize(
+        out_qa: *mut mlx_array,
+        out_sa: *mut mlx_array,
+        out_ra: *mut mlx_array,
+        x: mlx_array,
+        act_mode: c_int,
+        v8_permute: bool,
+        s: mlx_stream,
+    ) -> c_int;
+
+    pub fn rumlx_prim_nax_skinny_qmm(
+        res: *mut mlx_array,
+        x: mlx_array,
+        w: mlx_array,
+        scales: mlx_array,
+        biases: mlx_array,
+        bits: c_int,
+        s: mlx_stream,
+    ) -> c_int;
+
+    pub fn rumlx_prim_oq_a8_nax_qmm(
+        res: *mut mlx_array,
+        qa: mlx_array,
+        sa: mlx_array,
+        ra: mlx_array,
+        w: mlx_array,
+        scales: mlx_array,
+        biases: mlx_array,
+        bits: c_int,
+        act_mode: c_int,
+        s: mlx_stream,
+    ) -> c_int;
+
+    pub fn rumlx_prim_m5_gather_qmm_nax(
+        res: *mut mlx_array,
+        x: mlx_array,
+        w_view: mlx_array,
+        scales_view: mlx_array,
+        biases_view: mlx_array,
+        sorted_indices: mlx_array,
+        row_map: mlx_array,
+        num_experts: c_int,
+        n_out: c_int,
+        k_in: c_int,
+        group_size: c_int,
+        bits: c_int,
+        epi: c_int,
+        use_row_map: bool,
         s: mlx_stream,
     ) -> c_int;
 }

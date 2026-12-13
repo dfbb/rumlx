@@ -5,8 +5,11 @@ use crate::error::MlxError;
 use crate::kernels::elementwise::fused_swiglu;
 use crate::kernels::moe::{
     MoeQuantBankView, MoeSharedExpertBundle, make_one_expert_view, moe_routed_decode_verify,
-    moe_weighted_sum_tiled, router_gemv_topk, router_softmax_topk,
+    moe_routed_decode_verify_inline_router, moe_weighted_sum_tiled, router_gemv, router_gemv_topk,
+    router_softmax_topk,
 };
+use crate::kernels::verify_qmm::m5_gather_qmm_nax_dispatch;
+use crate::metallib::has_nax_jit_consecutive;
 use crate::nn::linear::{Linear, MaybeQuantizedLinear};
 use crate::ops;
 use crate::quant::QuantMode;
@@ -45,9 +48,8 @@ impl SharedMlp {
     }
 
     pub fn forward(&self, x: &MlxArray) -> Result<MlxArray, MlxError> {
-        let gate = self.gate_proj.forward(x)?;
-        let up = self.up_proj.forward(x)?;
-        let hidden = fused_swiglu(&gate, &up)?;
+        let hidden =
+            MaybeQuantizedLinear::swiglu_mlp_forward(&self.gate_proj, &self.up_proj, x)?;
         self.down_proj.forward(&hidden)
     }
 }
@@ -563,6 +565,178 @@ impl SwitchGlu {
         let summed = moe_weighted_sum_tiled(&out_sorted, &inv_order, scores, K)?;
         summed.reshape(&[B, L, d])
     }
+
+    /// M5/M6 NAX segmented single-expert MoE fast path (`M >= 4`):
+    /// - Zero-copy `row_map` (eliminates `[T*k, 1, K]` activation sorting copy)
+    /// - Fused SwiGLU epilogue when `gate_up` is fused
+    /// - Safe `K % 64 != 0` tail-block handling and 1-expert view binding
+    ///   (bypassing MLX's 50 MiB command buffer auto-flush)
+    /// - Zero-scatter [`moe_weighted_sum_tiled`] combine.
+    ///
+    /// Returns `Ok(None)` when NAX JIT is unavailable/disabled or shapes fall
+    /// outside supported affine NAX geometry.
+    #[allow(non_snake_case)]
+    pub fn forward_weighted_m5_nax(
+        &self,
+        x: &MlxArray,
+        indices: &MlxArray,
+        scores: &MlxArray,
+        num_experts: i32,
+    ) -> Result<Option<MlxArray>, MlxError> {
+        if !has_nax_jit_consecutive() {
+            return Ok(None);
+        }
+        let idx_shape = indices.shape();
+        if idx_shape.len() != 3 || x.ndim() != 3 {
+            return Ok(None);
+        }
+        let (B, L, K) = (idx_shape[0], idx_shape[1], idx_shape[2]);
+        let M = B * L;
+        let d = x.dim(2);
+        if M * K == 0 {
+            return Ok(None);
+        }
+
+        let Some(down_view) = self.down_proj.as_quant_bank_view() else {
+            return Ok(None);
+        };
+
+        // Ensure 1-expert zero-copy views even if `prepare_one_expert_views` wasn't pre-called.
+        let down_w_v;
+        let down_s_v;
+        let down_b_v;
+        let (dw_v, ds_v, db_v) = if matches!(self.down_proj, SwitchLinear::QuantizedWithViews { .. })
+        {
+            (
+                down_view.weight_view,
+                down_view.scales_view,
+                down_view.biases_view,
+            )
+        } else {
+            down_w_v = make_one_expert_view(down_view.weight_view)?;
+            down_s_v = make_one_expert_view(down_view.scales_view)?;
+            down_b_v = make_one_expert_view(down_view.biases_view)?;
+            (&down_w_v, &down_s_v, &down_b_v)
+        };
+
+        // Zero-copy route sort: compute `idx_sorted`, `inv_order`, and `row_map`
+        // WITHOUT allocating or copying `[T*k, 1, D]` activations!
+        let indices_flat = indices.flatten(0, -1)?;
+        let order = ops::argsort(&indices_flat)?;
+        let inv_order = ops::argsort(&order)?;
+        let idx_sorted = ops::take_axis(&indices_flat, &order, 0)?.astype(Dtype::UInt32)?;
+        let row_map = ops::floor_divide(&order, &MlxArray::from_i32(K))?.astype(Dtype::UInt32)?;
+        let x_tok = x.reshape(&[M, 1, d])?;
+
+        let hidden = if self.is_gate_up_fused() {
+            let Some(gu_view) = self.gate_proj.as_quant_bank_view() else {
+                return Ok(None);
+            };
+            let gu_w_v;
+            let gu_s_v;
+            let gu_b_v;
+            let (gw_v, gs_v, gb_v) =
+                if matches!(self.gate_proj, SwitchLinear::QuantizedWithViews { .. }) {
+                    (
+                        gu_view.weight_view,
+                        gu_view.scales_view,
+                        gu_view.biases_view,
+                    )
+                } else {
+                    gu_w_v = make_one_expert_view(gu_view.weight_view)?;
+                    gu_s_v = make_one_expert_view(gu_view.scales_view)?;
+                    gu_b_v = make_one_expert_view(gu_view.biases_view)?;
+                    (&gu_w_v, &gu_s_v, &gu_b_v)
+                };
+            let Some(h) = m5_gather_qmm_nax_dispatch(
+                &x_tok,
+                gw_v,
+                gs_v,
+                gb_v,
+                &idx_sorted,
+                Some(&row_map),
+                num_experts,
+                gu_view.out_dims,
+                gu_view.in_dims,
+                gu_view.group_size,
+                gu_view.bits,
+                1,
+            )?
+            else {
+                return Ok(None);
+            };
+            h
+        } else {
+            let (Some(g_view), Some(u_view)) = (
+                self.gate_proj.as_quant_bank_view(),
+                self.up_proj.as_quant_bank_view(),
+            ) else {
+                return Ok(None);
+            };
+            let gw_v = make_one_expert_view(g_view.weight_view)?;
+            let gs_v = make_one_expert_view(g_view.scales_view)?;
+            let gb_v = make_one_expert_view(g_view.biases_view)?;
+            let uw_v = make_one_expert_view(u_view.weight_view)?;
+            let us_v = make_one_expert_view(u_view.scales_view)?;
+            let ub_v = make_one_expert_view(u_view.biases_view)?;
+            let Some(g_out) = m5_gather_qmm_nax_dispatch(
+                &x_tok,
+                &gw_v,
+                &gs_v,
+                &gb_v,
+                &idx_sorted,
+                Some(&row_map),
+                num_experts,
+                g_view.out_dims,
+                g_view.in_dims,
+                g_view.group_size,
+                g_view.bits,
+                0,
+            )?
+            else {
+                return Ok(None);
+            };
+            let Some(u_out) = m5_gather_qmm_nax_dispatch(
+                &x_tok,
+                &uw_v,
+                &us_v,
+                &ub_v,
+                &idx_sorted,
+                Some(&row_map),
+                num_experts,
+                u_view.out_dims,
+                u_view.in_dims,
+                u_view.group_size,
+                u_view.bits,
+                0,
+            )?
+            else {
+                return Ok(None);
+            };
+            fused_swiglu(&g_out, &u_out)?
+        };
+
+        let Some(out_sorted) = m5_gather_qmm_nax_dispatch(
+            &hidden,
+            dw_v,
+            ds_v,
+            db_v,
+            &idx_sorted,
+            None,
+            num_experts,
+            down_view.out_dims,
+            down_view.in_dims,
+            down_view.group_size,
+            down_view.bits,
+            0,
+        )?
+        else {
+            return Ok(None);
+        };
+
+        let summed = moe_weighted_sum_tiled(&out_sorted, &inv_order, scores, K)?;
+        Ok(Some(summed.reshape(&[B, L, d])?))
+    }
 }
 
 /// Output of [`MoeLayer::forward_with_indices`], carrying the lazy `topk_indices`
@@ -673,6 +847,77 @@ impl MoeLayer {
         let M = B * L;
         let input_dtype = x.dtype();
 
+        let shared_bundle = match &self.shared_expert {
+            Some(SharedMlp {
+                gate_proj: MaybeQuantizedLinear::Quantized(sg),
+                up_proj: MaybeQuantizedLinear::Quantized(su),
+                down_proj: MaybeQuantizedLinear::Quantized(sd),
+            }) => Some(MoeSharedExpertBundle {
+                gate_proj: sg,
+                up_proj: su,
+                down_proj: sd,
+                shared_gate: self.shared_expert_gate.as_ref(),
+            }),
+            _ => None,
+        };
+
+        // 0. Narrow-step inline softmax+top-k folded into gate+up Launch 1 (`M <= 3`):
+        //    Saves 1 Metal launch/layer (40 launches/cycle on 40-layer MoE models).
+        if M <= 3
+            && self.switch_mlp.is_gate_up_fused()
+            && let (Some(gu_view), Some(down_view)) = (
+                self.switch_mlp.gate_proj.as_quant_bank_view(),
+                self.switch_mlp.down_proj.as_quant_bank_view(),
+            )
+        {
+            let logits = match &self.gate {
+                MaybeQuantizedLinear::Dense(lin) if lin.bias.is_none() => {
+                    router_gemv(x, &lin.weight)?
+                }
+                MaybeQuantizedLinear::Dense(lin) => lin.forward(x)?,
+                MaybeQuantizedLinear::Quantized(ql) => ql.forward(x)?,
+            };
+
+            if self.shared_expert.is_none() || shared_bundle.is_some() {
+                if let Some((fused_out, indices)) = moe_routed_decode_verify_inline_router(
+                    x,
+                    &logits,
+                    self.top_k,
+                    self.norm_topk_prob,
+                    &gu_view,
+                    &down_view,
+                    shared_bundle.as_ref(),
+                )? {
+                    return Ok(MoeOutput {
+                        hidden: fused_out,
+                        topk_indices: indices,
+                    });
+                }
+            } else if let Some((routed, indices)) = moe_routed_decode_verify_inline_router(
+                x,
+                &logits,
+                self.top_k,
+                self.norm_topk_prob,
+                &gu_view,
+                &down_view,
+                None,
+            )? {
+                let hidden = match (&self.shared_expert, &self.shared_expert_gate) {
+                    (Some(shared), Some(gate_lin)) => {
+                        let shared_raw = shared.forward(x)?;
+                        let shared_gate = ops::sigmoid(&gate_lin.forward(x)?)?;
+                        routed.add(&shared_raw.mul(&shared_gate)?)?
+                    }
+                    (Some(shared), None) => routed.add(&shared.forward(x)?)?,
+                    _ => routed,
+                };
+                return Ok(MoeOutput {
+                    hidden,
+                    topk_indices: indices,
+                });
+            }
+        }
+
         // 1. Router projection + Softmax + Top-K selection (fused Metal fast path for short decode/verify)
         let (indices, weights) = match &self.gate {
             MaybeQuantizedLinear::Dense(lin) if lin.bias.is_none() && M <= 16 => {
@@ -688,7 +933,34 @@ impl MoeLayer {
             }
         };
 
-        // 2. Decode/Verify 2-Launch fused Metal fast path (when gate_up is fused quantized & M <= 16)
+        // 2. M5/M6 NAX segmented single-expert MoE fast path (`M >= 4`):
+        //    Fused SwiGLU epilogue + zero-copy `row_map` + 1-expert view binding +
+        //    safe `K % 64 != 0` tail blocks.
+        if M >= 4
+            && has_nax_jit_consecutive()
+            && let Some(routed) = self.switch_mlp.forward_weighted_m5_nax(
+                x,
+                &indices,
+                &weights,
+                self.num_experts,
+            )?
+        {
+            let hidden = match (&self.shared_expert, &self.shared_expert_gate) {
+                (Some(shared), Some(gate_lin)) => {
+                    let shared_raw = shared.forward(x)?;
+                    let shared_gate = ops::sigmoid(&gate_lin.forward(x)?)?;
+                    routed.add(&shared_raw.mul(&shared_gate)?)?
+                }
+                (Some(shared), None) => routed.add(&shared.forward(x)?)?,
+                _ => routed,
+            };
+            return Ok(MoeOutput {
+                hidden,
+                topk_indices: indices,
+            });
+        }
+
+        // 3. Decode/Verify 2-Launch fused Metal fast path (M1–M4 or NAX-disabled `M <= 16`)
         if M <= 16
             && self.switch_mlp.is_gate_up_fused()
             && let (Some(gu_view), Some(down_view)) = (
@@ -696,20 +968,6 @@ impl MoeLayer {
                 self.switch_mlp.down_proj.as_quant_bank_view(),
             )
         {
-            let shared_bundle = match &self.shared_expert {
-                Some(SharedMlp {
-                    gate_proj: MaybeQuantizedLinear::Quantized(sg),
-                    up_proj: MaybeQuantizedLinear::Quantized(su),
-                    down_proj: MaybeQuantizedLinear::Quantized(sd),
-                }) => Some(MoeSharedExpertBundle {
-                    gate_proj: sg,
-                    up_proj: su,
-                    down_proj: sd,
-                    shared_gate: self.shared_expert_gate.as_ref(),
-                }),
-                _ => None,
-            };
-
             if self.shared_expert.is_none() || shared_bundle.is_some() {
                 if let Some(fused_out) = moe_routed_decode_verify(
                     x,

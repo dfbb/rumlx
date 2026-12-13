@@ -11,6 +11,7 @@ use std::sync::OnceLock;
 use crate::array::{Dtype, MlxArray};
 use crate::error::MlxError;
 use crate::fast::{MetalKernel, TemplateArg};
+use crate::kernels::verify_qmm::{VerifyQmmKernelKind, record_dispatched_kernel};
 use crate::metallib::metal_is_available;
 use crate::nn::linear::{MaybeQuantizedLinear, QuantizedLinear};
 use crate::ops;
@@ -529,6 +530,34 @@ struct rumlx_router_topk_selector {
       }
     }
   }
+
+  template <typename LPtr>
+  static METAL_FUNC uint nth(LPtr logits, uint lane, int slot) {
+    float vals[PER];
+    rumlx_router_softmax_row<T, NE>(logits, lane, vals);
+    bool taken[PER];
+    for (uint i = 0; i < PER; ++i) taken[i] = false;
+    uint gbest_i = 0u;
+    for (int j = 0; j <= slot; ++j) {
+      float best = -INFINITY;
+      uint best_i = uint(NE);
+      uint best_slot = 0;
+      for (uint i = 0; i < PER; ++i) {
+        if (!taken[i] && vals[i] >= best) {
+          best = vals[i];
+          best_i = lane * PER + i;
+          best_slot = i;
+        }
+      }
+      float gbest = simd_max(best);
+      uint cand = (best == gbest) ? best_i : 0u;
+      gbest_i = simd_max(cand);
+      if (best == gbest && best_i == gbest_i) {
+        taken[best_slot] = true;
+      }
+    }
+    return gbest_i;
+  }
 };
 
 // BF16 packed-key specialization: `((bf16_bits + 1) << 16) | expert` enables
@@ -598,6 +627,27 @@ struct rumlx_router_topk_selector<bfloat16_t, NE, K, NORM_TOPK> {
         scores[j] = sel_p[j] * inv;
       }
     }
+  }
+
+  template <typename LPtr>
+  static METAL_FUNC uint nth(LPtr logits, uint lane, int slot) {
+    float vals[PER];
+    rumlx_router_softmax_row<bfloat16_t, NE>(logits, lane, vals);
+    uint key[PER];
+    for (uint k = 0; k < PER; ++k) {
+      const uint expert = lane * PER + k;
+      key[k] = metal::isnan(vals[k])
+          ? 0u
+          : ((((as_type<uint>(vals[k]) >> 16) + 1u) << 16) | expert);
+    }
+    uint head[3];
+    top3(key, 0xffffffffu, head);
+    int left = 3;
+    uint sel = 0u;
+    for (int j = 0; j <= slot; ++j) {
+      sel = step(key, head, left);
+    }
+    return sel == 0u ? 0u : (sel & 0xffffu);
   }
 };
 "#;
@@ -981,10 +1031,175 @@ const MOE_LAUNCH2_WITH_SHARED_SOURCE: &str = r#"
     }
 "#;
 
+const MOE_LAUNCH1_INLINE_ROUTED_SOURCE: &str = r#"
+    const uint simd_gid = simdgroup_index_in_threadgroup;
+    const uint simd_lid = thread_index_in_simdgroup;
+    constexpr int ROWS = NSG * RPS;
+    const int window_row = int(threadgroup_position_in_grid.y) % M;
+    int b = int(threadgroup_position_in_grid.y) / M;
+    const auto logits_row = logits + size_t(window_row) * NE;
+
+    if (b == 0) {
+      if (simd_gid == 0) {
+        rumlx_router_topk_selector<L_T, NE, TOPK, NORM_TOPK>::run(
+            logits_row,
+            simd_lid,
+            indices + size_t(window_row) * TOPK,
+            scores + size_t(window_row) * TOPK);
+      }
+      return;
+    }
+
+    b -= 1;
+    const int blocks_per_expert = NI / ROWS;
+    const int slot = b / blocks_per_expert;
+    const int out_row = (b % blocks_per_expert) * ROWS + int(simd_gid) * RPS;
+    const auto x_row = x + size_t(window_row) * K;
+    const size_t expert = size_t(
+        rumlx_router_topk_selector<L_T, NE, TOPK, NORM_TOPK>::nth(logits_row, simd_lid, slot));
+    device T* y_row = y + size_t(window_row) * (TOPK * NI);
+
+    float result[2 * RPS];
+    qmv_affine_rows<T, R_BITS, R_GS, R_FAST, K, RPS, RPS>(
+        qmv_as_u8(w), scales, biases, expert * size_t(2 * NI) + size_t(out_row),
+        qmv_as_u8(w), scales, biases, expert * size_t(2 * NI) + size_t(NI + out_row),
+        x_row, simd_lid, result);
+    if (simd_lid == 0) {
+      for (int r = 0; r < RPS; r++) {
+        float g = float(static_cast<T>(result[r]));
+        float u = float(static_cast<T>(result[r + RPS]));
+        float sig = rumlx_sigmoid<float>(g);
+        y_row[size_t(slot) * NI + out_row + r] = static_cast<T>((g * sig) * u);
+      }
+    }
+"#;
+
+const MOE_LAUNCH1_INLINE_SHARED_SOURCE: &str = r#"
+    const uint simd_gid = simdgroup_index_in_threadgroup;
+    const uint simd_lid = thread_index_in_simdgroup;
+    constexpr int ROWS = NSG * RPS;
+    const int window_row = int(threadgroup_position_in_grid.y) % M;
+    int b = int(threadgroup_position_in_grid.y) / M;
+    const auto x_row = x + size_t(window_row) * K;
+    const auto logits_row = logits + size_t(window_row) * NE;
+    device T* y_row = y + size_t(window_row) * (TOPK * NI + NS + 1);
+
+    float result[2 * RPS];
+    if (b == 0) {
+      if (simd_gid == 0) {
+        if constexpr (G_DENSE) {
+          qmv_dense_rows<T, K, 1>(g_w_dense, x_row, simd_lid, result);
+        } else {
+          qmv_affine_rows<T, G_BITS, G_GS, G_FAST, K, 1, 0>(
+              qmv_as_u8(g_w), g_s, g_b, 0,
+              qmv_as_u8(g_w), g_s, g_b, 0,
+              x_row, simd_lid, result);
+        }
+        if (simd_lid == 0) {
+          y_row[TOPK * NI + NS] = static_cast<T>(result[0]);
+        }
+      } else if (simd_gid == 1) {
+        rumlx_router_topk_selector<L_T, NE, TOPK, NORM_TOPK>::run(
+            logits_row,
+            simd_lid,
+            indices + size_t(window_row) * TOPK,
+            scores + size_t(window_row) * TOPK);
+      }
+      return;
+    }
+    const int shared_blocks = NS / ROWS;
+    if (b <= shared_blocks) {
+      const int out_row = (b - 1) * ROWS + int(simd_gid) * RPS;
+      qmv_affine_rows<T, S_BITS, S_GS, S_FAST, K, RPS, RPS>(
+          qmv_as_u8(sg_w), sg_s, sg_b, size_t(out_row),
+          qmv_as_u8(su_w), su_s, su_b, size_t(out_row),
+          x_row, simd_lid, result);
+      if (simd_lid == 0) {
+        for (int r = 0; r < RPS; r++) {
+          float g = float(static_cast<T>(result[r]));
+          float u = float(static_cast<T>(result[r + RPS]));
+          float sig = rumlx_sigmoid<float>(g);
+          y_row[TOPK * NI + out_row + r] = static_cast<T>((g * sig) * u);
+        }
+      }
+      return;
+    }
+    b -= 1 + shared_blocks;
+    const int blocks_per_expert = NI / ROWS;
+    const int slot = b / blocks_per_expert;
+    const int out_row = (b % blocks_per_expert) * ROWS + int(simd_gid) * RPS;
+    const size_t expert = size_t(
+        rumlx_router_topk_selector<L_T, NE, TOPK, NORM_TOPK>::nth(logits_row, simd_lid, slot));
+    qmv_affine_rows<T, R_BITS, R_GS, R_FAST, K, RPS, RPS>(
+        qmv_as_u8(w), scales, biases, expert * size_t(2 * NI) + size_t(out_row),
+        qmv_as_u8(w), scales, biases, expert * size_t(2 * NI) + size_t(NI + out_row),
+        x_row, simd_lid, result);
+    if (simd_lid == 0) {
+      for (int r = 0; r < RPS; r++) {
+        float g = float(static_cast<T>(result[r]));
+        float u = float(static_cast<T>(result[r + RPS]));
+        float sig = rumlx_sigmoid<float>(g);
+        y_row[size_t(slot) * NI + out_row + r] = static_cast<T>((g * sig) * u);
+      }
+    }
+"#;
+
 static MOE_L1_ROUTED_KERNEL: OnceLock<Result<MetalKernel, String>> = OnceLock::new();
 static MOE_L1_SHARED_KERNEL: OnceLock<Result<MetalKernel, String>> = OnceLock::new();
+static MOE_L1_INLINE_ROUTED_KERNEL: OnceLock<Result<MetalKernel, String>> = OnceLock::new();
+static MOE_L1_INLINE_SHARED_KERNEL: OnceLock<Result<MetalKernel, String>> = OnceLock::new();
 static MOE_L2_ROUTED_KERNEL: OnceLock<Result<MetalKernel, String>> = OnceLock::new();
 static MOE_L2_SHARED_KERNEL: OnceLock<Result<MetalKernel, String>> = OnceLock::new();
+
+fn get_moe_l1_inline_routed_kernel() -> Result<&'static MetalKernel, MlxError> {
+    let entry = MOE_L1_INLINE_ROUTED_KERNEL.get_or_init(|| {
+        let header = format!("{QMV_AFFINE_HEADER}\n{ROUTER_TOPK_HEADER}");
+        MetalKernel::new(
+            "rumlx_moe_l1_inline_routed_gate_up_swiglu",
+            &["x", "w", "scales", "biases", "logits"],
+            &["y", "indices", "scores"],
+            MOE_LAUNCH1_INLINE_ROUTED_SOURCE,
+            &header,
+            true,
+            false,
+        )
+        .map_err(|e| e.to_string())
+    });
+    entry.as_ref().map_err(|msg| MlxError::CApi(msg.clone()))
+}
+
+fn get_moe_l1_inline_shared_kernel() -> Result<&'static MetalKernel, MlxError> {
+    let entry = MOE_L1_INLINE_SHARED_KERNEL.get_or_init(|| {
+        let header = format!("{QMV_AFFINE_HEADER}\n{ROUTER_TOPK_HEADER}");
+        MetalKernel::new(
+            "rumlx_moe_l1_inline_shared_gate_up_swiglu",
+            &[
+                "x",
+                "w",
+                "scales",
+                "biases",
+                "logits",
+                "sg_w",
+                "sg_s",
+                "sg_b",
+                "su_w",
+                "su_s",
+                "su_b",
+                "g_w",
+                "g_s",
+                "g_b",
+                "g_w_dense",
+            ],
+            &["y", "indices", "scores"],
+            MOE_LAUNCH1_INLINE_SHARED_SOURCE,
+            &header,
+            true,
+            false,
+        )
+        .map_err(|e| e.to_string())
+    });
+    entry.as_ref().map_err(|msg| MlxError::CApi(msg.clone()))
+}
 
 fn get_moe_l1_routed_kernel() -> Result<&'static MetalKernel, MlxError> {
     let entry = MOE_L1_ROUTED_KERNEL.get_or_init(|| {
@@ -1349,6 +1564,7 @@ pub fn moe_routed_decode_verify(
             None,
             false,
         )?;
+        record_dispatched_kernel(VerifyQmmKernelKind::MoeRoutedDecodeVerify);
         return Ok(Some(final_outs.pop().unwrap()));
     }
 
@@ -1413,7 +1629,356 @@ pub fn moe_routed_decode_verify(
         None,
         false,
     )?;
+    record_dispatched_kernel(VerifyQmmKernelKind::MoeRoutedDecodeVerify);
     Ok(Some(final_outs.pop().unwrap()))
+}
+
+/// 2-Launch fused MoE decode/verify with **inline softmax + top-k** folded into
+/// Launch 1 (`M <= 3`), eliminating the standalone router softmax+top-k launch
+/// (40 layers save 40 Metal launches per decode/verify cycle).
+///
+/// Consumes raw router `logits: [B, L, num_experts]` directly, writes exact
+/// `(indices: [B, L, top_k] Int32, scores: [B, L, top_k] Float32)` inside Launch 1
+/// block 0 (identical arithmetic and tie-breaking to [`router_softmax_topk`]),
+/// and recomputes each expert's selection in registers inside routed blocks.
+///
+/// Returns `Ok(Some((hidden, indices)))` when executed, or `Ok(None)` to fall back.
+#[allow(non_snake_case, clippy::too_many_arguments)]
+pub fn moe_routed_decode_verify_inline_router(
+    x: &MlxArray,
+    logits: &MlxArray,
+    top_k: i32,
+    norm_topk_prob: bool,
+    gate_up: &MoeQuantBankView<'_>,
+    down: &MoeQuantBankView<'_>,
+    shared: Option<&MoeSharedExpertBundle<'_>>,
+) -> Result<Option<(MlxArray, MlxArray)>, MlxError> {
+    if !metal_is_available() {
+        return Ok(None);
+    }
+    let x_shape = x.shape();
+    let l_shape = logits.shape();
+    if x_shape.len() != 3 || l_shape.len() != 3 {
+        return Ok(None);
+    }
+    let (B, L, H) = (x_shape[0], x_shape[1], x_shape[2]);
+    let M = B * L;
+    let ne = l_shape[2];
+    let dtype = x.dtype();
+    let l_dtype = logits.dtype();
+    if M <= 0
+        || M > 3
+        || l_shape[0] != B
+        || l_shape[1] != L
+        || ne % 32 != 0
+        || ne <= 0
+        || ne > 512
+        || top_k <= 0
+        || top_k > 15
+        || !matches!(dtype, Dtype::Float16 | Dtype::BFloat16)
+        || !matches!(l_dtype, Dtype::Float16 | Dtype::BFloat16 | Dtype::Float32)
+    {
+        return Ok(None);
+    }
+
+    let ni = gate_up.out_dims / 2;
+    if gate_up.out_dims != 2 * ni || gate_up.in_dims != H || down.in_dims != ni || down.out_dims != H
+    {
+        return Ok(None);
+    }
+    if !affine_fmt_supported(gate_up.bits, gate_up.group_size, QuantMode::Affine)
+        || !affine_fmt_supported(down.bits, down.group_size, QuantMode::Affine)
+    {
+        return Ok(None);
+    }
+    if gate_up.scales_view.dtype() != dtype
+        || gate_up.biases_view.dtype() != dtype
+        || down.scales_view.dtype() != dtype
+        || down.biases_view.dtype() != dtype
+    {
+        return Ok(None);
+    }
+
+    let l1_nsg = 2i32;
+    let l1_rps = 2i32;
+    let l1_rows = l1_nsg * l1_rps;
+    let l2_rps = if M == 1 || H % 4 != 0 { 2i32 } else { 4i32 };
+    if ni % l1_rows != 0 || H % l2_rps != 0 || H % gate_up.group_size != 0 || ni % down.group_size != 0
+    {
+        return Ok(None);
+    }
+
+    let r_fast = i32::from(qmv_fast_layout(H, gate_up.bits));
+    let rd_fast = i32::from(qmv_fast_layout(ni, down.bits));
+    let x_2d = x.reshape(&[M, H])?;
+    let logits_2d = logits.reshape(&[M, ne])?;
+
+    if let Some(sh) = shared {
+        let ns = sh.gate_proj.out_features();
+        let sh_ok = sh.up_proj.out_features() == ns
+            && sh.gate_proj.in_features() == H
+            && sh.up_proj.in_features() == H
+            && sh.down_proj.in_features() == ns
+            && sh.down_proj.out_features() == H
+            && sh.gate_proj.bits == sh.up_proj.bits
+            && sh.gate_proj.group_size == sh.up_proj.group_size
+            && sh.gate_proj.mode == QuantMode::Affine
+            && sh.up_proj.mode == QuantMode::Affine
+            && sh.down_proj.mode == QuantMode::Affine
+            && affine_fmt_supported(sh.gate_proj.bits, sh.gate_proj.group_size, sh.gate_proj.mode)
+            && affine_fmt_supported(sh.down_proj.bits, sh.down_proj.group_size, sh.down_proj.mode)
+            && sh.gate_proj.biases.is_some()
+            && sh.up_proj.biases.is_some()
+            && sh.down_proj.biases.is_some()
+            && sh.gate_proj.bias.is_none()
+            && sh.up_proj.bias.is_none()
+            && sh.down_proj.bias.is_none()
+            && sh.gate_proj.scales.dtype() == dtype
+            && sh.up_proj.scales.dtype() == dtype
+            && sh.down_proj.scales.dtype() == dtype
+            && ns % l1_rows == 0
+            && ns % sh.down_proj.group_size == 0
+            && H % sh.gate_proj.group_size == 0;
+        if !sh_ok {
+            return Ok(None);
+        }
+
+        let dummy_u32 = MlxArray::zeros(&[1], Dtype::UInt32)?;
+        let dummy_t = MlxArray::zeros(&[1], dtype)?;
+        let (has_shared_gate, g_dense, g_bits, g_gs, g_fast, g_w, g_s, g_b, g_w_dense) =
+            match sh.shared_gate {
+                None => (
+                    false,
+                    true,
+                    4i32,
+                    64i32,
+                    0i32,
+                    dummy_u32.clone(),
+                    dummy_t.clone(),
+                    dummy_t.clone(),
+                    MlxArray::zeros(&[1, H], dtype)?,
+                ),
+                Some(MaybeQuantizedLinear::Dense(lin)) => {
+                    if lin.bias.is_some() || lin.out_features() != 1 || lin.in_features() != H {
+                        return Ok(None);
+                    }
+                    let gw = if lin.weight.dtype() == dtype {
+                        lin.weight.clone()
+                    } else {
+                        lin.weight.astype(dtype)?
+                    };
+                    (
+                        true,
+                        true,
+                        4i32,
+                        64i32,
+                        0i32,
+                        dummy_u32.clone(),
+                        dummy_t.clone(),
+                        dummy_t.clone(),
+                        gw,
+                    )
+                }
+                Some(MaybeQuantizedLinear::Quantized(ql)) => {
+                    if ql.bias.is_some()
+                        || ql.biases.is_none()
+                        || ql.out_features() != 1
+                        || ql.in_features() != H
+                        || ql.scales.dtype() != dtype
+                        || !affine_fmt_supported(ql.bits, ql.group_size, ql.mode)
+                    {
+                        return Ok(None);
+                    }
+                    (
+                        true,
+                        false,
+                        ql.bits,
+                        ql.group_size,
+                        i32::from(qmv_fast_layout(H, ql.bits)),
+                        ql.weight.clone(),
+                        ql.scales.clone(),
+                        ql.biases.as_ref().unwrap().clone(),
+                        dummy_t.clone(),
+                    )
+                }
+            };
+
+        let s_fast = i32::from(qmv_fast_layout(H, sh.gate_proj.bits));
+        let sd_fast = i32::from(qmv_fast_layout(ns, sh.down_proj.bits));
+        let l1_blocks = 1 + (ns / l1_rows) + top_k * (ni / l1_rows);
+        let inter_width = top_k * ni + ns + 1;
+
+        let k1 = get_moe_l1_inline_shared_kernel()?;
+        let outs1 = k1.apply(
+            &[
+                &x_2d,
+                gate_up.weight_view,
+                gate_up.scales_view,
+                gate_up.biases_view,
+                &logits_2d,
+                &sh.gate_proj.weight,
+                &sh.gate_proj.scales,
+                sh.gate_proj.biases.as_ref().unwrap(),
+                &sh.up_proj.weight,
+                &sh.up_proj.scales,
+                sh.up_proj.biases.as_ref().unwrap(),
+                &g_w,
+                &g_s,
+                &g_b,
+                &g_w_dense,
+            ],
+            &[&[M, inter_width], &[M, top_k], &[M, top_k]],
+            &[dtype, Dtype::Int32, Dtype::Float32],
+            (32, l1_blocks * M * l1_nsg, 1),
+            (32, l1_nsg, 1),
+            &[
+                ("T", TemplateArg::Dtype(dtype)),
+                ("L_T", TemplateArg::Dtype(l_dtype)),
+                ("NE", TemplateArg::Int(ne)),
+                ("NORM_TOPK", TemplateArg::Bool(norm_topk_prob)),
+                ("K", TemplateArg::Int(H)),
+                ("NI", TemplateArg::Int(ni)),
+                ("NS", TemplateArg::Int(ns)),
+                ("TOPK", TemplateArg::Int(top_k)),
+                ("M", TemplateArg::Int(M)),
+                ("NSG", TemplateArg::Int(l1_nsg)),
+                ("RPS", TemplateArg::Int(l1_rps)),
+                ("R_BITS", TemplateArg::Int(gate_up.bits)),
+                ("R_GS", TemplateArg::Int(gate_up.group_size)),
+                ("R_FAST", TemplateArg::Int(r_fast)),
+                ("S_BITS", TemplateArg::Int(sh.gate_proj.bits)),
+                ("S_GS", TemplateArg::Int(sh.gate_proj.group_size)),
+                ("S_FAST", TemplateArg::Int(s_fast)),
+                ("G_DENSE", TemplateArg::Bool(g_dense)),
+                ("G_BITS", TemplateArg::Int(g_bits)),
+                ("G_GS", TemplateArg::Int(g_gs)),
+                ("G_FAST", TemplateArg::Int(g_fast)),
+            ],
+            None,
+            false,
+        )?;
+        let mut iter = outs1.into_iter();
+        let inter = iter.next().unwrap();
+        let rhs_2d = iter.next().unwrap();
+        let scores_2d = iter.next().unwrap();
+
+        let k2 = get_moe_l2_shared_kernel()?;
+        let npart = top_k + 1;
+        let l2_tgs_y = (H / l2_rps) * M;
+        let mut final_outs = k2.apply(
+            &[
+                &inter,
+                down.weight_view,
+                down.scales_view,
+                down.biases_view,
+                &sh.down_proj.weight,
+                &sh.down_proj.scales,
+                sh.down_proj.biases.as_ref().unwrap(),
+                &rhs_2d,
+                &scores_2d,
+            ],
+            &[&[B, L, H]],
+            &[dtype],
+            (32, l2_tgs_y * npart, 1),
+            (32, npart, 1),
+            &[
+                ("T", TemplateArg::Dtype(dtype)),
+                ("K", TemplateArg::Int(ni)),
+                ("KS", TemplateArg::Int(ns)),
+                ("N", TemplateArg::Int(H)),
+                ("TOPK", TemplateArg::Int(top_k)),
+                ("M", TemplateArg::Int(M)),
+                ("RPS", TemplateArg::Int(l2_rps)),
+                ("RD_BITS", TemplateArg::Int(down.bits)),
+                ("RD_GS", TemplateArg::Int(down.group_size)),
+                ("RD_FAST", TemplateArg::Int(rd_fast)),
+                ("SD_BITS", TemplateArg::Int(sh.down_proj.bits)),
+                ("SD_GS", TemplateArg::Int(sh.down_proj.group_size)),
+                ("SD_FAST", TemplateArg::Int(sd_fast)),
+                ("HAS_SHARED_GATE", TemplateArg::Bool(has_shared_gate)),
+            ],
+            None,
+            false,
+        )?;
+        record_dispatched_kernel(VerifyQmmKernelKind::MoeInlineRouterGateUp);
+        return Ok(Some((
+            final_outs.pop().unwrap(),
+            rhs_2d.reshape(&[B, L, top_k])?,
+        )));
+    }
+
+    // Routed-only inline-router 2-launch path
+    let l1_blocks = 1 + top_k * (ni / l1_rows);
+    let k1 = get_moe_l1_inline_routed_kernel()?;
+    let outs1 = k1.apply(
+        &[
+            &x_2d,
+            gate_up.weight_view,
+            gate_up.scales_view,
+            gate_up.biases_view,
+            &logits_2d,
+        ],
+        &[&[M, top_k * ni], &[M, top_k], &[M, top_k]],
+        &[dtype, Dtype::Int32, Dtype::Float32],
+        (32, l1_blocks * M * l1_nsg, 1),
+        (32, l1_nsg, 1),
+        &[
+            ("T", TemplateArg::Dtype(dtype)),
+            ("L_T", TemplateArg::Dtype(l_dtype)),
+            ("NE", TemplateArg::Int(ne)),
+            ("NORM_TOPK", TemplateArg::Bool(norm_topk_prob)),
+            ("K", TemplateArg::Int(H)),
+            ("NI", TemplateArg::Int(ni)),
+            ("TOPK", TemplateArg::Int(top_k)),
+            ("M", TemplateArg::Int(M)),
+            ("NSG", TemplateArg::Int(l1_nsg)),
+            ("RPS", TemplateArg::Int(l1_rps)),
+            ("R_BITS", TemplateArg::Int(gate_up.bits)),
+            ("R_GS", TemplateArg::Int(gate_up.group_size)),
+            ("R_FAST", TemplateArg::Int(r_fast)),
+        ],
+        None,
+        false,
+    )?;
+    let mut iter = outs1.into_iter();
+    let inter = iter.next().unwrap();
+    let rhs_2d = iter.next().unwrap();
+    let scores_2d = iter.next().unwrap();
+
+    let k2 = get_moe_l2_routed_kernel()?;
+    let l2_tgs_y = (H / l2_rps) * M;
+    let mut final_outs = k2.apply(
+        &[
+            &inter,
+            down.weight_view,
+            down.scales_view,
+            down.biases_view,
+            &rhs_2d,
+            &scores_2d,
+        ],
+        &[&[B, L, H]],
+        &[dtype],
+        (32, l2_tgs_y * top_k, 1),
+        (32, top_k, 1),
+        &[
+            ("T", TemplateArg::Dtype(dtype)),
+            ("K", TemplateArg::Int(ni)),
+            ("N", TemplateArg::Int(H)),
+            ("TOPK", TemplateArg::Int(top_k)),
+            ("M", TemplateArg::Int(M)),
+            ("RPS", TemplateArg::Int(l2_rps)),
+            ("RD_BITS", TemplateArg::Int(down.bits)),
+            ("RD_GS", TemplateArg::Int(down.group_size)),
+            ("RD_FAST", TemplateArg::Int(rd_fast)),
+        ],
+        None,
+        false,
+    )?;
+    record_dispatched_kernel(VerifyQmmKernelKind::MoeInlineRouterGateUp);
+    Ok(Some((
+        final_outs.pop().unwrap(),
+        rhs_2d.reshape(&[B, L, top_k])?,
+    )))
 }
 
 // ============================================================================

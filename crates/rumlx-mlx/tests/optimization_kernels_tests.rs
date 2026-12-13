@@ -4,19 +4,22 @@ use std::sync::Mutex;
 use rumlx_mlx::{
     BatchKvCache, CompileMode, CompiledFn, DeltaNetCache, Dtype, GatedDeltaNetConfig,
     GatedDeltaNetLayer, GpuSamplingConfig, KvCache, Linear, MaybeQuantizedLinear, MlxArray,
-    MoeLayer, OutputGateAct, QuantMode, QuantizedKvCache, QuantizedLinear, RmsNorm, RmsNormConfig,
-    RotatingKvCache, SafetensorsLoader, SharedMlp, StaticPrefixKvCache, SwitchGlu, SwitchLinear,
-    active_memory, apply_min_p, apply_presence_frequency_penalty, apply_repetition_penalty,
-    apply_top_k, apply_top_p, cache_memory, clear_compile_cache, disable_compile, enable_compile,
-    eval, eval_with_retry, fast, fused_gdn_decode, fused_gdn_prefill_pipelined,
-    fused_hc_grouped_norm_inject, fused_hc_post_combine, fused_hc_pre_mix,
-    fused_hc_quantized_decode, fused_qk_norm_rope, fused_qk_norm_rope_ex, fused_residual_rmsnorm,
-    fused_snake1d, fused_swiglu, fused_topk_logprobs, gated_delta_recurrence_ops, gpu_sample,
-    gpu_sample_with_density, init_embedded_mlx_runtime, ladder_capacity, make_one_expert_view,
+    MoeLayer, OutputGateAct, QmmDispatchMode, QuantMode, QuantizedKvCache, QuantizedLinear,
+    RmsNorm, RmsNormConfig, RotatingKvCache, SafetensorsLoader, SharedMlp, StaticPrefixKvCache,
+    SwitchGlu, SwitchLinear, VerifyQmmKernelKind, active_memory, apply_min_p,
+    apply_presence_frequency_penalty, apply_repetition_penalty, apply_top_k, apply_top_p,
+    cache_memory, clear_compile_cache, disable_compile, enable_compile, eval, eval_with_retry,
+    fast, fused_gdn_decode, fused_gdn_prefill_pipelined, fused_hc_grouped_norm_inject,
+    fused_hc_post_combine, fused_hc_pre_mix, fused_hc_quantized_decode, fused_qk_norm_rope,
+    fused_qk_norm_rope_ex, fused_residual_rmsnorm, fused_snake1d, fused_swiglu,
+    fused_topk_logprobs, gated_delta_recurrence_ops, gpu_sample, gpu_sample_with_density,
+    has_metal4_nax, init_embedded_mlx_runtime, ladder_capacity, make_one_expert_view,
     moe_weighted_sum_tiled, ops, peak_memory, qsa_indexer_score_topk,
-    quantized_kv_sparse_sdpa_with_visible, recommended_safe_wired_limit, rht_rotate_forward,
-    rht_rotate_inverse, rht_sign_vector, router_gemv_topk, safe_clear_cache, safe_clear_cache_on,
+    quantized_kv_sparse_sdpa_with_visible, recommended_safe_wired_limit,
+    reset_verify_qmm_dispatch_stats, rht_rotate_forward, rht_rotate_inverse, rht_sign_vector,
+    router_gemv, router_gemv_topk, router_softmax_topk, safe_clear_cache, safe_clear_cache_on,
     set_chunk_memory_limit, set_compile_mode, sparse_gqa_attention, synchronize_default_gpu_stream,
+    verify_qmm_dispatch_count, verify_qmm_last_dispatched_kernel, with_qmm_dispatch_mode,
 };
 
 static MLX_OPT_TEST_LOCK: Mutex<()> = Mutex::new(());
@@ -2066,5 +2069,537 @@ fn test_r2_quantized_kv_sparse_sdpa_above_2048() {
         )
         .unwrap();
         assert_eq!(direct.shape(), vec![1, hq, 1, d]);
+    }
+}
+
+fn gpu_rand_bf16(shape: &[i32], std: f32) -> MlxArray {
+    ops::random_normal(shape, Dtype::BFloat16, 0.0, std, None).unwrap()
+}
+
+fn make_quant_linear_gpu(
+    out_features: i32,
+    in_features: i32,
+    gs: i32,
+    bits: i32,
+) -> QuantizedLinear {
+    let std = (1.0 / (in_features as f32)).sqrt() * 0.5;
+    let w = gpu_rand_bf16(&[out_features, in_features], std);
+    let (wq, scales, biases) = ops::quantize(&w, Some(gs), Some(bits), "affine").unwrap();
+    let ql = QuantizedLinear::from_parts(wq, scales, biases, None, gs, bits, QuantMode::Affine);
+    let mut to_eval: Vec<&MlxArray> = vec![&ql.weight, &ql.scales];
+    if let Some(b) = &ql.biases {
+        to_eval.push(b);
+    }
+    eval(&to_eval).unwrap();
+    ql
+}
+
+fn stock_qmm_ref(ql: &QuantizedLinear, x: &MlxArray) -> MlxArray {
+    ops::quantized_matmul(
+        x,
+        &ql.weight,
+        &ql.scales,
+        ql.biases.as_ref(),
+        true,
+        Some(ql.group_size),
+        Some(ql.bits),
+        ql.mode.as_str(),
+    )
+    .unwrap()
+}
+
+#[test]
+fn test_verify_qmm_msg_sg8_nax_skinny_and_grouped_row_exact_parity() {
+    let _guard = init_test_mlx();
+    ops::random_seed(20261213).unwrap();
+    let nax_on = has_metal4_nax();
+
+    // 1. Standard & wide projections: N in {2048, 6144}, bits in {3, 4, 5, 6, 8},
+    //    M in {1, 2, 4, 8, 12, 16}, K=2048/GS64 and tail-block K=2080/GS32.
+    for &(k, gs) in &[(2048i32, 64i32), (2080i32, 32i32)] {
+        for &n in &[2048i32, 6144i32] {
+            for &bits in &[3i32, 4, 5, 6, 8] {
+                let ql = make_quant_linear_gpu(n, k, gs, bits);
+                for &m in &[1i32, 2, 4, 8, 12, 16] {
+                    let x = gpu_rand_bf16(&[1, m, k], 0.35);
+                    eval(&[&x]).unwrap();
+                    let ref_y = stock_qmm_ref(&ql, &x);
+                    eval(&[&ref_y]).unwrap();
+
+                    reset_verify_qmm_dispatch_stats();
+                    let got = with_qmm_dispatch_mode(QmmDispatchMode::VerifyFast, || {
+                        ql.forward(&x).unwrap()
+                    });
+                    eval(&[&got]).unwrap();
+
+                    let expected_kernel = if matches!(m, 4 | 8) && matches!(bits, 3..=6) {
+                        VerifyQmmKernelKind::Sg8
+                    } else if matches!(m, 12 | 16)
+                        && nax_on
+                        && gs == 64
+                        && matches!(bits, 4 | 5 | 6 | 8)
+                    {
+                        VerifyQmmKernelKind::NaxSkinnyQmm
+                    } else {
+                        VerifyQmmKernelKind::StockQuantizedMatmul
+                    };
+                    assert_eq!(
+                        verify_qmm_last_dispatched_kernel(),
+                        Some(expected_kernel),
+                        "VerifyFast dispatch mismatch (K={k}, GS={gs}, N={n}, bits={bits}, M={m}, nax={nax_on})"
+                    );
+                    let diff = max_abs_diff(&got, &ref_y);
+                    assert!(
+                        diff < 2e-2,
+                        "VerifyFast parity mismatch (K={k}, GS={gs}, N={n}, bits={bits}, M={m}): max_diff={diff:.4e}"
+                    );
+                }
+            }
+        }
+        safe_clear_cache().unwrap();
+    }
+
+    // 2. Large-vocab lm_head scale N=248320: verify `msg` (M in {2, 4, 8}) & `nax_skinny_qmm` (M=12)
+    //    for K=2048/GS64 and tail-block K=2080/GS32 across bits in {4, 5, 6, 8} (and bits=3 -> sg8).
+    for &(k, gs, bits) in &[
+        (2048i32, 64i32, 4i32),
+        (2048i32, 64i32, 5i32),
+        (2048i32, 64i32, 6i32),
+        (2048i32, 64i32, 8i32),
+        (2048i32, 64i32, 3i32),
+        (2080i32, 32i32, 4i32),
+        (2080i32, 32i32, 8i32),
+    ] {
+        let n = 248_320i32;
+        let ql = make_quant_linear_gpu(n, k, gs, bits);
+        for &m in &[2i32, 4, 8, 12] {
+            let x = gpu_rand_bf16(&[1, m, k], 0.35);
+            eval(&[&x]).unwrap();
+            let ref_y = stock_qmm_ref(&ql, &x);
+            eval(&[&ref_y]).unwrap();
+
+            reset_verify_qmm_dispatch_stats();
+            let got = with_qmm_dispatch_mode(QmmDispatchMode::VerifyFast, || {
+                ql.forward(&x).unwrap()
+            });
+            eval(&[&got]).unwrap();
+
+            let expected_kernel = if matches!(m, 2 | 4 | 8) && matches!(bits, 4 | 5 | 6 | 8) {
+                VerifyQmmKernelKind::Msg
+            } else if matches!(m, 4 | 8) && bits == 3 {
+                VerifyQmmKernelKind::Sg8
+            } else if m == 12 && nax_on && gs == 64 && matches!(bits, 4 | 5 | 6 | 8) {
+                VerifyQmmKernelKind::NaxSkinnyQmm
+            } else {
+                VerifyQmmKernelKind::StockQuantizedMatmul
+            };
+            assert_eq!(
+                verify_qmm_last_dispatched_kernel(),
+                Some(expected_kernel),
+                "lm_head dispatch mismatch (K={k}, GS={gs}, N={n}, bits={bits}, M={m}, nax={nax_on})"
+            );
+            let diff = max_abs_diff(&got, &ref_y);
+            assert!(
+                diff < 2e-2,
+                "lm_head parity mismatch (K={k}, GS={gs}, N={n}, bits={bits}, M={m}): max_diff={diff:.4e}"
+            );
+        }
+        drop(ql);
+        safe_clear_cache().unwrap();
+    }
+
+    // 3. `VerifyRowExact`: M=4 must match M=1 stock `quantized_matmul` bit-for-bit on EVERY row
+    //    for both K=2048/GS64 (FAST=1) and K=2080/GS32 (FAST=0), single & grouped!
+    let mut row_exact_failures: Vec<String> = Vec::new();
+    for &(k, gs) in &[(2048i32, 64i32), (2080i32, 32i32)] {
+        let x4 = gpu_rand_bf16(&[1, 4, k], 0.35);
+        eval(&[&x4]).unwrap();
+
+        for &bits in &[3i32, 4, 5, 6, 8] {
+            let ql = make_quant_linear_gpu(2048, k, gs, bits);
+            reset_verify_qmm_dispatch_stats();
+            let got4 = with_qmm_dispatch_mode(QmmDispatchMode::VerifyRowExact, || {
+                ql.forward(&x4).unwrap()
+            });
+            eval(&[&got4]).unwrap();
+            assert_eq!(
+                verify_qmm_last_dispatched_kernel(),
+                Some(VerifyQmmKernelKind::RowExactQmv),
+                "VerifyRowExact single must hit RowExactQmv (K={k}, GS={gs}, bits={bits})"
+            );
+            for r in 0..4 {
+                let x1 = x4.slice_axis(1, r, r + 1).unwrap().contiguous().unwrap();
+                let ref1 = stock_qmm_ref(&ql, &x1);
+                let got1 = got4.slice_axis(1, r, r + 1).unwrap().contiguous().unwrap();
+                eval(&[&ref1, &got1]).unwrap();
+                let got_f = got1.to_vec_f32().unwrap();
+                let ref_f = ref1.to_vec_f32().unwrap();
+                let mut n_diff = 0usize;
+                let mut max_d = 0.0f32;
+                let mut sample = String::new();
+                for (i, (&g, &rf)) in got_f.iter().zip(ref_f.iter()).enumerate() {
+                    if g.to_bits() != rf.to_bits() {
+                        n_diff += 1;
+                        let d = (g - rf).abs();
+                        if d > max_d {
+                            max_d = d;
+                        }
+                        if sample.is_empty() {
+                            sample = format!("idx={i} got={g} ({:#x}) ref={rf} ({:#x})", g.to_bits(), rf.to_bits());
+                        }
+                    }
+                }
+                if n_diff > 0 {
+                    row_exact_failures.push(format!(
+                        "single K={k} GS={gs} bits={bits} row={r}: {n_diff}/{} diff, max_d={max_d:.4e}, {sample}",
+                        got_f.len()
+                    ));
+                    break;
+                }
+            }
+        }
+    }
+    assert!(
+        row_exact_failures.is_empty(),
+        "VerifyRowExact single mismatches:\n{}",
+        row_exact_failures.join("\n")
+    );
+    for &(k, gs) in &[(2048i32, 64i32), (2080i32, 32i32)] {
+        let x4 = gpu_rand_bf16(&[1, 4, k], 0.35);
+        eval(&[&x4]).unwrap();
+
+        // Grouped 3-way row_exact_qmv bit-exactness
+        let q_l = MaybeQuantizedLinear::Quantized(make_quant_linear_gpu(2048, k, gs, 4));
+        let k_l = MaybeQuantizedLinear::Quantized(make_quant_linear_gpu(1024, k, gs, 4));
+        let v_l = MaybeQuantizedLinear::Quantized(make_quant_linear_gpu(1024, k, gs, 4));
+        reset_verify_qmm_dispatch_stats();
+        let outs = with_qmm_dispatch_mode(QmmDispatchMode::VerifyRowExact, || {
+            MaybeQuantizedLinear::grouped_forward(&[&q_l, &k_l, &v_l], &x4).unwrap()
+        });
+        assert_eq!(outs.len(), 3);
+        assert!(
+            verify_qmm_dispatch_count(VerifyQmmKernelKind::RowExactQmvGroup) >= 1,
+            "VerifyRowExact grouped_forward must hit RowExactQmvGroup (K={k}, GS={gs})"
+        );
+        for (idx, (layer, out)) in [&q_l, &k_l, &v_l].iter().zip(outs.iter()).enumerate() {
+            let MaybeQuantizedLinear::Quantized(ql) = *layer else {
+                unreachable!()
+            };
+            for r in 0..4 {
+                let x1 = x4.slice_axis(1, r, r + 1).unwrap().contiguous().unwrap();
+                let ref1 = stock_qmm_ref(ql, &x1);
+                let got1 = out.slice_axis(1, r, r + 1).unwrap().contiguous().unwrap();
+                eval(&[&ref1, &got1]).unwrap();
+                let got_bits: Vec<u32> = got1
+                    .to_vec_f32()
+                    .unwrap()
+                    .into_iter()
+                    .map(f32::to_bits)
+                    .collect();
+                let ref_bits: Vec<u32> = ref1
+                    .to_vec_f32()
+                    .unwrap()
+                    .into_iter()
+                    .map(f32::to_bits)
+                    .collect();
+                assert_eq!(
+                    got_bits, ref_bits,
+                    "VerifyRowExact grouped layer {idx} row {r} NOT bit-exact (K={k}, GS={gs})"
+                );
+            }
+        }
+    }
+
+    // 4. `grouped_forward` with mixed Dense + Quantized carriers + `swiglu_mlp_forward` (`vk_group_sg8` / `vk_swiglu_sg8`)
+    let k = 2048i32;
+    let x4 = gpu_rand_bf16(&[1, 4, k], 0.35);
+    eval(&[&x4]).unwrap();
+
+    let l_q4 = MaybeQuantizedLinear::Quantized(make_quant_linear_gpu(2048, k, 64, 4));
+    let l_q5 = MaybeQuantizedLinear::Quantized(make_quant_linear_gpu(1024, k, 64, 5));
+    let l_dense = MaybeQuantizedLinear::Dense(Linear::from_weights(
+        gpu_rand_bf16(&[512, k], 0.02),
+        None,
+    ));
+    let l_q8 = MaybeQuantizedLinear::Quantized(make_quant_linear_gpu(1024, k, 64, 8));
+
+    let ref_mixed: Vec<MlxArray> = [&l_q4, &l_q5, &l_dense, &l_q8]
+        .iter()
+        .map(|l| match l {
+            MaybeQuantizedLinear::Dense(d) => d.forward(&x4).unwrap(),
+            MaybeQuantizedLinear::Quantized(q) => stock_qmm_ref(q, &x4),
+        })
+        .collect();
+    let ref_refs: Vec<&MlxArray> = ref_mixed.iter().collect();
+    eval(&ref_refs).unwrap();
+
+    reset_verify_qmm_dispatch_stats();
+    let got_mixed = with_qmm_dispatch_mode(QmmDispatchMode::VerifyFast, || {
+        MaybeQuantizedLinear::grouped_forward(&[&l_q4, &l_q5, &l_dense, &l_q8], &x4).unwrap()
+    });
+    assert_eq!(got_mixed.len(), 4);
+    assert!(
+        verify_qmm_dispatch_count(VerifyQmmKernelKind::VkGroupSg8) >= 1,
+        "mixed grouped_forward must fuse compatible Q4+Q5 subset via VkGroupSg8"
+    );
+    for (i, (g, r)) in got_mixed.iter().zip(ref_mixed.iter()).enumerate() {
+        let diff = max_abs_diff(g, r);
+        assert!(
+            diff < 2e-2,
+            "mixed grouped_forward layer {i} mismatch: max_diff={diff:.4e}"
+        );
+    }
+
+    // Fused SwiGLU MLP forward (`vk_swiglu_sg8`)
+    let gate_m = MaybeQuantizedLinear::Quantized(make_quant_linear_gpu(2048, k, 64, 4));
+    let up_m = MaybeQuantizedLinear::Quantized(make_quant_linear_gpu(2048, k, 64, 4));
+    let ref_swiglu = {
+        let (MaybeQuantizedLinear::Quantized(gq), MaybeQuantizedLinear::Quantized(uq)) =
+            (&gate_m, &up_m)
+        else {
+            unreachable!()
+        };
+        fused_swiglu(&stock_qmm_ref(gq, &x4), &stock_qmm_ref(uq, &x4)).unwrap()
+    };
+    reset_verify_qmm_dispatch_stats();
+    let got_swiglu = with_qmm_dispatch_mode(QmmDispatchMode::VerifyFast, || {
+        MaybeQuantizedLinear::swiglu_mlp_forward(&gate_m, &up_m, &x4).unwrap()
+    });
+    assert_eq!(
+        verify_qmm_last_dispatched_kernel(),
+        Some(VerifyQmmKernelKind::VkSwigluSg8),
+        "swiglu_mlp_forward in VerifyFast M=4 must hit VkSwigluSg8"
+    );
+    let sw_diff = max_abs_diff(&got_swiglu, &ref_swiglu);
+    assert!(sw_diff < 2e-2, "vk_swiglu_sg8 mismatch: {sw_diff:.4e}");
+
+    // 5. NVFP4 `global_scale` safety: must NOT enter affine verify kernels.
+    let w_nv = gpu_rand_bf16(&[1024, 2048], 0.02);
+    let gs_nv = MlxArray::from_f32(1344.0);
+    let nv_lin = Linear::from_weights(w_nv, None)
+        .quantize_with_global_scale(16, 4, QuantMode::Nvfp4, Some(gs_nv))
+        .unwrap();
+    reset_verify_qmm_dispatch_stats();
+    let nv_got = with_qmm_dispatch_mode(QmmDispatchMode::VerifyFast, || {
+        nv_lin.forward(&x4).unwrap()
+    });
+    eval(&[&nv_got]).unwrap();
+    assert_eq!(
+        verify_qmm_last_dispatched_kernel(),
+        Some(VerifyQmmKernelKind::StockQuantizedMatmul),
+        "NVFP4 global_scale linear must never enter affine verify kernels"
+    );
+    let nv_deq = nv_lin.dequantize(Some(Dtype::BFloat16)).unwrap();
+    let nv_ref = x4.matmul(&nv_deq.transpose().unwrap()).unwrap();
+    let nv_diff = max_abs_diff(&nv_got, &nv_ref);
+    assert!(nv_diff < 5e-2, "NVFP4 global_scale parity mismatch: {nv_diff:.4e}");
+}
+
+#[test]
+fn test_m5_gather_qmm_nax_swiglu_row_map_and_oq_a8_whitelist_parity() {
+    let _guard = init_test_mlx();
+    ops::random_seed(20261214).unwrap();
+    let nax_on = has_metal4_nax();
+
+    // 1. MoE 256E/8A across M in {1, 3, 8, 128}, K=2048/GS64 and tail-block K=2080/GS32.
+    let num_experts = 256i32;
+    let top_k = 8i32;
+    let ni = 256i32;
+
+    for &(k, gs) in &[(2048i32, 64i32), (2080i32, 32i32)] {
+        let gate_w = gpu_rand_bf16(&[num_experts, k], 0.05);
+        let gate_lin = Linear::from_weights(gate_w.clone(), None);
+
+        let std_gu = (1.0 / (k as f32)).sqrt() * 0.5;
+        let std_dn = (1.0 / (ni as f32)).sqrt() * 0.5;
+        let gw_f = gpu_rand_bf16(&[num_experts, ni, k], std_gu);
+        let uw_f = gpu_rand_bf16(&[num_experts, ni, k], std_gu);
+        let dw_f = gpu_rand_bf16(&[num_experts, k, ni], std_dn);
+
+        let (gw_q, gw_s, gw_b) = ops::quantize(&gw_f, Some(gs), Some(4), "affine").unwrap();
+        let (uw_q, uw_s, uw_b) = ops::quantize(&uw_f, Some(gs), Some(4), "affine").unwrap();
+        let (dw_q, dw_s, dw_b) = ops::quantize(&dw_f, Some(gs), Some(4), "affine").unwrap();
+        eval(&[
+            &gate_w,
+            &gw_q,
+            &gw_s,
+            gw_b.as_ref().unwrap(),
+            &uw_q,
+            &uw_s,
+            uw_b.as_ref().unwrap(),
+            &dw_q,
+            &dw_s,
+            dw_b.as_ref().unwrap(),
+        ])
+        .unwrap();
+
+        let ref_switch = SwitchGlu {
+            gate_proj: SwitchLinear::from_quantized(
+                gw_q.clone(),
+                gw_s.clone(),
+                gw_b.clone(),
+                gs,
+                4,
+                QuantMode::Affine,
+            ),
+            up_proj: SwitchLinear::from_quantized(
+                uw_q.clone(),
+                uw_s.clone(),
+                uw_b.clone(),
+                gs,
+                4,
+                QuantMode::Affine,
+            ),
+            down_proj: SwitchLinear::from_quantized(
+                dw_q.clone(),
+                dw_s.clone(),
+                dw_b.clone(),
+                gs,
+                4,
+                QuantMode::Affine,
+            ),
+        };
+
+        let mut fused_switch = ref_switch.clone();
+        assert!(fused_switch.fuse_gate_up().unwrap());
+
+        // Verify 50 MiB flush guard: 1-expert views have genuinely shrunk data_size >= 8.
+        if let SwitchLinear::QuantizedWithViews { weight, views, .. } = &fused_switch.gate_proj {
+            assert!(
+                views.weight_view1.size() >= 8 && views.weight_view1.size() < weight.size(),
+                "1-expert view size {} must be in [8, {})",
+                views.weight_view1.size(),
+                weight.size()
+            );
+        } else {
+            panic!("expected SwitchLinear::QuantizedWithViews after fuse_gate_up");
+        }
+
+        let moe = MoeLayer::from_parts(
+            num_experts,
+            top_k,
+            true,
+            MaybeQuantizedLinear::Dense(gate_lin.clone()),
+            fused_switch,
+            None,
+            None,
+        );
+
+        for &m in &[1i32, 3, 8, 128] {
+            let x = gpu_rand_bf16(&[1, m, k], 0.35);
+            eval(&[&x]).unwrap();
+
+            // Independent reference: router_gemv + router_softmax_topk + stock SwitchGlu::forward
+            let ref_logits = if m <= 16 {
+                router_gemv(&x, &gate_w).unwrap()
+            } else {
+                gate_lin.forward(&x).unwrap()
+            };
+            let (ref_idx, ref_weights) = router_softmax_topk(&ref_logits, top_k, true).unwrap();
+            let ref_expert_out = ref_switch.forward(&x, &ref_idx).unwrap();
+            let ref_hidden = ref_expert_out
+                .astype(Dtype::Float32)
+                .unwrap()
+                .mul(&ref_weights.expand_dims(-1).unwrap().astype(Dtype::Float32).unwrap())
+                .unwrap()
+                .sum_axis(-2, false)
+                .unwrap()
+                .astype(Dtype::BFloat16)
+                .unwrap();
+            eval(&[&ref_idx, &ref_hidden]).unwrap();
+
+            reset_verify_qmm_dispatch_stats();
+            let got = moe.forward_with_indices(&x).unwrap();
+            eval(&[&got.hidden, &got.topk_indices]).unwrap();
+
+            if m <= 3 {
+                assert!(
+                    verify_qmm_dispatch_count(VerifyQmmKernelKind::MoeInlineRouterGateUp) >= 1,
+                    "MoE M={m} (K={k}, GS={gs}) must hit inline router gate+up launch"
+                );
+                assert_eq!(
+                    got.topk_indices.to_vec_i32().unwrap(),
+                    ref_idx.to_vec_i32().unwrap(),
+                    "MoE M={m} inline router indices must match standalone router_softmax_topk exactly"
+                );
+            } else if nax_on {
+                assert!(
+                    verify_qmm_dispatch_count(VerifyQmmKernelKind::M5GatherQmmNaxSwiglu) >= 1,
+                    "MoE M={m} (K={k}, GS={gs}) on M5 must hit M5GatherQmmNaxSwiglu with row_map"
+                );
+                assert!(
+                    verify_qmm_dispatch_count(VerifyQmmKernelKind::M5GatherQmmNax) >= 1,
+                    "MoE M={m} (K={k}, GS={gs}) on M5 must hit M5GatherQmmNax for down_proj"
+                );
+            } else {
+                assert_eq!(
+                    verify_qmm_dispatch_count(VerifyQmmKernelKind::M5GatherQmmNaxSwiglu),
+                    0,
+                    "NAX disabled must not dispatch M5GatherQmmNaxSwiglu"
+                );
+                assert_eq!(
+                    verify_qmm_dispatch_count(VerifyQmmKernelKind::M5GatherQmmNax),
+                    0,
+                    "NAX disabled must not dispatch M5GatherQmmNax"
+                );
+            }
+
+            let diff = max_abs_diff(&got.hidden, &ref_hidden);
+            assert!(
+                diff < 2e-2,
+                "MoE 256E/8A parity mismatch (K={k}, GS={gs}, M={m}, nax={nax_on}): max_diff={diff:.4e}"
+            );
+        }
+
+        drop(moe);
+        drop(ref_switch);
+        safe_clear_cache().unwrap();
+    }
+
+    // 2. `oq_a8_nax` Prefill Whitelist: K=2048, AF4/AF5/AF8 GS64 at M=128 (and non-whitelist fallback)
+    let k = 2048i32;
+    let n = 2048i32;
+    let x128 = gpu_rand_bf16(&[1, 128, k], 0.35);
+    eval(&[&x128]).unwrap();
+
+    for &bits in &[4i32, 5, 8] {
+        let ql = make_quant_linear_gpu(n, k, 64, bits);
+        let ref_y = stock_qmm_ref(&ql, &x128);
+        eval(&[&ref_y]).unwrap();
+
+        reset_verify_qmm_dispatch_stats();
+        let got = ql.forward(&x128).unwrap();
+        eval(&[&got]).unwrap();
+
+        let expected = if nax_on {
+            VerifyQmmKernelKind::OqA8Nax
+        } else {
+            VerifyQmmKernelKind::StockQuantizedMatmul
+        };
+        assert_eq!(
+            verify_qmm_last_dispatched_kernel(),
+            Some(expected),
+            "oq_a8_nax whitelist dispatch mismatch (AF{bits}G64, M=128, nax={nax_on})"
+        );
+        let diff = max_abs_diff(&got, &ref_y);
+        assert!(
+            diff < 2e-2,
+            "oq_a8_nax parity mismatch (AF{bits}G64, M=128, nax={nax_on}): max_diff={diff:.4e}"
+        );
+    }
+
+    // Non-whitelist format (AF3G64 and AF4G32) must NOT enter `oq_a8_nax`.
+    for &(bits, gs) in &[(3i32, 64i32), (4i32, 32i32)] {
+        let ql = make_quant_linear_gpu(n, k, gs, bits);
+        let ref_y = stock_qmm_ref(&ql, &x128);
+        reset_verify_qmm_dispatch_stats();
+        let got = ql.forward(&x128).unwrap();
+        eval(&[&got, &ref_y]).unwrap();
+        assert_eq!(
+            verify_qmm_last_dispatched_kernel(),
+            Some(VerifyQmmKernelKind::StockQuantizedMatmul),
+            "non-whitelist AF{bits}G{gs} must not enter oq_a8_nax"
+        );
+        assert!(max_abs_diff(&got, &ref_y) < 2e-2);
     }
 }

@@ -5,6 +5,7 @@ pub mod moe;
 pub mod qsa;
 pub mod quant_kv;
 pub mod sampling;
+pub mod verify_qmm;
 
 pub use deltanet::{
     fused_gdn_decode, fused_gdn_prefill_pipelined, fused_gdn_replay_state,
@@ -19,7 +20,8 @@ pub use hc::{
 };
 pub use moe::{
     MoeQuantBankView, MoeSharedExpertBundle, make_one_expert_view, moe_routed_decode_verify,
-    moe_weighted_sum_tiled, qmv_fast_layout, router_gemv, router_gemv_topk, router_softmax_topk,
+    moe_routed_decode_verify_inline_router, moe_weighted_sum_tiled, qmv_fast_layout, router_gemv,
+    router_gemv_topk, router_softmax_topk,
 };
 pub use qsa::{QsaTopkSelection, qsa_indexer_score_topk, sparse_gqa_attention};
 pub use quant_kv::{
@@ -30,6 +32,12 @@ pub use sampling::{
     GpuSampleResult, GpuSamplingConfig, apply_min_p, apply_presence_frequency_penalty,
     apply_repetition_penalty, apply_top_k, apply_top_p, fused_topk_logprobs, gpu_sample,
     gpu_sample_with_density,
+};
+pub use verify_qmm::{
+    QmmDispatchMode, VerifyQmmKernelKind, current_qmm_dispatch_mode, grouped_linear_forward,
+    m5_gather_qmm_nax_dispatch, mlx_qmv_fast_layout, quantized_linear_forward_dispatched,
+    reset_verify_qmm_dispatch_stats, swiglu_mlp_forward_dispatched, verify_qmm_dispatch_count,
+    verify_qmm_last_dispatched_kernel, with_qmm_dispatch_mode,
 };
 
 use std::sync::OnceLock;

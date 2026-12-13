@@ -1,5 +1,8 @@
 use crate::array::{Dtype, MlxArray};
 use crate::error::MlxError;
+use crate::kernels::verify_qmm::{
+    grouped_linear_forward, quantized_linear_forward_dispatched, swiglu_mlp_forward_dispatched,
+};
 use crate::ops;
 use crate::quant::QuantMode;
 
@@ -141,11 +144,9 @@ impl Linear {
     }
 }
 
-/// NVFP4 tensor-level scale normalization divisor (`F8E4M3_MAX * F4E2M1_MAX = 448.0 * 6.0`).
-const NVFP4_GLOBAL_SCALE_DIVISOR: f32 = 2688.0;
-
-/// Quantized linear projection backed by MLX `quantized_matmul`
-/// (affine / mxfp4 / nvfp4 / mxfp8).
+/// Quantized linear projection backed by MLX `quantized_matmul` and automatic
+/// verify-shape / M5 NAX kernel dispatch (`msg` / `sg8` / `row_exact_qmv` /
+/// `nax_skinny_qmm` / `oq_a8_nax`).
 #[derive(Debug, Clone)]
 pub struct QuantizedLinear {
     pub weight: MlxArray,
@@ -222,49 +223,7 @@ impl QuantizedLinear {
     }
 
     pub fn forward(&self, x: &MlxArray) -> Result<MlxArray, MlxError> {
-        let raw_out = ops::quantized_matmul(
-            x,
-            &self.weight,
-            &self.scales,
-            self.biases.as_ref(),
-            true,
-            Some(self.group_size),
-            Some(self.bits),
-            self.mode.as_str(),
-        )?;
-        // Native `mlx::core::quantized_matmul` in MLX v0.32.5 has no `global_scale`
-        // parameter; apply NVFP4 output scaling `global_scale / 2688.0` here.
-        let out = if self.mode == QuantMode::Nvfp4 {
-            if let Some(gs) = &self.global_scale {
-                let scale = gs
-                    .astype(Dtype::Float32)?
-                    .div(&MlxArray::from_f32(NVFP4_GLOBAL_SCALE_DIVISOR))?;
-                let out_dtype = raw_out.dtype();
-                if out_dtype == Dtype::Float32 {
-                    raw_out.mul(&scale)?
-                } else {
-                    raw_out
-                        .astype(Dtype::Float32)?
-                        .mul(&scale)?
-                        .astype(out_dtype)?
-                }
-            } else {
-                raw_out
-            }
-        } else {
-            raw_out
-        };
-        match &self.bias {
-            Some(b) => {
-                if b.dtype() == out.dtype() {
-                    out.add(b)
-                } else {
-                    let b_cast = b.astype(out.dtype())?;
-                    out.add(&b_cast)
-                }
-            }
-            None => Ok(out),
-        }
+        quantized_linear_forward_dispatched(self, x)
     }
 
     /// Concatenates multiple [`QuantizedLinear`] layers sharing the same quantization
@@ -353,6 +312,28 @@ impl MaybeQuantizedLinear {
             Self::Dense(l) => l.forward(x),
             Self::Quantized(ql) => ql.forward(x),
         }
+    }
+
+    /// Projects `x` through multiple linear layers sharing the same input,
+    /// fusing compatible quantized subsets into a single Metal launch
+    /// (`row_exact_qmv` or `vk_group_sg8`) while safely handling mixed carriers
+    /// (e.g. Dense + Quantized or heterogeneous bit-widths / group sizes).
+    pub fn grouped_forward(
+        layers: &[&MaybeQuantizedLinear],
+        x: &MlxArray,
+    ) -> Result<Vec<MlxArray>, MlxError> {
+        grouped_linear_forward(layers, x)
+    }
+
+    /// Computes fused SwiGLU `silu(gate(x)) * up(x)` using single-launch
+    /// `vk_swiglu_sg8` in `VerifyFast` (`M in 4..=8`) when compatible, or
+    /// `grouped_forward` + `fused_swiglu` otherwise.
+    pub fn swiglu_mlp_forward(
+        gate: &MaybeQuantizedLinear,
+        up: &MaybeQuantizedLinear,
+        x: &MlxArray,
+    ) -> Result<MlxArray, MlxError> {
+        swiglu_mlp_forward_dispatched(gate, up, x)
     }
 
     pub fn is_quantized(&self) -> bool {
