@@ -366,12 +366,27 @@ impl VideoPipeline {
             audio_wave.sample_rate,
             audio_wave.channels,
         )?;
+        // Interleave video frames and audio chunks in presentation-timestamp order so
+        // `AVAssetWriter` (`expectsMediaDataInRealTime = NO`) never hits cross-track
+        // interleaving backpressure on clips longer than ~1 second.
         let frame_stride = video_frames.width * video_frames.height * 3;
+        let audio_channels = audio_wave.channels as usize;
+        let mut audio_cursor_frames = 0usize;
         for f in 0..out_frames {
             let slice = &video_frames.rgb24[f * frame_stride..(f + 1) * frame_stride];
             writer.push_video_frame_rgb24(f as u64, slice)?;
+
+            let next_audio_frames = ((f + 1) * target_audio_frames) / out_frames.max(1);
+            if next_audio_frames > audio_cursor_frames {
+                let pcm_slice = &synced_pcm
+                    [audio_cursor_frames * audio_channels..next_audio_frames * audio_channels];
+                writer.push_audio_pcm_f32(pcm_slice)?;
+                audio_cursor_frames = next_audio_frames;
+            }
         }
-        writer.push_audio_pcm_f32(&synced_pcm)?;
+        if audio_cursor_frames < target_audio_frames {
+            writer.push_audio_pcm_f32(&synced_pcm[audio_cursor_frames * audio_channels..])?;
+        }
         writer.finish()?;
 
         let mp4_bytes = fs::read(&mp4_path)?;

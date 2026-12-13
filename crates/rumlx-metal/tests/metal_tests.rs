@@ -678,6 +678,68 @@ fn test_av_asset_writer_produces_playable_mp4_with_h264_and_aac() {
     }
 }
 
+#[test]
+fn test_av_mp4_writer_interleaved_768x448_49f_32khz_stereo() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let out_path = dir.path().join("fasth3_interleaved_test.mp4");
+
+    let width = 768u32;
+    let height = 448u32;
+    let fps = 24.0f64;
+    let num_frames = 49usize; // 2.04s (>1s AVAssetWriter interleaving threshold)
+    let sample_rate = 32_000u32;
+    let channels = 2usize;
+    let target_audio_frames =
+        (((num_frames as f64) / fps) * (sample_rate as f64)).round() as usize;
+
+    let mut pcm = Vec::with_capacity(target_audio_frames * channels);
+    for i in 0..target_audio_frames {
+        let t = i as f32 / sample_rate as f32;
+        let s = (2.0 * std::f32::consts::PI * 330.0 * t).sin() * 0.2;
+        pcm.push(s);
+        pcm.push(s);
+    }
+
+    let mut writer = AvMp4Writer::new(&out_path, width, height, fps, sample_rate, channels as u32)
+        .expect("AvMp4Writer::new failed");
+
+    let mut rgb = vec![0u8; (width * height * 3) as usize];
+    let mut audio_cursor = 0usize;
+    for f in 0..num_frames {
+        let base = ((f * 5) % 256) as u8;
+        rgb.fill(base);
+        writer
+            .push_video_frame_rgb24(f as u64, &rgb)
+            .unwrap_or_else(|e| panic!("push_video_frame_rgb24 failed at frame {f}: {e}"));
+        let next_audio = ((f + 1) * target_audio_frames) / num_frames;
+        if next_audio > audio_cursor {
+            writer
+                .push_audio_pcm_f32(&pcm[audio_cursor * channels..next_audio * channels])
+                .expect("push_audio_pcm_f32 failed");
+            audio_cursor = next_audio;
+        }
+    }
+    if audio_cursor < target_audio_frames {
+        writer
+            .push_audio_pcm_f32(&pcm[audio_cursor * channels..])
+            .expect("push trailing audio failed");
+    }
+    writer.finish().expect("AvMp4Writer::finish failed");
+
+    let probe = probe_mp4(&out_path).expect("probe_mp4 failed");
+    assert!(probe.has_video);
+    assert!(probe.has_audio);
+    assert_eq!(probe.video_codec, "avc1");
+    assert_eq!(probe.audio_codec.trim(), "aac");
+    assert_eq!(probe.width, width);
+    assert_eq!(probe.height, height);
+    assert!(
+        probe.duration_seconds >= 1.9,
+        "expected >= 1.9s MP4 duration, got {}",
+        probe.duration_seconds
+    );
+}
+
 fn write_synthetic_safetensors(path: &Path, tensors: &[(&str, &str, Vec<usize>, Vec<u8>)]) {
     let mut header_map = serde_json::Map::new();
     let mut data_buf = Vec::new();

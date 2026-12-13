@@ -1,16 +1,22 @@
 mod mock_worker;
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::{Context, bail};
 use clap::{Args, Parser, Subcommand};
+use rumlx_asr::AsrFactory;
 use rumlx_core::{
-    ArchitectureId, GIB, HardwareProfile, ModelCapabilities, ModelEntry, ModelKind, StateStore,
-    discover_models, hardware_default_params, inspect_model_dir, merge_params,
+    ArchitectureId, GIB, HardwareProfile, ModelCapabilities, ModelEntry, ModelFactory, ModelKind,
+    StateStore, discover_models, hardware_default_params, inspect_model_dir, merge_params,
     metal_wired_cap_bytes, read_chip_name, read_memory_snapshot, read_total_ram_bytes,
     safety_margin_bytes,
 };
 use rumlx_ctl::{Supervisor, SupervisorConfig, serve_control_plane};
+use rumlx_image::ImageFactory;
+use rumlx_llm::LlmFactory;
+use rumlx_tts::TtsFactory;
+use rumlx_video::VideoFactory;
 use serde_json::{Value, json};
 use tokio::sync::watch;
 use tracing_subscriber::EnvFilter;
@@ -193,11 +199,29 @@ fn resolve_data_dir(dir: Option<PathBuf>) -> PathBuf {
     dir.unwrap_or_else(StateStore::default_data_dir)
 }
 
+fn build_real_factories() -> Vec<Arc<dyn ModelFactory>> {
+    vec![
+        Arc::new(LlmFactory::new()),
+        Arc::new(ImageFactory::new()),
+        Arc::new(TtsFactory::new()),
+        Arc::new(AsrFactory::new()),
+        Arc::new(VideoFactory::new()),
+    ]
+}
+
 async fn cmd_serve(args: ServeArgs) -> anyhow::Result<()> {
     let worker_bin =
         std::env::current_exe().context("failed to resolve current executable path")?;
     let models_dirs = resolve_models_dirs(args.models_dir);
     let data_dir = resolve_data_dir(args.data_dir);
+
+    let factories = if args.mock_workers {
+        // Keep `--mock-workers` compatible with lightweight 128 MiB mock admission budgets
+        // across all Mac RAM sizes (including simultaneous multi-worker mock tests).
+        Vec::new()
+    } else {
+        build_real_factories()
+    };
 
     let config = SupervisorConfig {
         worker_bin,
@@ -206,8 +230,7 @@ async fn cmd_serve(args: ServeArgs) -> anyhow::Result<()> {
         models_dirs,
         data_dir,
         mock_workers: args.mock_workers,
-        // Wave 4 wires all 5 real modality ModelFactory implementations here.
-        factories: Vec::new(),
+        factories,
     };
 
     let supervisor = Supervisor::new(config)?;
@@ -266,10 +289,84 @@ async fn cmd_worker(args: WorkerArgs) -> anyhow::Result<()> {
         .await;
     }
 
-    bail!(
-        "real engine worker dispatch for `{}` is wired in Wave 4 (pass `--mock` or `--mock-workers` for mock verification)",
-        args.kind
+    tracing::info!(
+        kind = %args.kind,
+        model_id = %entry.id,
+        model_dir = %entry.path.display(),
+        host = %args.host,
+        port = args.port,
+        memory_cap_bytes = args.memory_cap_bytes,
+        metal_wired_cap_bytes = args.metal_wired_cap_bytes,
+        "starting rumlx modality worker"
     );
+
+    match args.kind {
+        ModelKind::Llm => {
+            rumlx_llm::run_worker(
+                entry,
+                effective_params,
+                args.host,
+                args.port,
+                args.memory_cap_bytes,
+                args.metal_wired_cap_bytes,
+                data_dir,
+                shutdown_rx,
+            )
+            .await
+        }
+        ModelKind::Image => {
+            rumlx_image::run_worker(
+                entry,
+                effective_params,
+                args.host,
+                args.port,
+                args.memory_cap_bytes,
+                args.metal_wired_cap_bytes,
+                data_dir,
+                shutdown_rx,
+            )
+            .await
+        }
+        ModelKind::Tts => {
+            rumlx_tts::run_worker(
+                entry,
+                effective_params,
+                args.host,
+                args.port,
+                args.memory_cap_bytes,
+                args.metal_wired_cap_bytes,
+                data_dir,
+                shutdown_rx,
+            )
+            .await
+        }
+        ModelKind::Asr => {
+            rumlx_asr::run_worker(
+                entry,
+                effective_params,
+                args.host,
+                args.port,
+                args.memory_cap_bytes,
+                args.metal_wired_cap_bytes,
+                data_dir,
+                shutdown_rx,
+            )
+            .await
+        }
+        ModelKind::Video => {
+            rumlx_video::run_worker(
+                entry,
+                effective_params,
+                args.host,
+                args.port,
+                args.memory_cap_bytes,
+                args.metal_wired_cap_bytes,
+                data_dir,
+                shutdown_rx,
+            )
+            .await
+        }
+    }
 }
 
 fn load_or_synthesize_entry(
@@ -359,6 +456,15 @@ fn cmd_models(args: ModelsArgs) -> anyhow::Result<()> {
 
     let hw = probe_hardware_profile();
     let entries = discover_models(&models_dirs)?;
+    let factories = build_real_factories();
+    let estimate_for = |e: &ModelEntry, eff: &Value| {
+        for factory in &factories {
+            if factory.supports(e) {
+                return factory.estimate_budget(e, eff, &hw);
+            }
+        }
+        rumlx_ctl::supervisor::fallback_architecture_budget(e, eff, &hw)
+    };
 
     if args.json {
         let out: Vec<Value> = entries
@@ -368,7 +474,7 @@ fn cmd_models(args: ModelsArgs) -> anyhow::Result<()> {
                     &hardware_default_params(e, &hw),
                     persisted.model_params.get(&e.id),
                 );
-                let budget_res = rumlx_ctl::supervisor::fallback_architecture_budget(e, &eff, &hw);
+                let budget_res = estimate_for(e, &eff);
                 json!({
                     "id": e.id,
                     "name": e.name,
@@ -413,7 +519,7 @@ fn cmd_models(args: ModelsArgs) -> anyhow::Result<()> {
             &hardware_default_params(e, &hw),
             persisted.model_params.get(&e.id),
         );
-        let budget_res = rumlx_ctl::supervisor::fallback_architecture_budget(e, &eff, &hw);
+        let budget_res = estimate_for(e, &eff);
         let (est_str, status_str) = match budget_res {
             Ok(b) => {
                 let wired_cap = metal_wired_cap_bytes(hw.metal_wired_limit_bytes);
