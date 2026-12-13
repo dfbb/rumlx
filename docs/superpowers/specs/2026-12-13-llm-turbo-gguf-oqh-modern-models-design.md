@@ -85,13 +85,13 @@ flowchart TD
 1. **升级 MLX至 `v0.32.5` 与 `mlx-c` ABI 同步**：
    - 将 `crates/rumlx-mlx/mlx-sys/csrc/mlx-c/CMakeLists.txt` 中 MLX `GIT_TAG` 升级至上游最新标签 **`v0.32.5`**（`cfc675e9`）。
    - 同步升级/补齐 `mlx-c`（对齐 `v0.7.0` C++ 调用签名）以解决两处破坏性 API 变更与一处新增系统框架：
-     - `mlx/c/fast.cpp`：`scaled_dot_product_attention` 在 `scale` 后显式补入 `int window_size = -1`（以及为滑窗核暴露可选 `window_size` 接口），在 `StreamOrDevice` 前补入 `bool force_fused = false`。
-     - `mlx/c/ops.{h,cpp}`：为 `mlx_quantized_matmul`、`mlx_gather_qmm`、`mlx_dequantize`、`mlx_quantize` 补齐可空 `const mlx_array global_scale` 参数（不再硬编码 `std::nullopt`），贯通至 `rumlx-mlx` Rust FFI，支撑 `nvfp4` / `mxfp8` 精确缩放。
+     - `mlx/c/fast.{h,cpp}`：`scaled_dot_product_attention` 在 `scale` 后显式补入 `int window_size = -1`（以及为滑窗核暴露可选 `window_size` 接口），在 `StreamOrDevice` 前补入 `bool force_fused = false`（声明与实现同步更新）。
+     - `mlx/c/ops.{h,cpp}`：核实 MLX `v0.32.5` 真实签名——仅 `mlx::core::quantize`、`mlx::core::dequantize` 与 `mlx::core::gather_qmm` 接受可空 `std::optional<array> global_scale`（且仅用于 `nvfp4`，`mxfp8` 固定传 `std::nullopt`），`mlx::core::quantized_matmul` 无 `global_scale` 参数；在 C/Rust FFI 保留旧调用入口并新增 `*_with_global_scale` 变体，`QuantizedLinear` 的 `nvfp4` 输出缩放在 Rust 包装层施加（`gather_qmm` 走原生参数不重复缩放）。
      - `crates/rumlx-mlx/mlx-sys/build.rs`：新增链接 **`println!("cargo:rustc-link-lib=framework=IOKit")`**（满足 MLX v0.32.5 `mlx/backend/metal/device.cpp` 新增的 IOKit 依赖）。
 2. **macOS 15.0 通用兼容与 M5/M6 NAX 编译门禁解耦**：
-   - **关键约束**：上游 MLX `v0.32.5` 的 `mlx/backend/metal/CMakeLists.txt:89-116` 在 `CMAKE_OSX_DEPLOYMENT_TARGET < 26.2` 时会强制定义 `MLX_METAL_NO_NAX`，导致 `mlx::core::metal::supports_nax()` 恒返回 `false`。
+   - **关键约束**：上游 MLX `v0.32.5` 存在两道门禁——顶层 `CMakeLists.txt:222-230` 在 `CMAKE_OSX_DEPLOYMENT_TARGET=15.0` 下探测 `__METAL_VERSION__` 仅得 `320`，而 `mlx/backend/metal/CMakeLists.txt:89-116`（及关 JIT 时的 `kernels/CMakeLists.txt:167-195`）同时要求 `DEPLOYMENT_TARGET >= 26.2` 且 `MLX_METAL_VERSION >= 400`，否则强制定义 `MLX_METAL_NO_NAX`，导致原生 `mlx::core::metal::is_nax_available()` 恒返回 `false`。
    - **解决契约**：
-     - 保持 `MACOSX_DEPLOYMENT_TARGET = 15.0`（保留 `libclang_rt.osx.a` 链接以支持 `__builtin_available(macOS 26.2, *)`），在 `mlx-sys/build.rs` 对 MLX `mlx/backend/metal/CMakeLists.txt` 施加最小补丁：仅以 SDK ≥ 26.2 + Metal 4.0 编译器可用作为编译期门槛，**移除部署目标 `< 26.2` 关闭 NAX 的宏拦截**，运行时由 `__builtin_available(macOS 26.2, *)` 与 `MTLDevice::supportsFamily(MTLGPUFamilyApple10)` 门控，并在 `mlx-sys` 单测断言 M5 Max 上 `supports_nax() == true` 且 Mach-O 最小版本仍为 `15.0`。
+     - 在 Cargo 层统一设置 `MACOSX_DEPLOYMENT_TARGET = 15.0`（保留 `libclang_rt.osx.a` 链接以支持 `__builtin_available(macOS 26.2, *)`），在 `csrc/mlx-c/CMakeLists.txt` 的 `FetchContent_Declare(mlx ...)` 通过 `PATCH_COMMAND` 在 `FetchContent_MakeAvailable(mlx)` 求值前施加幂等补丁：普通 Metal 保持 15.0，新增独立的 Metal 4.0 编译器探针控制 NAX 编译门禁，运行时由 `__builtin_available(macOS 26.2, *)` 与 `MTLDevice::supportsFamily(MTLGPUFamilyApple10)` 门控，并在单测与发布二进制显式断言 M5 Max 上 `is_nax_available() == true` 且 Mach-O `LC_BUILD_VERSION` `minos = 15.0`。
      - **完全独立的宿主 NAX 探测**：自定义 NAX 算子分发**不依赖 MLX 内部宏**，统一走 `rumlx-metal` 已验证的直接 Metal/OS 运行时探测（`has_metal4_nax()`），确保 M1–M4 安全走 `base`、M5/M6 100% 启用 NAX。
 3. **双 `metallib` + 内嵌源码预热（规避 Xcode Metal 4.0 AIR Bug）**：
    - **`rumlx_mlx_base.metallib`**（`-std=metal3.2 -mmacosx-version-min=15.0`，M1–M6）：离线编译全部非 NAX 自定义核（`msg`、`sg8`、`row_exact_qmv`、`oqh` v1、`trellis` v2 基础核、`gguf_repack`/`gguf_column`/`gguf_sgmatrix`、`gdn_step_fused`、`qsa_prep_qk_mrope`/`qsa_verify_sdpa`、`dflash_select_kernel`/`dflash_block_attn`、`moe_router_fused`、`ple_gpu_hash_gather`）。其中 `trellis` 核的 `(N, K, NE, TOPK)` 全部参数化为运行时 `set_bytes` 常量（仅按 7 种码型 + `rot_in` 少量分桶，杜绝按层形状 JIT 爆炸）。
@@ -268,7 +268,7 @@ flowchart TD
 1. **阶段 1：MLX `v0.32.5` 升级 + 双 `metallib` C++ 原语桥 + LLM 极速化**
    - 升级 `mlx-sys` 至 MLX `v0.32.5` + `mlx-c` ABI（SDPA/`global_scale`/`IOKit`）+ macOS 15 基座与 NAX 门禁解耦；落地 `rumlx_mlx_{base,nax}.metallib` 与 `execution_simdgroup` 内嵌源码预热 + C++ `Primitive` 桥接。
    - 落地 `msg`/`sg8`/`nax_skinny_qmm`/`row_exact_qmv`/`m5_gather_qmm_nax`/`oq_a8_nax`、融合 GDN/QSA、层间 `async_eval`、16-head GPU Resident PLE、Lightning MTP（连续批共享验证 + 多载体安全 `CoarseDraftHead` + `BatchPolicy`）、DFlash2 Turbo（仅量化 Linear + 60% 词表全局映射 + 融合 Selector + 原地环缓存 + `predraft`）、修复并扩窗 `ContextCopy-15`（可选按完整 `VerifyTree` 契约扩展树验证）。
-   - **阶段 1 实机门槛**：M5 Max 上实盘 `Qwen4-35B-A3B-oQ6e-mtp` 暖态 256-tok 解码显著超越 `99.78 tok/s`（目标 MTP `≥140 tok/s`，DFlash2 `≥150 tok/s` 且不倒挂），贪心输出与单步解码一致，连续双请求批处理与前缀缓存零回归，Mach-O `minos=15.0` 且 `supports_nax()==true`。
+   - **阶段 1 实机门槛**：M5 Max 上实盘 `Qwen4-35B-A3B-oQ6e-mtp` 暖态 256-tok 解码显著超越 `99.78 tok/s`（目标 MTP `≥140 tok/s`，DFlash2 `≥150 tok/s` 且不倒挂），贪心输出与单步解码一致，连续双请求批处理与前缀缓存零回归，Mach-O `minos=15.0` 且 `is_nax_available()==true`。
 2. **阶段 2：纯 Rust 原生 GGUF + 极限内存优化 + `oQh v1 & v2` 全量算子**
    - 落地 GGUF v2/v3 分片解析 + 内存 `Tokenizer` + `F_NOCACHE` 32 MiB 流式重排 + 5 类张量分流 + `qwen4exp` 规范化 + 实时 GGUF 核（`column`/`sgmatrix`/`staged_nax`/`moe_gguf_nax`）。
    - 落地 237 MiB SSD `PleRowCache`（`IQ4_NL` 16-head 直读）+ 唯一专家分块 `OffloadSwitchLinear` + 4.5 bpw NVFP4 KV（含独立 GQA8/GQA12 核与缓存隔离）+ `--language-only`。
