@@ -316,6 +316,43 @@ int rumlx_prim_ple_hash_gather_16head(
     bool has_weight_scale,
     const mlx_stream s);
 
+/**
+ * Metal 3.2 single-launch fused DFlash2 left-to-right CandidateSelector
+ * (`rumlx_mlx_base.metallib`): trilinear codebook edge scoring + optional
+ * softcap + greedy/stochastic inverse-CDF sampling + sparse logq & confidence.
+ */
+int rumlx_prim_dflash2_select(
+    mlx_array* out_tokens,
+    mlx_array* out_logq,
+    mlx_array* out_conf,
+    const mlx_array cand,
+    const mlx_array unary,
+    const mlx_array proj,
+    const mlx_array anchors,
+    const mlx_array pcb,
+    const mlx_array scb,
+    const mlx_array row_params,
+    const mlx_array uniforms,
+    const mlx_stream s);
+
+/**
+ * Metal 3.2 zero-copy in-place ring-cache DFlash2 block attention
+ * (`rumlx_mlx_base.metallib`): attends queries `[B, H, B_blk, D]` directly over
+ * strided ring KV `[B, KV, C, D]` and block KV `[B, KV, B_blk, D]` under boolean
+ * `mask` `[B, 1, B_blk, C + B_blk]` (or `[B, B_blk, C + B_blk]`) without any
+ * history concatenation copy.
+ */
+int rumlx_prim_dflash_block_attention(
+    mlx_array* out,
+    const mlx_array q,
+    const mlx_array rk,
+    const mlx_array rv,
+    const mlx_array pk,
+    const mlx_array pv,
+    const mlx_array mask,
+    float scale,
+    const mlx_stream s);
+
 #ifdef __cplusplus
 }
 #endif

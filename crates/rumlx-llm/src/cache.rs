@@ -3952,6 +3952,62 @@ impl Qwen4SpeculativeWindow {
             topk_opt,
         ))
     }
+
+    /// Same as [`Self::rollback_and_fused_step0_draft`], returning pre-`lm_head` `step0_mixed`
+    /// so [`crate::speculative::CoarseDraftHead`] can screen + rescore Top-64 without running
+    /// the full `lm_head` projection on step 0.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    pub fn rollback_and_fused_step0_hidden(
+        &self,
+        model: &Qwen4Model,
+        cache: &mut Qwen4Cache,
+        mtp: &Qwen4MtpModule,
+        mtp_cache: &mut [QsaCache],
+        verify_out: &ForwardOutput,
+        accepted: usize,
+        next_last_tok: u32,
+        trace: Option<&TraceRegistry>,
+    ) -> Result<(MlxArray, MlxArray, MtpStep0Snapshot, MlxArray, Option<MlxArray>), MlxError> {
+        if accepted > self.num_drafts {
+            return Err(MlxError::InvalidArg(format!(
+                "Qwen4SpeculativeWindow accepted ({accepted}) > num_drafts ({})",
+                self.num_drafts
+            )));
+        }
+
+        model.rollback_backbone_cache(cache, accepted, self.num_drafts)?;
+        self.mtp_step0_snap.rollback_mtp_cache(mtp_cache);
+
+        let total_len = (accepted + 1) as i32;
+        let fused_h = verify_out.hc_hidden.slice_axis(1, 0, total_len)?;
+        let mut fused_ids = Vec::with_capacity(accepted + 1);
+        for &tok in &self.draft_tokens[..accepted] {
+            fused_ids.push(tok as i32);
+        }
+        fused_ids.push(next_last_tok as i32);
+        let fused_toks = MlxArray::from_slice_i32(&fused_ids, &[1, total_len])?;
+        let fused_emb = model.embed_tokens(&fused_toks)?;
+
+        let (step0_mixed, step0_hc_out, topk_opt) = mtp.forward_with_last_only(
+            &fused_h,
+            &fused_emb,
+            mtp_cache,
+            cache.mrope_position_delta,
+            true,
+            trace,
+            model.graph_ids.mtp,
+        )?;
+        let next_step0_snap = MtpStep0Snapshot::capture(mtp_cache);
+        let next_idx = accepted as i32;
+        let next_hc_hidden = verify_out.hc_hidden.slice_axis(1, next_idx, next_idx + 1)?;
+        Ok((
+            step0_mixed,
+            step0_hc_out,
+            next_step0_snap,
+            next_hc_hidden,
+            topk_opt,
+        ))
+    }
 }
 
 /// Optional queue of unsynced `(hc_hidden, tok_id)` pairs produced by non-MTP drafters

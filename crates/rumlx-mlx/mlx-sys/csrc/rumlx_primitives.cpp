@@ -2549,6 +2549,213 @@ class RumlxPleHashGather16HeadPrimitive final : public RumlxMetalPrimitive {
   bool has_weight_scale_;
 };
 
+// ============================================================================
+// 14. Metal 3.2 Fused Single-Launch DFlash2 CandidateSelector (Task 4)
+// ============================================================================
+
+struct DFlashSelectParamsHost {
+  int32_t B;
+  int32_t P;
+  int32_t C;
+  int32_t R;
+  int32_t V;
+  int32_t _pad0;
+};
+
+class RumlxDFlashSelectPrimitive final : public RumlxMetalPrimitive {
+ public:
+  explicit RumlxDFlashSelectPrimitive(mlx::core::Stream stream)
+      : RumlxMetalPrimitive(stream) {}
+
+  const char* name() const override {
+    return "RumlxDFlashSelect";
+  }
+
+  std::vector<mlx::core::Shape> output_shapes(
+      const std::vector<mlx::core::array>& inputs) override {
+    const int B = inputs[0].shape(0);
+    const int P = inputs[0].shape(1);
+    const int C = inputs[0].shape(2);
+    return {
+        mlx::core::Shape{B, P},
+        mlx::core::Shape{B, P, C},
+        mlx::core::Shape{B, P},
+    };
+  }
+
+  bool is_equivalent(const mlx::core::Primitive& other) const override {
+    return dynamic_cast<const RumlxDFlashSelectPrimitive*>(&other) != nullptr;
+  }
+
+  void eval_gpu(
+      const std::vector<mlx::core::array>& inputs,
+      std::vector<mlx::core::array>& outputs) override {
+    auto& enc = command_encoder();
+    std::vector<mlx::core::array> ins;
+    ins.reserve(inputs.size());
+    for (const auto& arr : inputs) {
+      ins.push_back(ensure_row_contiguous(arr, enc));
+    }
+    for (auto& out : outputs) {
+      allocate_output(out);
+    }
+
+    const int B = ins[0].shape(0);
+    const int P = ins[0].shape(1);
+    const int C = ins[0].shape(2);
+    const int R = ins[2].shape(2);
+    const int V = ins[4].shape(0);
+    if (B == 0 || P == 0 || C == 0 || R == 0 || V == 0) {
+      return;
+    }
+    if (C > 32) {
+      throw std::invalid_argument(
+          "RumlxDFlashSelect supports at most C <= 32 candidates");
+    }
+
+    const char* dt_tag = metal_float_dtype_tag(ins[2].dtype());
+    const std::string kname = std::string("rumlx_dflash2_select_") + dt_tag;
+    auto* kernel = get_kernel("rumlx_mlx_base", kname);
+
+    DFlashSelectParamsHost params{};
+    params.B = B;
+    params.P = P;
+    params.C = C;
+    params.R = R;
+    params.V = V;
+
+    enc.set_compute_pipeline_state(kernel);
+    for (int i = 0; i < 8; ++i) {
+      enc.set_input_array(ins[i], i);
+    }
+    enc.set_output_array(outputs[0], 8);
+    enc.set_output_array(outputs[1], 9);
+    enc.set_output_array(outputs[2], 10);
+    enc.set_bytes(params, 11);
+
+    enc.dispatch_threadgroups(
+        MTL::Size(static_cast<NS::UInteger>(B), 1, 1),
+        MTL::Size(32, 16, 1));
+  }
+};
+
+// ============================================================================
+// 15. Metal 3.2 Zero-Copy In-Place Ring-Cache DFlash2 Block Attention (Task 4)
+// ============================================================================
+
+struct DFlashBlockAttnParamsHost {
+  int32_t B_batch;
+  int32_t H;
+  int32_t KV;
+  int32_t B_blk;
+  int32_t C;
+  int32_t D;
+  float scale;
+  int32_t _pad0;
+  int64_t rk_s0;
+  int64_t rk_s1;
+  int64_t rk_s2;
+  int64_t rv_s0;
+  int64_t rv_s1;
+  int64_t rv_s2;
+};
+
+class RumlxDFlashBlockAttnPrimitive final : public RumlxMetalPrimitive {
+ public:
+  RumlxDFlashBlockAttnPrimitive(mlx::core::Stream stream, float scale)
+      : RumlxMetalPrimitive(stream), scale_(scale) {}
+
+  const char* name() const override {
+    return "RumlxDFlashBlockAttn";
+  }
+
+  std::vector<mlx::core::Shape> output_shapes(
+      const std::vector<mlx::core::array>& inputs) override {
+    return {inputs[0].shape()};
+  }
+
+  bool is_equivalent(const mlx::core::Primitive& other) const override {
+    const auto* o = dynamic_cast<const RumlxDFlashBlockAttnPrimitive*>(&other);
+    return o != nullptr && scale_ == o->scale_;
+  }
+
+  void eval_gpu(
+      const std::vector<mlx::core::array>& inputs,
+      std::vector<mlx::core::array>& outputs) override {
+    auto& enc = command_encoder();
+    mlx::core::array q = ensure_row_contiguous(inputs[0], enc);
+    const int C = inputs[1].shape(2);
+    mlx::core::array rk = (C > 0 && inputs[1].ndim() == 4 && inputs[1].strides()[3] == 1)
+        ? inputs[1]
+        : (C > 0 ? ensure_row_contiguous(inputs[1], enc)
+                 : ensure_row_contiguous(inputs[3], enc));
+    mlx::core::array rv = (C > 0 && inputs[2].ndim() == 4 && inputs[2].strides()[3] == 1)
+        ? inputs[2]
+        : (C > 0 ? ensure_row_contiguous(inputs[2], enc)
+                 : ensure_row_contiguous(inputs[4], enc));
+    mlx::core::array pk = ensure_row_contiguous(inputs[3], enc);
+    mlx::core::array pv = ensure_row_contiguous(inputs[4], enc);
+    mlx::core::array mask = ensure_row_contiguous(inputs[5], enc);
+
+    mlx::core::array& out = outputs[0];
+    allocate_output(out);
+
+    const int B_batch = q.shape(0);
+    const int H = q.shape(1);
+    const int B_blk = q.shape(2);
+    const int D = q.shape(3);
+    const int KV = pk.shape(1);
+    if (B_batch == 0 || H == 0 || B_blk == 0 || D == 0) {
+      return;
+    }
+    if (D > 512) {
+      throw std::invalid_argument(
+          "RumlxDFlashBlockAttn supports head_dim D <= 512");
+    }
+
+    const bool use_d256 = (D <= 256);
+    const char* dt_tag = metal_float_dtype_tag(q.dtype());
+    const std::string kname = std::string("rumlx_dflash_block_attention_") +
+        (use_d256 ? "d256_" : "d512_") + dt_tag;
+    auto* kernel = get_kernel("rumlx_mlx_base", kname);
+
+    DFlashBlockAttnParamsHost p{};
+    p.B_batch = B_batch;
+    p.H = H;
+    p.KV = KV;
+    p.B_blk = B_blk;
+    p.C = C;
+    p.D = D;
+    p.scale = scale_;
+    p.rk_s0 = (C > 0) ? rk.strides()[0] : 0;
+    p.rk_s1 = (C > 0) ? rk.strides()[1] : 0;
+    p.rk_s2 = (C > 0) ? rk.strides()[2] : 0;
+    p.rv_s0 = (C > 0) ? rv.strides()[0] : 0;
+    p.rv_s1 = (C > 0) ? rv.strides()[1] : 0;
+    p.rv_s2 = (C > 0) ? rv.strides()[2] : 0;
+
+    enc.set_compute_pipeline_state(kernel);
+    enc.set_input_array(q, 0);
+    enc.set_input_array(rk, 1);
+    enc.set_input_array(rv, 2);
+    enc.set_input_array(pk, 3);
+    enc.set_input_array(pv, 4);
+    enc.set_input_array(mask, 5);
+    enc.set_output_array(out, 6);
+    enc.set_bytes(p, 7);
+
+    const NS::UInteger stripes = use_d256 ? 16 : 8;
+    enc.dispatch_threadgroups(
+        MTL::Size(static_cast<NS::UInteger>(H),
+                  static_cast<NS::UInteger>(B_blk),
+                  static_cast<NS::UInteger>(B_batch)),
+        MTL::Size(32, stripes, 1));
+  }
+
+ private:
+  float scale_;
+};
+
 } // namespace rumlx
 
 extern "C" int rumlx_prim_gdn_step_fused(
@@ -2861,6 +3068,92 @@ extern "C" int rumlx_prim_ple_hash_gather_16head(
     return 1;
   } catch (...) {
     mlx_error("rumlx_prim_ple_hash_gather_16head: unknown C++ exception");
+    return 1;
+  }
+}
+
+extern "C" int rumlx_prim_dflash2_select(
+    mlx_array* out_tokens,
+    mlx_array* out_logq,
+    mlx_array* out_conf,
+    const mlx_array cand,
+    const mlx_array unary,
+    const mlx_array proj,
+    const mlx_array anchors,
+    const mlx_array pcb,
+    const mlx_array scb,
+    const mlx_array row_params,
+    const mlx_array uniforms,
+    const mlx_stream s) {
+  try {
+    const auto& acand = mlx_array_get_(cand);
+    const auto& aunary = mlx_array_get_(unary);
+    const auto& aproj = mlx_array_get_(proj);
+    const auto& aanch = mlx_array_get_(anchors);
+    const auto& apcb = mlx_array_get_(pcb);
+    const auto& ascb = mlx_array_get_(scb);
+    const auto& aparams = mlx_array_get_(row_params);
+    const auto& aunif = mlx_array_get_(uniforms);
+    auto stream = mlx_stream_get_(s);
+
+    const int B = acand.shape(0);
+    const int P = acand.shape(1);
+    const int C = acand.shape(2);
+
+    auto prim = std::make_shared<rumlx::RumlxDFlashSelectPrimitive>(stream);
+    auto outputs = mlx::core::array::make_arrays(
+        {
+            mlx::core::Shape{B, P},
+            mlx::core::Shape{B, P, C},
+            mlx::core::Shape{B, P},
+        },
+        {mlx::core::int32, mlx::core::float32, mlx::core::float32},
+        prim,
+        {acand, aunary, aproj, aanch, apcb, ascb, aparams, aunif});
+
+    mlx_array_set_(*out_tokens, std::move(outputs[0]));
+    mlx_array_set_(*out_logq, std::move(outputs[1]));
+    mlx_array_set_(*out_conf, std::move(outputs[2]));
+    return 0;
+  } catch (const std::exception& e) {
+    mlx_error(e.what());
+    return 1;
+  } catch (...) {
+    mlx_error("rumlx_prim_dflash2_select: unknown C++ exception");
+    return 1;
+  }
+}
+
+extern "C" int rumlx_prim_dflash_block_attention(
+    mlx_array* out,
+    const mlx_array q,
+    const mlx_array rk,
+    const mlx_array rv,
+    const mlx_array pk,
+    const mlx_array pv,
+    const mlx_array mask,
+    float scale,
+    const mlx_stream s) {
+  try {
+    const auto& aq = mlx_array_get_(q);
+    const auto& ark = mlx_array_get_(rk);
+    const auto& arv = mlx_array_get_(rv);
+    const auto& apk = mlx_array_get_(pk);
+    const auto& apv = mlx_array_get_(pv);
+    const auto& amask = mlx_array_get_(mask);
+    auto stream = mlx_stream_get_(s);
+
+    auto prim = std::make_shared<rumlx::RumlxDFlashBlockAttnPrimitive>(stream, scale);
+    auto outputs = mlx::core::array::make_arrays(
+        {aq.shape()}, {aq.dtype()}, prim, {aq, ark, arv, apk, apv, amask});
+
+    mlx_array_set_(*out, std::move(outputs[0]));
+    return 0;
+  } catch (const std::exception& e) {
+    mlx_error(e.what());
+    return 1;
+  } catch (...) {
+    mlx_error("rumlx_prim_dflash_block_attention: unknown C++ exception");
     return 1;
   }
 }

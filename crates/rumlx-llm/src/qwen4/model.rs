@@ -26,8 +26,8 @@ use rumlx_core::{GraphEdge, GraphNode, ModelGraphSpec, TraceRegistry};
 use rumlx_mlx::{
     BatchKvCache, DeltaNetCache, Dtype, Embedding, GatedDeltaNetConfig, GatedDeltaNetLayer, Linear,
     MaybeQuantizedEmbedding, MaybeQuantizedLinear, MlxArray, MlxError, MoeLayer, OutputGateAct,
-    QmmDispatchMode, RmsNormGated, SafetensorsLoader, async_eval, current_qmm_dispatch_mode, eval,
-    ops, safe_clear_cache, with_qmm_dispatch_mode,
+    QmmDispatchMode, RmsNormGated, SafetensorsLoader, VerifyTree, async_eval,
+    current_qmm_dispatch_mode, eval, ops, safe_clear_cache, with_qmm_dispatch_mode,
 };
 
 /// Lightweight inter-layer `async_eval` cadence across the 40-layer Qwen4 backbone so
@@ -444,6 +444,54 @@ impl Qwen4Cache {
         self.mrope_position_delta = 0;
     }
 
+    /// Deep-copies every layer cache (DeltaNet, PLE, QSA KV + Indexer) into an isolated cache.
+    pub fn deep_copy(&self) -> Result<Self, MlxError> {
+        let mut layers = Vec::with_capacity(self.layers.len());
+        for l in &self.layers {
+            layers.push(l.deep_copy()?);
+        }
+        Ok(Self {
+            layers,
+            mrope_position_delta: self.mrope_position_delta,
+            kv_bits: self.kv_bits,
+            max_context: self.max_context,
+        })
+    }
+
+    /// Commits a possibly non-contiguous accepted [`VerifyTree`] path `accepted_rows`
+    /// (e.g. `[0, 1, 5, 11]`) across every backbone layer:
+    /// - GDN layers gather accepted `(k, v, decay, beta)` & raw `qkv` and replay/compact `conv_state`.
+    /// - PLE layers gather accepted `token_history` + `dilation=3` `conv_state` (len 9).
+    /// - QSA layers compact KV storage and re-compress ONLY accepted keys in `QsaIndexer`
+    ///   (`compress_ratio = 4`) with zero sibling contamination.
+    pub fn commit_accepted_path(&mut self, accepted_rows: &[usize]) -> Result<(), MlxError> {
+        if accepted_rows.is_empty() {
+            return Err(MlxError::InvalidArg(
+                "Qwen4Cache::commit_accepted_path requires non-empty accepted_rows".into(),
+            ));
+        }
+        for layer in &mut self.layers {
+            match layer {
+                LayerCache::Linear(dn_layer) => {
+                    if dn_layer.deltanet.has_deferred_verify()
+                        || dn_layer.deltanet.speculative_snapshot.is_some()
+                    {
+                        dn_layer.deltanet.commit_accepted_path(accepted_rows)?;
+                    }
+                    if let Some(ple) = dn_layer.ple.as_mut()
+                        && ple.speculative_snapshot.is_some()
+                    {
+                        ple.commit_accepted_path(accepted_rows)?;
+                    }
+                }
+                LayerCache::Full(qsa_cache) => {
+                    qsa_cache.commit_accepted_path(accepted_rows)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn estimated_nbytes(&self, config: &Qwen4TextConfig) -> u64 {
         let mut total = 0u64;
         for layer in &self.layers {
@@ -710,6 +758,7 @@ impl BatchQwen4Cache {
                     layers.push(LayerCache::Full(QsaCache {
                         kv: QsaKvStorage::Full(single_kv),
                         indexer: crate::qwen4::qsa::QsaIndexerCache::new(),
+                        tree_verify_kv: None,
                     }));
                 }
                 BatchLayerCache::Linear(dn) => {
@@ -1121,6 +1170,299 @@ impl DecoderLayer {
             tracked_experts,
             captured_attn_in,
         ))
+    }
+
+    /// Executes one decoder layer over a [`VerifyTree`] with exact ancestor-chain
+    /// backtracking across PLE (`dilation=3`), GDN (`conv1d(K=4)` + recurrence), and
+    /// QSA (`base + depth[r]` RoPE + 32-bit `ancestors` mask + deferred Indexer ingest).
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    pub fn forward_with_verify_tree(
+        &self,
+        hidden_states: &MlxArray,
+        incoming_pending: Option<(&MlxArray, &MlxArray)>,
+        ple_host_ids: Option<&[i64]>,
+        ple_layer: Option<&Qwen4PleLayer>,
+        cache: &mut LayerCache,
+        tree: &VerifyTree,
+        mrope_position_delta: i32,
+        capture_attn_in: bool,
+        trace: Option<&TraceRegistry>,
+        layer_node_id: usize,
+        ple_node_id: Option<usize>,
+    ) -> Result<(MlxArray, MlxArray, MlxArray, Option<MlxArray>, Option<MlxArray>), MlxError> {
+        let (h_for_attn, pending_for_attn) = if let (Some(ple), Some(ids)) = (ple_layer, ple_host_ids)
+        {
+            let h_mat = match incoming_pending {
+                Some((blk, beta)) => inject_residual(hidden_states, blk, beta)?,
+                None => hidden_states.clone(),
+            };
+            if let (Some(tr), Some(pid)) = (trace, ple_node_id) {
+                tr.inc_node(pid);
+            }
+            let ple_cache = match cache {
+                LayerCache::Linear(c) => c.ple.get_or_insert_with(PleCache::new),
+                LayerCache::Full(_) => {
+                    return Err(MlxError::InvalidArg(
+                        "PLE is only supported on linear_attention layers".into(),
+                    ));
+                }
+            };
+            let delta = ple.forward_with_verify_tree(&h_mat, ids, Some(ple_cache), tree)?;
+            (h_mat.add(&delta)?, None)
+        } else {
+            (hidden_states.clone(), incoming_pending)
+        };
+
+        if let Some(tr) = trace {
+            tr.inc_node(layer_node_id);
+        }
+
+        let (attn_in, attn_inject, h_pre_attn) = self
+            .attn_hyper_connection
+            .forward_branch_with_deferred(
+                &h_for_attn,
+                pending_for_attn.map(|(b, _)| b),
+                pending_for_attn.map(|(_, w)| w),
+            )?;
+        let captured_attn_in = if capture_attn_in {
+            Some(attn_in.clone())
+        } else {
+            None
+        };
+        let attn_out = match (&self.attention, cache) {
+            (AttentionBlock::Linear(dn), LayerCache::Linear(c)) => {
+                dn.forward_verify_deferred_with_tree(&attn_in, &mut c.deltanet, Some(tree))?
+            }
+            (AttentionBlock::Full(qsa), LayerCache::Full(c)) => {
+                qsa.forward_with_verify_tree(&attn_in, c, tree, mrope_position_delta)?
+            }
+            _ => {
+                return Err(MlxError::InvalidArg(format!(
+                    "cache/layer type mismatch at layer {}",
+                    self.layer_idx
+                )));
+            }
+        };
+
+        let (mlp_in, mlp_inject, h_after_attn) = self
+            .mlp_hyper_connection
+            .forward_branch_with_deferred(&h_pre_attn, Some(&attn_out), Some(&attn_inject))?;
+        let moe_out = self.mlp.forward_with_indices(&mlp_in)?;
+        let tracked_experts = if trace.is_some_and(TraceRegistry::expert_tracing_enabled) {
+            Some(moe_out.topk_indices)
+        } else {
+            None
+        };
+
+        Ok((
+            h_after_attn,
+            moe_out.hidden,
+            mlp_inject,
+            tracked_experts,
+            captured_attn_in,
+        ))
+    }
+
+    /// Executes one decoder layer for Lightning MTP multi-request shared verification (`B >= 1`):
+    /// ALL linear projections (`attn_hyper_connection`, GDN 4-way `in_proj_*` & `out_proj`,
+    /// QSA grouped `q/k/v/indexer` & `o_proj`, `mlp_hyper_connection`, 256-expert `MoE`) run
+    /// in ONE shared `[B, max_w, ...]` pass while each UID keeps its own independent
+    /// `PleCache`, `DeltaNetCache`, `QsaCache` (including quantized KV), and `QsaIndexer`!
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    pub fn forward_verify_batch_shared(
+        &self,
+        hidden_states: &MlxArray,
+        incoming_pending: Option<(&MlxArray, &MlxArray)>,
+        per_req_ple_ids: &[Vec<i64>],
+        ple_layer: Option<&Qwen4PleLayer>,
+        caches: &mut [&mut LayerCache],
+        mrope_deltas: &[i32],
+        window_lens: &[usize],
+        trace: Option<&TraceRegistry>,
+        layer_node_id: usize,
+        ple_node_id: Option<usize>,
+    ) -> Result<(MlxArray, MlxArray, MlxArray, Option<MlxArray>), MlxError> {
+        let batch = caches.len();
+        let max_w = hidden_states.dim(1);
+
+        // 1. Optional Layer-1 PLE per UID (each UID has its own token history & conv_state)
+        let (h_for_attn, pending_for_attn) = if let Some(ple) = ple_layer {
+            let h_mat = match incoming_pending {
+                Some((blk, beta)) => inject_residual(hidden_states, blk, beta)?,
+                None => hidden_states.clone(),
+            };
+            if let (Some(tr), Some(pid)) = (trace, ple_node_id) {
+                tr.inc_node(pid);
+            }
+            let hc_dim = h_mat.dim(2);
+            let mut deltas = Vec::with_capacity(batch);
+            for (b, cache_b) in caches.iter_mut().enumerate() {
+                let wb = window_lens[b] as i32;
+                let h_b = h_mat
+                    .slice_axis(0, b as i32, b as i32 + 1)?
+                    .slice_axis(1, 0, wb)?;
+                let ple_cache = match cache_b {
+                    LayerCache::Linear(c) => c.ple.get_or_insert_with(PleCache::new),
+                    LayerCache::Full(_) => {
+                        return Err(MlxError::InvalidArg(
+                            "PLE is only supported on linear_attention layers".into(),
+                        ));
+                    }
+                };
+                let mut delta_b =
+                    ple.forward_with_host_ids(&h_b, &per_req_ple_ids[b], Some(ple_cache), true)?;
+                if wb < max_w {
+                    let pad = MlxArray::zeros(&[1, max_w - wb, hc_dim], delta_b.dtype())?;
+                    delta_b = ops::concatenate(&[&delta_b, &pad], 1)?;
+                }
+                deltas.push(delta_b);
+            }
+            let d_refs: Vec<&MlxArray> = deltas.iter().collect();
+            let full_delta = if batch == 1 {
+                deltas.pop().unwrap()
+            } else {
+                ops::concatenate(&d_refs, 0)?
+            };
+            (h_mat.add(&full_delta)?, None)
+        } else {
+            (hidden_states.clone(), incoming_pending)
+        };
+
+        if let Some(tr) = trace {
+            tr.inc_node(layer_node_id);
+        }
+
+        // 2. Shared HC pre-attention projection across all B requests
+        let (attn_in, attn_inject, h_pre_attn) = self
+            .attn_hyper_connection
+            .forward_branch_with_deferred(
+                &h_for_attn,
+                pending_for_attn.map(|(b, _)| b),
+                pending_for_attn.map(|(_, w)| w),
+            )?;
+
+        // 3. Shared linear projections + per-UID independent recurrent/KV/Indexer states!
+        let attn_out = match &self.attention {
+            AttentionBlock::Linear(dn) => {
+                let (qkv, z, a, b_gate) = dn.project_inputs_grouped(&attn_in)?;
+                let in_dt = attn_in.dtype();
+                let val_dim = dn.config.value_dim();
+                let mut flats = Vec::with_capacity(batch);
+                for (b, cache_b) in caches.iter_mut().enumerate() {
+                    let LayerCache::Linear(c) = cache_b else {
+                        return Err(MlxError::InvalidArg(format!(
+                            "cache/layer mismatch at linear layer {} row {b}",
+                            self.layer_idx
+                        )));
+                    };
+                    let wb = window_lens[b] as i32;
+                    let qkv_b = qkv
+                        .slice_axis(0, b as i32, b as i32 + 1)?
+                        .slice_axis(1, 0, wb)?;
+                    let z_b = z
+                        .slice_axis(0, b as i32, b as i32 + 1)?
+                        .slice_axis(1, 0, wb)?;
+                    let a_b = a
+                        .slice_axis(0, b as i32, b as i32 + 1)?
+                        .slice_axis(1, 0, wb)?;
+                    let bg_b = b_gate
+                        .slice_axis(0, b as i32, b as i32 + 1)?
+                        .slice_axis(1, 0, wb)?;
+                    let mut flat_b = dn.forward_verify_deferred_from_projected_with_tree(
+                        &qkv_b,
+                        &z_b,
+                        &a_b,
+                        &bg_b,
+                        in_dt,
+                        &mut c.deltanet,
+                        None,
+                    )?;
+                    if wb < max_w {
+                        let pad = MlxArray::zeros(&[1, max_w - wb, val_dim], flat_b.dtype())?;
+                        flat_b = ops::concatenate(&[&flat_b, &pad], 1)?;
+                    }
+                    flats.push(flat_b);
+                }
+                let f_refs: Vec<&MlxArray> = flats.iter().collect();
+                let flat_all = if batch == 1 {
+                    flats.pop().unwrap()
+                } else {
+                    ops::concatenate(&f_refs, 0)?
+                };
+                dn.out_proj.forward(&flat_all)?
+            }
+            AttentionBlock::Full(qsa) => {
+                let (q_proj_out, k_proj_out, v_proj_out, idx_proj_outs) =
+                    qsa.project_qkv_and_indexer(&attn_in)?;
+                let out_dim = qsa.n_heads * qsa.head_dim;
+                let mut gated_rows = Vec::with_capacity(batch);
+                for (b, cache_b) in caches.iter_mut().enumerate() {
+                    let LayerCache::Full(c) = cache_b else {
+                        return Err(MlxError::InvalidArg(format!(
+                            "cache/layer mismatch at full layer {} row {b}",
+                            self.layer_idx
+                        )));
+                    };
+                    let wb = window_lens[b] as i32;
+                    let q_b = q_proj_out
+                        .slice_axis(0, b as i32, b as i32 + 1)?
+                        .slice_axis(1, 0, wb)?;
+                    let k_b = k_proj_out
+                        .slice_axis(0, b as i32, b as i32 + 1)?
+                        .slice_axis(1, 0, wb)?;
+                    let v_b = v_proj_out
+                        .slice_axis(0, b as i32, b as i32 + 1)?
+                        .slice_axis(1, 0, wb)?;
+                    let idx_b = match &idx_proj_outs {
+                        Some((iq, ik)) => Some((
+                            iq.slice_axis(0, b as i32, b as i32 + 1)?
+                                .slice_axis(1, 0, wb)?,
+                            ik.slice_axis(0, b as i32, b as i32 + 1)?
+                                .slice_axis(1, 0, wb)?,
+                        )),
+                        None => None,
+                    };
+                    let rope_off = c.kv.offset() as i32 + mrope_deltas[b];
+                    let mut gated_b = qsa.attend_from_projected(
+                        &q_b,
+                        &k_b,
+                        &v_b,
+                        idx_b.as_ref().map(|(iq, ik)| (iq, ik)),
+                        c,
+                        QsaRopeInput::Offset(rope_off),
+                        mrope_deltas[b],
+                        true,
+                        None,
+                        false,
+                    )?;
+                    if wb < max_w {
+                        let pad = MlxArray::zeros(&[1, max_w - wb, out_dim], gated_b.dtype())?;
+                        gated_b = ops::concatenate(&[&gated_b, &pad], 1)?;
+                    }
+                    gated_rows.push(gated_b);
+                }
+                let g_refs: Vec<&MlxArray> = gated_rows.iter().collect();
+                let gated_all = if batch == 1 {
+                    gated_rows.pop().unwrap()
+                } else {
+                    ops::concatenate(&g_refs, 0)?
+                };
+                qsa.o_proj.forward(&gated_all)?
+            }
+        };
+
+        // 4. Shared HC + 256-expert MoE + shared expert MLP across all B requests!
+        let (mlp_in, mlp_inject, h_after_attn) = self
+            .mlp_hyper_connection
+            .forward_branch_with_deferred(&h_pre_attn, Some(&attn_out), Some(&attn_inject))?;
+        let moe_out = self.mlp.forward_with_indices(&mlp_in)?;
+        let tracked_experts = if trace.is_some_and(TraceRegistry::expert_tracing_enabled) {
+            Some(moe_out.topk_indices)
+        } else {
+            None
+        };
+
+        Ok((h_after_attn, moe_out.hidden, mlp_inject, tracked_experts))
     }
 
     /// Batched `B >= 1` decode step for continuous batching (`BatchLayerCache`).
@@ -2026,6 +2368,276 @@ impl Qwen4Model {
         } else {
             run_backbone()
         }
+    }
+
+    /// Runs a full [`VerifyTree`] verification forward pass over `token_ids` (`len == tree.valid_rows`),
+    /// enforcing:
+    /// - MRoPE positions `base + tree.depth[r]`
+    /// - QSA 32-bit `tree.ancestors` sibling masking + NO sibling branch entering `compress_ratio=4` Indexer
+    /// - GDN `conv1d(K=4)` and delta-rule recurrence along `tree.parent`
+    /// - PLE 3-gram hashing and `dilation=3, K=4` dilated conv along `tree.parent`.
+    ///
+    /// Call [`Qwen4Cache::commit_accepted_path`] (or `speculative::commit_accepted_path`) afterwards
+    /// with the accepted root-to-node row indices (e.g. `[0, 1, 5, 11]`).
+    pub fn forward_tokens_with_verify_tree(
+        &self,
+        token_ids: &[u32],
+        cache: &mut Qwen4Cache,
+        tree: &VerifyTree,
+        trace: Option<&TraceRegistry>,
+    ) -> Result<ForwardOutput, MlxError> {
+        let seq_len = token_ids.len();
+        tree.validate(seq_len)?;
+        if tree.is_linear_chain() {
+            return self.forward_tokens(token_ids, cache, true, trace);
+        }
+        if cache.layers.len() != self.layers.len() {
+            return Err(MlxError::InvalidArg(format!(
+                "Qwen4Cache has {} layers, expected {}",
+                cache.layers.len(),
+                self.layers.len()
+            )));
+        }
+        cache.check_capacity(seq_len)?;
+
+        let ids_i32: Vec<i32> = token_ids.iter().map(|&t| t as i32).collect();
+        let ids_arr = MlxArray::from_slice_i32(&ids_i32, &[1, seq_len as i32])?;
+        let inputs_embeds = self.embed_tokens(&ids_arr)?;
+        let ple_host_ids: Vec<i64> = token_ids.iter().map(|&t| t as i64).collect();
+
+        let arm_verify_fast = current_qmm_dispatch_mode() == QmmDispatchMode::Normal;
+        let mut run_tree = || -> Result<ForwardOutput, MlxError> {
+            let mut h = expand_streams(&inputs_embeds, self.config.text_config.hc_count)?;
+            let mut pending: Option<(MlxArray, MlxArray)> = None;
+            let mut captured_pre_mixer: Option<MlxArray> = None;
+            let dflash_ids: Option<&[usize]> =
+                self.dflash.as_ref().map(|d| d.target_layer_ids.as_slice());
+            let mut dflash_by_layer: BTreeMap<usize, MlxArray> = BTreeMap::new();
+            let mrope_delta = cache.mrope_position_delta;
+            let mut expert_indices = Vec::new();
+            let n_layers = self.layers.len();
+
+            for (i, (layer, layer_cache)) in
+                self.layers.iter().zip(cache.layers.iter_mut()).enumerate()
+            {
+                let ple = self.ple_layers.get(&i);
+                let node_id = self.graph_ids.layers[i];
+                let capture_prev_dflash =
+                    i > 0 && dflash_ids.is_some_and(|ids| ids.contains(&(i - 1)));
+                let (h_after_attn, mlp_out, mlp_beta, topk_opt, captured_attn_in) = layer
+                    .forward_with_verify_tree(
+                        &h,
+                        pending.as_ref().map(|(o, b)| (o, b)),
+                        Some(&ple_host_ids),
+                        ple,
+                        layer_cache,
+                        tree,
+                        mrope_delta,
+                        capture_prev_dflash,
+                        trace,
+                        node_id,
+                        self.graph_ids.ple,
+                    )?;
+                h = h_after_attn;
+                pending = Some((mlp_out, mlp_beta));
+                if let Some(topk) = topk_opt {
+                    expert_indices.push((node_id, topk));
+                }
+                if let Some(mixed_attn_in) = captured_attn_in {
+                    dflash_by_layer.insert(i - 1, mixed_attn_in);
+                }
+                if self.mtp_hidden_layer_idx == Some(i) {
+                    if let Some((blk, beta)) = pending.take() {
+                        h = inject_residual(&h, &blk, &beta)?;
+                    }
+                    captured_pre_mixer = Some(h.clone());
+                }
+                if (i + 1) % BACKBONE_ASYNC_EVAL_INTERVAL == 0 && i + 1 < n_layers {
+                    if let Some((ref blk, ref beta)) = pending {
+                        async_eval(&[&h, blk, beta])?;
+                    } else {
+                        async_eval(&[&h])?;
+                    }
+                }
+            }
+
+            if let Some(tr) = trace {
+                tr.inc_node(self.graph_ids.lm_head);
+            }
+            let (hidden_states, final_h) =
+                self.hyper_connection_mixer.forward_mix_with_deferred(
+                    &h,
+                    pending.as_ref().map(|(o, _)| o),
+                    pending.as_ref().map(|(_, b)| b),
+                )?;
+            let last_layer_idx = self.layers.len().saturating_sub(1);
+            if !self.layers.is_empty()
+                && dflash_ids.is_some_and(|ids| ids.contains(&last_layer_idx))
+            {
+                dflash_by_layer.insert(last_layer_idx, hidden_states.clone());
+            }
+            let logits = self.apply_lm_head(&hidden_states)?;
+            let dflash_target_hiddens = if let Some(ids) = dflash_ids {
+                let mut ordered = Vec::with_capacity(ids.len());
+                for &id in ids {
+                    if let Some(feat) = dflash_by_layer.get(&id) {
+                        ordered.push(feat.clone());
+                    }
+                }
+                if ordered.len() == ids.len() && !ordered.is_empty() {
+                    if ordered.len() == 1 {
+                        Some(ordered.pop().unwrap())
+                    } else {
+                        let refs: Vec<&MlxArray> = ordered.iter().collect();
+                        Some(ops::concatenate(&refs, -1)?)
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let hc_hidden = captured_pre_mixer.unwrap_or(final_h);
+            Ok(ForwardOutput {
+                logits,
+                hidden_states,
+                hc_hidden,
+                dflash_target_hiddens,
+                expert_indices,
+            })
+        };
+
+        if arm_verify_fast {
+            with_qmm_dispatch_mode(QmmDispatchMode::VerifyFast, run_tree)
+        } else {
+            run_tree()
+        }
+    }
+
+    /// Lightning MTP multi-request shared verification across `B >= 1` concurrent requests:
+    /// shares all heavy linear projections, HC streams, 256-expert MoE, and `lm_head` in ONE
+    /// batched forward armed with `dispatch_mode` (`VerifyFast` or `VerifyRowExact`), while
+    /// maintaining strictly independent per-UID `QsaIndexer`, KV cache, GDN, and PLE states.
+    #[allow(clippy::type_complexity)]
+    pub fn forward_verify_batch_shared(
+        &self,
+        token_windows: &[&[u32]],
+        caches: &mut [&mut Qwen4Cache],
+        dispatch_mode: QmmDispatchMode,
+        trace: Option<&TraceRegistry>,
+    ) -> Result<(Vec<MlxArray>, Vec<MlxArray>, Vec<(usize, MlxArray)>), MlxError> {
+        let batch = token_windows.len();
+        if batch == 0 || batch != caches.len() {
+            return Err(MlxError::InvalidArg(format!(
+                "forward_verify_batch_shared invalid batch: windows={batch}, caches={}",
+                caches.len()
+            )));
+        }
+        let mut window_lens = Vec::with_capacity(batch);
+        let mut max_w = 0usize;
+        for (b, (&win, cache)) in token_windows.iter().zip(caches.iter()).enumerate() {
+            if win.is_empty() {
+                return Err(MlxError::InvalidArg(format!(
+                    "forward_verify_batch_shared empty window at row {b}"
+                )));
+            }
+            if cache.layers.len() != self.layers.len() {
+                return Err(MlxError::InvalidArg(format!(
+                    "forward_verify_batch_shared cache[{b}] layers ({}) != model layers ({})",
+                    cache.layers.len(),
+                    self.layers.len()
+                )));
+            }
+            cache.check_capacity(win.len())?;
+            window_lens.push(win.len());
+            max_w = max_w.max(win.len());
+        }
+
+        let mut flat_ids = vec![0i32; batch * max_w];
+        let mut per_req_ple_ids = Vec::with_capacity(batch);
+        for (b, &win) in token_windows.iter().enumerate() {
+            let mut ple_row = Vec::with_capacity(win.len());
+            for (t, &tok) in win.iter().enumerate() {
+                flat_ids[b * max_w + t] = tok as i32;
+                ple_row.push(tok as i64);
+            }
+            per_req_ple_ids.push(ple_row);
+        }
+        let ids_arr = MlxArray::from_slice_i32(&flat_ids, &[batch as i32, max_w as i32])?;
+        let mrope_deltas: Vec<i32> = caches.iter().map(|c| c.mrope_position_delta).collect();
+
+        with_qmm_dispatch_mode(dispatch_mode, || {
+            let inputs_embeds = self.embed_tokens(&ids_arr)?;
+            let mut h = expand_streams(&inputs_embeds, self.config.text_config.hc_count)?;
+            let mut pending: Option<(MlxArray, MlxArray)> = None;
+            let mut captured_pre_mixer: Option<MlxArray> = None;
+            let mut expert_indices = Vec::new();
+            let n_layers = self.layers.len();
+
+            for (i, layer) in self.layers.iter().enumerate() {
+                let ple = self.ple_layers.get(&i);
+                let node_id = self.graph_ids.layers[i];
+                let mut layer_caches: Vec<&mut LayerCache> =
+                    caches.iter_mut().map(|c| &mut c.layers[i]).collect();
+                let (h_after_attn, mlp_out, mlp_beta, topk_opt) = layer
+                    .forward_verify_batch_shared(
+                        &h,
+                        pending.as_ref().map(|(o, b)| (o, b)),
+                        &per_req_ple_ids,
+                        ple,
+                        &mut layer_caches,
+                        &mrope_deltas,
+                        &window_lens,
+                        trace,
+                        node_id,
+                        self.graph_ids.ple,
+                    )?;
+                h = h_after_attn;
+                pending = Some((mlp_out, mlp_beta));
+                if let Some(topk) = topk_opt {
+                    expert_indices.push((node_id, topk));
+                }
+                if self.mtp_hidden_layer_idx == Some(i) {
+                    if let Some((blk, beta)) = pending.take() {
+                        h = inject_residual(&h, &blk, &beta)?;
+                    }
+                    captured_pre_mixer = Some(h.clone());
+                }
+                if (i + 1) % BACKBONE_ASYNC_EVAL_INTERVAL == 0 && i + 1 < n_layers {
+                    if let Some((ref blk, ref beta)) = pending {
+                        async_eval(&[&h, blk, beta])?;
+                    } else {
+                        async_eval(&[&h])?;
+                    }
+                }
+            }
+
+            if let Some(tr) = trace {
+                tr.inc_node(self.graph_ids.lm_head);
+            }
+            let (hidden_states, final_h) =
+                self.hyper_connection_mixer.forward_mix_with_deferred(
+                    &h,
+                    pending.as_ref().map(|(o, _)| o),
+                    pending.as_ref().map(|(_, b)| b),
+                )?;
+            let logits_all = self.apply_lm_head(&hidden_states)?;
+            let hc_all = captured_pre_mixer.unwrap_or(final_h);
+
+            let mut per_req_logits = Vec::with_capacity(batch);
+            let mut per_req_hc = Vec::with_capacity(batch);
+            for (b, &wb) in window_lens.iter().enumerate() {
+                let lb = logits_all
+                    .slice_axis(0, b as i32, b as i32 + 1)?
+                    .slice_axis(1, 0, wb as i32)?;
+                let hcb = hc_all
+                    .slice_axis(0, b as i32, b as i32 + 1)?
+                    .slice_axis(1, 0, wb as i32)?;
+                per_req_logits.push(lb);
+                per_req_hc.push(hcb);
+            }
+            Ok((per_req_logits, per_req_hc, expert_indices))
+        })
     }
 
     /// Rolls back all backbone layer caches (30 DeltaNet via zero-trace `commit_deferred` +

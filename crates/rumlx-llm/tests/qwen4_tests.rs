@@ -4883,3 +4883,1549 @@ fn test_ple_16head_gpu_hash_concat_matches_cpu_with_dedicated_ple_eos() {
         assert!(ple_gpu_hash_gather_dispatch_count() >= 1);
     }
 }
+
+// ============================================================================
+// Phase 1 — Task 4: Unified Speculative Decoding Engine TDD Tests
+// ============================================================================
+
+#[test]
+fn test_coarse_draft_head_quantized_rescore_per_request_and_disables_non_affine() {
+    use rumlx_llm::speculative::{
+        CoarseDraftHead, coarse_rescore_quantized_dispatch_count,
+        reset_coarse_rescore_quantized_dispatch_count,
+    };
+    use rumlx_mlx::{
+        Dtype, GpuSamplingConfig, Linear, MaybeQuantizedLinear, QuantMode, QuantizedLinear, eval,
+        ops,
+    };
+
+    let _guard = mlx_lock();
+    ops::random_seed(4101).unwrap();
+
+    let vocab = 512i32;
+    let hidden = 256i32;
+    let top_k = 64usize;
+
+    let w_f32 = ops::random_normal(&[vocab, hidden], Dtype::Float32, 0.0, 0.08, None).unwrap();
+    let w_bf16 = w_f32.astype(Dtype::BFloat16).unwrap();
+
+    // 1. Dense lm_head -> builds 3-bit GS128 CoarseDraftHead & rescores accurately (< 1e-3)
+    let dense_head = MaybeQuantizedLinear::Dense(Linear::from_weights(w_bf16.clone(), None));
+    let coarse_dense = CoarseDraftHead::build(&dense_head)
+        .unwrap()
+        .expect("Dense lm_head must build CoarseDraftHead");
+    assert_eq!(coarse_dense.coarse_bits(), 3);
+    assert_eq!(coarse_dense.coarse_group_size(), 128);
+
+    let x_b2 = ops::random_normal(&[2, 1, hidden], Dtype::Float32, 0.0, 0.5, None)
+        .unwrap()
+        .astype(Dtype::BFloat16)
+        .unwrap();
+    let full_dense_logits = dense_head
+        .forward(&x_b2)
+        .unwrap()
+        .reshape(&[2, vocab])
+        .unwrap()
+        .astype(Dtype::Float32)
+        .unwrap();
+    let dense_res = coarse_dense
+        .rescore_topk(&x_b2, &dense_head, top_k)
+        .unwrap();
+    eval(&[
+        &full_dense_logits,
+        &dense_res.candidate_ids,
+        &dense_res.exact_logits,
+        &dense_res.sparse_log_probs,
+    ])
+    .unwrap();
+    let ref_dense_sel =
+        ops::take_along_axis(&full_dense_logits, &dense_res.candidate_ids, -1).unwrap();
+    let dense_err = max_abs_diff(&dense_res.exact_logits, &ref_dense_sel);
+    assert!(
+        dense_err < 1e-3,
+        "Dense CoarseDraftHead rescore error must be < 1e-3, got {dense_err:.4e}"
+    );
+
+    // 2. 8-bit GS64 Affine lm_head -> per-request 3-tensor quantized gather rescore (NEVER dense!)
+    let (qw8, qs8, qb8) = ops::quantize(&w_bf16, Some(64), Some(8), "affine").unwrap();
+    let affine_head = MaybeQuantizedLinear::Quantized(QuantizedLinear::from_parts(
+        qw8,
+        qs8,
+        qb8,
+        None,
+        64,
+        8,
+        QuantMode::Affine,
+    ));
+    let coarse_aff = CoarseDraftHead::build(&affine_head)
+        .unwrap()
+        .expect("Affine 8-bit GS64 lm_head must build CoarseDraftHead");
+    assert_eq!(coarse_aff.coarse_bits(), 3);
+    assert_eq!(coarse_aff.coarse_group_size(), 128);
+
+    // Construct two distinct hidden rows so their Top-64 sets differ per request.
+    let x0 = ops::random_normal(&[1, 1, hidden], Dtype::Float32, 0.3, 0.7, None)
+        .unwrap()
+        .astype(Dtype::BFloat16)
+        .unwrap();
+    let x1 = ops::random_normal(&[1, 1, hidden], Dtype::Float32, -0.3, 0.7, None)
+        .unwrap()
+        .astype(Dtype::BFloat16)
+        .unwrap();
+    let x_pair = ops::concatenate(&[&x0, &x1], 0).unwrap();
+
+    reset_coarse_rescore_quantized_dispatch_count();
+    let aff_res = coarse_aff
+        .rescore_topk(&x_pair, &affine_head, top_k)
+        .unwrap();
+    let full_aff_logits = affine_head
+        .forward(&x_pair)
+        .unwrap()
+        .reshape(&[2, vocab])
+        .unwrap()
+        .astype(Dtype::Float32)
+        .unwrap();
+    eval(&[
+        &full_aff_logits,
+        &aff_res.candidate_ids,
+        &aff_res.exact_logits,
+        &aff_res.sparse_log_probs,
+    ])
+    .unwrap();
+    assert!(
+        coarse_rescore_quantized_dispatch_count() >= 2,
+        "Affine CoarseDraftHead must execute per-request quantized 3-tensor gather (count={})",
+        coarse_rescore_quantized_dispatch_count()
+    );
+    let ref_aff_sel = ops::take_along_axis(&full_aff_logits, &aff_res.candidate_ids, -1).unwrap();
+    let aff_err = max_abs_diff(&aff_res.exact_logits, &ref_aff_sel);
+    assert!(
+        aff_err < 1e-3,
+        "Affine 8-bit GS64 CoarseDraftHead rescore error must be < 1e-3, got {aff_err:.4e}"
+    );
+    let ids_flat = aff_res.candidate_ids.to_vec_i32().unwrap();
+    assert_ne!(
+        &ids_flat[..top_k],
+        &ids_flat[top_k..],
+        "B=2 requests must select independent per-request Top-64 candidates"
+    );
+
+    // 3. Stochastic speculative sampling returns valid normalized sparse proposal distribution.
+    let rng_key = ops::random_key(4109).unwrap();
+    let scfg = GpuSamplingConfig {
+        temperature: 0.8,
+        top_k: 32,
+        top_p: 0.9,
+        min_p: 0.05,
+        min_tokens_to_keep: 1,
+        ..GpuSamplingConfig::default()
+    };
+    let stoch = coarse_aff
+        .sample_stochastic(&x_pair, &affine_head, top_k, &scfg, &rng_key)
+        .unwrap();
+    eval(&[
+        &stoch.tokens,
+        &stoch.candidate_ids,
+        &stoch.proposal_log_probs,
+    ])
+    .unwrap();
+    let probs = stoch.proposal_log_probs.exp().unwrap();
+    let sums = probs.sum_axis(-1, false).unwrap();
+    eval(&[&sums]).unwrap();
+    for (row_idx, s) in sums.to_vec_f32().unwrap().into_iter().enumerate() {
+        assert!(
+            (s - 1.0).abs() < 1e-3,
+            "stochastic sparse proposal distribution row {row_idx} must sum to 1.0, got {s}"
+        );
+    }
+    let sampled_toks = stoch.tokens.to_vec_u32().unwrap();
+    let cand_ids = stoch.candidate_ids.to_vec_i32().unwrap();
+    for b in 0..2 {
+        let row_cands = &cand_ids[b * top_k..(b + 1) * top_k];
+        assert!(
+            row_cands.contains(&(sampled_toks[b] as i32)),
+            "sampled token {} must belong to request {b}'s sparse candidate set",
+            sampled_toks[b]
+        );
+    }
+
+    // 4. Existing non-Affine modes (Nvfp4, Mxfp4, Mxfp8) MUST return Ok(None) (no Phase-2 enum refs!).
+    for (mode, gs, bits) in [
+        (QuantMode::Nvfp4, 16, 4),
+        (QuantMode::Mxfp4, 32, 4),
+        (QuantMode::Mxfp8, 32, 8),
+    ] {
+        let (qw, qs, qb) = ops::quantize(&w_bf16, Some(gs), Some(bits), mode.as_str()).unwrap();
+        let non_affine = MaybeQuantizedLinear::Quantized(QuantizedLinear::from_parts(
+            qw, qs, qb, None, gs, bits, mode,
+        ));
+        let built = CoarseDraftHead::build(&non_affine).unwrap();
+        assert!(
+            built.is_none(),
+            "CoarseDraftHead::build must return None for non-Affine mode {mode:?}"
+        );
+    }
+}
+
+#[test]
+fn test_dflash2_turbo_linear_only_q4_vocab_global_id_fused_selector_and_predraft() {
+    use rumlx_llm::speculative::{
+        DEFAULT_CAUSAL_DFLASH2_BLOCK, DFlashRingCache, DFlashTurboSession, DraftVocabulary,
+    };
+    use rumlx_mlx::{
+        Dtype, GpuSamplingConfig, Linear, MaybeQuantizedLinear, MlxArray,
+        dflash_block_attention_dispatch_count, dflash_select_fused_dispatch_count, eval, ops,
+        reset_dflash_block_attention_dispatch_count, reset_dflash_select_fused_dispatch_count,
+    };
+
+    let _guard = mlx_lock();
+    ops::random_seed(4201).unwrap();
+
+    let h_dim = 128i32;
+    let vocab = 1024i32;
+    let df_cfg = rumlx_llm::DFlash2Config {
+        hidden_size: h_dim,
+        vocab_size: vocab,
+        draft_vocab_size: None,
+        num_hidden_layers: 2,
+        num_attention_heads: 4,
+        num_key_value_heads: 2,
+        head_dim: 32,
+        intermediate_size: 256,
+        rms_norm_eps: 1e-6,
+        rope_theta: 10_000.0,
+        block_size: 8,
+        is_causal: true,
+        sliding_window: 16,
+        use_sliding_window: true,
+        dflash_config: Some(rumlx_llm::config::DFlash2InnerConfig {
+            block_size: 8,
+            target_layer_ids: vec![0, 1],
+            mask_token_id: (vocab - 1) as u32,
+            conv_kernel_size: 2,
+            conv_group_size: 16,
+            selector_rank: 64,
+            selector_top_k: 16,
+            output_multiplier: 1.0,
+            final_logit_softcapping: Some(30.0),
+        }),
+    };
+
+    let mut dflash = rumlx_llm::DFlash2DraftModel::new_synthetic(df_cfg).unwrap();
+    // Ensure codebooks are BF16 (matching real Qwen4-35B-A3B-DFlash2) before quantization.
+    if let Some(ref mut sel) = dflash.candidate_selector {
+        sel.predecessor_codebook = sel.predecessor_codebook.astype(Dtype::BFloat16).unwrap();
+        sel.successor_codebook = sel.successor_codebook.astype(Dtype::BFloat16).unwrap();
+        eval(&[&sel.predecessor_codebook, &sel.successor_codebook]).unwrap();
+    }
+
+    // 1. Default causal block limit is 4 even when trained block_size == 8.
+    assert_eq!(DEFAULT_CAUSAL_DFLASH2_BLOCK, 4);
+    assert_eq!(
+        dflash.default_causal_block_size(),
+        4,
+        "Causal DFlash2 default block window must be 4"
+    );
+
+    // 2. Linear-only Q4 quantization whitelist (GS64): MUST NOT quantize codebooks, 3D conv, or Norm!
+    let quantized_count = dflash.quantize_linear_layers_only_q4().unwrap();
+    assert!(
+        quantized_count >= 15,
+        "expected fc + 2*7 layer linears quantized, got {quantized_count}"
+    );
+    let sel = dflash.candidate_selector.as_ref().unwrap();
+    assert_eq!(
+        sel.predecessor_codebook.dtype(),
+        Dtype::BFloat16,
+        "candidate_selector.predecessor_codebook MUST remain BF16"
+    );
+    assert_eq!(
+        sel.successor_codebook.dtype(),
+        Dtype::BFloat16,
+        "candidate_selector.successor_codebook MUST remain BF16"
+    );
+    assert!(
+        dflash.has_unquantized_convs_and_norms(),
+        "3D dynamic convs and RMSNorms MUST remain unquantized after quantize_linear_layers_only_q4"
+    );
+
+    // 3. DraftVocabulary 60% pruning + local->global tail ID mapping + fused CandidateSelector parity
+    let lead_end = 576usize; // 64-aligned (~56%)
+    let tail_start = 960usize; // 64-aligned tail of 64 special tokens
+    let draft_vocab = DraftVocabulary::from_ranges(vocab as usize, lead_end, tail_start).unwrap();
+    assert_eq!(draft_vocab.pruned_vocab_size(), lead_end + (vocab as usize - tail_start));
+    // Recent tokens inside subset -> active selection; token in dropped middle -> fallback None!
+    let sel_hit = draft_vocab
+        .select(&[10, 42, (tail_start + 5) as u32])
+        .expect("in-subset tokens must select pruned vocabulary");
+    assert!(
+        draft_vocab.select(&[10, (lead_end + 17) as u32]).is_none(),
+        "out-of-subset token must fall back to full vocabulary"
+    );
+
+    // Build lm_head whose logits peak strongly in the TAIL segment (global IDs tail_start + 3..6)
+    let lm_w_f32 = ops::random_normal(&[vocab, h_dim], Dtype::Float32, 0.0, 0.05, None).unwrap();
+    let lm_w = lm_w_f32.astype(Dtype::BFloat16).unwrap();
+    let lm_head = MaybeQuantizedLinear::Dense(Linear::from_weights(lm_w, None));
+
+    let p_len = 3i32;
+    let draft_h = ops::random_normal(&[1, p_len, h_dim], Dtype::Float32, 0.0, 0.25, None)
+        .unwrap()
+        .astype(Dtype::BFloat16)
+        .unwrap();
+    let mut tail_boost = vec![0.0f32; (p_len * vocab) as usize];
+    let target_tail_ids = [
+        tail_start + 3,
+        tail_start + 11,
+        tail_start + 27,
+    ];
+    for (p, &tid) in target_tail_ids.iter().enumerate() {
+        tail_boost[p * vocab as usize + tid] = 25.0;
+    }
+    let boost_arr = MlxArray::from_slice_f32(&tail_boost, &[1, p_len, vocab]).unwrap();
+    let full_logits = lm_head
+        .forward(&draft_h)
+        .unwrap()
+        .astype(Dtype::Float32)
+        .unwrap()
+        .add(&boost_arr)
+        .unwrap();
+
+    // Extract pruned logits matching [0..lead_end, tail_start..vocab]
+    let lead_l = full_logits.slice_axis(2, 0, lead_end as i32).unwrap();
+    let tail_l = full_logits
+        .slice_axis(2, tail_start as i32, vocab)
+        .unwrap();
+    let pruned_logits = ops::concatenate(&[&lead_l, &tail_l], 2).unwrap();
+
+    let greedy_cfg = GpuSamplingConfig::default();
+    let ref_selected = sel
+        .select_positions(
+            &draft_h,
+            &full_logits,
+            12,
+            &greedy_cfg,
+            Some(30.0),
+            || ops::random_key(1),
+        )
+        .unwrap();
+
+    reset_dflash_select_fused_dispatch_count();
+    let fused_selected = sel
+        .select_positions_fused(
+            &draft_h,
+            &pruned_logits,
+            12,
+            &greedy_cfg,
+            Some(30.0),
+            Some(sel_hit.global_ids()),
+            None,
+        )
+        .unwrap();
+    assert!(
+        dflash_select_fused_dispatch_count() >= 1,
+        "Fused single-launch CandidateSelector Metal kernel must be dispatched"
+    );
+    let ref_toks: Vec<u32> = ref_selected
+        .iter()
+        .map(|s| {
+            eval(&[&s.token]).unwrap();
+            s.token.item_u32().unwrap()
+        })
+        .collect();
+    let fused_toks: Vec<u32> = fused_selected
+        .iter()
+        .map(|s| {
+            eval(&[&s.token]).unwrap();
+            s.token.item_u32().unwrap()
+        })
+        .collect();
+    assert_eq!(
+        fused_toks, ref_toks,
+        "60% DraftVocabulary tail local->global ID mapping + fused CandidateSelector must match full reference"
+    );
+    for (p, &tid) in target_tail_ids.iter().enumerate() {
+        assert_eq!(
+            fused_toks[p], tid as u32,
+            "tail token at pos {p} must map to global ID {tid}, not local offset"
+        );
+    }
+
+    // Stochastic fused selector parity check (< 1e-3 on candidate logq)
+    let stoch_cfg = GpuSamplingConfig {
+        temperature: 0.7,
+        top_k: 8,
+        top_p: 0.9,
+        min_p: 0.05,
+        min_tokens_to_keep: 1,
+        ..GpuSamplingConfig::default()
+    };
+    let ref_stoch = sel
+        .select_positions(
+            &draft_h,
+            &full_logits,
+            12,
+            &stoch_cfg,
+            Some(30.0),
+            || ops::random_key(77),
+        )
+        .unwrap();
+    let fused_stoch = sel
+        .select_positions_fused(
+            &draft_h,
+            &full_logits,
+            12,
+            &stoch_cfg,
+            Some(30.0),
+            None,
+            Some(&MlxArray::from_slice_f32(&[0.25, 0.5, 0.75], &[1, p_len]).unwrap()),
+        )
+        .unwrap();
+    // Position 0 shares the exact same anchor=12 -> candidate_log_density must match < 1e-3!
+    let ref_lq0 = ref_stoch[0].candidate_log_density.as_ref().unwrap();
+    let fus_lq0 = fused_stoch[0].candidate_log_density.as_ref().unwrap();
+    eval(&[ref_lq0, fus_lq0]).unwrap();
+    let lq_err = max_abs_diff(ref_lq0, fus_lq0);
+    assert!(
+        lq_err < 1e-3,
+        "Fused CandidateSelector stochastic logq must match reference (< 1e-3), got {lq_err:.4e}"
+    );
+
+    // 4. Zero-copy in-place ring cache `block_attention` vs exact CPU FP32 reference (< 1e-5!)
+    //    AND end-to-end `forward_block_ring` vs `RotatingKvCache` `forward_block` across 6 rounds
+    //    including ring wrap-around (> sliding_window=16)!
+    {
+        let dq = ops::random_normal(&[1, 4, 4, 32], Dtype::Float32, 0.0, 0.5, None).unwrap();
+        let drk = ops::random_normal(&[1, 2, 32, 32], Dtype::Float32, 0.0, 0.5, None).unwrap();
+        let drv = ops::random_normal(&[1, 2, 32, 32], Dtype::Float32, 0.0, 0.5, None).unwrap();
+        let dpk = ops::random_normal(&[1, 2, 4, 32], Dtype::Float32, 0.0, 0.5, None).unwrap();
+        let dpv = ops::random_normal(&[1, 2, 4, 32], Dtype::Float32, 0.0, 0.5, None).unwrap();
+        let mut mv = vec![false; 4 * 36];
+        for r in 0..4 {
+            for j in 0..4 {
+                mv[r * 36 + j] = true;
+            }
+            for j in 0..=r {
+                mv[r * 36 + 32 + j] = true;
+            }
+        }
+        let dm = MlxArray::from_slice_bool(&mv, &[1, 1, 4, 36]).unwrap();
+        let scale = (32.0f32).sqrt().recip();
+        let po = rumlx_mlx::dflash_block_attention_prim(&dq, &drk, &drv, &dpk, &dpv, &dm, scale)
+            .unwrap();
+        eval(&[&po, &dq, &drk, &drv, &dpk, &dpv]).unwrap();
+        let qv = dq.to_vec_f32().unwrap();
+        let rkv = drk.to_vec_f32().unwrap();
+        let rvv = drv.to_vec_f32().unwrap();
+        let pkv = dpk.to_vec_f32().unwrap();
+        let pvv = dpv.to_vec_f32().unwrap();
+        let pv = po.to_vec_f32().unwrap();
+        let mut max_cpu_err = 0.0f32;
+        for h in 0..4usize {
+            let kv = h / 2;
+            for r in 0..4usize {
+                let mut scores = Vec::new();
+                let mut v_ptrs: Vec<&[f32]> = Vec::new();
+                for j in 0..36usize {
+                    if !mv[r * 36 + j] {
+                        continue;
+                    }
+                    let kp = if j < 32 {
+                        &rkv[(kv * 32 + j) * 32..(kv * 32 + j + 1) * 32]
+                    } else {
+                        &pkv[(kv * 4 + (j - 32)) * 32..(kv * 4 + (j - 32) + 1) * 32]
+                    };
+                    let vp = if j < 32 {
+                        &rvv[(kv * 32 + j) * 32..(kv * 32 + j + 1) * 32]
+                    } else {
+                        &pvv[(kv * 4 + (j - 32)) * 32..(kv * 4 + (j - 32) + 1) * 32]
+                    };
+                    let qp = &qv[(h * 4 + r) * 32..(h * 4 + r + 1) * 32];
+                    let dot: f64 = qp
+                        .iter()
+                        .zip(kp.iter())
+                        .map(|(&a, &b)| (a as f64) * (b as f64))
+                        .sum();
+                    scores.push(dot * (scale as f64));
+                    v_ptrs.push(vp);
+                }
+                let mx = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                let exps: Vec<f64> = scores.iter().map(|&s| (s - mx).exp()).collect();
+                let denom: f64 = exps.iter().sum();
+                for d in 0..32usize {
+                    let exact: f64 = exps
+                        .iter()
+                        .zip(v_ptrs.iter())
+                        .map(|(&w, vp)| w * (vp[d] as f64))
+                        .sum::<f64>()
+                        / denom;
+                    let got = pv[(h * 4 + r) * 32 + d];
+                    max_cpu_err = max_cpu_err.max((got - exact as f32).abs());
+                }
+            }
+        }
+        assert!(
+            max_cpu_err < 1e-5,
+            "Metal rumlx_dflash_block_attention F32 kernel must match exact CPU FP64 softmax attention (< 1e-5), got {max_cpu_err:.4e}"
+        );
+    }
+
+    let dflash_f32 = rumlx_llm::DFlash2DraftModel::new_synthetic(dflash.config.clone()).unwrap();
+    let mut ref_cache_f32 = dflash_f32.make_cache();
+    let mut ring_cache_f32 = DFlashRingCache::new(&dflash_f32, Dtype::Float32).unwrap();
+    reset_dflash_block_attention_dispatch_count();
+    for step in 0..6 {
+        let ctx = ops::random_normal(&[1, 4, 2 * h_dim], Dtype::Float32, 0.0, 0.15, None).unwrap();
+        let noise = ops::random_normal(&[1, 4, h_dim], Dtype::Float32, 0.0, 0.15, None).unwrap();
+        let ref_out = dflash_f32
+            .forward_block(&ctx, &noise, &mut ref_cache_f32)
+            .unwrap();
+        let (ring_out, _) = dflash_f32
+            .forward_block_ring(&ctx, &noise, &mut ring_cache_f32, true, None)
+            .unwrap();
+        eval(&[&ref_out, &ring_out]).unwrap();
+        let diff = max_abs_diff(&ref_out, &ring_out);
+        let rv = ref_out.to_vec_f32().unwrap();
+        let gv = ring_out.to_vec_f32().unwrap();
+        let dot: f64 = rv.iter().zip(gv.iter()).map(|(&a, &b)| (a as f64) * (b as f64)).sum();
+        let nr: f64 = rv.iter().map(|&a| (a as f64) * (a as f64)).sum::<f64>().sqrt();
+        let ng: f64 = gv.iter().map(|&a| (a as f64) * (a as f64)).sum::<f64>().sqrt();
+        let cos = dot / (nr * ng).max(1e-12);
+        // M5 Max NAX `fast::scaled_dot_product_attention` differs from exact FP32 by ~5e-4/layer
+        // (~1-2.5e-2 after 2 layers of RmsNorm+SwiGLU+3D conv); verify tight bound + cosine > 0.9999!
+        assert!(
+            diff < 5e-2 && cos > 0.9999,
+            "F32 in-place ring block_attention step {step} must match concat RotatingKvCache reference, diff={diff:.4e} cos={cos:.6}"
+        );
+    }
+    assert!(
+        dflash_block_attention_dispatch_count() >= 12,
+        "Zero-copy in-place ring block_attention Metal kernel must fire on every F32 layer/step (count={})",
+        dflash_block_attention_dispatch_count()
+    );
+
+    let mut ref_cache = dflash.make_cache();
+    let mut ring_cache = DFlashRingCache::new(&dflash, Dtype::BFloat16).unwrap();
+    reset_dflash_block_attention_dispatch_count();
+    for step in 0..6 {
+        let ctx_len = 4i32;
+        let ctx = ops::random_normal(&[1, ctx_len, 2 * h_dim], Dtype::Float32, 0.0, 0.15, None)
+            .unwrap()
+            .astype(Dtype::BFloat16)
+            .unwrap();
+        let noise = ops::random_normal(&[1, 4, h_dim], Dtype::Float32, 0.0, 0.15, None)
+            .unwrap()
+            .astype(Dtype::BFloat16)
+            .unwrap();
+        let ref_out = dflash.forward_block(&ctx, &noise, &mut ref_cache).unwrap();
+        let (ring_out, _) = dflash
+            .forward_block_ring(&ctx, &noise, &mut ring_cache, true, None)
+            .unwrap();
+        eval(&[&ref_out, &ring_out]).unwrap();
+        let rv = ref_out.astype(Dtype::Float32).unwrap().to_vec_f32().unwrap();
+        let gv = ring_out.astype(Dtype::Float32).unwrap().to_vec_f32().unwrap();
+        let dot: f64 = rv.iter().zip(gv.iter()).map(|(&a, &b)| (a as f64) * (b as f64)).sum();
+        let nr: f64 = rv.iter().map(|&a| (a as f64) * (a as f64)).sum::<f64>().sqrt();
+        let ng: f64 = gv.iter().map(|&a| (a as f64) * (a as f64)).sum::<f64>().sqrt();
+        let cos = dot / (nr * ng).max(1e-12);
+        assert!(
+            cos > 0.999,
+            "BF16 Q4 in-place ring block_attention step {step} cosine similarity must exceed 0.999 (got {cos:.6})"
+        );
+    }
+    assert!(
+        dflash_block_attention_dispatch_count() >= 12,
+        "Zero-copy in-place ring block_attention Metal kernel must fire on every BF16 layer/step (count={})",
+        dflash_block_attention_dispatch_count()
+    );
+
+    // 5. Async `predraft` + `adopt_predraft` + `discard_predraft` parity
+    let embed_w = ops::random_normal(&[vocab, h_dim], Dtype::Float32, 0.0, 0.1, None)
+        .unwrap()
+        .astype(Dtype::BFloat16)
+        .unwrap();
+    let embed = rumlx_mlx::MaybeQuantizedEmbedding::Dense(rumlx_mlx::Embedding::from_weight(embed_w));
+
+    let mut session_sync = DFlashTurboSession::new(&dflash, Some(draft_vocab.clone()), Dtype::BFloat16).unwrap();
+    let mut session_pre = DFlashTurboSession::new(&dflash, Some(draft_vocab), Dtype::BFloat16).unwrap();
+    assert_eq!(session_pre.default_block_size(), 4);
+
+    let seed_ctx = ops::random_normal(&[1, 5, 2 * h_dim], Dtype::Float32, 0.0, 0.15, None)
+        .unwrap()
+        .astype(Dtype::BFloat16)
+        .unwrap();
+    let _ = session_sync
+        .draft_step(&dflash, &embed, &lm_head, &seed_ctx, 5, 3, &[5], &greedy_cfg, None)
+        .unwrap();
+    let _ = session_pre
+        .draft_step(&dflash, &embed, &lm_head, &seed_ctx, 5, 3, &[5], &greedy_cfg, None)
+        .unwrap();
+
+    // Verify window had 4 rows, of which 2 committed (`accepted + 1 = 2`, anchor = 19)
+    let verify_h = ops::random_normal(&[1, 4, 2 * h_dim], Dtype::Float32, 0.0, 0.15, None)
+        .unwrap()
+        .astype(Dtype::BFloat16)
+        .unwrap();
+    let committed_h = verify_h.slice_axis(1, 0, 2).unwrap();
+    let lazy_count = MlxArray::from_slice_i32(&[2], &[1]).unwrap();
+    let lazy_anchor = MlxArray::from_slice_i32(&[19], &[1]).unwrap();
+
+    // First test discard_predraft does NOT mutate committed ring fed count.
+    let fed_before = session_pre.ring_fed();
+    assert!(
+        session_pre
+            .predraft(
+                &dflash,
+                &embed,
+                &lm_head,
+                &verify_h,
+                &lazy_count,
+                &lazy_anchor,
+                3,
+                &[5, 19],
+                &greedy_cfg,
+                None,
+            )
+            .unwrap()
+    );
+    assert!(session_pre.has_predraft());
+    session_pre.discard_predraft();
+    assert!(!session_pre.has_predraft());
+    assert_eq!(session_pre.ring_fed(), fed_before);
+
+    // Now predraft + adopt_predraft must match synchronous draft_step!
+    assert!(
+        session_pre
+            .predraft(
+                &dflash,
+                &embed,
+                &lm_head,
+                &verify_h,
+                &lazy_count,
+                &lazy_anchor,
+                3,
+                &[5, 19],
+                &greedy_cfg,
+                None,
+            )
+            .unwrap()
+    );
+    let adopted = session_pre.adopt_predraft(2).unwrap();
+    let synced = session_sync
+        .draft_step(&dflash, &embed, &lm_head, &committed_h, 19, 3, &[5, 19], &greedy_cfg, None)
+        .unwrap();
+    eval(&[&adopted.tokens_cat, &synced.tokens_cat]).unwrap();
+    assert_eq!(
+        adopted.tokens_cat.to_vec_i32().unwrap(),
+        synced.tokens_cat.to_vec_i32().unwrap(),
+        "predraft + adopt_predraft must match synchronous draft_step"
+    );
+    assert_eq!(session_pre.ring_fed(), session_sync.ring_fed());
+}
+
+#[tokio::test]
+async fn test_context_copy_15_fires_on_warm_mtp_and_dflash() {
+    use rumlx_llm::speculative::{ContextCopy, MAX_COPY, NARROW_COPY};
+
+    // 1. Unit verification: narrow copy (<=7) expands to MAX_COPY=15 after full accept,
+    //    and suppresses after repeated misses.
+    let mut seq: Vec<u32> = (100..180).collect();
+    // Append a 24-token verbatim prefix of `100..180` so trailing match len == 24 >= 16!
+    seq.extend(100..124);
+    let mut cc = ContextCopy::new_wide_15(&seq, 12, true);
+    let first = cc
+        .propose_window(MAX_COPY, Some(MAX_COPY))
+        .expect("verbatim tail should trigger ContextCopy");
+    assert_eq!(first.len(), NARROW_COPY, "first ContextCopy must stay narrow (7)");
+    assert_eq!(first, (124..131).collect::<Vec<u32>>());
+
+    // Push accepted tokens and observe 100% acceptance -> unlocks MAX_COPY = 15!
+    cc.push_tokens(&first);
+    cc.observe(first.len(), first.len());
+    assert!(cc.is_wide(), "full accept must unlock wide ContextCopy-15");
+    let wide = cc
+        .propose_window(MAX_COPY, Some(MAX_COPY))
+        .expect("warm verbatim run must propose wide copy");
+    assert_eq!(wide.len(), MAX_COPY, "wide verbatim ContextCopy must expand to 15");
+    assert_eq!(wide, (131..146).collect::<Vec<u32>>());
+
+    // 2. Live warm MTP + warm DFlash2 trigger verification:
+    //    Verify that ContextCopy fires AFTER Round 1 on warm MTP and warm DFlash2 (where
+    //    the old `!has_pending_draft` gate permanently killed ContextCopy!).
+    let mut cfg = tiny_qwen4_config(8);
+    cfg.text_config.vocab_size = 300;
+    cfg.text_config.bos_token_id = Some(256);
+    cfg.text_config.eos_token_id = Some(rumlx_llm::EosTokenId::Single(257));
+    cfg.eos_token_id = Some(rumlx_llm::EosTokenId::Single(257));
+
+    let tok_arc = build_synthetic_byte_tokenizer();
+    let df_cfg = rumlx_llm::DFlash2Config {
+        hidden_size: cfg.text_config.hidden_size,
+        vocab_size: cfg.text_config.vocab_size,
+        draft_vocab_size: None,
+        num_hidden_layers: 1,
+        num_attention_heads: cfg.text_config.num_attention_heads,
+        num_key_value_heads: cfg.text_config.num_key_value_heads,
+        head_dim: cfg.text_config.head_dim,
+        intermediate_size: 32,
+        rms_norm_eps: 1e-6,
+        rope_theta: 10_000.0,
+        block_size: 4,
+        is_causal: true,
+        sliding_window: 64,
+        use_sliding_window: true,
+        dflash_config: Some(rumlx_llm::config::DFlash2InnerConfig {
+            block_size: 4,
+            target_layer_ids: vec![0, 3],
+            mask_token_id: 258,
+            conv_kernel_size: 2,
+            conv_group_size: 8,
+            selector_rank: 16,
+            selector_top_k: 4,
+            output_multiplier: 1.0,
+            final_logit_softcapping: None,
+        }),
+    };
+
+    // Build a deterministic synthetic model biased toward token 'Z' (90) so:
+    // - Round 0 does NOT match the prompt tail (prompt ends with "-- end."), arming warm MTP/DFlash2
+    //   `pending_draft` / `predraft`;
+    // - Once >= 12 'Z' tokens have been emitted on warm rounds, the trailing 12 generated tokens match
+    //   the 28-'Z' span earlier in the prompt and ContextCopy-15 fires on WARM rounds (`decode_round >= 1`)
+    //   for BOTH MTP and DFlash2, expanding up to MAX_COPY=15 with 100% greedy parity!
+    let add_z_bias = |m: &mut Qwen4Model| -> Result<(), rumlx_mlx::MlxError> {
+        let mut bias_vec = vec![0.0f32; 300];
+        bias_vec[b'Z' as usize] = 20.0;
+        let bias = MlxArray::from_slice_f32(&bias_vec, &[300])?;
+        if let Some(rumlx_mlx::MaybeQuantizedLinear::Dense(ref mut lin)) = m.lm_head {
+            lin.bias = Some(bias);
+        }
+        Ok(())
+    };
+
+    let exec_ref = MlxGpuExecutor::spawn();
+    let cfg_ref = cfg.clone();
+    let model_ref = exec_ref
+        .run(move || {
+            ops::random_seed(4301)?;
+            let mut m = Qwen4Model::new_synthetic("cc15-ref", cfg_ref, true, true)?;
+            add_z_bias(&mut m)?;
+            Ok(m)
+        })
+        .unwrap();
+    let trace_ref = Arc::new(TraceRegistry::new(model_ref.graph_spec.clone()));
+    let base_ref = Arc::new(WorkerServerState::new(synthetic_qwen4_entry(), trace_ref));
+    let eng_ref = Arc::new(LlmEngine::new(
+        exec_ref,
+        model_ref,
+        tok_arc.clone(),
+        LlmEffectiveParams {
+            mtp_enabled: false,
+            dflash_enabled: false,
+            max_context: 1024,
+            ..LlmEffectiveParams::default()
+        },
+        base_ref,
+        16 * 1024 * 1024,
+    ));
+
+    let repeat_prompt = "Warm ContextCopy-15 reference block: ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ -- end.";
+    let seed_req = ChatGenerationRequest {
+        messages: vec![ChatMessage::user(repeat_prompt)],
+        raw_images: Vec::new(),
+        tools: Vec::new(),
+        chat_options: ChatOptions {
+            enable_thinking: Some(false),
+            ..ChatOptions::default()
+        },
+        sampling: SamplingParams {
+            temperature: 0.0,
+            max_tokens: 36,
+            ..SamplingParams::default()
+        },
+    };
+    let mut rx_std = eng_ref.submit_chat(seed_req.clone()).await.unwrap();
+    let mut std_out = String::new();
+    while let Some(ev) = rx_std.recv().await {
+        match ev {
+            GenerationEvent::Delta(d) => std_out.push_str(&d.content_delta),
+            GenerationEvent::Error(e) => panic!("std_out GenerationEvent::Error: {e}"),
+            _ => {}
+        }
+    }
+    assert_eq!(std_out, "Z".repeat(36));
+
+    // Now test BOTH warm MTP and warm DFlash2 on `repeat_prompt`:
+    for (label, use_dflash) in [("warm-mtp", false), ("warm-dflash2", true)] {
+        let exec = MlxGpuExecutor::spawn();
+        let cfg_c = cfg.clone();
+        let df_c = df_cfg.clone();
+        let model = exec
+            .run(move || {
+                ops::random_seed(4301)?;
+                let mut m = Qwen4Model::new_synthetic(label, cfg_c, true, true)?;
+                add_z_bias(&mut m)?;
+                if use_dflash {
+                    m.dflash = Some(rumlx_llm::DFlash2DraftModel::new_synthetic(df_c)?);
+                }
+                Ok(m)
+            })
+            .unwrap();
+        let trace = Arc::new(TraceRegistry::new(model.graph_spec.clone()));
+        let base = Arc::new(WorkerServerState::new(synthetic_qwen4_entry(), trace));
+        let eng = Arc::new(LlmEngine::new(
+            exec,
+            model,
+            tok_arc.clone(),
+            LlmEffectiveParams {
+                mtp_enabled: !use_dflash,
+                dflash_enabled: use_dflash,
+                num_draft_tokens: 3,
+                max_context: 1024,
+                ..LlmEffectiveParams::default()
+            },
+            base,
+            16 * 1024 * 1024,
+        ));
+        let mut rx = eng.submit_chat(seed_req.clone()).await.unwrap();
+        let mut out = String::new();
+        while let Some(ev) = rx.recv().await {
+            if let GenerationEvent::Delta(d) = ev {
+                out.push_str(&d.content_delta);
+            }
+        }
+        assert_eq!(
+            out, std_out,
+            "{label} with ContextCopy-15 must preserve 100% greedy parity"
+        );
+        assert!(
+            eng.context_copy_warm_hits() >= 1,
+            "{label} must fire ContextCopy on warm rounds (hits={})",
+            eng.context_copy_warm_hits()
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_lightning_mtp_multi_request_shared_verify_independent_rollback_and_batch_policy() {
+    use rumlx_llm::speculative::{
+        BatchPolicy, LightningMtpCoordinator, LightningMtpVerifyRequest, PARK_COOLDOWN_MAX,
+        PARK_COOLDOWN_MIN, ParkMemory, max_speculative_batch_size,
+    };
+    use rumlx_mlx::{QmmDispatchMode, eval, ops};
+
+    // 1. BatchPolicy + ParkMemory: 4 consecutive clear losses (< 0.9x score(0)) trigger parking
+    //    and exponential backoff 128 -> 256 -> ... -> 4096 across cohorts!
+    let mut park_mem = ParkMemory::new();
+    let mut policy = BatchPolicy::new(vec![101, 102], 3, false);
+    assert!(policy.needs_standard());
+    // 2 warmup + 3 measured ordinary decode samples at 1.0 ms -> score(0) = 2 / 1.0 = 2.0 tok/ms
+    for _ in 0..5 {
+        policy.observe_standard(Some(1.0));
+    }
+    assert!(!policy.needs_standard());
+    assert!((policy.score(0) - 2.0).abs() < 1e-6);
+
+    // Feed 3 samples for depths 3, 2, 1 with 0 accepted (expected = 1.0 tok/row) and 2.0 ms
+    // -> score(d) = 2 * 1.0 / 2.0 = 1.0 tok/ms < 0.9 * 2.0 = 1.8 tok/ms (clear loss!)
+    for d in [3usize, 2, 1] {
+        for _ in 0..3 {
+            policy.observe_mtp(d, &[0, 0], Some(2.0), true);
+        }
+    }
+    // 3 more clear-loss decisions -> streak reaches 4 -> should_park() == true!
+    for _ in 0..3 {
+        policy.observe_mtp(1, &[0, 0], Some(2.0), true);
+    }
+    assert!(
+        policy.should_park(),
+        "4 consecutive <0.9x clear losses must trigger BatchPolicy parking (streak={})",
+        policy.clear_losing_streak()
+    );
+    policy.park();
+    assert_eq!(policy.remaining_park_steps(), PARK_COOLDOWN_MIN);
+    assert_eq!(policy.cooldown(), PARK_COOLDOWN_MIN * 2);
+    park_mem.record_park(&policy);
+
+    // New cohort of >= 2 rows inherits remaining park + doubled next cooldown from ParkMemory!
+    park_mem.tick();
+    let mut next_cohort = BatchPolicy::new(vec![201, 202, 203], 3, false);
+    park_mem.seed(&mut next_cohort);
+    assert!(next_cohort.needs_standard());
+    assert_eq!(next_cohort.remaining_park_steps(), PARK_COOLDOWN_MIN - 1);
+    assert_eq!(next_cohort.cooldown(), PARK_COOLDOWN_MIN * 2);
+
+    // Verify exponential backoff caps at 4096.
+    let mut exp_pol = BatchPolicy::new(vec![1, 2], 3, false);
+    let mut expected_cd = PARK_COOLDOWN_MIN;
+    for _ in 0..8 {
+        exp_pol.park();
+        assert_eq!(exp_pol.remaining_park_steps(), expected_cd);
+        expected_cd = (expected_cd * 2).min(PARK_COOLDOWN_MAX);
+        assert_eq!(exp_pol.cooldown(), expected_cd);
+    }
+    assert_eq!(exp_pol.cooldown(), PARK_COOLDOWN_MAX);
+
+    // Rotating sliding-window cache safety guard
+    assert_eq!(max_speculative_batch_size(true, false, 4), 1);
+    assert_eq!(max_speculative_batch_size(true, true, 4), 4);
+    assert_eq!(max_speculative_batch_size(false, false, 4), 4);
+
+    // 2. Direct multi-request Lightning MTP shared verify + heterogeneous independent rollback
+    //    producing 100% identical greedy continuation vs standalone single-request runs!
+    {
+        let _guard = mlx_lock();
+        ops::random_seed(4401).unwrap();
+        let mut cfg = tiny_qwen4_config(8);
+        cfg.text_config.vocab_size = 128;
+        let model = Qwen4Model::new_synthetic("lightning-mtp-direct", cfg, true, true).unwrap();
+
+        let p1 = [3u32, 7, 11, 15, 19];
+        let p2 = [5u32, 9, 13, 17, 21, 25, 29];
+        let mut c1_shared = model.make_cache(None);
+        let mut c2_shared = model.make_cache(None);
+        let mut c1_ref = model.make_cache(None);
+        let mut c2_ref = model.make_cache(None);
+
+        let o1 = model.forward_tokens_last_logits(&p1, &mut c1_shared, None).unwrap();
+        let o2 = model.forward_tokens_last_logits(&p2, &mut c2_shared, None).unwrap();
+        let r1 = model.forward_tokens_last_logits(&p1, &mut c1_ref, None).unwrap();
+        let r2 = model.forward_tokens_last_logits(&p2, &mut c2_ref, None).unwrap();
+        eval(&[&o1.logits, &o2.logits, &r1.logits, &r2.logits]).unwrap();
+
+        let t1_0 = ops::argmax_axis(&o1.logits.reshape(&[128]).unwrap(), -1, false)
+            .unwrap()
+            .item_u32()
+            .unwrap();
+        let t2_0 = ops::argmax_axis(&o2.logits.reshape(&[128]).unwrap(), -1, false)
+            .unwrap()
+            .item_u32()
+            .unwrap();
+
+        // Advance reference caches 3 greedy steps for req 1 (so req 1 will accept ALL 3 drafts!)
+        // and 1 greedy step for req 2 (so req 2 will accept 0 drafts and roll back 3 tokens!).
+        let mut ref1_toks = vec![t1_0];
+        let mut cur = t1_0;
+        for _ in 0..3 {
+            let out = model.forward_tokens_last_logits(&[cur], &mut c1_ref, None).unwrap();
+            eval(&[&out.logits]).unwrap();
+            cur = ops::argmax_axis(&out.logits.reshape(&[128]).unwrap(), -1, false)
+                .unwrap()
+                .item_u32()
+                .unwrap();
+            ref1_toks.push(cur);
+        }
+        // Req 1 verify window = [t1_0, ref1_toks[1], ref1_toks[2], ref1_toks[3]] (all 3 drafts match!)
+        let win1 = vec![ref1_toks[0], ref1_toks[1], ref1_toks[2], ref1_toks[3]];
+        // Req 2 verify window = [t2_0, wrong_d0, wrong_d1, wrong_d2] (0 drafts match!)
+        let o2_next = model.forward_tokens_last_logits(&[t2_0], &mut c2_ref, None).unwrap();
+        eval(&[&o2_next.logits]).unwrap();
+        let t2_1 = ops::argmax_axis(&o2_next.logits.reshape(&[128]).unwrap(), -1, false)
+            .unwrap()
+            .item_u32()
+            .unwrap();
+        let wrong = (t2_1 + 1) % 128;
+        let win2 = vec![t2_0, wrong, (wrong + 1) % 128, (wrong + 2) % 128];
+
+        let mut reqs = vec![
+            LightningMtpVerifyRequest {
+                uid: 1,
+                tokens: &win1,
+                cache: &mut c1_shared,
+            },
+            LightningMtpVerifyRequest {
+                uid: 2,
+                tokens: &win2,
+                cache: &mut c2_shared,
+            },
+        ];
+        let verify_out = LightningMtpCoordinator::verify_shared_batch(
+            &model,
+            &mut reqs,
+            QmmDispatchMode::VerifyRowExact,
+            None,
+        )
+        .unwrap();
+        eval(&[
+            &verify_out.per_request_logits[0],
+            &verify_out.per_request_logits[1],
+        ])
+        .unwrap();
+
+        // Check heterogeneous acceptance: req 1 accepts 3/3, req 2 accepts 0/3!
+        let logits1 = &verify_out.per_request_logits[0]; // [1, 4, V]
+        let logits2 = &verify_out.per_request_logits[1]; // [1, 4, V]
+        let arg1 = ops::argmax_axis(&logits1.reshape(&[4, 128]).unwrap(), -1, false)
+            .unwrap()
+            .to_vec_u32()
+            .unwrap();
+        let arg2 = ops::argmax_axis(&logits2.reshape(&[4, 128]).unwrap(), -1, false)
+            .unwrap()
+            .to_vec_u32()
+            .unwrap();
+        assert_eq!(&arg1[..3], &win1[1..4], "req 1 must accept all 3 drafts");
+        assert_eq!(arg2[0], t2_1, "req 2 must match single-request greedy token");
+        assert_ne!(arg2[0], win2[1], "req 2 draft 0 must reject");
+
+        // Independent heterogeneous rollback: req 1 keeps accepted=3, req 2 keeps accepted=0!
+        LightningMtpCoordinator::rollback_request(&model, &mut c1_shared, 3, 3).unwrap();
+        LightningMtpCoordinator::rollback_request(&model, &mut c2_shared, 0, 3).unwrap();
+        assert_eq!(c1_shared.token_pos(), p1.len() + 4);
+        assert_eq!(c2_shared.token_pos(), p2.len() + 1);
+
+        // Advance both c1_shared/c1_ref and c2_shared/c2_ref for 3 more steps -> 100% parity!
+        let bonus1 = arg1[3];
+        let ref1_bonus_out = model
+            .forward_tokens_last_logits(&[ref1_toks[3]], &mut c1_ref, None)
+            .unwrap();
+        eval(&[&ref1_bonus_out.logits]).unwrap();
+        let ref1_bonus = ops::argmax_axis(&ref1_bonus_out.logits.reshape(&[128]).unwrap(), -1, false)
+            .unwrap()
+            .item_u32()
+            .unwrap();
+        assert_eq!(bonus1, ref1_bonus, "req 1 bonus token must match standalone reference");
+
+        let mut s1 = bonus1;
+        let mut r1_cur = ref1_bonus;
+        let mut s2 = t2_1;
+        let mut r2_cur = t2_1;
+        for step in 0..3 {
+            let a1 = model.forward_tokens_last_logits(&[s1], &mut c1_shared, None).unwrap();
+            let b1 = model.forward_tokens_last_logits(&[r1_cur], &mut c1_ref, None).unwrap();
+            let a2 = model.forward_tokens_last_logits(&[s2], &mut c2_shared, None).unwrap();
+            let b2 = model.forward_tokens_last_logits(&[r2_cur], &mut c2_ref, None).unwrap();
+            eval(&[&a1.logits, &b1.logits, &a2.logits, &b2.logits]).unwrap();
+            let d1 = max_abs_diff(&a1.logits, &b1.logits);
+            let d2 = max_abs_diff(&a2.logits, &b2.logits);
+            // M5 Max NAX GEMM (B=2, L=4 -> M=8) vs single-token GEMV (M=1) introduces ~3-6e-3 per layer
+            // in FP32, amplified over 4 layers + MoE; verify tight bound + 100% exact greedy token parity!
+            assert!(
+                d1 < 5e-2,
+                "req 1 post-rollback step {step} logits diverged (diff={d1:.4e})"
+            );
+            assert!(
+                d2 < 5e-2,
+                "req 2 post-rollback step {step} logits diverged (diff={d2:.4e})"
+            );
+            s1 = ops::argmax_axis(&a1.logits.reshape(&[128]).unwrap(), -1, false)
+                .unwrap()
+                .item_u32()
+                .unwrap();
+            r1_cur = ops::argmax_axis(&b1.logits.reshape(&[128]).unwrap(), -1, false)
+                .unwrap()
+                .item_u32()
+                .unwrap();
+            s2 = ops::argmax_axis(&a2.logits.reshape(&[128]).unwrap(), -1, false)
+                .unwrap()
+                .item_u32()
+                .unwrap();
+            r2_cur = ops::argmax_axis(&b2.logits.reshape(&[128]).unwrap(), -1, false)
+                .unwrap()
+                .item_u32()
+                .unwrap();
+            assert_eq!(s1, r1_cur);
+            assert_eq!(s2, r2_cur);
+        }
+    }
+
+    // 3. End-to-end LlmEngine concurrent dual-request Lightning MTP vs single-request greedy parity!
+    let mut cfg = tiny_qwen4_config(8);
+    cfg.text_config.vocab_size = 300;
+    cfg.text_config.bos_token_id = Some(256);
+    cfg.text_config.eos_token_id = Some(rumlx_llm::EosTokenId::Single(257));
+    cfg.eos_token_id = Some(rumlx_llm::EosTokenId::Single(257));
+    let tok_arc = build_synthetic_byte_tokenizer();
+
+    let make_engine = |max_conc: usize, mtp: bool| {
+        let exec = MlxGpuExecutor::spawn();
+        let c = cfg.clone();
+        let model = exec
+            .run(move || {
+                ops::random_seed(4409)?;
+                Qwen4Model::new_synthetic("lightning-mtp-eng", c, true, true)
+            })
+            .unwrap();
+        let trace = Arc::new(TraceRegistry::new(model.graph_spec.clone()));
+        let base = Arc::new(WorkerServerState::new(synthetic_qwen4_entry(), trace));
+        Arc::new(LlmEngine::new(
+            exec,
+            model,
+            tok_arc.clone(),
+            LlmEffectiveParams {
+                mtp_enabled: mtp,
+                num_draft_tokens: 3,
+                max_concurrent_requests: max_conc,
+                row_exact_verify: true,
+                max_context: 1024,
+                ..LlmEffectiveParams::default()
+            },
+            base,
+            16 * 1024 * 1024,
+        ))
+    };
+
+    let req_a = ChatGenerationRequest {
+        messages: vec![ChatMessage::user("Alpha prompt for Lightning MTP")],
+        raw_images: Vec::new(),
+        tools: Vec::new(),
+        chat_options: ChatOptions {
+            enable_thinking: Some(false),
+            ..ChatOptions::default()
+        },
+        sampling: SamplingParams {
+            temperature: 0.0,
+            max_tokens: 24,
+            ..SamplingParams::default()
+        },
+    };
+    let req_b = ChatGenerationRequest {
+        messages: vec![ChatMessage::user(
+            "Beta longer concurrent request prompt testing heterogeneous rollback",
+        )],
+        raw_images: Vec::new(),
+        tools: Vec::new(),
+        chat_options: ChatOptions {
+            enable_thinking: Some(false),
+            ..ChatOptions::default()
+        },
+        sampling: SamplingParams {
+            temperature: 0.0,
+            max_tokens: 24,
+            ..SamplingParams::default()
+        },
+    };
+
+    let eng_single = make_engine(1, false);
+    let mut rx_sa = eng_single.submit_chat(req_a.clone()).await.unwrap();
+    let mut ref_a = String::new();
+    while let Some(ev) = rx_sa.recv().await {
+        if let GenerationEvent::Delta(d) = ev {
+            ref_a.push_str(&d.content_delta);
+        }
+    }
+    let mut rx_sb = eng_single.submit_chat(req_b.clone()).await.unwrap();
+    let mut ref_b = String::new();
+    while let Some(ev) = rx_sb.recv().await {
+        if let GenerationEvent::Delta(d) = ev {
+            ref_b.push_str(&d.content_delta);
+        }
+    }
+
+    let eng_batch = make_engine(2, true);
+    let (mut rx_ba, mut rx_bb) = tokio::join!(
+        async { eng_batch.submit_chat(req_a).await.unwrap() },
+        async { eng_batch.submit_chat(req_b).await.unwrap() }
+    );
+    let (out_a, out_b) = tokio::join!(
+        async {
+            let mut s = String::new();
+            while let Some(ev) = rx_ba.recv().await {
+                if let GenerationEvent::Delta(d) = ev {
+                    s.push_str(&d.content_delta);
+                }
+            }
+            s
+        },
+        async {
+            let mut s = String::new();
+            while let Some(ev) = rx_bb.recv().await {
+                if let GenerationEvent::Delta(d) = ev {
+                    s.push_str(&d.content_delta);
+                }
+            }
+            s
+        }
+    );
+    assert!(!ref_a.is_empty() && !ref_b.is_empty(), "synthetic outputs must be non-empty");
+    assert_eq!(out_a, ref_a, "concurrent Lightning MTP req A must match single greedy 100%");
+    assert_eq!(out_b, ref_b, "concurrent Lightning MTP req B must match single greedy 100%");
+    assert!(
+        eng_batch.lightning_mtp_shared_verify_steps() >= 1,
+        "dual concurrent MTP requests must execute at least 1 shared Lightning MTP verify step"
+    );
+}
+
+#[test]
+fn test_verify_tree_non_contiguous_path_commit_qsa_gdn_ple_exact_parity() {
+    use rumlx_llm::speculative::commit_accepted_path;
+    use rumlx_llm::{LayerCache, LayerType};
+    use rumlx_mlx::{VerifyTree, eval, ops};
+
+    let _guard = mlx_lock();
+    ops::random_seed(4501).unwrap();
+
+    // Build a Qwen4Model with LinearAttention (GDN + Layer-1 PLE dilation=3, K=4, ngram=3)
+    // AND FullAttention (QSA with compress_ratio=4 Indexer) in BF16 with D=32 so both
+    // Metal fused GDN/QSA kernels AND PLE/Indexer execute natively!
+    let mut cfg = tiny_qwen4_config(128);
+    cfg.text_config.hidden_size = 64;
+    cfg.text_config.num_hidden_layers = 4;
+    cfg.text_config.layer_types = vec![
+        LayerType::LinearAttention,
+        LayerType::LinearAttention, // Layer 1 carries PLE!
+        LayerType::LinearAttention,
+        LayerType::FullAttention, // Layer 3 carries QSA + compress_ratio=4 Indexer!
+    ];
+    cfg.text_config.num_attention_heads = 4;
+    cfg.text_config.num_key_value_heads = 2;
+    cfg.text_config.head_dim = 32;
+    cfg.text_config.linear_num_key_heads = 2;
+    cfg.text_config.linear_num_value_heads = 4;
+    cfg.text_config.linear_key_head_dim = 32;
+    cfg.text_config.linear_value_head_dim = 32;
+    cfg.text_config.indexer_compress_ratio = 4;
+    cfg.text_config.indexer_budget = 64;
+    cfg.text_config.indexer_head_dim = 32;
+    cfg.text_config.indexer_n_heads = 2;
+    let model = Qwen4Model::new_synthetic("verify-tree-parity", cfg, true, false).unwrap();
+
+    // 1. Clean 6-token prefix so:
+    //    - QsaIndexer has 1 compressed block (tokens 0..4) + 2 tail tokens (4..6)
+    //    - PLE has non-empty token_history (len 2) and non-zero dilated conv_state (len 9)
+    //    - GDN has non-zero recurrent state and conv_state (len 3)
+    let prefix = [3u32, 7, 11, 15, 19, 23];
+    let mut cache_tree = model.make_cache(None);
+    let pre_out = model
+        .forward_tokens(&prefix, &mut cache_tree, false, None)
+        .unwrap();
+    let mut eval_arrs = vec![&pre_out.logits];
+    cache_tree.collect_eval_arrays(&mut eval_arrs);
+    eval(&eval_arrs).unwrap();
+
+    let mut cache_clean = cache_tree.deep_copy().unwrap();
+
+    // 2. Construct a 12-node branching VerifyTree with siblings at every depth:
+    //      0
+    //     / \
+    //    1   2
+    //   /|\  /\
+    //  3 4 5 6 7
+    //  |   /|\
+    //  8  9 10 11
+    // Non-contiguous accepted path: [0, 1, 5, 11] (depths 0, 1, 2, 3)!
+    let parents = vec![-1, 0, 0, 1, 1, 1, 2, 2, 3, 5, 5, 5];
+    let tree = VerifyTree::from_parents(parents).unwrap();
+    assert_eq!(tree.depth[0], 0);
+    assert_eq!(tree.depth[1], 1);
+    assert_eq!(tree.depth[5], 2);
+    assert_eq!(tree.depth[11], 3);
+    assert_eq!(
+        tree.ancestors[11],
+        (1u32 << 0) | (1u32 << 1) | (1u32 << 5) | (1u32 << 11)
+    );
+
+    let tree_tokens: [u32; 12] = [31, 37, 91, 92, 93, 41, 94, 95, 96, 97, 98, 43];
+    let accepted_rows: [usize; 4] = [0, 1, 5, 11];
+    let accepted_tokens: [u32; 4] = [
+        tree_tokens[0],
+        tree_tokens[1],
+        tree_tokens[5],
+        tree_tokens[11],
+    ];
+
+    // Record pre-verify QSA Indexer state to assert siblings NEVER enter compressed blocks!
+    let pre_indexer_blocks = match &cache_tree.layers[3] {
+        LayerCache::Full(qsa) => (qsa.indexer.num_blocks(), qsa.indexer.total_len),
+        _ => unreachable!(),
+    };
+
+    let tree_out = model
+        .forward_tokens_with_verify_tree(&tree_tokens, &mut cache_tree, &tree, None)
+        .unwrap();
+    eval(&[&tree_out.logits]).unwrap();
+
+    // During non-linear tree verify, NO sibling branch may enter QsaIndexer compressed blocks!
+    let during_indexer_blocks = match &cache_tree.layers[3] {
+        LayerCache::Full(qsa) => (qsa.indexer.num_blocks(), qsa.indexer.total_len),
+        _ => unreachable!(),
+    };
+    assert_eq!(
+        during_indexer_blocks, pre_indexer_blocks,
+        "VerifyTree forward MUST NOT compress sibling branches into QsaIndexer blocks"
+    );
+
+    // Run clean 4-token sequence one token at a time on `cache_clean` as ground truth!
+    let mut clean_logits_steps = Vec::with_capacity(4);
+    for &tok in &accepted_tokens {
+        let out = model
+            .forward_tokens(&[tok], &mut cache_clean, false, None)
+            .unwrap();
+        eval(&[&out.logits]).unwrap();
+        clean_logits_steps.push(out.logits);
+    }
+    let clean_refs: Vec<&MlxArray> = clean_logits_steps.iter().collect();
+    let clean_logits = ops::concatenate(&clean_refs, 1).unwrap();
+
+    // Gather tree logits at non-contiguous accepted rows [0, 1, 5, 11] and verify exact parity!
+    let row_idx = MlxArray::from_slice_i32(&[0, 1, 5, 11], &[4]).unwrap();
+    let tree_accepted_logits = ops::take_axis(&tree_out.logits, &row_idx, 1).unwrap();
+    eval(&[&tree_accepted_logits, &clean_logits]).unwrap();
+    let verify_diff = max_abs_diff(&tree_accepted_logits, &clean_logits);
+    // M5 Max NAX GEMM (L=12) vs single-step GEMV (L=1) differs by ~3-6e-3 in FP32.
+    assert!(
+        verify_diff < 1.5e-2,
+        "VerifyTree logits along non-contiguous path [0,1,5,11] must match clean single-step sequence (diff={verify_diff:.4e})"
+    );
+    let tree_arg = ops::argmax_axis(&tree_accepted_logits.reshape(&[4, 64]).unwrap(), -1, false)
+        .unwrap()
+        .to_vec_u32()
+        .unwrap();
+    let clean_arg = ops::argmax_axis(&clean_logits.reshape(&[4, 64]).unwrap(), -1, false)
+        .unwrap()
+        .to_vec_u32()
+        .unwrap();
+    assert_eq!(
+        tree_arg, clean_arg,
+        "VerifyTree argmax tokens along non-contiguous path [0,1,5,11] must match clean single-step 100%"
+    );
+
+    // 3. Compact & commit accepted non-contiguous path [0, 1, 5, 11] into `cache_tree`!
+    commit_accepted_path(&mut cache_tree, &accepted_rows).unwrap();
+    assert_eq!(
+        cache_tree.token_pos(),
+        cache_clean.token_pos(),
+        "committed token_pos must equal prefix + 4"
+    );
+
+    // Check QSA Indexer compressed blocks & tail parity (6 + 4 = 10 -> 2 compressed blocks + 2 tail)
+    match (&cache_tree.layers[3], &cache_clean.layers[3]) {
+        (LayerCache::Full(qt), LayerCache::Full(qc)) => {
+            assert_eq!(qt.offset(), qc.offset());
+            assert_eq!(qt.indexer.num_blocks(), qc.indexer.num_blocks());
+            assert_eq!(qt.indexer.num_blocks(), 2);
+            assert_eq!(qt.indexer.total_len, qc.indexer.total_len);
+            let bt = qt.indexer.active_blocks().unwrap().unwrap();
+            let bc = qc.indexer.active_blocks().unwrap().unwrap();
+            eval(&[&bt, &bc]).unwrap();
+            let b_diff = max_abs_diff(&bt, &bc);
+            assert!(
+                b_diff < 2e-2,
+                "QSA Indexer compressed blocks after commit_accepted_path must have ZERO sibling pollution (diff={b_diff:.4e})"
+            );
+            let (kt, vt) = qt.kv.fetch_full().unwrap().unwrap();
+            let (kc, vc) = qc.kv.fetch_full().unwrap().unwrap();
+            eval(&[&kt, &vt, &kc, &vc]).unwrap();
+            let k_diff = max_abs_diff(&kt, &kc);
+            let v_diff = max_abs_diff(&vt, &vc);
+            assert!(k_diff < 2e-2, "QSA KV keys parity failed (diff={k_diff:.4e})");
+            assert!(v_diff < 2e-2, "QSA KV values parity failed (diff={v_diff:.4e})");
+        }
+        _ => unreachable!(),
+    }
+
+    // Check PLE conv_state (dilation=3, len=9) & GDN state/conv_state parity!
+    match (&cache_tree.layers[1], &cache_clean.layers[1]) {
+        (LayerCache::Linear(lt), LayerCache::Linear(lc)) => {
+            let st = lt.deltanet.state.as_ref().unwrap();
+            let sc = lc.deltanet.state.as_ref().unwrap();
+            let ct = lt.deltanet.conv_state.as_ref().unwrap();
+            let cc = lc.deltanet.conv_state.as_ref().unwrap();
+            let pt = lt.ple.as_ref().unwrap().conv_state.as_ref().unwrap();
+            let pc = lc.ple.as_ref().unwrap().conv_state.as_ref().unwrap();
+            eval(&[st, sc, ct, cc, pt, pc]).unwrap();
+            let s_diff = max_abs_diff(st, sc);
+            let c_diff = max_abs_diff(ct, cc);
+            let p_diff = max_abs_diff(pt, pc);
+            assert!(
+                s_diff < 2e-2,
+                "GDN recurrent state after commit_accepted_path diverged (diff={s_diff:.4e})"
+            );
+            assert!(
+                c_diff < 2e-2,
+                "GDN conv_state after commit_accepted_path diverged (diff={c_diff:.4e})"
+            );
+            assert!(
+                p_diff < 2e-2,
+                "PLE dilation=3 conv_state after commit_accepted_path diverged (diff={p_diff:.4e})"
+            );
+        }
+        _ => unreachable!(),
+    }
+
+    // 4. Advance BOTH caches 3 more clean single-token decode steps (exercising PLE dilation=3
+    //    taps reaching back into the committed path AND QSA Indexer compressed blocks!) -> exact parity!
+    for (i, &next_tok) in [51u32, 53, 59].iter().enumerate() {
+        let ot = model
+            .forward_tokens(&[next_tok], &mut cache_tree, false, None)
+            .unwrap();
+        let oc = model
+            .forward_tokens(&[next_tok], &mut cache_clean, false, None)
+            .unwrap();
+        eval(&[&ot.logits, &oc.logits]).unwrap();
+        let diff = max_abs_diff(&ot.logits, &oc.logits);
+        assert!(
+            diff < 1.5e-2,
+            "post-commit decode step {i} logits must match clean reference (diff={diff:.4e})"
+        );
+        let at = ops::argmax_axis(&ot.logits.reshape(&[64]).unwrap(), -1, false)
+            .unwrap()
+            .item_u32()
+            .unwrap();
+        let ac = ops::argmax_axis(&oc.logits.reshape(&[64]).unwrap(), -1, false)
+            .unwrap()
+            .item_u32()
+            .unwrap();
+        assert_eq!(at, ac, "post-commit step {i} greedy token mismatch");
+    }
+}
+
+#[ignore = "Loads 45.37 GiB Qwen4-35B-A3B-Uncensored-oQ6e-mtp on GPU; run serially by coordinator after audit"]
+#[tokio::test]
+async fn test_qwen4_real_dual_request_concurrent_mtp_and_prefix_cache() {
+    let model_dir =
+        PathBuf::from("/Volumes/DFBBDISK/ai/local/models/Qwen4-35B-A3B-Uncensored-oQ6e-mtp");
+    assert!(
+        model_dir.is_dir(),
+        "real benchmark model missing at {}",
+        model_dir.display()
+    );
+
+    let entry = rumlx_core::inspect_model_dir(&model_dir)
+        .expect("inspect model dir")
+        .expect("Qwen4 model discovered");
+
+    let effective_params = json!({
+        "ple_mode": "auto",
+        "language_only": false,
+        "max_context": 32768,
+        "kv_bits": null,
+        "max_concurrent_requests": 2,
+        "mtp_enabled": true,
+        "num_draft_tokens": 3,
+        "row_exact_verify": true
+    });
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let data_dir = PathBuf::from("/tmp/rumlx-llm-dual-mtp-e2e");
+    let _ = std::fs::remove_dir_all(&data_dir);
+    let worker_handle = tokio::spawn(rumlx_llm::run_worker(
+        entry,
+        effective_params,
+        "127.0.0.1".to_string(),
+        port,
+        80 * GIB,
+        96 * GIB,
+        data_dir.clone(),
+        shutdown_rx,
+    ));
+
+    let base_url = format!("http://127.0.0.1:{port}");
+    let client = reqwest::Client::new();
+
+    let mut ready = false;
+    for _ in 0..300 {
+        if let Ok(resp) = client.get(format!("{base_url}/health")).send().await
+            && resp.status().is_success()
+        {
+            ready = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+    assert!(
+        ready,
+        "rumlx-llm dual-request worker failed to become healthy on port {port}"
+    );
+
+    // Hold active `/api/trace/stream` SSE subscription FIRST so expert tracing is active!
+    let _trace_stream = client
+        .get(format!("{base_url}/api/trace/stream"))
+        .send()
+        .await
+        .expect("connect /api/trace/stream");
+    assert!(_trace_stream.status().is_success());
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+
+    let shared_system = "You are a systems architect specializing in Apple Silicon Metal GPU kernels, \
+        unified memory bandwidth optimization, speculative decoding verification, and zero-copy KV caches. \
+        Always answer accurately and concisely in plain technical prose.";
+
+    let run_chat = |user_msg: String| {
+        let c = client.clone();
+        let url = format!("{base_url}/v1/chat/completions");
+        async move {
+            let resp = c
+                .post(url)
+                .json(&json!({
+                    "messages": [
+                        {"role": "system", "content": shared_system},
+                        {"role": "user", "content": user_msg}
+                    ],
+                    "max_tokens": 48,
+                    "temperature": 0.0,
+                    "enable_thinking": false,
+                    "stream": true
+                }))
+                .send()
+                .await
+                .expect("chat completions request");
+            assert!(resp.status().is_success());
+            let body = resp.text().await.unwrap();
+            assert!(body.contains("data: [DONE]"));
+            let mut text = String::new();
+            for line in body.lines() {
+                if let Some(payload) = line.strip_prefix("data: ")
+                    && payload != "[DONE]"
+                    && let Ok(v) = serde_json::from_str::<Value>(payload)
+                    && let Some(delta) = v["choices"][0]["delta"]["content"].as_str()
+                {
+                    text.push_str(delta);
+                }
+            }
+            text
+        }
+    };
+
+    // 1. Warm up prefix cache & get single-request greedy baseline for prompt A.
+    let prompt_a = "Summarize how unified memory avoids host-device copies in two sentences.".to_string();
+    let prompt_b = "Write a 5-line Rust function computing Fibonacci iteratively.".to_string();
+    let baseline_a = run_chat(prompt_a.clone()).await;
+    assert!(!baseline_a.trim().is_empty());
+
+    // 2. Fire BOTH requests concurrently (sharing system prefix + heterogeneous acceptance)!
+    let (dual_a, dual_b) = tokio::join!(run_chat(prompt_a), run_chat(prompt_b));
+    assert!(!dual_a.trim().is_empty());
+    assert!(!dual_b.trim().is_empty());
+    assert_eq!(
+        dual_a, baseline_a,
+        "dual concurrent Lightning MTP greedy output for prompt A must have zero regression"
+    );
+
+    // 3. Verify `/api/stats` and `/api/trace`
+    let stats: Value = client
+        .get(format!("{base_url}/api/stats"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let prefix_hit_rate = stats["extra"]["prefix_cache_hit_rate"]
+        .as_f64()
+        .unwrap_or(0.0);
+    assert!(
+        prefix_hit_rate > 0.0,
+        "shared system prefix must hit prefix cache (stats={stats})"
+    );
+    assert!(
+        stats["mtp_acceptance_rate"].as_f64().is_some(),
+        "Lightning MTP must report mtp_acceptance_rate (stats={stats})"
+    );
+    let trace: Value = client
+        .get(format!("{base_url}/api/trace"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(trace["expert_tracing_enabled"], json!(true));
+
+    let _ = shutdown_tx.send(true);
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(10), worker_handle).await;
+    let _ = std::fs::remove_dir_all(&data_dir);
+}

@@ -293,4 +293,31 @@ unsafe extern "C" {
         has_weight_scale: bool,
         s: mlx_stream,
     ) -> c_int;
+
+    pub fn rumlx_prim_dflash2_select(
+        out_tokens: *mut mlx_array,
+        out_logq: *mut mlx_array,
+        out_conf: *mut mlx_array,
+        cand: mlx_array,
+        unary: mlx_array,
+        proj: mlx_array,
+        anchors: mlx_array,
+        pcb: mlx_array,
+        scb: mlx_array,
+        row_params: mlx_array,
+        uniforms: mlx_array,
+        s: mlx_stream,
+    ) -> c_int;
+
+    pub fn rumlx_prim_dflash_block_attention(
+        out: *mut mlx_array,
+        q: mlx_array,
+        rk: mlx_array,
+        rv: mlx_array,
+        pk: mlx_array,
+        pv: mlx_array,
+        mask: mlx_array,
+        scale: f32,
+        s: mlx_stream,
+    ) -> c_int;
 }

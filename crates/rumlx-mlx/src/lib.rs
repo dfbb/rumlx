@@ -66,6 +66,11 @@ pub use nn::{
     SharedMlp, StaticPrefixKvCache, SwitchGlu, SwitchLinear, ladder_capacity,
     normalize_conv1d_weight,
 };
+pub use primitives::{
+    dflash_block_attention_dispatch_count, dflash_block_attention_prim,
+    dflash_select_fused_dispatch_count, dflash2_select_prim,
+    reset_dflash_block_attention_dispatch_count, reset_dflash_select_fused_dispatch_count,
+};
 pub use quant::{LinearWeightKind, QuantConfig, QuantMode, SafetensorsLoader, TensorMeta};
 pub use runtime::{
     GpuJob, MlxGpuExecutor, has_metal4_nax, probe_hardware_profile, recommended_safe_wired_limit,

@@ -12,6 +12,7 @@ pub mod config;
 pub mod qwen4;
 pub mod scheduler;
 pub mod server;
+pub mod speculative;
 pub mod tokenizer;
 
 pub use cache::{
@@ -59,6 +60,14 @@ pub use scheduler::{
     GenerationSummary, LlmEngine, SamplingParams, StopSequenceMatcher, gpu_sample_from_logits,
 };
 pub use server::{build_llm_router, run_worker};
+pub use speculative::{
+    BatchPolicy, CoarseDraftHead, CoarseRescoreOutput, CoarseStochasticSample,
+    DEFAULT_CAUSAL_DFLASH2_BLOCK, DFlashPredraft, DFlashRingCache, DFlashRingUpdate,
+    DFlashTurboDraft, DFlashTurboSession, DraftVocabSelection, DraftVocabulary,
+    LightningMtpCoordinator, LightningMtpVerifyOutput, LightningMtpVerifyRequest, MAX_COPY,
+    NARROW_COPY, ParkMemory, coarse_rescore_quantized_dispatch_count, commit_accepted_path,
+    max_speculative_batch_size, reset_coarse_rescore_quantized_dispatch_count,
+};
 pub use tokenizer::{
     ChatMessage, ChatOptions, ChatPart, ChatRole, ChatToolCall, IncrementalTokenDecoder,
     ParsedToolCall, Qwen4ChatEncoder, Qwen4Tokenizer, ReasoningEffort, StreamingDelta,

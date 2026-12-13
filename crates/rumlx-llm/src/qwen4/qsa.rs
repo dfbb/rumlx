@@ -15,7 +15,7 @@ use std::sync::OnceLock;
 
 use rumlx_mlx::{
     BatchKvCache, CompiledFn, Dtype, KvCache, Linear, MaybeQuantizedLinear, MlxArray, MlxError,
-    QsaPrepRope, QuantizedKvCache, RmsNorm, RmsNormConfig, SafetensorsLoader, fast,
+    QsaPrepRope, QuantizedKvCache, RmsNorm, RmsNormConfig, SafetensorsLoader, VerifyTree, fast,
     ladder_capacity, ops, prep_qk_mrope_fused, qsa_indexer_score_topk, sparse_gqa_attention,
     verify_sdpa_fused,
 };
@@ -247,6 +247,19 @@ impl QsaKvStorage {
 // QSA Lightning Indexer Cache & Speculative Snapshot
 // ============================================================================
 
+/// Metadata enabling standalone [`QsaCache::commit_accepted_path`] to re-compress
+/// ONLY accepted path rows into `compress_ratio = 4` Indexer blocks with zero sibling
+/// contamination, without requiring a `&Qwen4Model` reference.
+#[derive(Debug, Clone)]
+pub struct QsaIndexerCommitMeta {
+    pub k_layernorm: RmsNorm,
+    pub compress_ratio: i32,
+    pub rotary_dim: i32,
+    pub rope_theta: f32,
+    pub head_dim: i32,
+    pub rope_pos_delta: i32,
+}
+
 /// Snapshot captured during a speculative verify window so [`QsaIndexerCache`] can
 /// roll back cleanly across `compress_ratio = 4` block boundaries.
 #[derive(Debug, Clone)]
@@ -257,6 +270,8 @@ pub struct QsaIndexerSpeculativeSnapshot {
     pub prev_total_len: i32,
     /// Raw pre-norm, pre-RoPE indexer keys `[B, W, indexer_head_dim]` from the verify window.
     pub raw_k_window: MlxArray,
+    /// Optional metadata for standalone `commit_accepted_path` non-contiguous re-compression.
+    pub commit_meta: Option<QsaIndexerCommitMeta>,
 }
 
 /// Ratio-ladder allocated compressed block-key cache for a QSA MQA Lightning Indexer.
@@ -511,11 +526,23 @@ impl QsaIndexerCache {
     }
 }
 
+/// Snapshot captured during non-linear [`VerifyTree`] verification so
+/// [`QsaCache::commit_accepted_path`] can gather non-contiguous accepted rows (e.g. `[0, 1, 5, 11]`)
+/// and compact KV storage back to exact clean-sequence parity (supporting both Full & Quantized KV).
+#[derive(Debug, Clone)]
+pub struct QsaKvTreeVerifySnapshot {
+    pub prefix_len: usize,
+    pub window_len: usize,
+    pub raw_k_window: MlxArray,
+    pub raw_v_window: MlxArray,
+}
+
 /// Combined Full-Attention KV + Lightning Indexer cache for one QSA layer.
 #[derive(Debug, Clone, Default)]
 pub struct QsaCache {
     pub kv: QsaKvStorage,
     pub indexer: QsaIndexerCache,
+    pub tree_verify_kv: Option<QsaKvTreeVerifySnapshot>,
 }
 
 impl QsaCache {
@@ -532,6 +559,7 @@ impl QsaCache {
         Self {
             kv: QsaKvStorage::new_with_options(k_bits, v_bits, use_rht, rht_seed),
             indexer: QsaIndexerCache::new().with_geometric_growth(true),
+            tree_verify_kv: None,
         }
     }
 
@@ -568,13 +596,72 @@ impl QsaCache {
     pub fn reset(&mut self) {
         self.kv.reset();
         self.indexer.reset();
+        self.tree_verify_kv = None;
     }
 
     pub fn deep_copy(&self) -> Result<Self, MlxError> {
         Ok(Self {
             kv: self.kv.deep_copy()?,
             indexer: self.indexer.deep_copy()?,
+            tree_verify_kv: None,
         })
+    }
+
+    /// Commits a possibly non-contiguous accepted tree path `accepted_rows` (e.g. `[0, 1, 5, 11]`),
+    /// gathering only the accepted KV rows and re-compressing ONLY the accepted Indexer keys
+    /// across `compress_ratio = 4` boundaries with zero sibling branch contamination.
+    pub fn commit_accepted_path(&mut self, accepted_rows: &[usize]) -> Result<(), MlxError> {
+        if accepted_rows.is_empty() {
+            return Err(MlxError::InvalidArg(
+                "QsaCache::commit_accepted_path requires non-empty accepted_rows".into(),
+            ));
+        }
+        let path_i32: Vec<i32> = accepted_rows.iter().map(|&r| r as i32).collect();
+        let l_acc = path_i32.len() as i32;
+        let path_idx = MlxArray::from_slice_i32(&path_i32, &[l_acc])?;
+
+        // 1. Compact KV cache along the accepted path
+        if let Some(kv_snap) = self.tree_verify_kv.take() {
+            for &r in accepted_rows {
+                if r >= kv_snap.window_len {
+                    return Err(MlxError::InvalidArg(format!(
+                        "QsaCache::commit_accepted_path row {r} out of bounds for window {}",
+                        kv_snap.window_len
+                    )));
+                }
+            }
+            self.kv.truncate(kv_snap.prefix_len);
+            let k_acc = ops::take_axis(&kv_snap.raw_k_window, &path_idx, 2)?.contiguous()?;
+            let v_acc = ops::take_axis(&kv_snap.raw_v_window, &path_idx, 2)?.contiguous()?;
+            let _ = self.kv.update_and_fetch(&k_acc, &v_acc)?;
+        }
+
+        // 2. Compact QSA Indexer: restore pre-verify state and ingest ONLY accepted rows
+        if let Some(idx_snap) = self.indexer.speculative_snapshot.take() {
+            let window = idx_snap.raw_k_window.dim(1) as usize;
+            for &r in accepted_rows {
+                if r >= window {
+                    return Err(MlxError::InvalidArg(format!(
+                        "QsaIndexer commit_accepted_path row {r} out of bounds for window {window}"
+                    )));
+                }
+            }
+            self.indexer.restore_pre_verify_with_mrope(
+                idx_snap.prev_block_count,
+                idx_snap.prev_tail,
+                idx_snap.prev_tail_mrope,
+                idx_snap.prev_total_len,
+            );
+            let k_acc = ops::take_axis(&idx_snap.raw_k_window, &path_idx, 1)?.contiguous()?;
+            if let Some(meta) = idx_snap.commit_meta {
+                ingest_raw_keys_with_meta(&k_acc, &mut self.indexer, None, &meta)?;
+            } else {
+                return Err(MlxError::InvalidArg(
+                    "QsaCache::commit_accepted_path missing QsaIndexerCommitMeta".into(),
+                ));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -585,6 +672,8 @@ impl QsaCache {
 #[derive(Debug, Clone, Copy)]
 pub enum QsaRopeInput<'a> {
     Offset(i32),
+    /// Explicit per-token 1D NeoX RoPE positions `[B, S]` (`Int32`) for `VerifyTree` (`base + depth[r]`).
+    Positions(&'a MlxArray),
     MRope {
         cos: &'a MlxArray,
         sin: &'a MlxArray,
@@ -914,24 +1003,64 @@ impl QsaIndexer {
         rope_pos_delta: i32,
         capture_snapshot: bool,
     ) -> Result<Option<QsaSelection>, MlxError> {
+        self.forward_from_projected_ex(
+            q_raw,
+            raw_k,
+            cache,
+            rope_input,
+            rope_pos_delta,
+            capture_snapshot,
+            false,
+        )
+    }
+
+    /// Extended indexer forward supporting `defer_tree_ingest`: when `true` (non-linear
+    /// [`VerifyTree`]), captures the pre-verify snapshot & `raw_k_window` WITHOUT feeding
+    /// sibling tree rows into `compress_ratio = 4` compressed blocks or `tail`!
+    #[allow(non_snake_case, clippy::too_many_arguments)]
+    pub fn forward_from_projected_ex(
+        &self,
+        q_raw: &MlxArray,
+        raw_k: &MlxArray,
+        cache: &mut QsaIndexerCache,
+        rope_input: QsaRopeInput<'_>,
+        rope_pos_delta: i32,
+        capture_snapshot: bool,
+        defer_tree_ingest: bool,
+    ) -> Result<Option<QsaSelection>, MlxError> {
         let shape = raw_k.shape();
         let (B, _S) = (shape[0], shape[1]);
         cache.speculative_snapshot = None;
 
-        // 1. Capture pre-verify snapshot if requested, then ingest raw keys
+        // 1. Capture pre-verify snapshot if requested, then ingest raw keys (skipped when
+        //    `defer_tree_ingest` so sibling tree branches NEVER enter compress_ratio=4 blocks!)
         let offset = cache.total_len;
-        if capture_snapshot {
+        if capture_snapshot || defer_tree_ingest {
             cache.speculative_snapshot = Some(QsaIndexerSpeculativeSnapshot {
                 prev_block_count: cache.num_blocks(),
                 prev_tail: cache.tail.clone(),
                 prev_tail_mrope: cache.tail_mrope.clone(),
                 prev_total_len: cache.total_len,
                 raw_k_window: raw_k.clone(),
+                commit_meta: Some(QsaIndexerCommitMeta {
+                    k_layernorm: self.k_layernorm.clone(),
+                    compress_ratio: self.compress_ratio,
+                    rotary_dim: self.rotary_dim,
+                    rope_theta: self.rope_theta,
+                    head_dim: self.head_dim,
+                    rope_pos_delta,
+                }),
             });
         }
+        if defer_tree_ingest {
+            // Do NOT ingest sibling rows into compressed blocks or tail during tree verify!
+            // Keep dense `verify_sdpa_fused` with 32-bit `ancestors` mask active.
+            return Ok(None);
+        }
+
         let mrope_cs = match rope_input {
             QsaRopeInput::MRope { cos, sin } => Some((cos, sin)),
-            QsaRopeInput::Offset(_) => None,
+            QsaRopeInput::Offset(_) | QsaRopeInput::Positions(_) => None,
         };
         self.ingest_raw_keys(raw_k, cache, mrope_cs, rope_pos_delta)?;
         let kv_len = cache.total_len;
@@ -960,6 +1089,21 @@ impl QsaIndexer {
                 pos_offset,
                 None,
             )?,
+            QsaRopeInput::Positions(positions) => {
+                let half_dim = self.rotary_dim / 2;
+                let inv_vals: Vec<f32> = (0..half_dim)
+                    .map(|i| {
+                        let exp = (2 * i) as f64 / (self.rotary_dim as f64);
+                        (1.0 / (self.rope_theta as f64).powf(exp)) as f32
+                    })
+                    .collect();
+                let inv = MlxArray::from_slice_f32(&inv_vals, &[1, 1, half_dim])?;
+                let pos_f = positions.astype(Dtype::Float32)?.reshape(&[B, _S, 1])?;
+                let half_ang = pos_f.mul(&inv)?;
+                let ang = ops::concatenate(&[&half_ang, &half_ang], -1)?;
+                let (q_rot, _) = apply_partial_mrope(&q_normed, None, &ops::cos(&ang)?, &ops::sin(&ang)?)?;
+                q_rot
+            }
             QsaRopeInput::MRope { cos, sin } => {
                 let (q_rot, _) = apply_partial_mrope(&q_normed, None, cos, sin)?;
                 q_rot
@@ -987,6 +1131,109 @@ impl QsaIndexer {
             token_counts: Some(topk.token_counts),
         }))
     }
+}
+
+/// Standalone helper used by [`QsaCache::commit_accepted_path`] to re-compress accepted
+/// raw keys across `compress_ratio = 4` boundaries without requiring `&QsaIndexer`.
+#[allow(non_snake_case)]
+fn ingest_raw_keys_with_meta(
+    raw_k: &MlxArray,
+    cache: &mut QsaIndexerCache,
+    mrope_cos_sin: Option<(&MlxArray, &MlxArray)>,
+    meta: &QsaIndexerCommitMeta,
+) -> Result<(), MlxError> {
+    let shape = raw_k.shape();
+    let (B, S) = (shape[0], shape[1]);
+    if S == 0 {
+        return Ok(());
+    }
+    let r = meta.compress_ratio.max(1);
+    let prev_tail_len = cache.tail.as_ref().map(|t| t.dim(1)).unwrap_or(0);
+
+    let combined = match cache.tail.take() {
+        Some(prev_tail) => ops::concatenate(&[&prev_tail, raw_k], 1)?,
+        None => raw_k.clone(),
+    };
+    let prev_tail_mrope = cache.tail_mrope.take();
+    let combined_mrope = match (prev_tail_mrope, mrope_cos_sin) {
+        (Some((tc, ts)), Some((c, s))) => Some((
+            ops::concatenate(&[&tc, c], 1)?,
+            ops::concatenate(&[&ts, s], 1)?,
+        )),
+        (None, Some((c, s))) if prev_tail_len == 0 => Some((c.clone(), s.clone())),
+        _ => None,
+    };
+    let combined_len = combined.dim(1);
+    let num_new_blocks = combined_len / r;
+    let rem = combined_len % r;
+
+    if num_new_blocks > 0 {
+        let prev_blocks = cache.num_blocks();
+        let complete = combined
+            .slice_axis(1, 0, num_new_blocks * r)?
+            .reshape(&[B, num_new_blocks, r, meta.head_dim])?;
+        let pooled = complete
+            .astype(Dtype::Float32)?
+            .mean_axis(2, false)?
+            .astype(raw_k.dtype())?;
+        let normed = meta.k_layernorm.forward(&pooled)?;
+        let normed_4d = normed.reshape(&[B, 1, num_new_blocks, meta.head_dim])?;
+
+        let roped = if let Some((ref comb_cos, ref comb_sin)) = combined_mrope {
+            let starts =
+                MlxArray::arange(0.0, (num_new_blocks * r) as f64, r as f64, Dtype::Int32)?;
+            let b_cos = ops::take_axis(comb_cos, &starts, 1)?;
+            let b_sin = ops::take_axis(comb_sin, &starts, 1)?;
+            let (rot, _) = apply_partial_mrope(&normed_4d, None, &b_cos, &b_sin)?;
+            rot.reshape(&[B, num_new_blocks, meta.head_dim])?
+        } else if meta.rope_pos_delta == 0 {
+            fast::rope(
+                &normed_4d,
+                meta.rotary_dim,
+                false,
+                Some(meta.rope_theta),
+                r as f32,
+                prev_blocks,
+                None,
+            )?
+            .reshape(&[B, num_new_blocks, meta.head_dim])?
+        } else {
+            let start_pos = prev_blocks * r + meta.rope_pos_delta;
+            let (b_cos, b_sin) = compute_batched_rope_cos_sin(
+                &[start_pos],
+                num_new_blocks,
+                r,
+                meta.rotary_dim,
+                meta.rope_theta,
+            )?;
+            let b_cos = if B > 1 {
+                ops::broadcast_to(&b_cos, &[B, num_new_blocks, meta.rotary_dim])?
+            } else {
+                b_cos
+            };
+            let b_sin = if B > 1 {
+                ops::broadcast_to(&b_sin, &[B, num_new_blocks, meta.rotary_dim])?
+            } else {
+                b_sin
+            };
+            let (rot, _) = apply_partial_mrope(&normed_4d, None, &b_cos, &b_sin)?;
+            rot.reshape(&[B, num_new_blocks, meta.head_dim])?
+        };
+        cache.append_blocks(&roped)?;
+    }
+
+    if rem > 0 {
+        let tail_start = num_new_blocks * r;
+        cache.tail = Some(combined.slice_axis(1, tail_start, combined_len)?);
+        if let Some((comb_cos, comb_sin)) = combined_mrope {
+            cache.tail_mrope = Some((
+                comb_cos.slice_axis(1, tail_start, combined_len)?,
+                comb_sin.slice_axis(1, tail_start, combined_len)?,
+            ));
+        }
+    }
+    cache.total_len += S;
+    Ok(())
 }
 
 // ============================================================================
@@ -1157,28 +1404,16 @@ impl QsaAttention {
         )
     }
 
-    /// QSA forward with optional `ancestors_mask` (`VerifyTree` 32-bit ancestor bitmask),
-    /// carrier-safe `MaybeQuantizedLinear::grouped_forward` across Q/K/V + fused or separated
-    /// BF16 `indexer.{q_proj, k_proj}`, single-launch [`prep_qk_mrope_fused`], and zero-copy
-    /// [`verify_sdpa_fused`].
-    #[allow(non_snake_case)]
-    pub fn forward_with_tree(
+    /// Carrier-safe grouped Q (+ output gate), K, V, and optional Indexer projections
+    /// shared by single-request, tree-verify, and Lightning MTP multi-request shared verify.
+    #[allow(non_snake_case, clippy::type_complexity)]
+    pub fn project_qkv_and_indexer(
         &self,
         x: &MlxArray,
-        cache: &mut QsaCache,
-        rope_input: QsaRopeInput<'_>,
-        rope_pos_delta: i32,
-        capture_snapshot: bool,
-        ancestors_mask: Option<&MlxArray>,
-    ) -> Result<MlxArray, MlxError> {
+    ) -> Result<(MlxArray, MlxArray, MlxArray, Option<(MlxArray, MlxArray)>), MlxError> {
         let shape = x.shape();
         let (B, S) = (shape[0], shape[1]);
-        let offset = cache.kv.offset() as i32;
-
-        // 1. Carrier-safe grouped Q (+ output gate), K, V, and optional Indexer projections
-        //    (fuses compatible quantized Q/K/V into 1 launch while safely handling separated
-        //    BF16 `indexer.{q_proj, k_proj}`!).
-        let (q_proj_out, k_proj_out, v_proj_out, idx_proj_outs) = match &self.indexer {
+        match &self.indexer {
             None => {
                 let mut outs = MaybeQuantizedLinear::grouped_forward(
                     &[&self.q_proj, &self.k_proj, &self.v_proj],
@@ -1187,7 +1422,7 @@ impl QsaAttention {
                 let v = outs.pop().unwrap();
                 let k = outs.pop().unwrap();
                 let q = outs.pop().unwrap();
-                (q, k, v, None)
+                Ok((q, k, v, None))
             }
             Some(idx) => match &idx.projection {
                 QsaIndexerProjection::Fused(idx_qk) => {
@@ -1206,7 +1441,7 @@ impl QsaAttention {
                     let idx_k = idx_out
                         .slice_axis(2, split, idx_out.dim(2))?
                         .reshape(&[B, S, idx.head_dim])?;
-                    (q, k, v, Some((idx_q, idx_k)))
+                    Ok((q, k, v, Some((idx_q, idx_k))))
                 }
                 QsaIndexerProjection::Separate { q_proj, k_proj } => {
                     let mut outs = MaybeQuantizedLinear::grouped_forward(
@@ -1221,10 +1456,33 @@ impl QsaAttention {
                     let v = outs.pop().unwrap();
                     let k = outs.pop().unwrap();
                     let q = outs.pop().unwrap();
-                    (q, k, v, Some((idx_q, idx_k)))
+                    Ok((q, k, v, Some((idx_q, idx_k))))
                 }
             },
-        };
+        }
+    }
+
+    /// Executes QSA prep/RoPE, optional Indexer, KV update, SDPA, and output gating
+    /// from pre-projected `(q_proj_out, k_proj_out, v_proj_out, idx_proj_outs)` for a single
+    /// request cache (returning pre-`o_proj` gated tensor `[B, S, Hq * D]`).
+    #[allow(non_snake_case, clippy::too_many_arguments)]
+    pub fn attend_from_projected(
+        &self,
+        q_proj_out: &MlxArray,
+        k_proj_out: &MlxArray,
+        v_proj_out: &MlxArray,
+        idx_proj_outs: Option<(&MlxArray, &MlxArray)>,
+        cache: &mut QsaCache,
+        rope_input: QsaRopeInput<'_>,
+        rope_pos_delta: i32,
+        capture_snapshot: bool,
+        ancestors_mask: Option<&MlxArray>,
+        defer_tree_indexer: bool,
+    ) -> Result<MlxArray, MlxError> {
+        let shape = q_proj_out.shape();
+        let (B, S) = (shape[0], shape[1]);
+        let offset = cache.kv.offset() as i32;
+        cache.tree_verify_kv = None;
 
         let v = v_proj_out
             .reshape(&[B, S, self.n_kv_heads, self.head_dim])?
@@ -1236,11 +1494,15 @@ impl QsaAttention {
                 offset: pos_offset,
                 rope_theta: self.rope_theta,
             },
+            QsaRopeInput::Positions(positions) => QsaPrepRope::Positions {
+                positions,
+                rope_theta: self.rope_theta,
+            },
             QsaRopeInput::MRope { cos, sin } => QsaPrepRope::MRope { cos, sin },
         };
         let (q, k, gate_opt) = prep_qk_mrope_fused(
-            &q_proj_out,
-            &k_proj_out,
+            q_proj_out,
+            k_proj_out,
             &self.q_norm.weight,
             &self.k_norm.weight,
             self.n_heads,
@@ -1253,15 +1515,25 @@ impl QsaAttention {
         )?;
         let gate = gate_opt.expect("QSA q_has_gate=true must return gate");
 
+        if defer_tree_indexer {
+            cache.tree_verify_kv = Some(QsaKvTreeVerifySnapshot {
+                prefix_len: offset as usize,
+                window_len: S as usize,
+                raw_k_window: k.clone(),
+                raw_v_window: v.clone(),
+            });
+        }
+
         // 3. Run MQA Lightning Indexer from pre-projected Q/K
         let selection = match (&self.indexer, idx_proj_outs) {
-            (Some(indexer), Some((idx_q, idx_k))) => indexer.forward_from_projected(
-                &idx_q,
-                &idx_k,
+            (Some(indexer), Some((idx_q, idx_k))) => indexer.forward_from_projected_ex(
+                idx_q,
+                idx_k,
                 &mut cache.indexer,
                 rope_input,
                 rope_pos_delta,
                 capture_snapshot,
+                defer_tree_indexer,
             )?,
             _ => None,
         };
@@ -1270,7 +1542,13 @@ impl QsaAttention {
         //    zero-copy verify SDPA
         let attn_out = match (&mut cache.kv, selection) {
             (QsaKvStorage::Quantized(q_kv), None) => {
-                q_kv.update_and_attend(&q, &k, &v, self.scale, S > 1)?
+                if let Some(anc) = ancestors_mask {
+                    let (keys, values) = q_kv.update_and_fetch_dequantized(&k, &v)?;
+                    let kv_len = keys.dim(2);
+                    verify_sdpa_fused(&q, &keys, &values, kv_len, self.scale, Some(anc))?
+                } else {
+                    q_kv.update_and_attend(&q, &k, &v, self.scale, S > 1)?
+                }
             }
             (QsaKvStorage::Quantized(q_kv), Some(sel)) => q_kv.update_and_attend_sparse(
                 &q,
@@ -1292,7 +1570,7 @@ impl QsaAttention {
                     fast::scaled_dot_product_attention(
                         &q, &keys, &values, self.scale, "", None, None,
                     )?
-                } else if offset == 0 {
+                } else if offset == 0 && ancestors_mask.is_none() {
                     fast::scaled_dot_product_attention(
                         &q, &keys, &values, self.scale, "causal", None, None,
                     )?
@@ -1323,11 +1601,86 @@ impl QsaAttention {
             }
         };
 
-        // 5. Output gate (shapeless-compiled `out * sigmoid(gate)`) & projection
+        // 5. Output gate (shapeless-compiled `out * sigmoid(gate)`)
         let out = attn_out
             .transpose_axes(&[0, 2, 1, 3])?
             .reshape(&[B, S, self.n_heads * self.head_dim])?;
-        let gated = compiled_output_gate_fn()?.call_one(&[&out, &gate])?;
+        compiled_output_gate_fn()?.call_one(&[&out, &gate])
+    }
+
+    /// QSA forward with optional `ancestors_mask` (`VerifyTree` 32-bit ancestor bitmask),
+    /// carrier-safe `MaybeQuantizedLinear::grouped_forward` across Q/K/V + fused or separated
+    /// BF16 `indexer.{q_proj, k_proj}`, single-launch [`prep_qk_mrope_fused`], and zero-copy
+    /// [`verify_sdpa_fused`].
+    #[allow(non_snake_case)]
+    pub fn forward_with_tree(
+        &self,
+        x: &MlxArray,
+        cache: &mut QsaCache,
+        rope_input: QsaRopeInput<'_>,
+        rope_pos_delta: i32,
+        capture_snapshot: bool,
+        ancestors_mask: Option<&MlxArray>,
+    ) -> Result<MlxArray, MlxError> {
+        let (q_proj_out, k_proj_out, v_proj_out, idx_proj_outs) =
+            self.project_qkv_and_indexer(x)?;
+        let gated = self.attend_from_projected(
+            &q_proj_out,
+            &k_proj_out,
+            &v_proj_out,
+            idx_proj_outs.as_ref().map(|(q, k)| (q, k)),
+            cache,
+            rope_input,
+            rope_pos_delta,
+            capture_snapshot,
+            ancestors_mask,
+            false,
+        )?;
+        self.o_proj.forward(&gated)
+    }
+
+    /// Full [`VerifyTree`] forward:
+    /// - Encodes RoPE positions at `base + tree.depth[r]`
+    /// - Masks sibling branches via 32-bit `tree.ancestors` in [`verify_sdpa_fused`]
+    /// - Prevents sibling rows from entering `compress_ratio = 4` `QsaIndexer` compressed blocks
+    /// - Records [`QsaKvTreeVerifySnapshot`] + [`QsaIndexerSpeculativeSnapshot`] for
+    ///   exact non-contiguous compaction in [`QsaCache::commit_accepted_path`].
+    #[allow(non_snake_case)]
+    pub fn forward_with_verify_tree(
+        &self,
+        x: &MlxArray,
+        cache: &mut QsaCache,
+        tree: &VerifyTree,
+        rope_pos_delta: i32,
+    ) -> Result<MlxArray, MlxError> {
+        let shape = x.shape();
+        let (B, S) = (shape[0], shape[1]);
+        tree.validate(S as usize)?;
+        let base_pos = cache.kv.offset() as i32 + rope_pos_delta;
+        let mut pos_vals = Vec::with_capacity((B * S) as usize);
+        for _ in 0..B {
+            for &depth in tree.depth.iter().take(S as usize) {
+                pos_vals.push(base_pos + depth);
+            }
+        }
+        let pos_arr = MlxArray::from_slice_i32(&pos_vals, &[B, S])?;
+        let anc_arr = MlxArray::from_slice_u32(&tree.ancestors[..S as usize], &[S])?;
+        let non_linear = !tree.is_linear_chain();
+
+        let (q_proj_out, k_proj_out, v_proj_out, idx_proj_outs) =
+            self.project_qkv_and_indexer(x)?;
+        let gated = self.attend_from_projected(
+            &q_proj_out,
+            &k_proj_out,
+            &v_proj_out,
+            idx_proj_outs.as_ref().map(|(q, k)| (q, k)),
+            cache,
+            QsaRopeInput::Positions(&pos_arr),
+            rope_pos_delta,
+            true,
+            Some(&anc_arr),
+            non_linear,
+        )?;
         self.o_proj.forward(&gated)
     }
 

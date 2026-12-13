@@ -1780,6 +1780,75 @@ impl DeltaNetCache {
         Ok(())
     }
 
+    /// Commits an arbitrary (possibly non-contiguous) root-to-node path `accepted_rows`
+    /// (e.g. `[0, 1, 5, 11]`) from a `VerifyTree` deferred verification record by gathering
+    /// only the accepted rows' `(k, v, decay, beta)` and raw `qkv` conv history before
+    /// replaying the delta-rule recurrence and compacting `conv_state`.
+    pub fn commit_accepted_path(&mut self, accepted_rows: &[usize]) -> Result<(), MlxError> {
+        if accepted_rows.is_empty() {
+            return Err(MlxError::InvalidArg(
+                "DeltaNetCache::commit_accepted_path requires non-empty accepted_rows".into(),
+            ));
+        }
+        // Fast path for contiguous linear chain [0, 1, ..., accepted]
+        if accepted_rows.iter().enumerate().all(|(i, &r)| r == i) {
+            return self.rollback(accepted_rows.len() - 1);
+        }
+        let rec = self.deferred_verify.take().ok_or_else(|| {
+            MlxError::InvalidArg(
+                "DeltaNetCache::commit_accepted_path requires an active deferred verify".into(),
+            )
+        })?;
+        let window = rec.k.dim(1) as usize;
+        let mut path_i32 = Vec::with_capacity(accepted_rows.len());
+        for &r in accepted_rows {
+            if r >= window {
+                return Err(MlxError::InvalidArg(format!(
+                    "DeltaNetCache::commit_accepted_path row {r} out of bounds for window {window}"
+                )));
+            }
+            path_i32.push(r as i32);
+        }
+        let l_acc = accepted_rows.len() as i32;
+        let path_idx = MlxArray::from_slice_i32(&path_i32, &[l_acc])?;
+
+        let k_acc = ops::take_axis(&rec.k, &path_idx, 1)?.contiguous()?;
+        let v_acc = ops::take_axis(&rec.v, &path_idx, 1)?.contiguous()?;
+        let decay_acc = ops::take_axis(&rec.decay, &path_idx, 1)?.contiguous()?;
+        let beta_acc = ops::take_axis(&rec.beta, &path_idx, 1)?.contiguous()?;
+
+        let lazy_state = fused_gdn_replay_state(
+            &rec.base_state,
+            &k_acc,
+            &v_acc,
+            &decay_acc,
+            &beta_acc,
+            l_acc,
+        )?;
+        self.state = Some(lazy_state);
+
+        let st_len = rec.conv_state_len;
+        let prev_conv = rec.conv_combined.slice_axis(1, 0, st_len)?;
+        let qkv_win = rec.conv_combined.slice_axis(1, st_len, st_len + window as i32)?;
+        let qkv_acc = ops::take_axis(&qkv_win, &path_idx, 1)?;
+        let combined_acc = ops::concatenate(&[&prev_conv, &qkv_acc], 1)?;
+        self.conv_state = Some(
+            combined_acc
+                .slice_axis(1, l_acc, l_acc + st_len)?
+                .contiguous()?,
+        );
+        self.step = rec.prev_step + l_acc;
+        self.pending_replay = Some(DeltaNetPendingReplay {
+            base_state: rec.base_state,
+            k: k_acc,
+            v: v_acc,
+            decay: decay_acc,
+            beta: beta_acc,
+            keep_steps: l_acc,
+        });
+        Ok(())
+    }
+
     /// Deep-copies `state` and `conv_state` into an isolated snapshot (clears
     /// any transient speculative window).
     pub fn deep_copy(&self) -> Result<Self, MlxError> {

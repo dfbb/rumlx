@@ -257,6 +257,14 @@ pub struct LlmEffectiveParams {
     /// Optional cap on RAM `VisionFeatureCache` bytes (`None` => 1 GiB).
     #[serde(default)]
     pub vision_cache_max_bytes: Option<u64>,
+    /// Optional `VerifyTree` branching verification toggle (Phase 1 defaults to `false`:
+    /// single-chain linear verification; enable explicitly for non-contiguous tree paths).
+    #[serde(default)]
+    pub tree_verify_enabled: bool,
+    /// Optional row-exact quantized verification toggle (`QmmDispatchMode::VerifyRowExact`)
+    /// for bit-exact greedy parity vs `M=1` standard decode.
+    #[serde(default)]
+    pub row_exact_verify: bool,
 }
 
 impl Default for LlmEffectiveParams {
@@ -277,6 +285,8 @@ impl Default for LlmEffectiveParams {
             prefix_cache_max_bytes: None,
             ssd_prefix_cache_max_bytes: None,
             vision_cache_max_bytes: None,
+            tree_verify_enabled: false,
+            row_exact_verify: false,
         }
     }
 }
@@ -379,6 +389,12 @@ impl LlmEffectiveParams {
         }
         if let Some(v) = obj.get("vision_cache_max_bytes").and_then(Value::as_u64) {
             cfg.vision_cache_max_bytes = Some(v);
+        }
+        if let Some(v) = obj.get("tree_verify_enabled").and_then(Value::as_bool) {
+            cfg.tree_verify_enabled = v;
+        }
+        if let Some(v) = obj.get("row_exact_verify").and_then(Value::as_bool) {
+            cfg.row_exact_verify = v;
         }
 
         Ok(cfg)

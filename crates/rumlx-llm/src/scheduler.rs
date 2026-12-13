@@ -24,8 +24,8 @@ use rumlx_mlx::kernels::{
     apply_top_k, apply_top_p, gpu_sample, gpu_sample_with_density,
 };
 use rumlx_mlx::{
-    CompiledFn, Dtype, MlxArray, MlxError, MlxGpuExecutor, MoeLayer, RotatingKvCache, async_eval,
-    eval_with_retry, ops, safe_clear_cache,
+    CompiledFn, Dtype, MlxArray, MlxError, MlxGpuExecutor, MoeLayer, QmmDispatchMode,
+    RotatingKvCache, async_eval, eval_with_retry, ops, safe_clear_cache, with_qmm_dispatch_mode,
 };
 use rumlx_server::WorkerServerState;
 use serde_json::json;
@@ -42,6 +42,12 @@ use crate::qwen4::model::{BatchQwen4Cache, LogitsMode, Qwen4Cache, Qwen4Model};
 use crate::qwen4::mtp::MtpStep0Snapshot;
 use crate::qwen4::qsa::QsaCache;
 use crate::qwen4::vision::{MRopePrefillData, compute_mrope_prefill, preprocess_image_bytes};
+pub use crate::speculative::ContextCopy;
+use crate::speculative::{
+    BatchPolicy, COARSE_HEAD_DEFAULT_TOPK, CoarseDraftHead, DFlashTurboDraft, DFlashTurboSession,
+    DraftVocabulary, ENTER_MATCH, LightningMtpCoordinator, LightningMtpVerifyRequest, MAX_COPY,
+    ParkMemory, max_speculative_batch_size,
+};
 use crate::tokenizer::{
     ChatMessage, ChatOptions, ChatPart, IMAGE_PAD_ID, IncrementalTokenDecoder, Qwen4ChatEncoder,
     Qwen4Tokenizer, StreamingDelta, StreamingResponseParser, ToolDefinition,
@@ -687,79 +693,8 @@ impl DepthController {
     }
 }
 
-/// 3-gram Prompt / Context Lookup fast drafter (P1-7).
-///
-/// Mirrors `3rd/omlx/omlx/mlx_lm_mtp/context_copy.py`: indexes every 3-gram in the prompt
-/// and generated history in O(1), proposing up to `max_draft` continuation tokens with
-/// **zero draft forward passes** on repetitive code edits, JSON structures, and summaries.
-#[derive(Debug, Clone)]
-pub struct ContextCopy {
-    tokens: Vec<u32>,
-    trigrams: HashMap<[u32; 3], VecDeque<usize>>,
-    min_match: usize,
-    max_positions_per_key: usize,
-}
-
-impl ContextCopy {
-    pub fn new(prompt_ids: &[u32]) -> Self {
-        let mut cc = Self {
-            tokens: Vec::with_capacity(prompt_ids.len() + 64),
-            trigrams: HashMap::new(),
-            min_match: 2,
-            max_positions_per_key: 8,
-        };
-        cc.push_tokens(prompt_ids);
-        cc
-    }
-
-    pub fn push_token(&mut self, tok: u32) {
-        self.tokens.push(tok);
-        let n = self.tokens.len();
-        if n >= 3 {
-            let start = n - 3;
-            let key = [self.tokens[start], self.tokens[start + 1], self.tokens[start + 2]];
-            let entry = self.trigrams.entry(key).or_default();
-            entry.push_back(start);
-            if entry.len() > self.max_positions_per_key {
-                entry.pop_front();
-            }
-        }
-    }
-
-    pub fn push_tokens(&mut self, toks: &[u32]) {
-        for &t in toks {
-            self.push_token(t);
-        }
-    }
-
-    /// Proposes up to `max_draft` continuation tokens from the most recent earlier occurrence
-    /// of the trailing 3-gram (returns `None` if fewer than `min_match = 2` tokens follow).
-    pub fn propose(&self, max_draft: usize) -> Option<Vec<u32>> {
-        let n = self.tokens.len();
-        if n < 6 || max_draft < self.min_match {
-            return None;
-        }
-        let tail_start = n - 3;
-        let key = [
-            self.tokens[tail_start],
-            self.tokens[tail_start + 1],
-            self.tokens[tail_start + 2],
-        ];
-        let positions = self.trigrams.get(&key)?;
-        for &pos in positions.iter().rev() {
-            if pos >= tail_start {
-                continue;
-            }
-            let copy_start = pos + 3;
-            let avail = tail_start.saturating_sub(copy_start);
-            if avail >= self.min_match {
-                let take = avail.min(max_draft);
-                return Some(self.tokens[copy_start..copy_start + take].to_vec());
-            }
-        }
-        None
-    }
-}
+// `ContextCopy` (upgraded to `ContextCopy-15` in `crate::speculative::context_copy`)
+// is re-exported above for backward compatibility.
 
 // ============================================================================
 // 3. Zero-Leak StopSequenceMatcher (P2-8) & DecodeFairnessGate (P1-11)
@@ -995,8 +930,9 @@ enum DecodeMode {
         pending_catchup: PendingMtpCatchup,
     },
     DFlash {
-        dflash_cache: Vec<RotatingKvCache>,
-        pending_target_hiddens: MlxArray,
+        turbo: Box<DFlashTurboSession>,
+        pending_target_hiddens: Option<MlxArray>,
+        pending_draft: Option<DFlashTurboDraft>,
         sizer: DFlashConfidenceSizer,
     },
 }
@@ -1030,6 +966,7 @@ struct PrefillingRequest {
 }
 
 struct ActiveDecodeRequest {
+    uid: u64,
     request_id: String,
     tx: mpsc::UnboundedSender<GenerationEvent>,
     cancel_flag: Arc<AtomicBool>,
@@ -1049,6 +986,8 @@ struct ActiveDecodeRequest {
     cache: Qwen4Cache,
     mode: DecodeMode,
     context_copy: ContextCopy,
+    pending_context_copy: Option<Vec<u32>>,
+    decode_round: u64,
     key_gen: GpuKeyGen,
 
     last_tok: u32,
@@ -1085,6 +1024,17 @@ impl ActiveDecodeRequest {
         tokens: &[u32],
         tokenizer: &Qwen4Tokenizer,
     ) -> Option<String> {
+        self.emit_tokens_coalesced_ex(tokens, tokenizer, false)
+    }
+
+    /// Same as [`Self::emit_tokens_coalesced`], allowing callers that already pushed
+    /// `tokens` into `self.context_copy` BEFORE drafting the next round to skip re-pushing.
+    fn emit_tokens_coalesced_ex(
+        &mut self,
+        tokens: &[u32],
+        tokenizer: &Qwen4Tokenizer,
+        already_pushed_to_cc: bool,
+    ) -> Option<String> {
         let mut combined = StreamingDelta::default();
         let mut finish_reason: Option<String> = None;
 
@@ -1094,7 +1044,9 @@ impl ActiveDecodeRequest {
                 break;
             }
             self.generated_ids.push(tok);
-            self.context_copy.push_token(tok);
+            if !already_pushed_to_cc {
+                self.context_copy.push_token(tok);
+            }
             let chunk = self.utf8_decoder.push_token(tokenizer, tok);
             if !chunk.is_empty() {
                 let (safe_text, hit_stop) = self.stop_matcher.push(&chunk);
@@ -1268,6 +1220,11 @@ pub struct LlmEngine {
     cancel_tokens: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
     decoded_tokens_since_sweep: AtomicU64,
     batch_decode_steps: AtomicU64,
+    lightning_mtp_shared_verify_steps: AtomicU64,
+    context_copy_warm_hits: AtomicU64,
+    next_uid: AtomicU64,
+    coarse_draft_head: Mutex<Option<CoarseDraftHead>>,
+    draft_vocabulary: Mutex<Option<DraftVocabulary>>,
     telemetry: Arc<Mutex<CumulativeTelemetry>>,
 }
 
@@ -1346,6 +1303,49 @@ impl LlmEngine {
             }
         }));
 
+        let mut model = model;
+        // Phase 1 DFlash2 Turbo load-time Q4 linear-only whitelist (real large checkpoints)
+        if params.dflash_enabled
+            && let Some(ref mut df) = model.dflash
+            && df.config.hidden_size >= 1024
+        {
+            match df.quantize_linear_layers_only_q4() {
+                Ok(n) if n > 0 => {
+                    tracing::info!(
+                        quantized_linears = n,
+                        "DFlash2 Turbo quantized Linear layers to Q4 GS64 (preserving BF16 codebooks, 3D convs, Norms)"
+                    );
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    tracing::warn!(error = %e, "DFlash2 Turbo linear-only Q4 quantization skipped");
+                }
+            }
+        }
+        let coarse_draft_head = if params.mtp_enabled && !params.dflash_enabled && model.mtp.is_some()
+        {
+            if let Some(ref lm_head) = model.lm_head {
+                match CoarseDraftHead::build_if_beneficial(lm_head) {
+                    Ok(head) => head,
+                    Err(e) => {
+                        tracing::warn!(error = %e, "CoarseDraftHead build skipped; using full lm_head");
+                        None
+                    }
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let draft_vocabulary = if params.dflash_enabled && model.dflash.is_some() {
+            DraftVocabulary::qwen_pruned_60(model.config.text_config.vocab_size as usize)
+                .ok()
+                .flatten()
+        } else {
+            None
+        };
+
         Self {
             executor,
             model: Mutex::new(model),
@@ -1361,7 +1361,21 @@ impl LlmEngine {
             cancel_tokens,
             decoded_tokens_since_sweep: AtomicU64::new(0),
             batch_decode_steps: AtomicU64::new(0),
+            lightning_mtp_shared_verify_steps: AtomicU64::new(0),
+            context_copy_warm_hits: AtomicU64::new(0),
+            next_uid: AtomicU64::new(1),
+            coarse_draft_head: Mutex::new(coarse_draft_head),
+            draft_vocabulary: Mutex::new(draft_vocabulary),
             telemetry: Arc::new(Mutex::new(CumulativeTelemetry::default())),
+        }
+    }
+
+    /// Effective verification QMM dispatch mode (`VerifyRowExact` when configured, else `VerifyFast`).
+    fn verify_dispatch_mode(&self) -> QmmDispatchMode {
+        if self.params.row_exact_verify {
+            QmmDispatchMode::VerifyRowExact
+        } else {
+            QmmDispatchMode::VerifyFast
         }
     }
 
@@ -1384,6 +1398,17 @@ impl LlmEngine {
     /// Number of multi-request (`B >= 2`) continuous-batching decode steps executed.
     pub fn batch_decode_steps(&self) -> u64 {
         self.batch_decode_steps.load(Ordering::Relaxed)
+    }
+
+    /// Number of multi-request (`B >= 2`) Lightning MTP shared verification rounds executed.
+    pub fn lightning_mtp_shared_verify_steps(&self) -> u64 {
+        self.lightning_mtp_shared_verify_steps
+            .load(Ordering::Relaxed)
+    }
+
+    /// Number of warm (`decode_round >= 1`) `ContextCopy-15` rounds executed.
+    pub fn context_copy_warm_hits(&self) -> u64 {
+        self.context_copy_warm_hits.load(Ordering::Relaxed)
     }
 
     /// Returns `(layer_idx, prefetch_hits, prefetch_misses)` for all loaded PLE layers.
@@ -1541,6 +1566,9 @@ fn run_continuous_scheduler_loop(engine: &Arc<LlmEngine>) {
     let mut prefilling: VecDeque<PrefillingRequest> = VecDeque::new();
     let mut running_singles: VecDeque<ActiveDecodeRequest> = VecDeque::new();
     let mut batch_group: Option<BatchedDecodeGroup> = None;
+    let mut park_memory = ParkMemory::new();
+    let mut mtp_policy: Option<BatchPolicy> = None;
+    let mut mtp_last_depth: Option<usize> = None;
     let mut fairness = DecodeFairnessGate::default();
     let max_active = engine.params.max_concurrent_requests.max(1);
 
@@ -1658,8 +1686,55 @@ fn run_continuous_scheduler_loop(engine: &Arc<LlmEngine>) {
                 }
             }
 
-            // 5b. Step one iteration of each active single decode request (round-robin).
-            if let Some(req) = running_singles.pop_front() {
+            // 5b. Lightning MTP multi-request shared verification (`B >= 2` MTP requests):
+            //     shares all heavy backbone linear/MoE/LM-head projections in ONE verify pass
+            //     while preserving independent per-UID QsaIndexer/KV/GDN/PLE rollback and
+            //     adaptive `BatchPolicy` + `ParkMemory`.
+            let mtp_ready_count = running_singles
+                .iter()
+                .filter(|r| matches!(r.mode, DecodeMode::Mtp { .. }))
+                .count();
+            let max_spec_b = max_speculative_batch_size(false, true, max_active);
+            if mtp_ready_count >= 2 && max_spec_b >= 2 && model_guard.mtp.is_some() {
+                let mut cohort = Vec::with_capacity(mtp_ready_count.min(max_spec_b));
+                let mut others = VecDeque::with_capacity(running_singles.len());
+                while let Some(r) = running_singles.pop_front() {
+                    if matches!(r.mode, DecodeMode::Mtp { .. }) && cohort.len() < max_spec_b {
+                        cohort.push(r);
+                    } else {
+                        others.push_back(r);
+                    }
+                }
+                running_singles = others;
+
+                let uids: Vec<u64> = cohort.iter().map(|r| r.uid).collect();
+                let cohort_changed = mtp_policy
+                    .as_ref()
+                    .is_none_or(|p| p.uids() != uids.as_slice());
+                if cohort_changed {
+                    if let Some(old_pol) = mtp_policy.take() {
+                        park_memory.record_retired(&old_pol);
+                    }
+                    let mut new_pol =
+                        BatchPolicy::new(uids, engine.params.num_draft_tokens.max(1), false);
+                    park_memory.seed(&mut new_pol);
+                    mtp_policy = Some(new_pol);
+                    mtp_last_depth = None;
+                }
+                park_memory.tick();
+                let policy = mtp_policy.as_mut().unwrap();
+                let survivors = step_lightning_mtp_cohort(
+                    engine,
+                    &model_guard,
+                    cohort,
+                    policy,
+                    &mut mtp_last_depth,
+                    &mut park_memory,
+                );
+                for s in survivors {
+                    running_singles.push_back(s);
+                }
+            } else if let Some(req) = running_singles.pop_front() {
                 // Pause single-request async prefetch when another request is active/prefilling
                 // so compatible standard requests merge cleanly into `BatchQwen4Cache`!
                 let allow_async_prefetch =
@@ -2351,7 +2426,7 @@ fn step_prefill_chunk(
         0.0
     };
 
-    let mode = if let Some(df_cache) = pre.dflash_cache.take()
+    let mode = if pre.dflash_cache.take().is_some()
         && let Some(df) = model.dflash.as_ref()
     {
         let refs: Vec<&MlxArray> = pre.dflash_target_chunks.iter().collect();
@@ -2366,10 +2441,24 @@ fn step_prefill_chunk(
                 }
             }
         };
+        let draft_vocab = engine.draft_vocabulary.lock().clone();
+        let turbo = match DFlashTurboSession::new(
+            df,
+            draft_vocab,
+            target_cat.dtype(),
+        ) {
+            Ok(t) => t,
+            Err(e) => {
+                fail_prefilling_request(engine, pre, e);
+                return PrefillStepOutcome::Finished;
+            }
+        };
+        let causal_max_draft = df.default_causal_block_size().saturating_sub(1).max(1);
         DecodeMode::DFlash {
-            dflash_cache: df_cache,
-            pending_target_hiddens: target_cat,
-            sizer: DFlashConfidenceSizer::new(df.block_size().saturating_sub(1).max(2)),
+            turbo: Box::new(turbo),
+            pending_target_hiddens: Some(target_cat),
+            pending_draft: None,
+            sizer: DFlashConfidenceSizer::new(causal_max_draft),
         }
     } else if let Some(mc) = pre.mtp_cache {
         DecodeMode::Mtp {
@@ -2385,9 +2474,11 @@ fn step_prefill_chunk(
 
     let stop_matcher = StopSequenceMatcher::new(pre.sampling.stop_sequences.clone());
     let resp_parser = StreamingResponseParser::with_tools(pre.in_thinking, pre.tools);
-    let context_copy = ContextCopy::new(&pre.prompt_ids);
+    let context_copy = ContextCopy::new_wide_15(&pre.prompt_ids, ENTER_MATCH, true);
+    let uid = engine.next_uid.fetch_add(1, Ordering::Relaxed);
 
     let mut active = ActiveDecodeRequest {
+        uid,
         request_id: pre.request_id,
         tx: pre.tx,
         cancel_flag: pre.cancel_flag,
@@ -2404,6 +2495,8 @@ fn step_prefill_chunk(
         cache: pre.cache,
         mode,
         context_copy,
+        pending_context_copy: None,
+        decode_round: 0,
         key_gen: pre.key_gen,
         last_tok: first_tok,
         generated_ids: Vec::new(),
@@ -2574,6 +2667,498 @@ fn step_batched_decode_group(
     Some(grp)
 }
 
+/// Lightning MTP multi-request shared verification cohort tick (`B >= 2`):
+/// - When [`BatchPolicy::needs_standard`] is true (baseline `score(0)` calibration or parked
+///   after 4 `<0.9x` clear losses), runs ONE shared 1-token forward across all `B` UIDs,
+///   queues lazy MTP catchup per UID, and feeds `policy.observe_standard(ms)`.
+/// - Otherwise drafts per UID (using `pending_context_copy`, `pending_draft`, or per-UID
+///   MTP chain with [`CoarseDraftHead`]), verifies ALL `B` UIDs in ONE shared
+///   [`LightningMtpCoordinator::verify_shared_batch`] forward armed with `VerifyFast` or
+///   `VerifyRowExact`, independently rolls back each UID to its heterogeneous `accepted_b`,
+///   probes `ContextCopy-15` BEFORE next draft, and updates `BatchPolicy` + `ParkMemory`.
+fn step_lightning_mtp_cohort(
+    engine: &LlmEngine,
+    model: &Qwen4Model,
+    mut cohort: Vec<ActiveDecodeRequest>,
+    policy: &mut BatchPolicy,
+    last_depth: &mut Option<usize>,
+    park_memory: &mut ParkMemory,
+) -> Vec<ActiveDecodeRequest> {
+    let trace = &engine.base_state.trace;
+    let Some(mtp) = model.mtp.as_ref() else {
+        return cohort;
+    };
+
+    // 1. Reap cancelled / exhausted requests before dispatching shared GPU work.
+    let mut active = Vec::with_capacity(cohort.len());
+    for req in cohort.drain(..) {
+        if req.is_cancelled() {
+            req.flush_and_finish(engine, "cancelled".to_string());
+        } else if req.generated_ids.len() >= req.effective_max_tokens
+            || req.cache.token_pos() >= engine.params.max_context
+        {
+            req.flush_and_finish(engine, "length".to_string());
+        } else {
+            active.push(req);
+        }
+    }
+    if active.is_empty() {
+        return Vec::new();
+    }
+
+    let t_cycle = Instant::now();
+
+    // 2. Ordinary decode calibration or parked cooldown: ONE shared W=1 forward!
+    if policy.needs_standard() {
+        let single_toks: Vec<[u32; 1]> = active.iter().map(|r| [r.last_tok]).collect();
+        let step_res = (|| -> Result<Vec<(u32, MlxArray)>, MlxError> {
+            let mut verify_reqs: Vec<LightningMtpVerifyRequest<'_>> = active
+                .iter_mut()
+                .zip(single_toks.iter())
+                .map(|(r, tok_slice)| LightningMtpVerifyRequest {
+                    uid: r.uid,
+                    tokens: tok_slice.as_slice(),
+                    cache: &mut r.cache,
+                })
+                .collect();
+            let out = LightningMtpCoordinator::verify_shared_batch(
+                model,
+                &mut verify_reqs,
+                engine.verify_dispatch_mode(),
+                Some(trace),
+            )?;
+            let mut sampled_arrs = Vec::with_capacity(active.len());
+            for (b, req) in active.iter_mut().enumerate() {
+                let key = req.key_gen.next_key()?;
+                let tok = gpu_sample_from_logits(
+                    &out.per_request_logits[b],
+                    &req.generated_ids,
+                    &req.sampling,
+                    Some(&key),
+                )?
+                .reshape(&[1])?
+                .astype(Dtype::UInt32)?;
+                sampled_arrs.push(tok);
+            }
+            let s_refs: Vec<&MlxArray> = sampled_arrs.iter().collect();
+            let all_toks = if s_refs.len() == 1 {
+                s_refs[0].clone()
+            } else {
+                ops::concatenate(&s_refs, 0)?
+            };
+            let mut eval_list: Vec<&MlxArray> = vec![&all_toks];
+            for hc in &out.per_request_hc_hidden {
+                eval_list.push(hc);
+            }
+            eval_and_record_experts(&eval_list, &out.expert_indices, trace)?;
+            let toks = all_toks.to_vec_u32()?;
+            Ok(toks
+                .into_iter()
+                .zip(out.per_request_hc_hidden)
+                .collect())
+        })();
+
+        let elapsed_ms = t_cycle.elapsed().as_secs_f64() * 1000.0;
+        policy.observe_standard(Some(elapsed_ms));
+        *last_depth = None;
+
+        let pairs = match step_res {
+            Ok(v) => v,
+            Err(e) => {
+                let msg = e.to_string();
+                for r in active {
+                    fail_active_decode_request(engine, r, MlxError::CApi(msg.clone()));
+                }
+                return Vec::new();
+            }
+        };
+
+        if active.len() >= 2 {
+            engine.batch_decode_steps.fetch_add(1, Ordering::Relaxed);
+        }
+        engine.maybe_periodic_cache_sweep(pairs.len() as u64);
+
+        let mut survivors = Vec::with_capacity(active.len());
+        for (mut req, (tok, next_hc)) in active.into_iter().zip(pairs) {
+            // `verify_shared_batch` uses deferred GDN commit even for W=1 -> commit accepted=0, draft_k=0!
+            if let Err(e) = LightningMtpCoordinator::rollback_request(model, &mut req.cache, 0, 0) {
+                fail_active_decode_request(engine, req, e);
+                continue;
+            }
+            if let DecodeMode::Mtp {
+                last_hc,
+                pending_draft,
+                pending_catchup,
+                ..
+            } = &mut req.mode
+            {
+                *pending_draft = None;
+                pending_catchup.push(last_hc.clone(), req.last_tok);
+                *last_hc = next_hc;
+            }
+            req.last_tok = tok;
+            req.context_copy.push_tokens(&[tok]);
+            req.decode_round += 1;
+            if let Some(reason) = req.emit_tokens_coalesced(&[tok], &engine.tokenizer) {
+                req.flush_and_finish(engine, reason);
+            } else if req.generated_ids.len() >= req.effective_max_tokens
+                || req.cache.token_pos() >= engine.params.max_context
+            {
+                req.flush_and_finish(engine, "length".to_string());
+            } else {
+                survivors.push(req);
+            }
+        }
+        return survivors;
+    }
+
+    // 3. Active Lightning MTP shared verification across B requests!
+    let target_depth = policy.cur_depth().clamp(1, engine.params.num_draft_tokens.max(1));
+    let mut per_req_windows: Vec<Vec<u32>> = Vec::with_capacity(active.len());
+    let mut per_req_draft_toks: Vec<Vec<u32>> = Vec::with_capacity(active.len());
+    let mut per_req_draft_arrs: Vec<Vec<MlxArray>> = Vec::with_capacity(active.len());
+    let mut per_req_densities: Vec<Vec<DraftDensityGpu>> = Vec::with_capacity(active.len());
+    let mut per_req_step0_snaps: Vec<Option<MtpStep0Snapshot>> = Vec::with_capacity(active.len());
+    let mut per_req_from_cc: Vec<bool> = Vec::with_capacity(active.len());
+    let mut draft_experts: Vec<(usize, MlxArray)> = Vec::new();
+
+    for req in &mut active {
+        let cur_pos = req.cache.token_pos();
+        let rem_budget = req.effective_max_tokens.saturating_sub(req.generated_ids.len());
+        let max_by_ctx = engine.params.max_context.saturating_sub(cur_pos + 1);
+        let req_k = target_depth.min(rem_budget.max(1)).min(max_by_ctx);
+
+        // Probe pending ContextCopy first (zero draft forward!)
+        let cc_opt = if req_k >= 2 && req.sampling.is_greedy() {
+            req.pending_context_copy.take().or_else(|| {
+                let max_cc = MAX_COPY.min(rem_budget.max(1)).min(max_by_ctx);
+                if max_cc >= 2 {
+                    req.context_copy.propose_window(max_cc, Some(max_cc))
+                } else {
+                    None
+                }
+            })
+        } else {
+            req.pending_context_copy = None;
+            None
+        };
+
+        if let Some(cc_drafts) = cc_opt {
+            if let DecodeMode::Mtp { pending_draft, .. } = &mut req.mode {
+                *pending_draft = None;
+            }
+            let mut win = Vec::with_capacity(cc_drafts.len() + 1);
+            win.push(req.last_tok);
+            win.extend_from_slice(&cc_drafts);
+            let mut d_arrs = Vec::with_capacity(cc_drafts.len());
+            let mut dens = Vec::with_capacity(cc_drafts.len());
+            for &t in &cc_drafts {
+                match MlxArray::from_slice_i32(&[t as i32], &[1]) {
+                    Ok(a) => d_arrs.push(a),
+                    Err(e) => {
+                        let msg = e.to_string();
+                        for r in active {
+                            fail_active_decode_request(engine, r, MlxError::CApi(msg.clone()));
+                        }
+                        return Vec::new();
+                    }
+                }
+                dens.push(DraftDensityGpu::Greedy);
+            }
+            per_req_windows.push(win);
+            per_req_draft_toks.push(cc_drafts);
+            per_req_draft_arrs.push(d_arrs);
+            per_req_densities.push(dens);
+            per_req_step0_snaps.push(None);
+            per_req_from_cc.push(true);
+            continue;
+        }
+
+        if req_k == 0 {
+            per_req_windows.push(vec![req.last_tok]);
+            per_req_draft_toks.push(Vec::new());
+            per_req_draft_arrs.push(Vec::new());
+            per_req_densities.push(Vec::new());
+            per_req_step0_snaps.push(None);
+            per_req_from_cc.push(false);
+            continue;
+        }
+
+        let draft_res = match &mut req.mode {
+            DecodeMode::Mtp {
+                mtp_cache,
+                last_hc,
+                pending_draft,
+                pending_catchup,
+                ..
+            } => {
+                if let Some(pd) = pending_draft.take()
+                    && pd.draft_k <= max_by_ctx
+                {
+                    Ok(pd)
+                } else {
+                    if !pending_catchup.is_empty()
+                        && let Err(e) = pending_catchup.flush_into_mtp(
+                            model,
+                            mtp,
+                            mtp_cache,
+                            req.cache.mrope_position_delta,
+                            Some(trace),
+                        )
+                    {
+                        Err(e)
+                    } else {
+                        let coarse_guard = engine.coarse_draft_head.lock();
+                        build_gpu_mtp_draft_chain_from_scratch(
+                            model,
+                            mtp,
+                            mtp_cache,
+                            last_hc,
+                            req.last_tok,
+                            req_k,
+                            req.cache.mrope_position_delta,
+                            &req.generated_ids,
+                            &req.sampling,
+                            &mut req.key_gen,
+                            coarse_guard.as_ref(),
+                            trace,
+                        )
+                    }
+                }
+            }
+            _ => unreachable!(),
+        };
+
+        let pd = match draft_res {
+            Ok(pd) => pd,
+            Err(e) => {
+                let msg = e.to_string();
+                for r in active {
+                    fail_active_decode_request(engine, r, MlxError::CApi(msg.clone()));
+                }
+                return Vec::new();
+            }
+        };
+        if let Err(e) = eval_and_record_experts(&[&pd.draft_toks_cat], &pd.expert_indices, trace) {
+            let msg = e.to_string();
+            for r in active {
+                fail_active_decode_request(engine, r, MlxError::CApi(msg.clone()));
+            }
+            return Vec::new();
+        }
+        draft_experts.extend(pd.expert_indices);
+        let d_toks: Vec<u32> = match pd.draft_toks_cat.to_vec_i32() {
+            Ok(v) => v.into_iter().map(|x| x as u32).collect(),
+            Err(e) => {
+                let msg = e.to_string();
+                for r in active {
+                    fail_active_decode_request(engine, r, MlxError::CApi(msg.clone()));
+                }
+                return Vec::new();
+            }
+        };
+        let mut win = Vec::with_capacity(d_toks.len() + 1);
+        win.push(req.last_tok);
+        win.extend_from_slice(&d_toks);
+        per_req_windows.push(win);
+        per_req_draft_toks.push(d_toks);
+        per_req_draft_arrs.push(pd.draft_tok_arrs);
+        per_req_densities.push(pd.draft_densities);
+        per_req_step0_snaps.push(Some(pd.step0_snap));
+        per_req_from_cc.push(false);
+    }
+
+    // 4. Execute ONE shared Lightning MTP verification forward across all B requests!
+    type CohortVerifyOut = (Vec<(usize, u32)>, Vec<MlxArray>);
+    let verify_res = (|| -> Result<CohortVerifyOut, MlxError> {
+        let mut verify_reqs: Vec<LightningMtpVerifyRequest<'_>> = active
+            .iter_mut()
+            .zip(per_req_windows.iter())
+            .map(|(r, win)| LightningMtpVerifyRequest {
+                uid: r.uid,
+                tokens: win.as_slice(),
+                cache: &mut r.cache,
+            })
+            .collect();
+        let out = LightningMtpCoordinator::verify_shared_batch(
+            model,
+            &mut verify_reqs,
+            engine.verify_dispatch_mode(),
+            Some(trace),
+        )?;
+
+        let mut summary_arrs = Vec::with_capacity(active.len());
+        for (b, req) in active.iter_mut().enumerate() {
+            if per_req_draft_arrs[b].is_empty() {
+                let key = req.key_gen.next_key()?;
+                let tok = gpu_sample_from_logits(
+                    &out.per_request_logits[b],
+                    &req.generated_ids,
+                    &req.sampling,
+                    Some(&key),
+                )?
+                .reshape(&[1])?
+                .astype(Dtype::Int32)?;
+                let zero = MlxArray::from_slice_i32(&[0], &[1])?;
+                summary_arrs.push(ops::concatenate(&[&zero, &tok], 0)?);
+            } else {
+                summary_arrs.push(gpu_verify_speculative_round(
+                    &out.per_request_logits[b],
+                    &per_req_draft_arrs[b],
+                    &per_req_densities[b],
+                    &req.generated_ids,
+                    &req.sampling,
+                    &mut req.key_gen,
+                )?);
+            }
+        }
+        let mut to_eval: Vec<&MlxArray> = summary_arrs.iter().collect();
+        for hc in &out.per_request_hc_hidden {
+            to_eval.push(hc);
+        }
+        eval_and_record_experts(&to_eval, &out.expert_indices, trace)?;
+
+        let mut results = Vec::with_capacity(active.len());
+        for (b, s_arr) in summary_arrs.iter().enumerate() {
+            let v = s_arr.to_vec_i32()?;
+            let dk = per_req_draft_toks[b].len();
+            let acc = (v[0].max(0) as usize).min(dk);
+            let final_tok = v[1] as u32;
+            results.push((acc, final_tok));
+        }
+        Ok((results, out.per_request_hc_hidden))
+    })();
+
+    let (results, per_req_hc) = match verify_res {
+        Ok(v) => v,
+        Err(e) => {
+            let msg = e.to_string();
+            for r in active {
+                fail_active_decode_request(engine, r, MlxError::CApi(msg.clone()));
+            }
+            return Vec::new();
+        }
+    };
+
+    if active.len() >= 2 {
+        engine.batch_decode_steps.fetch_add(1, Ordering::Relaxed);
+        engine
+            .lightning_mtp_shared_verify_steps
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    // 5. Independent per-UID rollback (QsaIndexer + KV + GDN + PLE + MTP cache), ContextCopy-15
+    //    pre-draft probe, and coalesced emission!
+    let mut accepted_counts = Vec::with_capacity(active.len());
+    let mut survivors = Vec::with_capacity(active.len());
+    let mut total_emitted = 0u64;
+
+    for (b, (mut req, ((accepted, final_tok), hc_win))) in active
+        .into_iter()
+        .zip(results.into_iter().zip(per_req_hc))
+        .enumerate()
+    {
+        let draft_k = per_req_draft_toks[b].len();
+        accepted_counts.push(accepted);
+
+        if let Err(e) =
+            LightningMtpCoordinator::rollback_request(model, &mut req.cache, accepted, draft_k)
+        {
+            fail_active_decode_request(engine, req, e);
+            continue;
+        }
+
+        // Resync per-UID MTP head cache / lazy catchup
+        if let DecodeMode::Mtp {
+            mtp_cache,
+            last_hc,
+            pending_catchup,
+            ..
+        } = &mut req.mode
+        {
+            if let Some(step0_snap) = per_req_step0_snaps[b].take() {
+                step0_snap.rollback_mtp_cache(mtp_cache);
+                if accepted > 0 {
+                    for (i, &d_tok) in per_req_draft_toks[b][..accepted].iter().enumerate() {
+                        if let Ok(h_i) = hc_win.slice_axis(1, i as i32, i as i32 + 1) {
+                            pending_catchup.push(h_i, d_tok);
+                        }
+                    }
+                }
+            } else {
+                // ContextCopy or 0-draft round: push exact committed pairs into lazy catchup
+                pending_catchup.push(last_hc.clone(), req.last_tok);
+                for (i, &d_tok) in per_req_draft_toks[b][..accepted].iter().enumerate() {
+                    if let Ok(h_i) = hc_win.slice_axis(1, i as i32, i as i32 + 1) {
+                        pending_catchup.push(h_i, d_tok);
+                    }
+                }
+            }
+            if let Ok(next_h) = hc_win.slice_axis(1, accepted as i32, accepted as i32 + 1) {
+                *last_hc = next_h;
+            }
+        }
+
+        if per_req_from_cc[b] {
+            req.context_copy.observe(accepted, draft_k);
+            if req.decode_round >= 1 {
+                engine
+                    .context_copy_warm_hits
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let mut emitted = Vec::with_capacity(accepted + 1);
+        emitted.extend_from_slice(&per_req_draft_toks[b][..accepted]);
+        emitted.push(final_tok);
+        req.mtp_drafted += draft_k as u64;
+        req.mtp_accepted += accepted as u64;
+        req.last_tok = final_tok;
+        total_emitted += emitted.len() as u64;
+
+        // Feed committed tokens & probe ContextCopy-15 BEFORE next draft round!
+        req.context_copy.push_tokens(&emitted);
+        req.decode_round += 1;
+
+        let stop_reason = req.emit_tokens_coalesced_ex(&emitted, &engine.tokenizer, true);
+        if let Some(reason) = stop_reason {
+            req.flush_and_finish(engine, reason);
+        } else if req.generated_ids.len() >= req.effective_max_tokens
+            || req.cache.token_pos() >= engine.params.max_context
+        {
+            req.flush_and_finish(engine, "length".to_string());
+        } else {
+            if req.sampling.is_greedy() {
+                let rem = req.effective_max_tokens.saturating_sub(req.generated_ids.len());
+                let max_ctx = engine
+                    .params
+                    .max_context
+                    .saturating_sub(req.cache.token_pos() + 1);
+                let max_cc = MAX_COPY.min(rem).min(max_ctx);
+                if max_cc >= 2 {
+                    req.pending_context_copy =
+                        req.context_copy.propose_window(max_cc, Some(max_cc));
+                }
+            }
+            survivors.push(req);
+        }
+    }
+
+    engine.maybe_periodic_cache_sweep(total_emitted);
+
+    let elapsed_ms = t_cycle.elapsed().as_secs_f64() * 1000.0;
+    let stable = *last_depth == Some(target_depth);
+    *last_depth = Some(target_depth);
+    policy.observe_mtp(target_depth, &accepted_counts, Some(elapsed_ms), stable);
+    if policy.should_park() {
+        policy.park();
+        park_memory.record_park(policy);
+        *last_depth = None;
+    }
+
+    survivors
+}
+
 // ============================================================================
 // 10. Single-Request Decode Tick (Standard / Async MTP / ContextCopy / DFlash2)
 // ============================================================================
@@ -2636,7 +3221,7 @@ fn step_standard_decode(
 ) -> Result<Option<String>, MlxError> {
     let trace = &engine.base_state.trace;
 
-    // Optional 3-gram ContextCopy fast draft when greedy and no pipelined step is pending!
+    // Optional 3-gram ContextCopy-15 fast draft when greedy and no pipelined step is pending!
     let has_pending = matches!(&req.mode, DecodeMode::Standard { pending_tok: Some(_) });
     if !has_pending && req.sampling.is_greedy() {
         let remaining_budget = req.effective_max_tokens.saturating_sub(req.generated_ids.len());
@@ -2644,16 +3229,18 @@ fn step_standard_decode(
             .params
             .max_context
             .saturating_sub(req.cache.token_pos() + 1);
-        let max_cc = engine
-            .params
-            .num_draft_tokens
-            .clamp(2, 8)
+        let max_cc = MAX_COPY
             .min(remaining_budget.max(1))
             .min(max_ctx_draft);
-        if max_cc >= 2
-            && let Some(cc_drafts) = req.context_copy.propose(max_cc)
-        {
-            return execute_context_copy_verify_round(engine, model, req, &cc_drafts, None);
+        let cc_opt = req.pending_context_copy.take().or_else(|| {
+            if max_cc >= 2 {
+                req.context_copy.propose_window(max_cc, Some(max_cc))
+            } else {
+                None
+            }
+        });
+        if let Some(cc_drafts) = cc_opt {
+            return execute_context_copy_verify_round(engine, model, req, &cc_drafts, None, None);
         }
     }
 
@@ -2721,20 +3308,27 @@ fn launch_gpu_decode_step_with_hist(
     Ok((tok_arr, out.expert_indices))
 }
 
-/// Runs a 0-draft-forward 3-gram `ContextCopy` speculative verify round (P1-7).
+/// Runs a 0-draft-forward 3-gram `ContextCopy-15` speculative verify round (P1-7 / Phase 1 Task 4).
+///
+/// Updates `req.context_copy.observe(accepted, draft_k)`, feeds committed tokens into
+/// `req.context_copy`, and probes the next `ContextCopy-15` window (expanding to `MAX_COPY = 15`
+/// after verbatim full-accept rounds) BEFORE returning so warm MTP & DFlash2 stay active!
 fn execute_context_copy_verify_round(
     engine: &LlmEngine,
     model: &Qwen4Model,
     req: &mut ActiveDecodeRequest,
     draft_tokens: &[u32],
     mut mtp_catchup: Option<(&mut PendingMtpCatchup, &mut MlxArray)>,
+    mut dflash_pending_h: Option<&mut Option<MlxArray>>,
 ) -> Result<Option<String>, MlxError> {
     let trace = &engine.base_state.trace;
     let draft_k = draft_tokens.len();
     let mut verify_ids = Vec::with_capacity(draft_k + 1);
     verify_ids.push(req.last_tok);
     verify_ids.extend_from_slice(draft_tokens);
-    let verify_out = model.forward_tokens(&verify_ids, &mut req.cache, true, Some(trace))?;
+    let verify_out = with_qmm_dispatch_mode(engine.verify_dispatch_mode(), || {
+        model.forward_tokens(&verify_ids, &mut req.cache, true, Some(trace))
+    })?;
 
     let mut draft_arrs = Vec::with_capacity(draft_k);
     let mut densities = Vec::with_capacity(draft_k);
@@ -2751,11 +3345,11 @@ fn execute_context_copy_verify_round(
         &req.sampling,
         &mut req.key_gen,
     )?;
-    eval_and_record_experts(
-        &[&summary_arr, &verify_out.hc_hidden],
-        &verify_out.expert_indices,
-        trace,
-    )?;
+    let mut to_eval: Vec<&MlxArray> = vec![&summary_arr, &verify_out.hc_hidden];
+    if let Some(ref df_h) = verify_out.dflash_target_hiddens {
+        to_eval.push(df_h);
+    }
+    eval_and_record_experts(&to_eval, &verify_out.expert_indices, trace)?;
     let summary = summary_arr.to_vec_i32()?;
     let accepted = (summary[0].max(0) as usize).min(draft_k);
     let final_tok = summary[1] as u32;
@@ -2773,15 +3367,46 @@ fn execute_context_copy_verify_round(
         **last_hc = verify_out.hc_hidden.slice_axis(1, next_idx, next_idx + 1)?;
     }
 
+    if let Some(slot) = dflash_pending_h.as_mut()
+        && let Some(ref df_h) = verify_out.dflash_target_hiddens
+    {
+        let committed_h = df_h.slice_axis(1, 0, (accepted + 1) as i32)?;
+        **slot = match slot.take() {
+            Some(prev) => Some(ops::concatenate(&[&prev, &committed_h], 1)?),
+            None => Some(committed_h),
+        };
+    }
+
+    req.context_copy.observe(accepted, draft_k);
+    if req.decode_round >= 1 {
+        engine
+            .context_copy_warm_hits
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
     let mut emitted_round = Vec::with_capacity(accepted + 1);
     emitted_round.extend_from_slice(&draft_tokens[..accepted]);
     emitted_round.push(final_tok);
     req.mtp_drafted += draft_k as u64;
     req.mtp_accepted += accepted as u64;
     req.last_tok = final_tok;
+    req.context_copy.push_tokens(&emitted_round);
+    req.decode_round += 1;
 
     engine.maybe_periodic_cache_sweep(emitted_round.len() as u64);
-    Ok(req.emit_tokens_coalesced(&emitted_round, &engine.tokenizer))
+    let stop_reason = req.emit_tokens_coalesced_ex(&emitted_round, &engine.tokenizer, true);
+    if stop_reason.is_none() && req.sampling.is_greedy() {
+        let next_rem = req.effective_max_tokens.saturating_sub(req.generated_ids.len());
+        let next_ctx = engine
+            .params
+            .max_context
+            .saturating_sub(req.cache.token_pos() + 1);
+        let max_cc = MAX_COPY.min(next_rem).min(next_ctx);
+        if max_cc >= 2 {
+            req.pending_context_copy = req.context_copy.propose_window(max_cc, Some(max_cc));
+        }
+    }
+    Ok(stop_reason)
 }
 
 /// **P0-7 Async Zero-Blocking MTP Pipeline + P1-5 DepthController + P1-7 ContextCopy**:
@@ -2866,47 +3491,54 @@ fn step_async_mtp_round(
         return Ok(req.emit_tokens_coalesced(&[tok], &engine.tokenizer));
     }
 
-    // Optional 3-gram ContextCopy fast draft (only when greedy and no pre-launched MTP draft).
-    if !has_pending_draft && req.sampling.is_greedy() {
-        let max_cc = engine
-            .params
-            .num_draft_tokens
-            .clamp(2, 8)
+    // Consume pre-probed warm `ContextCopy-15` first (or probe on Round 0 when no pending draft),
+    // completely fixing the old `!has_pending_draft` bug that killed ContextCopy after Round 1!
+    let cc_drafts_opt = if let Some(cc) = req.pending_context_copy.take() {
+        Some(cc)
+    } else if !has_pending_draft && req.sampling.is_greedy() {
+        let max_cc = MAX_COPY
             .min(remaining_budget.max(1))
             .min(max_draft_by_ctx);
-        if max_cc >= 2
-            && let Some(cc_drafts) = req.context_copy.propose(max_cc)
-        {
-            // Temporarily extract `pending_catchup` and `last_hc` cleanly
-            let mut catchup_tmp = PendingMtpCatchup::default();
-            let mut hc_tmp = MlxArray::from_f32(0.0);
-            if let DecodeMode::Mtp {
-                pending_catchup,
-                last_hc,
-                ..
-            } = &mut req.mode
-            {
-                std::mem::swap(&mut catchup_tmp, pending_catchup);
-                std::mem::swap(&mut hc_tmp, last_hc);
-            }
-            let res = execute_context_copy_verify_round(
-                engine,
-                model,
-                req,
-                &cc_drafts,
-                Some((&mut catchup_tmp, &mut hc_tmp)),
-            );
-            if let DecodeMode::Mtp {
-                pending_catchup,
-                last_hc,
-                ..
-            } = &mut req.mode
-            {
-                std::mem::swap(&mut catchup_tmp, pending_catchup);
-                std::mem::swap(&mut hc_tmp, last_hc);
-            }
-            return res;
+        if max_cc >= 2 {
+            req.context_copy.propose_window(max_cc, Some(max_cc))
+        } else {
+            None
         }
+    } else {
+        None
+    };
+    if let Some(cc_drafts) = cc_drafts_opt {
+        let mut catchup_tmp = PendingMtpCatchup::default();
+        let mut hc_tmp = MlxArray::from_f32(0.0);
+        if let DecodeMode::Mtp {
+            pending_catchup,
+            last_hc,
+            pending_draft,
+            ..
+        } = &mut req.mode
+        {
+            *pending_draft = None;
+            std::mem::swap(&mut catchup_tmp, pending_catchup);
+            std::mem::swap(&mut hc_tmp, last_hc);
+        }
+        let res = execute_context_copy_verify_round(
+            engine,
+            model,
+            req,
+            &cc_drafts,
+            Some((&mut catchup_tmp, &mut hc_tmp)),
+            None,
+        );
+        if let DecodeMode::Mtp {
+            pending_catchup,
+            last_hc,
+            ..
+        } = &mut req.mode
+        {
+            std::mem::swap(&mut catchup_tmp, pending_catchup);
+            std::mem::swap(&mut hc_tmp, last_hc);
+        }
+        return res;
     }
 
     // 1. Obtain current round's GPU draft chain (either pre-launched during previous round's
@@ -2934,6 +3566,7 @@ fn step_async_mtp_round(
                 }
                 let rec_k = depth_ctrl.recommended_depth().max(1);
                 let draft_k = rec_k.min(remaining_budget.max(1)).min(max_draft_by_ctx);
+                let coarse_guard = engine.coarse_draft_head.lock();
                 build_gpu_mtp_draft_chain_from_scratch(
                     model,
                     mtp,
@@ -2945,6 +3578,7 @@ fn step_async_mtp_round(
                     &req.generated_ids,
                     &req.sampling,
                     &mut req.key_gen,
+                    coarse_guard.as_ref(),
                     trace,
                 )?
             }
@@ -2955,20 +3589,21 @@ fn step_async_mtp_round(
     let draft_k = pending_draft.draft_k;
 
     // 2. Verify `[last_tok, d_0..d_{K-1}]` on target model + pure-GPU verify in ONE `eval()`!
-    //    When all PLE layers are GPU-resident (`InRam`), eliminate the draft->verify CPU sync
-    //    completely by feeding GPU `draft_toks_cat` straight into `forward_gpu_tokens_with_logits_mode`.
+    //    Armed with `VerifyFast` (or `VerifyRowExact` for exact greedy regression mode).
     let (verify_out, mut all_verify_experts, pre_read_draft_tokens) = if model.all_ple_gpu_resident()
     {
         let last_arr = MlxArray::from_slice_i32(&[req.last_tok as i32], &[1])?;
         let verify_ids_gpu = ops::concatenate(&[&last_arr, &pending_draft.draft_toks_cat], 0)?
             .reshape(&[1, (draft_k + 1) as i32])?;
-        let out = model.forward_gpu_tokens_with_logits_mode(
-            &verify_ids_gpu,
-            &mut req.cache,
-            true,
-            LogitsMode::AllTokens,
-            Some(trace),
-        )?;
+        let out = with_qmm_dispatch_mode(engine.verify_dispatch_mode(), || {
+            model.forward_gpu_tokens_with_logits_mode(
+                &verify_ids_gpu,
+                &mut req.cache,
+                true,
+                LogitsMode::AllTokens,
+                Some(trace),
+            )
+        })?;
         let mut ex = pending_draft.expert_indices;
         ex.extend(out.expert_indices.clone());
         (out, ex, None)
@@ -2990,7 +3625,9 @@ fn step_async_mtp_round(
             draft_tokens: draft_tokens.clone(),
             mtp_step0_snap: pending_draft.step0_snap.clone(),
         };
-        let out = tmp_window.verify_target(model, &mut req.cache, req.last_tok, Some(trace))?;
+        let out = with_qmm_dispatch_mode(engine.verify_dispatch_mode(), || {
+            tmp_window.verify_target(model, &mut req.cache, req.last_tok, Some(trace))
+        })?;
         let ex = out.expert_indices.clone();
         (out, ex, Some(draft_tokens))
     };
@@ -3077,9 +3714,27 @@ fn step_async_mtp_round(
         0
     };
 
+    // Feed committed tokens into `ContextCopy-15` and probe BEFORE pre-launching Round r+1's
+    // MTP draft! This fixes the warm-MTP `!has_pending_draft` dead-gate bug.
+    req.context_copy.push_tokens(&emitted_round);
+    req.decode_round += 1;
+
+    if !stop_in_round
+        && !cancelled
+        && req.sampling.is_greedy()
+        && next_remaining >= 2
+        && next_max_ctx >= 2
+    {
+        let max_cc = MAX_COPY.min(next_remaining).min(next_max_ctx);
+        if max_cc >= 2 {
+            req.pending_context_copy = req.context_copy.propose_window(max_cc, Some(max_cc));
+        }
+    }
+
     // 3. P0-7 Fused Replay + Step-0 Draft (`LastTokenOnly`) + Async GPU Draft Chain 1..next_k!
-    //    Overlapped with Round r's CPU UTF-8 decode + tool-call parse + coalesced SSE emit!
-    let can_prelaunch_next = !stop_in_round
+    //    Skipped whenever `ContextCopy-15` fired for the next round (zero wasted draft work!).
+    let can_prelaunch_next = req.pending_context_copy.is_none()
+        && !stop_in_round
         && !cancelled
         && next_rec_k > 0
         && next_remaining > 0
@@ -3094,8 +3749,8 @@ fn step_async_mtp_round(
     {
         if can_prelaunch_next {
             let next_k = next_rec_k.min(next_remaining).min(next_max_ctx);
-            let (step0_logits, step0_hc_out, next_step0_snap, next_hc, replay_topk) = window
-                .rollback_and_fused_step0_draft(
+            let (step0_mixed, step0_hc_out, next_step0_snap, next_hc, replay_topk) = window
+                .rollback_and_fused_step0_hidden(
                     model,
                     &mut req.cache,
                     mtp,
@@ -3111,11 +3766,12 @@ fn step_async_mtp_round(
             let mut next_history = req.generated_ids.clone();
             next_history.extend_from_slice(&emitted_round);
 
-            let pd = finish_gpu_mtp_draft_chain_from_step0(
+            let coarse_guard = engine.coarse_draft_head.lock();
+            let pd = finish_gpu_mtp_draft_chain_from_step0_hidden(
                 model,
                 mtp,
                 mtp_cache,
-                &step0_logits,
+                &step0_mixed,
                 &step0_hc_out,
                 next_step0_snap,
                 replay_topk,
@@ -3124,11 +3780,12 @@ fn step_async_mtp_round(
                 &next_history,
                 &req.sampling,
                 &mut req.key_gen,
+                coarse_guard.as_ref(),
                 trace,
             )?;
             *next_pending_slot = Some(pd);
         } else {
-            // Stopping, parked, or hitting context limit: clean rollback only (zero wasted draft).
+            // ContextCopy active, stopping, parked, or hitting context limit: clean rollback only.
             let (next_hc, replay_topk) = window.rollback_and_resync(
                 model,
                 &mut req.cache,
@@ -3149,13 +3806,50 @@ fn step_async_mtp_round(
     engine.maybe_periodic_cache_sweep(emitted_round.len() as u64);
 
     // 4. Coalesced CPU decode + SSE emission (runs while Metal executes Round r+1's draft chain!)
-    let stop_reason = req.emit_tokens_coalesced(&emitted_round, &engine.tokenizer);
+    let stop_reason = req.emit_tokens_coalesced_ex(&emitted_round, &engine.tokenizer, true);
     if stop_reason.is_some()
         && let DecodeMode::Mtp { pending_draft, .. } = &mut req.mode
     {
         *pending_draft = None;
+        req.pending_context_copy = None;
     }
     Ok(stop_reason)
+}
+
+fn sample_mtp_step_from_mixed(
+    model: &Qwen4Model,
+    step_mixed: &MlxArray,
+    hist: Option<&MlxArray>,
+    sampling: &SamplingParams,
+    key: &MlxArray,
+    coarse_head: Option<&CoarseDraftHead>,
+) -> Result<(MlxArray, DraftDensityGpu), MlxError> {
+    if let (Some(coarse), Some(lm_head)) = (coarse_head, model.lm_head.as_ref())
+        && !sampling.has_penalties()
+    {
+        if sampling.is_greedy() {
+            let tok = coarse
+                .greedy_tokens(step_mixed, lm_head, COARSE_HEAD_DEFAULT_TOPK)?
+                .reshape(&[1])?;
+            return Ok((tok, DraftDensityGpu::Greedy));
+        }
+        let sample = coarse.sample_stochastic(
+            step_mixed,
+            lm_head,
+            COARSE_HEAD_DEFAULT_TOPK,
+            &sampling.to_gpu_config(),
+            key,
+        )?;
+        return Ok((
+            sample.tokens.reshape(&[1])?,
+            DraftDensityGpu::TopK {
+                ids: sample.candidate_ids,
+                log_density: sample.proposal_log_probs,
+            },
+        ));
+    }
+    let logits = model.apply_lm_head(step_mixed)?;
+    gpu_sample_1tok_for_mtp(&logits, hist, sampling, key)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3170,6 +3864,7 @@ fn build_gpu_mtp_draft_chain_from_scratch(
     history: &[u32],
     sampling: &SamplingParams,
     key_gen: &mut GpuKeyGen,
+    coarse_head: Option<&CoarseDraftHead>,
     trace: &TraceRegistry,
 ) -> Result<PendingMtpDraft, MlxError> {
     let tok_arr = MlxArray::from_slice_i32(&[last_tok as i32], &[1, 1])?;
@@ -3183,13 +3878,12 @@ fn build_gpu_mtp_draft_chain_from_scratch(
         Some(trace),
         model.graph_ids.mtp,
     )?;
-    let step0_logits = model.apply_lm_head(&step0_mixed)?;
     let step0_snap = MtpStep0Snapshot::capture(mtp_cache);
-    finish_gpu_mtp_draft_chain_from_step0(
+    finish_gpu_mtp_draft_chain_from_step0_hidden(
         model,
         mtp,
         mtp_cache,
-        &step0_logits,
+        &step0_mixed,
         &step0_hc_out,
         step0_snap,
         topk0,
@@ -3198,18 +3892,20 @@ fn build_gpu_mtp_draft_chain_from_scratch(
         history,
         sampling,
         key_gen,
+        coarse_head,
         trace,
     )
 }
 
-/// Samples step 0 from `step0_logits` and chains GPU-resident draft steps `1..draft_k`,
-/// calling `async_eval` inside the chain and at the chain tail so Metal executes without CPU stalls!
+/// Samples step 0 from `step0_mixed` (using 3-bit [`CoarseDraftHead`] when available) and
+/// chains GPU-resident draft steps `1..draft_k`, calling `async_eval` inside the chain and
+/// at the chain tail so Metal executes without CPU stalls!
 #[allow(clippy::too_many_arguments)]
-fn finish_gpu_mtp_draft_chain_from_step0(
+fn finish_gpu_mtp_draft_chain_from_step0_hidden(
     model: &Qwen4Model,
     mtp: &crate::qwen4::mtp::Qwen4MtpModule,
     mtp_cache: &mut [QsaCache],
-    step0_logits: &MlxArray,
+    step0_mixed: &MlxArray,
     step0_hc_out: &MlxArray,
     step0_snap: MtpStep0Snapshot,
     topk0: Option<MlxArray>,
@@ -3218,6 +3914,7 @@ fn finish_gpu_mtp_draft_chain_from_step0(
     history: &[u32],
     sampling: &SamplingParams,
     key_gen: &mut GpuKeyGen,
+    coarse_head: Option<&CoarseDraftHead>,
     trace: &TraceRegistry,
 ) -> Result<PendingMtpDraft, MlxError> {
     let has_penalties = sampling.has_penalties();
@@ -3236,8 +3933,14 @@ fn finish_gpu_mtp_draft_chain_from_step0(
 
     // Step 0 GPU sample (zero host readback!)
     let k0 = key_gen.next_key()?;
-    let (d0_tok, d0_den) =
-        gpu_sample_1tok_for_mtp(step0_logits, base_hist_gpu.as_ref(), sampling, &k0)?;
+    let (d0_tok, d0_den) = sample_mtp_step_from_mixed(
+        model,
+        step0_mixed,
+        base_hist_gpu.as_ref(),
+        sampling,
+        &k0,
+        coarse_head,
+    )?;
     draft_tok_arrs.push(d0_tok.clone());
     draft_densities.push(d0_den);
 
@@ -3258,7 +3961,6 @@ fn finish_gpu_mtp_draft_chain_from_step0(
             Some(trace),
             model.graph_ids.mtp,
         )?;
-        let step_logits = model.apply_lm_head(&step_mixed)?;
         if let (Some(nid), Some(tk)) = (model.graph_ids.mtp, topk_opt) {
             expert_indices.push((nid, tk));
         }
@@ -3273,8 +3975,14 @@ fn finish_gpu_mtp_draft_chain_from_step0(
             None
         };
         let ki = key_gen.next_key()?;
-        let (di_tok, di_den) =
-            gpu_sample_1tok_for_mtp(&step_logits, hist_i.as_ref(), sampling, &ki)?;
+        let (di_tok, di_den) = sample_mtp_step_from_mixed(
+            model,
+            &step_mixed,
+            hist_i.as_ref(),
+            sampling,
+            &ki,
+            coarse_head,
+        )?;
         draft_tok_arrs.push(di_tok.clone());
         draft_densities.push(di_den);
         cur_h = next_h;
@@ -3321,11 +4029,12 @@ fn finish_gpu_mtp_draft_chain_from_step0(
     })
 }
 
-/// **P1-8 DFlash2 Parallel Block Speculative Decoding Round**:
+/// **Phase 1 DFlash2 Turbo Parallel Block Speculative Decoding Round**:
 ///
-/// Drafts `draft_k` mask positions in ONE parallel 5-layer bidirectional diffusion pass
-/// conditioned on captured multi-layer target hidden states, verifies `[last_tok, d_0..d_{K-1}]`
-/// on GPU, rolls back backbone cache to `accepted`, and updates `DFlashConfidenceSizer`.
+/// Combines in-place [`DFlashRingCache`] + zero-copy Metal 3.2 `block_attention`,
+/// 60% [`DraftVocabulary`] global-ID mapping, fused single-launch `CandidateSelector`,
+/// zero-sync `predraft`/`adopt_predraft` `async_eval` overlap, default causal block `4`,
+/// and warm-safe `ContextCopy-15` checked BEFORE next-round drafting!
 fn step_dflash_round(
     engine: &LlmEngine,
     model: &Qwen4Model,
@@ -3359,118 +4068,137 @@ fn step_dflash_round(
         return Ok(Some(reason));
     }
 
-    let draft_k = match &req.mode {
-        DecodeMode::DFlash { sizer, .. } => sizer
-            .current_draft_len(max_draft_by_ctx.min(remaining_budget.max(1)))
-            .max(1),
-        _ => unreachable!(),
-    };
-
-    // 1. Build parallel noise input `[last_tok, mask, ..., mask]` and draft `draft_k` tokens!
-    let mut noise_ids = Vec::with_capacity(draft_k + 1);
-    noise_ids.push(req.last_tok as i32);
-    noise_ids.resize(draft_k + 1, dflash.mask_token_id as i32);
-    let noise_arr = MlxArray::from_slice_i32(&noise_ids, &[1, (draft_k + 1) as i32])?;
-    let noise_embeds = model.embed_tokens(&noise_arr)?;
-
-    let h_out = match &mut req.mode {
+    // 0. Check warm/initial `ContextCopy-15` BEFORE running any DFlash2 draft pass!
+    let has_pending_df = matches!(
+        &req.mode,
         DecodeMode::DFlash {
-            dflash_cache,
-            pending_target_hiddens,
+            pending_draft: Some(_),
             ..
-        } => dflash.forward_block(pending_target_hiddens, &noise_embeds, dflash_cache)?,
-        _ => unreachable!(),
-    };
-    let mask_h = h_out.slice_axis(1, 1, (draft_k + 1) as i32)?;
-    let raw_draft_logits = model.apply_lm_head(&mask_h)?; // [1, draft_k, V]
-    let draft_logits = dflash.scale_logits(&raw_draft_logits)?;
-
-    let has_penalties = req.sampling.has_penalties();
-    let base_hist_gpu = if has_penalties {
-        history_slice_to_gpu(&req.generated_ids, req.sampling.repetition_context_size)?
+        }
+    );
+    let cc_drafts_opt = if let Some(cc) = req.pending_context_copy.take() {
+        Some(cc)
+    } else if !has_pending_df && req.sampling.is_greedy() {
+        let max_cc = MAX_COPY
+            .min(remaining_budget.max(1))
+            .min(max_draft_by_ctx);
+        if max_cc >= 2 {
+            req.context_copy.propose_window(max_cc, Some(max_cc))
+        } else {
+            None
+        }
     } else {
         None
     };
+    if let Some(cc_drafts) = cc_drafts_opt {
+        let mut pending_h_tmp: Option<MlxArray> = None;
+        if let DecodeMode::DFlash {
+            turbo,
+            pending_target_hiddens,
+            pending_draft,
+            ..
+        } = &mut req.mode
+        {
+            turbo.discard_predraft();
+            *pending_draft = None;
+            std::mem::swap(&mut pending_h_tmp, pending_target_hiddens);
+        }
+        let res = execute_context_copy_verify_round(
+            engine,
+            model,
+            req,
+            &cc_drafts,
+            None,
+            Some(&mut pending_h_tmp),
+        );
+        if let DecodeMode::DFlash {
+            pending_target_hiddens,
+            ..
+        } = &mut req.mode
+        {
+            std::mem::swap(&mut pending_h_tmp, pending_target_hiddens);
+        }
+        return res;
+    }
 
-    let mut draft_tok_arrs = Vec::with_capacity(draft_k);
-    let mut draft_densities = Vec::with_capacity(draft_k);
-    if let Some(selector) = dflash.candidate_selector.as_ref() {
-        let mut sel_logits = draft_logits;
-        if let Some(ref hist) = base_hist_gpu {
-            let vocab = sel_logits.dim(2);
-            let mut flat = sel_logits.reshape(&[draft_k as i32, vocab])?;
-            if (req.sampling.repetition_penalty - 1.0).abs() > 1e-6 {
-                flat = apply_repetition_penalty(&flat, hist, req.sampling.repetition_penalty)?;
-            }
-            if req.sampling.presence_penalty.abs() > 1e-6
-                || req.sampling.frequency_penalty.abs() > 1e-6
+    // 1. Obtain DFlash2 Turbo draft block (either adopted from previous round's async `predraft`
+    //    or freshly drafted through in-place ring + fused `block_attention` + fused `CandidateSelector`).
+    let sampling_cfg = req.sampling.to_gpu_config();
+    let has_penalties = req.sampling.has_penalties();
+    let active_draft = match &mut req.mode {
+        DecodeMode::DFlash {
+            turbo,
+            pending_target_hiddens,
+            pending_draft,
+            sizer,
+        } => {
+            if let Some(pd) = pending_draft.take()
+                && pd.draft_k <= max_draft_by_ctx
             {
-                flat = apply_presence_frequency_penalty(
-                    &flat,
-                    hist,
-                    req.sampling.presence_penalty,
-                    req.sampling.frequency_penalty,
-                )?;
-            }
-            sel_logits = flat.reshape(&[1, draft_k as i32, vocab])?;
-        }
-        let sampling_cfg = req.sampling.to_gpu_config();
-        let selected = selector.select_positions(
-            &mask_h,
-            &sel_logits,
-            req.last_tok,
-            &sampling_cfg,
-            dflash.config.final_logit_softcapping(),
-            || req.key_gen.next_key(),
-        )?;
-        for pos in selected {
-            draft_tok_arrs.push(pos.token);
-            let den = match (pos.candidate_ids, pos.candidate_log_density) {
-                (Some(ids), Some(log_density)) => DraftDensityGpu::TopK { ids, log_density },
-                _ => DraftDensityGpu::Greedy,
-            };
-            draft_densities.push(den);
-        }
-    } else {
-        for i in 0..draft_k {
-            let row = draft_logits.slice_axis(1, i as i32, i as i32 + 1)?;
-            let hist_i = if has_penalties {
-                concat_gpu_history(
-                    base_hist_gpu.as_ref(),
-                    &draft_tok_arrs,
-                    req.sampling.repetition_context_size,
-                )?
+                pd
             } else {
-                None
-            };
-            let ki = req.key_gen.next_key()?;
-            let (di_tok, di_den) =
-                gpu_sample_1tok_for_mtp(&row, hist_i.as_ref(), &req.sampling, &ki)?;
-            draft_tok_arrs.push(di_tok);
-            draft_densities.push(di_den);
+                let draft_k = sizer
+                    .current_draft_len(max_draft_by_ctx.min(remaining_budget.max(1)))
+                    .max(1);
+                let ctx_h = match pending_target_hiddens.take() {
+                    Some(h) => h,
+                    None => MlxArray::zeros(
+                        &[
+                            1,
+                            0,
+                            (dflash.target_layer_ids.len().max(1) as i32)
+                                * dflash.config.hidden_size,
+                        ],
+                        turbo.ring_cache().dtype,
+                    )?,
+                };
+                turbo.draft_step_with_opt_head(
+                    dflash,
+                    &model.embed_tokens,
+                    model.lm_head.as_ref(),
+                    &ctx_h,
+                    req.last_tok,
+                    draft_k,
+                    &req.generated_ids,
+                    &sampling_cfg,
+                    None,
+                )?
+            }
+        }
+        _ => unreachable!(),
+    };
+
+    let draft_k = active_draft.draft_k;
+    let draft_tok_arrs = active_draft.draft_tok_arrs;
+    let draft_toks_cat = active_draft.tokens_cat;
+    let mut draft_densities = Vec::with_capacity(draft_k);
+    for (ids_opt, lq_opt) in active_draft
+        .candidate_ids
+        .into_iter()
+        .zip(active_draft.candidate_log_densities)
+    {
+        match (ids_opt, lq_opt) {
+            (Some(ids), Some(log_density)) => {
+                draft_densities.push(DraftDensityGpu::TopK { ids, log_density });
+            }
+            _ => draft_densities.push(DraftDensityGpu::Greedy),
         }
     }
-    let d_refs: Vec<&MlxArray> = draft_tok_arrs.iter().collect();
-    let draft_toks_cat = if draft_k == 1 {
-        d_refs[0].reshape(&[1])?.astype(Dtype::Int32)?
-    } else {
-        ops::concatenate(&d_refs, 0)?
-            .reshape(&[draft_k as i32])?
-            .astype(Dtype::Int32)?
-    };
-    // 2. Verify `[last_tok, d_0..d_{K-1}]` on target model + GPU verification!
-    //    When all PLE layers are GPU-resident (`InRam`), eliminate the draft->verify CPU sync!
+
+    // 2. Verify `[last_tok, d_0..d_{K-1}]` on target model armed with `verify_dispatch_mode()`!
     let (verify_out, pre_read_draft_tokens) = if model.all_ple_gpu_resident() {
         let last_arr = MlxArray::from_slice_i32(&[req.last_tok as i32], &[1])?;
         let verify_ids_gpu = ops::concatenate(&[&last_arr, &draft_toks_cat], 0)?
             .reshape(&[1, (draft_k + 1) as i32])?;
-        let out = model.forward_gpu_tokens_with_logits_mode(
-            &verify_ids_gpu,
-            &mut req.cache,
-            true,
-            LogitsMode::AllTokens,
-            Some(trace),
-        )?;
+        let out = with_qmm_dispatch_mode(engine.verify_dispatch_mode(), || {
+            model.forward_gpu_tokens_with_logits_mode(
+                &verify_ids_gpu,
+                &mut req.cache,
+                true,
+                LogitsMode::AllTokens,
+                Some(trace),
+            )
+        })?;
         (out, None)
     } else {
         eval_with_retry(&[&draft_toks_cat], 2)?;
@@ -3482,7 +4210,9 @@ fn step_dflash_round(
         let mut verify_ids = Vec::with_capacity(draft_k + 1);
         verify_ids.push(req.last_tok);
         verify_ids.extend_from_slice(&draft_tokens);
-        let out = model.forward_tokens(&verify_ids, &mut req.cache, true, Some(trace))?;
+        let out = with_qmm_dispatch_mode(engine.verify_dispatch_mode(), || {
+            model.forward_tokens(&verify_ids, &mut req.cache, true, Some(trace))
+        })?;
         (out, Some(draft_tokens))
     };
 
@@ -3494,6 +4224,41 @@ fn step_dflash_round(
         &req.sampling,
         &mut req.key_gen,
     )?;
+
+    // 3. Zero-sync async `predraft` overlap: kick off next round's DFlash2 forward on GPU
+    //    via `async_eval` BEFORE reading back `summary_arr` and emitting SSE deltas!
+    if !has_penalties
+        && let Some(ref df_h) = verify_out.dflash_target_hiddens
+        && let DecodeMode::DFlash { turbo, sizer, .. } = &mut req.mode
+    {
+        let next_k_est = sizer
+            .current_draft_len(
+                max_draft_by_ctx
+                    .saturating_sub(draft_k)
+                    .min(remaining_budget.saturating_sub(1))
+                    .max(1),
+            )
+            .max(1);
+        if remaining_budget > draft_k + 1 && max_draft_by_ctx > draft_k + 1 {
+            let lazy_count = summary_arr
+                .slice_axis(0, 0, 1)?
+                .add(&MlxArray::from_slice_i32(&[1], &[1])?)?;
+            let lazy_anchor = summary_arr.slice_axis(0, 1, 2)?;
+            let _ = turbo.predraft_with_opt_head(
+                dflash,
+                &model.embed_tokens,
+                model.lm_head.as_ref(),
+                df_h,
+                &lazy_count,
+                &lazy_anchor,
+                next_k_est,
+                &req.generated_ids,
+                &sampling_cfg,
+                None,
+            );
+        }
+    }
+
     let mut to_eval: Vec<&MlxArray> = vec![&summary_arr];
     if pre_read_draft_tokens.is_none() {
         to_eval.push(&draft_toks_cat);
@@ -3516,19 +4281,6 @@ fn step_dflash_round(
 
     model.rollback_backbone_cache(&mut req.cache, accepted, draft_k)?;
 
-    // Update committed target hidden slice `[0..accepted+1]` for next DFlash2 round + sizer!
-    if let DecodeMode::DFlash {
-        pending_target_hiddens,
-        sizer,
-        ..
-    } = &mut req.mode
-    {
-        if let Some(ref df_h) = verify_out.dflash_target_hiddens {
-            *pending_target_hiddens = df_h.slice_axis(1, 0, (accepted + 1) as i32)?;
-        }
-        sizer.observe(draft_k, accepted);
-    }
-
     let mut emitted_round = Vec::with_capacity(accepted + 1);
     emitted_round.extend_from_slice(&draft_tokens[..accepted]);
     emitted_round.push(final_tok);
@@ -3536,8 +4288,58 @@ fn step_dflash_round(
     req.mtp_accepted += accepted as u64;
     req.last_tok = final_tok;
 
+    // 4. Feed committed tokens into `ContextCopy-15` and probe BEFORE adopting `predraft`!
+    req.context_copy.push_tokens(&emitted_round);
+    req.decode_round += 1;
+
+    let stop_reason = req.emit_tokens_coalesced_ex(&emitted_round, &engine.tokenizer, true);
+    let next_rem = req.effective_max_tokens.saturating_sub(req.generated_ids.len());
+    let next_ctx = engine
+        .params
+        .max_context
+        .saturating_sub(req.cache.token_pos() + 1);
+    let can_continue = stop_reason.is_none() && next_rem > 0 && next_ctx > 0 && !req.is_cancelled();
+
+    if can_continue && req.sampling.is_greedy() && next_rem >= 2 && next_ctx >= 2 {
+        let max_cc = MAX_COPY.min(next_rem).min(next_ctx);
+        if max_cc >= 2 {
+            req.pending_context_copy = req.context_copy.propose_window(max_cc, Some(max_cc));
+        }
+    }
+
+    if let DecodeMode::DFlash {
+        turbo,
+        pending_target_hiddens,
+        pending_draft,
+        sizer,
+    } = &mut req.mode
+    {
+        sizer.observe(draft_k, accepted);
+        if can_continue && req.pending_context_copy.is_none() && turbo.has_predraft() {
+            match turbo.adopt_predraft(accepted + 1) {
+                Ok(adopted) => {
+                    *pending_draft = Some(adopted);
+                    *pending_target_hiddens = None;
+                }
+                Err(_) => {
+                    turbo.discard_predraft();
+                    if let Some(ref df_h) = verify_out.dflash_target_hiddens {
+                        *pending_target_hiddens =
+                            Some(df_h.slice_axis(1, 0, (accepted + 1) as i32)?);
+                    }
+                }
+            }
+        } else {
+            turbo.discard_predraft();
+            *pending_draft = None;
+            if let Some(ref df_h) = verify_out.dflash_target_hiddens {
+                *pending_target_hiddens = Some(df_h.slice_axis(1, 0, (accepted + 1) as i32)?);
+            }
+        }
+    }
+
     engine.maybe_periodic_cache_sweep(emitted_round.len() as u64);
-    Ok(req.emit_tokens_coalesced(&emitted_round, &engine.tokenizer))
+    Ok(stop_reason)
 }
 
 // ============================================================================

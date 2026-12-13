@@ -16,11 +16,16 @@ use std::sync::OnceLock;
 
 use rumlx_mlx::{
     Dtype, GpuSamplingConfig, Linear, MaybeQuantizedLinear, MetalKernel, MlxArray, MlxError,
-    RmsNorm, RmsNormConfig, RotatingKvCache, SafetensorsLoader, TemplateArg, apply_min_p,
-    apply_top_k, apply_top_p, fast, metal_is_available, ops,
+    QsaPrepRope, QuantMode, QuantizedLinear, RmsNorm, RmsNormConfig, RotatingKvCache,
+    SafetensorsLoader, TemplateArg, apply_min_p, apply_top_k, apply_top_p,
+    dflash_block_attention_prim, dflash2_select_prim, eval, fast, metal_is_available, ops,
+    prep_qk_mrope_fused,
 };
 
 use crate::config::DFlash2Config;
+use crate::speculative::dflash_turbo::{
+    DEFAULT_CAUSAL_DFLASH2_BLOCK, DFlashRingCache, DFlashRingUpdate, write_circular_ring_axis,
+};
 
 // ============================================================================
 // 1. Grouped Dynamic Causal Convolution (`attention_conv` & `mlp_conv`)
@@ -534,6 +539,206 @@ impl CandidateSelector {
         }
         Ok(results)
     }
+
+    /// Fused single-launch Metal 3.2 left-to-right `CandidateSelector` accepting a host
+    /// `anchor_token` and optional `vocab_global_ids` mapping table (60% `DraftVocabulary`).
+    ///
+    /// Maps local top-K candidate indices to global token IDs **BEFORE** codebook lookup,
+    /// predecessor chain update, and sparse proposal distribution output!
+    #[allow(clippy::too_many_arguments)]
+    pub fn select_positions_fused(
+        &self,
+        draft_hidden: &MlxArray,
+        draft_logits: &MlxArray,
+        anchor_token: u32,
+        sampling_cfg: &GpuSamplingConfig,
+        post_softcap: Option<f32>,
+        vocab_global_ids: Option<&MlxArray>,
+        uniforms: Option<&MlxArray>,
+    ) -> Result<Vec<DFlashSelectedPosition>, MlxError> {
+        let anchor_gpu = MlxArray::from_slice_i32(&[anchor_token as i32], &[1])?;
+        let (tokens_2d, cands_3d, logq_3d, _conf) = self.select_positions_fused_gpu_anchor(
+            draft_hidden,
+            draft_logits,
+            &anchor_gpu,
+            sampling_cfg,
+            post_softcap,
+            vocab_global_ids,
+            uniforms,
+        )?;
+        let p_len = tokens_2d.dim(1);
+        let greedy = sampling_cfg.temperature <= 0.0;
+        let mut results = Vec::with_capacity(p_len as usize);
+        for p in 0..p_len {
+            let tok_p = tokens_2d
+                .slice_axis(1, p, p + 1)?
+                .reshape(&[1])?
+                .astype(Dtype::UInt32)?;
+            if greedy {
+                results.push(DFlashSelectedPosition {
+                    token: tok_p,
+                    candidate_ids: None,
+                    candidate_log_density: None,
+                });
+            } else {
+                let cand_p = cands_3d.slice_axis(1, p, p + 1)?.squeeze_axis(1)?; // [1, C]
+                let logq_p = logq_3d.slice_axis(1, p, p + 1)?.squeeze_axis(1)?; // [1, C]
+                results.push(DFlashSelectedPosition {
+                    token: tok_p,
+                    candidate_ids: Some(cand_p),
+                    candidate_log_density: Some(logq_p),
+                });
+            }
+        }
+        Ok(results)
+    }
+
+    /// Zero-sync batched single-launch Metal 3.2 `CandidateSelector` consuming a GPU
+    /// `anchors` tensor `[B]` (`Int32`), returning `(tokens [B, P] i32, global_cands [B, P, C] i32,
+    /// logq [B, P, C] f32, conf [B, P] f32)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn select_positions_fused_gpu_anchor(
+        &self,
+        draft_hidden: &MlxArray,
+        draft_logits: &MlxArray,
+        anchors: &MlxArray,
+        sampling_cfg: &GpuSamplingConfig,
+        post_softcap: Option<f32>,
+        vocab_global_ids: Option<&MlxArray>,
+        uniforms: Option<&MlxArray>,
+    ) -> Result<(MlxArray, MlxArray, MlxArray, MlxArray), MlxError> {
+        let h_shape = draft_hidden.shape();
+        let l_shape = draft_logits.shape();
+        if h_shape.len() != 3 || l_shape.len() != 3 || h_shape[0] != l_shape[0] {
+            return Err(MlxError::ShapeMismatch(format!(
+                "CandidateSelector::select_positions_fused expects [B, P, H] & [B, P, V], got h={h_shape:?}, l={l_shape:?}"
+            )));
+        }
+        let batch = h_shape[0];
+        let p_len = h_shape[1];
+        let vocab_in = l_shape[2];
+        if l_shape[1] != p_len {
+            return Err(MlxError::ShapeMismatch(format!(
+                "CandidateSelector::select_positions_fused length mismatch: h={p_len}, logits={}",
+                l_shape[1]
+            )));
+        }
+        if p_len == 0 {
+            return Ok((
+                MlxArray::zeros(&[batch, 0], Dtype::Int32)?,
+                MlxArray::zeros(&[batch, 0, self.top_k as i32], Dtype::Int32)?,
+                MlxArray::zeros(&[batch, 0, self.top_k as i32], Dtype::Float32)?,
+                MlxArray::zeros(&[batch, 0], Dtype::Float32)?,
+            ));
+        }
+
+        let valid_vocab = if vocab_global_ids.is_some() {
+            vocab_in
+        } else {
+            vocab_in.min(self.vocab_size as i32)
+        };
+        let search_logits = if valid_vocab < vocab_in {
+            draft_logits.slice_axis(2, 0, valid_vocab)?
+        } else {
+            draft_logits.clone()
+        };
+        let logits_f32 = search_logits.astype(Dtype::Float32)?; // [B, P, valid_vocab]
+        let c = (self.top_k as i32).min(valid_vocab).clamp(1, 32);
+
+        let local_cands = if c < valid_vocab {
+            ops::argpartition_axis(&logits_f32.neg()?, c - 1, -1)?
+                .slice_axis(2, 0, c)?
+                .astype(Dtype::Int32)?
+        } else {
+            let ar = MlxArray::arange(0.0, valid_vocab as f64, 1.0, Dtype::Int32)?
+                .reshape(&[1, 1, valid_vocab])?;
+            ops::broadcast_to(&ar, &[batch, p_len, valid_vocab])?
+        };
+        let unary = ops::take_along_axis(&logits_f32, &local_cands, -1)?; // [B, P, C] f32
+
+        // CRITICAL: Map local pruned-vocab indices -> global token IDs BEFORE codebook lookup,
+        // predecessor chaining, and sparse q construction!
+        let global_cands = match vocab_global_ids {
+            Some(gids) => {
+                let flat = local_cands.reshape(&[-1])?;
+                ops::take_axis(gids, &flat, 0)?.reshape(&[batch, p_len, c])?
+            }
+            None => local_cands,
+        };
+
+        let cb_dtype = self.predecessor_codebook.dtype();
+        let proj_raw = self.hidden_projection.forward(draft_hidden)?; // [B, P, R]
+        let proj = if proj_raw.dtype() == cb_dtype {
+            proj_raw
+        } else {
+            proj_raw.astype(cb_dtype)?
+        };
+        let scb = if self.successor_codebook.dtype() == cb_dtype {
+            self.successor_codebook.clone()
+        } else {
+            self.successor_codebook.astype(cb_dtype)?
+        };
+
+        let cap = post_softcap.unwrap_or(0.0).max(0.0);
+        let mut row_params_vec = Vec::with_capacity((batch * 5) as usize);
+        for _ in 0..batch {
+            if sampling_cfg.temperature <= 0.0 {
+                row_params_vec.extend_from_slice(&[0.0, 0.0, 0.0, 0.0, cap]);
+            } else {
+                row_params_vec.extend_from_slice(&[
+                    sampling_cfg.temperature,
+                    sampling_cfg.top_p,
+                    sampling_cfg.top_k as f32,
+                    sampling_cfg.min_p,
+                    cap,
+                ]);
+            }
+        }
+        let row_params = MlxArray::from_slice_f32(&row_params_vec, &[batch, 5])?;
+        let unif = match uniforms {
+            Some(u) => u.reshape(&[batch, p_len])?.astype(Dtype::Float32)?,
+            None => {
+                let low = MlxArray::from_f32(0.0);
+                let high = MlxArray::from_f32(1.0);
+                ops::random_uniform(&low, &high, &[batch, p_len], Dtype::Float32, None)?
+            }
+        };
+        let anchors_i32 = anchors.reshape(&[batch])?.astype(Dtype::Int32)?;
+
+        if metal_is_available()
+            && matches!(cb_dtype, Dtype::BFloat16 | Dtype::Float16 | Dtype::Float32)
+            && c <= 32
+        {
+            let (tokens, logq, conf) = dflash2_select_prim(
+                &global_cands,
+                &unary,
+                &proj,
+                &anchors_i32,
+                &self.predecessor_codebook,
+                &scb,
+                &row_params,
+                &unif,
+            )?;
+            return Ok((tokens, global_cands, logq, conf));
+        }
+
+        // Reference fallback when Metal is unavailable
+        let anchor_u32 = anchors_i32.to_vec_i32()?[0] as u32;
+        let sel = self.select_positions(
+            draft_hidden,
+            draft_logits,
+            anchor_u32,
+            sampling_cfg,
+            post_softcap,
+            || ops::random_key(0),
+        )?;
+        let toks: Vec<MlxArray> = sel.iter().map(|s| s.token.astype(Dtype::Int32).unwrap()).collect();
+        let tok_refs: Vec<&MlxArray> = toks.iter().collect();
+        let tokens = ops::concatenate(&tok_refs, 0)?.reshape(&[1, p_len])?;
+        let logq = MlxArray::zeros(&[1, p_len, c], Dtype::Float32)?;
+        let conf = MlxArray::ones(&[1, p_len], Dtype::Float32)?;
+        Ok((tokens, global_cands, logq, conf))
+    }
 }
 
 // ============================================================================
@@ -883,6 +1088,245 @@ impl DFlash2Layer {
         }
         residual2.add(&mlp_out)
     }
+
+    /// Zero-copy in-place ring-cache forward pass using Metal 3.2 `rumlx_dflash_block_attention`
+    /// and fused `prep_qk_mrope_fused` (supporting lazy GPU `totals` for zero-sync `predraft`).
+    #[allow(non_snake_case, clippy::too_many_arguments)]
+    fn forward_ring(
+        &self,
+        x: &MlxArray,
+        target_ctx: &MlxArray,
+        ring_k: &MlxArray,
+        ring_v: &MlxArray,
+        base_fed: usize,
+        ring_capacity: usize,
+        query_positions: &MlxArray, // [B, L] Int32
+        mask: &MlxArray,            // [B, 1, L, C + L] Bool
+    ) -> Result<(MlxArray, MlxArray, MlxArray), MlxError> {
+        let (B, L) = (x.dim(0), x.dim(1));
+        let residual = x.clone();
+        let mut normed = self.input_layernorm.forward(x)?;
+        let attn_conv_dyn = if let Some(conv) = &self.attention_conv {
+            let (prep, dyn_k) = conv.prepare(&normed)?;
+            normed = prep;
+            Some(dyn_k)
+        } else {
+            None
+        };
+
+        let ctx_len = target_ctx.dim(1);
+        let (new_ring_k, new_ring_v) = if ctx_len > 0 {
+            let kv_outs = MaybeQuantizedLinear::grouped_forward(
+                &[&self.k_proj, &self.v_proj],
+                target_ctx,
+            )?;
+            let k_ctx_raw = &kv_outs[0];
+            let v_ctx = kv_outs[1]
+                .reshape(&[B, ctx_len, self.n_kv_heads, self.head_dim])?
+                .transpose_axes(&[0, 2, 1, 3])?;
+            let k_ctx = self
+                .k_norm
+                .forward(&k_ctx_raw.reshape(&[B, ctx_len, self.n_kv_heads, self.head_dim])?)?
+                .transpose_axes(&[0, 2, 1, 3])?;
+            let k_ctx = fast::rope(
+                &k_ctx,
+                self.head_dim,
+                false,
+                Some(self.rope_theta),
+                1.0,
+                base_fed as i32,
+                None,
+            )?;
+            let k_ctx = if k_ctx.dtype() == ring_k.dtype() {
+                k_ctx
+            } else {
+                k_ctx.astype(ring_k.dtype())?
+            };
+            let v_ctx = if v_ctx.dtype() == ring_v.dtype() {
+                v_ctx
+            } else {
+                v_ctx.astype(ring_v.dtype())?
+            };
+            let rk = write_circular_ring_axis(ring_k, &k_ctx, 2, base_fed, ring_capacity)?;
+            let rv = write_circular_ring_axis(ring_v, &v_ctx, 2, base_fed, ring_capacity)?;
+            (rk, rv)
+        } else {
+            (ring_k.clone(), ring_v.clone())
+        };
+
+        // Grouped Q/K/V projections for the draft block
+        let qkv_outs = MaybeQuantizedLinear::grouped_forward(
+            &[&self.q_proj, &self.k_proj, &self.v_proj],
+            &normed,
+        )?;
+        let q_proj_out = &qkv_outs[0];
+        let k_proj_out = &qkv_outs[1];
+        let v_noise = qkv_outs[2]
+            .reshape(&[B, L, self.n_kv_heads, self.head_dim])?
+            .transpose_axes(&[0, 2, 1, 3])?;
+
+        // Single-launch fused Q-Norm + K-Norm + GPU-position RoPE + transpose!
+        let (q, k_noise, _) = prep_qk_mrope_fused(
+            q_proj_out,
+            k_proj_out,
+            &self.q_norm.weight,
+            &self.k_norm.weight,
+            self.n_heads,
+            self.n_kv_heads,
+            self.head_dim,
+            self.head_dim,
+            self.q_norm.config.eps,
+            false,
+            QsaPrepRope::Positions {
+                positions: query_positions,
+                rope_theta: self.rope_theta,
+            },
+        )?;
+
+        let q_dt = q.dtype();
+        let rk_in = if new_ring_k.dtype() == q_dt {
+            new_ring_k.clone()
+        } else {
+            new_ring_k.astype(q_dt)?
+        };
+        let rv_in = if new_ring_v.dtype() == q_dt {
+            new_ring_v.clone()
+        } else {
+            new_ring_v.astype(q_dt)?
+        };
+        let kn_in = if k_noise.dtype() == q_dt {
+            k_noise
+        } else {
+            k_noise.astype(q_dt)?
+        };
+        let vn_in = if v_noise.dtype() == q_dt {
+            v_noise
+        } else {
+            v_noise.astype(q_dt)?
+        };
+
+        // Zero-copy in-place ring block attention (NO concat!)
+        let attn = if metal_is_available()
+            && self.head_dim <= 512
+            && matches!(q_dt, Dtype::BFloat16 | Dtype::Float16 | Dtype::Float32)
+        {
+            dflash_block_attention_prim(&q, &rk_in, &rv_in, &kn_in, &vn_in, mask, self.scale)?
+        } else {
+            let keys = ops::concatenate(&[&rk_in, &kn_in], 2)?;
+            let values = ops::concatenate(&[&rv_in, &vn_in], 2)?;
+            fast::scaled_dot_product_attention(
+                &q,
+                &keys,
+                &values,
+                self.scale,
+                "array",
+                Some(mask),
+                None,
+            )?
+        };
+
+        let attn_flat = attn
+            .transpose_axes(&[0, 2, 1, 3])?
+            .reshape(&[B, L, self.n_heads * self.head_dim])?;
+        let mut attn_out = self.o_proj.forward(&attn_flat)?;
+        if let (Some(conv), Some(dyn_k)) = (&self.attention_conv, attn_conv_dyn.as_ref()) {
+            attn_out = conv.finish(&attn_out, dyn_k)?;
+        }
+        let h = residual.add(&attn_out)?;
+
+        let residual2 = h.clone();
+        let mut n2 = self.post_attention_layernorm.forward(&h)?;
+        let mlp_conv_dyn = if let Some(conv) = &self.mlp_conv {
+            let (prep, dyn_k) = conv.prepare(&n2)?;
+            n2 = prep;
+            Some(dyn_k)
+        } else {
+            None
+        };
+        let mlp_h = MaybeQuantizedLinear::swiglu_mlp_forward(&self.gate_proj, &self.up_proj, &n2)?;
+        let mut mlp_out = self.down_proj.forward(&mlp_h)?;
+        if let (Some(conv), Some(dyn_k)) = (&self.mlp_conv, mlp_conv_dyn.as_ref()) {
+            mlp_out = conv.finish(&mlp_out, dyn_k)?;
+        }
+        Ok((residual2.add(&mlp_out)?, new_ring_k, new_ring_v))
+    }
+
+    fn quantize_linears_q4_gs64(&mut self) -> Result<usize, MlxError> {
+        let mut count = 0usize;
+        for lin in [
+            &mut self.q_proj,
+            &mut self.k_proj,
+            &mut self.v_proj,
+            &mut self.o_proj,
+            &mut self.gate_proj,
+            &mut self.up_proj,
+            &mut self.down_proj,
+        ] {
+            if quantize_single_linear_q4_gs64(lin)? {
+                count += 1;
+            }
+        }
+        Ok(count)
+    }
+
+    fn has_unquantized_convs_and_norms(&self) -> bool {
+        let conv_ok = |c: &Option<GroupedDynamicCausalConv>| -> bool {
+            match c {
+                None => true,
+                Some(conv) => {
+                    matches!(
+                        conv.base_kernel.dtype(),
+                        Dtype::Float32 | Dtype::Float16 | Dtype::BFloat16
+                    ) && !conv.kernel_projection.is_quantized()
+                }
+            }
+        };
+        let norm_ok = |n: &RmsNorm| {
+            matches!(
+                n.weight.dtype(),
+                Dtype::Float32 | Dtype::Float16 | Dtype::BFloat16
+            )
+        };
+        conv_ok(&self.attention_conv)
+            && conv_ok(&self.mlp_conv)
+            && norm_ok(&self.input_layernorm)
+            && norm_ok(&self.post_attention_layernorm)
+            && norm_ok(&self.q_norm)
+            && norm_ok(&self.k_norm)
+    }
+}
+
+fn quantize_single_linear_q4_gs64(lin: &mut MaybeQuantizedLinear) -> Result<bool, MlxError> {
+    let MaybeQuantizedLinear::Dense(dense) = lin else {
+        return Ok(false);
+    };
+    if dense.bias.is_some()
+        || dense.in_features() <= 0
+        || dense.out_features() <= 0
+        || dense.in_features() % 64 != 0
+    {
+        return Ok(false);
+    }
+    let w_fp = if dense.weight.dtype() == Dtype::Float32 {
+        dense.weight.astype(Dtype::BFloat16)?
+    } else {
+        dense.weight.clone()
+    };
+    let (qw, qs, qb) = ops::quantize(&w_fp, Some(64), Some(4), QuantMode::Affine.as_str())?;
+    eval(&[&qw, &qs])?;
+    if let Some(ref b) = qb {
+        eval(&[b])?;
+    }
+    *lin = MaybeQuantizedLinear::Quantized(QuantizedLinear::from_parts(
+        qw,
+        qs,
+        qb,
+        None,
+        64,
+        4,
+        QuantMode::Affine,
+    ));
+    Ok(true)
 }
 
 // ============================================================================
@@ -1109,6 +1553,191 @@ impl DFlash2DraftModel {
             .map(|c| c.block_size)
             .unwrap_or(self.config.block_size)
             .max(2)
+    }
+
+    /// Number of transformer layers in this DFlash2 draft model.
+    pub fn num_layers(&self) -> usize {
+        self.layers.len()
+    }
+
+    /// Default causal block limit (`4` for causal DFlash2 checkpoints, aligned with
+    /// `3rd/omlx/omlx/speculative/dflash/__init__.py:_CAUSAL_DFLASH2_BLOCK`).
+    pub fn default_causal_block_size(&self) -> usize {
+        let trained = self.block_size();
+        if self.config.is_causal {
+            trained.min(DEFAULT_CAUSAL_DFLASH2_BLOCK)
+        } else {
+            trained
+        }
+    }
+
+    /// Safely quantizes **ONLY** `Linear` layers whose `in_features % 64 == 0` to
+    /// 4-bit GS64 Affine (`fc`, `layers[*].{q,k,v,o,gate,up,down}_proj`, and
+    /// `candidate_selector.hidden_projection`).
+    ///
+    /// **STRICTLY NEVER quantizes**:
+    /// - `candidate_selector.predecessor_codebook` & `successor_codebook` (kept BF16)
+    /// - 3D dynamic `attention_conv` & `mlp_conv`
+    /// - Any `RmsNorm` layer.
+    pub fn quantize_linear_layers_only_q4(&mut self) -> Result<usize, MlxError> {
+        let mut count = 0usize;
+        if quantize_single_linear_q4_gs64(&mut self.fc)? {
+            count += 1;
+        }
+        for layer in &mut self.layers {
+            count += layer.quantize_linears_q4_gs64()?;
+        }
+        if let Some(ref mut sel) = self.candidate_selector
+            && quantize_single_linear_q4_gs64(&mut sel.hidden_projection)?
+        {
+            count += 1;
+        }
+        Ok(count)
+    }
+
+    /// Returns `true` iff every 3D dynamic conv (`attention_conv`/`mlp_conv`) and
+    /// `RmsNorm` remains unquantized floating-point.
+    pub fn has_unquantized_convs_and_norms(&self) -> bool {
+        let norm_ok = |n: &RmsNorm| {
+            matches!(
+                n.weight.dtype(),
+                Dtype::Float32 | Dtype::Float16 | Dtype::BFloat16
+            )
+        };
+        norm_ok(&self.hidden_norm)
+            && norm_ok(&self.norm)
+            && self
+                .layers
+                .iter()
+                .all(DFlash2Layer::has_unquantized_convs_and_norms)
+    }
+
+    /// Zero-copy in-place ring-cache DFlash2 forward pass supporting both committed
+    /// drafting (`commit = true`) and zero-sync GPU `predraft` (`commit = false`,
+    /// `lazy_totals = Some(&totals_gpu)`).
+    #[allow(non_snake_case)]
+    pub fn forward_block_ring(
+        &self,
+        concat_target_hiddens: &MlxArray,
+        noise_embeddings: &MlxArray,
+        ring_cache: &mut DFlashRingCache,
+        commit: bool,
+        lazy_totals: Option<&MlxArray>,
+    ) -> Result<(MlxArray, DFlashRingUpdate), MlxError> {
+        if ring_cache.keys.len() != self.layers.len()
+            || ring_cache.values.len() != self.layers.len()
+        {
+            return Err(MlxError::InvalidArg(format!(
+                "DFlash2DraftModel::forward_block_ring cache len ({}) != layers ({})",
+                ring_cache.keys.len(),
+                self.layers.len()
+            )));
+        }
+
+        let B = noise_embeddings.dim(0);
+        let L = noise_embeddings.dim(1);
+        let ctx_len = concat_target_hiddens.dim(1) as usize;
+        let base_fed = ring_cache.fed;
+        let capacity = ring_cache.capacity;
+
+        let ctx = if ctx_len > 0 {
+            self.hidden_norm
+                .forward(&self.fc.forward(concat_target_hiddens)?)?
+        } else {
+            MlxArray::zeros(&[B, 0, self.config.hidden_size], noise_embeddings.dtype())?
+        };
+
+        // Update circular slot positions (copy-on-write; never mutates committed ring if !commit)
+        let new_pos = if ctx_len > 0 {
+            let pos_vals = MlxArray::arange(
+                base_fed as f64,
+                (base_fed + ctx_len) as f64,
+                1.0,
+                Dtype::Int32,
+            )?
+            .reshape(&[1, ctx_len as i32])?;
+            let pos_vals = if B > 1 {
+                ops::broadcast_to(&pos_vals, &[B, ctx_len as i32])?
+            } else {
+                pos_vals
+            };
+            write_circular_ring_axis(&ring_cache.pos, &pos_vals, 1, base_fed, capacity)?
+        } else {
+            ring_cache.pos.clone()
+        };
+
+        let totals = match lazy_totals {
+            Some(t) => t.reshape(&[B])?.astype(Dtype::Int32)?,
+            None => ops::broadcast_to(
+                &MlxArray::from_i32((base_fed + ctx_len) as i32),
+                &[B],
+            )?,
+        };
+        let blk_range = MlxArray::arange(0.0, L as f64, 1.0, Dtype::Int32)?.reshape(&[1, L])?;
+        let query_positions = totals.reshape(&[B, 1])?.add(&blk_range)?; // [B, L]
+
+        // Build per-query boolean mask `[B, 1, L, C + L]` over ring slots `[0..C)` + block `[0..L)`
+        let pos_ge_zero = ops::greater_equal(&new_pos, &MlxArray::from_i32(0))?;
+        let pos_lt_tot = ops::less(&new_pos, &totals.reshape(&[B, 1])?)?;
+        let ring_valid = ops::logical_and(&pos_ge_zero, &pos_lt_tot)?; // [B, C]
+        let mut hist_mask =
+            ops::broadcast_to(&ring_valid.reshape(&[B, 1, capacity as i32])?, &[B, L, capacity as i32])?;
+        let mut blk_mask = if self.config.is_causal {
+            let q_i = blk_range.reshape(&[1, L, 1])?;
+            let k_i = blk_range.reshape(&[1, 1, L])?;
+            ops::broadcast_to(&ops::less_equal(&k_i, &q_i)?, &[B, L, L])?
+        } else {
+            MlxArray::ones(&[B, L, L], Dtype::Bool)?
+        };
+        if let Some(sw) = ring_cache.sliding_window {
+            let slots = (sw.saturating_sub(1)) as i32;
+            let q_pos_3d = query_positions.reshape(&[B, L, 1])?;
+            let lower = q_pos_3d.sub(&MlxArray::from_i32(slots))?;
+            let ring_sw = ops::greater_equal(&new_pos.reshape(&[B, 1, capacity as i32])?, &lower)?;
+            hist_mask = ops::logical_and(&hist_mask, &ring_sw)?;
+            let q_i = blk_range.reshape(&[1, L, 1])?;
+            let k_i = blk_range.reshape(&[1, 1, L])?;
+            let blk_sw = ops::greater_equal(&k_i, &q_i.sub(&MlxArray::from_i32(slots))?)?;
+            blk_mask = ops::logical_and(&blk_mask, &ops::broadcast_to(&blk_sw, &[B, L, L])?)?;
+        }
+        let full_mask = ops::concatenate(&[&hist_mask, &blk_mask], 2)?.reshape(&[
+            B,
+            1,
+            L,
+            capacity as i32 + L,
+        ])?;
+
+        let mut h = noise_embeddings.clone();
+        let mut next_keys = Vec::with_capacity(self.layers.len());
+        let mut next_values = Vec::with_capacity(self.layers.len());
+        for (idx, layer) in self.layers.iter().enumerate() {
+            let (h_next, rk_next, rv_next) = layer.forward_ring(
+                &h,
+                &ctx,
+                &ring_cache.keys[idx],
+                &ring_cache.values[idx],
+                base_fed,
+                capacity,
+                &query_positions,
+                &full_mask,
+            )?;
+            h = h_next;
+            next_keys.push(rk_next);
+            next_values.push(rv_next);
+        }
+
+        let out = self.norm.forward(&h)?;
+        let update = DFlashRingUpdate {
+            keys: next_keys,
+            values: next_values,
+            pos: new_pos,
+            base_fed,
+            written_len: ctx_len,
+        };
+        if commit {
+            ring_cache.apply_update(update.clone(), ctx_len);
+        }
+        Ok((out, update))
     }
 
     /// Projects concatenated multi-layer target hidden states (`[B, S, K * H]`) and runs

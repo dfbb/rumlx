@@ -771,19 +771,48 @@ impl GatedDeltaNetLayer {
         cache: &mut DeltaNetCache,
         tree: Option<&VerifyTree>,
     ) -> Result<MlxArray, MlxError> {
-        cache.speculative_snapshot = None;
         let shape = x.shape();
         if shape.len() != 3 {
             return Err(MlxError::ShapeMismatch(format!(
                 "GatedDeltaNetLayer::forward_verify_deferred expects 3D [B, L, hidden], got {shape:?}"
             )));
         }
+        let (qkv, z, a, b) = self.project_inputs(x)?;
+        let flat = self.forward_verify_deferred_from_projected_with_tree(
+            &qkv, &z, &a, &b, x.dtype(), cache, tree,
+        )?;
+        self.out_proj.forward(&flat)
+    }
+
+    /// Runs the 4-way grouped input projections `(qkv, z, a, b)` so continuous-batch
+    /// callers can share all linear projections across `B` requests while running
+    /// per-UID recurrent state updates independently.
+    pub fn project_inputs_grouped(
+        &self,
+        x: &MlxArray,
+    ) -> Result<(MlxArray, MlxArray, MlxArray, MlxArray), MlxError> {
+        self.project_inputs(x)
+    }
+
+    /// Runs deferred-verify conv + delta-rule recurrence + gated norm from pre-projected
+    /// `(qkv, z, a, b)` tensors, returning pre-`out_proj` `[B, L, value_dim]`.
+    #[allow(non_snake_case, clippy::too_many_arguments)]
+    pub fn forward_verify_deferred_from_projected_with_tree(
+        &self,
+        qkv: &MlxArray,
+        z: &MlxArray,
+        a: &MlxArray,
+        b: &MlxArray,
+        input_dtype: Dtype,
+        cache: &mut DeltaNetCache,
+        tree: Option<&VerifyTree>,
+    ) -> Result<MlxArray, MlxError> {
+        cache.speculative_snapshot = None;
+        let shape = qkv.shape();
         let B = shape[0];
         let L = shape[1];
-        let input_dtype = x.dtype();
         let prev_step = cache.step;
-
-        let (qkv, z, a, b) = self.project_inputs(x)?;
+        let is_non_linear_tree = tree.is_some_and(|t| !t.is_linear_chain());
 
         if self.can_use_fused_step(L, input_dtype) {
             let conv_state_in = self.resolve_conv_state_in(cache, B, input_dtype)?;
@@ -816,10 +845,10 @@ impl GatedDeltaNetLayer {
                 .map(|p| (&p.k, &p.v, &p.decay, &p.beta, p.keep_steps));
             let opts = self.step_options();
             let fused = fused_gdn_step_single_launch(
-                &qkv,
-                &z,
-                &a,
-                &b,
+                qkv,
+                z,
+                a,
+                b,
                 &self.conv1d_weight_f32,
                 &conv_state_in,
                 &self.neg_exp_a_log_f32,
@@ -838,7 +867,7 @@ impl GatedDeltaNetLayer {
                 pending_tuple,
             )?;
 
-            let conv_combined = ops::concatenate(&[&conv_state_in, &qkv], 1)?;
+            let conv_combined = ops::concatenate(&[&conv_state_in, qkv], 1)?;
             cache.conv_state = Some(fused.conv_state_out);
             cache.state = Some(fused.state_out.clone());
             cache.deferred_verify = Some(DeltaNetDeferredVerify {
@@ -855,8 +884,10 @@ impl GatedDeltaNetLayer {
                 conv_state_len: self.config.conv_kernel_size - 1,
                 prev_step,
             });
-            cache.step = prev_step + L;
-            return self.out_proj.forward(&fused.gated_out);
+            if !is_non_linear_tree {
+                cache.step = prev_step + L;
+            }
+            return Ok(fused.gated_out);
         }
 
         let key_dim = self.config.key_dim();
@@ -865,7 +896,143 @@ impl GatedDeltaNetLayer {
         let Dk = self.config.key_head_dim;
         let Dv = self.config.value_head_dim;
 
-        let (qkv_conv, conv_combined) = self.causal_conv1d_nlc(&qkv, cache, B, L)?;
+        // Non-linear VerifyTree fallback (e.g., F32 with L > 8 or tiny Dk < 32):
+        // compute exact parent-backtracked conv1d(K=4) and per-row ancestor-chain
+        // recurrence while populating `DeltaNetDeferredVerify` with exact per-row
+        // `(k, v, decay, beta)` so `commit_accepted_path` compacts seamlessly!
+        if let Some(t) = tree
+            && !t.is_linear_chain()
+        {
+            t.validate(L as usize)?;
+            let conv_state_in = self.resolve_conv_state_in(cache, B, input_dtype)?;
+            let conv_combined = ops::concatenate(&[&conv_state_in, qkv], 1)?;
+            let committed_base_state = if let Some(pending) = cache.pending_replay.take() {
+                let _ = cache.state.take();
+                crate::kernels::fused_gdn_replay_state(
+                    &pending.base_state,
+                    &pending.k,
+                    &pending.v,
+                    &pending.decay,
+                    &pending.beta,
+                    pending.keep_steps,
+                )?
+            } else {
+                match cache.state.take() {
+                    Some(s) if s.dtype() == Dtype::Float32 => s,
+                    Some(s) => s.astype(Dtype::Float32)?,
+                    None => MlxArray::zeros(&[B, Hv, Dv, Dk], Dtype::Float32)?,
+                }
+            };
+
+            let state_len = self.config.conv_kernel_size - 1;
+            let k_sz = self.config.conv_kernel_size;
+            let conv_w_f32 = &self.conv1d_weight_f32; // [conv_dim, K]
+            let conv_comb_f32 = conv_combined.astype(Dtype::Float32)?;
+
+            // Vectorized parent-backtracked conv1d(K=4) + SiLU for all L tree rows
+            let mut tap_indices: Vec<Vec<i32>> = vec![Vec::with_capacity(L as usize); k_sz as usize];
+            for r in 0..L as usize {
+                let mut chain = Vec::new();
+                let mut cur = r as i32;
+                while cur >= 0 {
+                    chain.push(cur);
+                    cur = t.parent[cur as usize];
+                }
+                chain.reverse();
+                let d = chain.len() - 1;
+                for (tap_k, tap_vec) in tap_indices.iter_mut().enumerate().take(k_sz as usize) {
+                    let back = (k_sz as usize - 1) - tap_k;
+                    let src_idx = if back <= d {
+                        state_len + chain[d - back]
+                    } else {
+                        state_len - (back - d) as i32
+                    };
+                    tap_vec.push(src_idx);
+                }
+            }
+            let mut conv_acc = MlxArray::zeros(&[B, L, self.config.conv_dim()], Dtype::Float32)?;
+            for (tap_k, idxs) in tap_indices.iter().enumerate() {
+                let idx_arr = MlxArray::from_slice_i32(idxs, &[L])?;
+                let tap_vals = ops::take_axis(&conv_comb_f32, &idx_arr, 1)?;
+                let w_tap = conv_w_f32
+                    .slice_axis(1, tap_k as i32, tap_k as i32 + 1)?
+                    .reshape(&[1, 1, self.config.conv_dim()])?;
+                conv_acc = conv_acc.add(&tap_vals.mul(&w_tap)?)?;
+            }
+            let qkv_conv = ops::silu(&conv_acc)?.astype(input_dtype)?;
+
+            let q_all = l2_norm_fast(
+                &qkv_conv
+                    .slice_axis(2, 0, key_dim)?
+                    .reshape(&[B, L, Hk, Dk])?,
+                1e-6,
+                1.0 / (Dk as f32).sqrt(),
+            )?;
+            let k_all = l2_norm_fast(
+                &qkv_conv
+                    .slice_axis(2, key_dim, key_dim * 2)?
+                    .reshape(&[B, L, Hk, Dk])?,
+                1e-6,
+                1.0,
+            )?;
+            let v_all = qkv_conv
+                .slice_axis(2, key_dim * 2, self.config.conv_dim())?
+                .reshape(&[B, L, Hv, Dv])?;
+            let decay_all = self.compute_decay(a)?.exp()?;
+            let beta_all = ops::sigmoid(&b.astype(Dtype::Float32)?)?;
+
+            // Exact per-row delta-rule recurrence along each row's ancestor chain
+            let mut row_outs = Vec::with_capacity(L as usize);
+            let z_4d = z.reshape(&[B, L, Hv, Dv])?;
+            for r in 0..L as usize {
+                let mut chain = Vec::new();
+                let mut cur = r as i32;
+                while cur >= 0 {
+                    chain.push(cur);
+                    cur = t.parent[cur as usize];
+                }
+                chain.reverse();
+                let plen = chain.len() as i32;
+                let c_idx = MlxArray::from_slice_i32(&chain, &[plen])?;
+                let q_p = ops::take_axis(&q_all, &c_idx, 1)?;
+                let k_p = ops::take_axis(&k_all, &c_idx, 1)?;
+                let v_p = ops::take_axis(&v_all, &c_idx, 1)?;
+                let dec_p = ops::take_axis(&decay_all, &c_idx, 1)?;
+                let bet_p = ops::take_axis(&beta_all, &c_idx, 1)?;
+                let (y_p, _, _) = gated_delta_recurrence_ops(
+                    &q_p,
+                    &k_p,
+                    &v_p,
+                    &dec_p,
+                    &bet_p,
+                    &committed_base_state,
+                    false,
+                )?;
+                let y_r = y_p.slice_axis(1, plen - 1, plen)?.astype(input_dtype)?;
+                let z_r = z_4d.slice_axis(1, r as i32, r as i32 + 1)?;
+                let gated = self.norm.forward(&y_r, &z_r)?;
+                let ordered = self.apply_tiled_v_heads_ops(&gated, B, 1, self.tiled_v_heads)?;
+                row_outs.push(ordered);
+            }
+            let refs: Vec<&MlxArray> = row_outs.iter().collect();
+            let flat = ops::concatenate(&refs, 1)?;
+
+            cache.state = Some(committed_base_state.clone());
+            cache.conv_state = Some(conv_state_in);
+            cache.deferred_verify = Some(DeltaNetDeferredVerify {
+                base_state: committed_base_state,
+                k: k_all,
+                v: v_all,
+                decay: decay_all,
+                beta: beta_all,
+                conv_combined,
+                conv_state_len: state_len,
+                prev_step,
+            });
+            return Ok(flat);
+        }
+
+        let (qkv_conv, conv_combined) = self.causal_conv1d_nlc(qkv, cache, B, L)?;
 
         let q = qkv_conv
             .slice_axis(2, 0, key_dim)?
@@ -882,7 +1049,7 @@ impl GatedDeltaNetLayer {
         let q = l2_norm_fast(&q, 1e-6, q_scale)?;
         let k = l2_norm_fast(&k, 1e-6, 1.0)?;
         let beta = ops::sigmoid(&b.astype(Dtype::Float32)?)?;
-        let decay = self.compute_decay(&a)?.exp()?;
+        let decay = self.compute_decay(a)?.exp()?;
 
         let (out, committed_base_state) = if let Some(pending) = cache.pending_replay.take() {
             fused_gdn_verify_with_replay(
@@ -927,8 +1094,7 @@ impl GatedDeltaNetLayer {
             out.astype(input_dtype)?
         };
         let gated = self.norm.forward(&out_t, &z)?;
-        let flat = self.apply_tiled_v_heads_ops(&gated, B, L, self.tiled_v_heads)?;
-        self.out_proj.forward(&flat)
+        self.apply_tiled_v_heads_ops(&gated, B, L, self.tiled_v_heads)
     }
 
     /// Native NLC causal depthwise Conv1d + SiLU (`[B, L, conv_dim]` in & out,

@@ -27,7 +27,8 @@ use memmap2::Mmap;
 use parking_lot::Mutex;
 use rumlx_mlx::{
     CompiledFn, Dtype, Linear, MaybeQuantizedLinear, MlxArray, MlxError, QuantMode, RmsNorm,
-    RmsNormConfig, SafetensorsLoader, metal_is_available, normalize_conv1d_weight, ops, primitives,
+    RmsNormConfig, SafetensorsLoader, VerifyTree, metal_is_available, normalize_conv1d_weight, ops,
+    primitives,
 };
 use safetensors::SafeTensors;
 
@@ -507,6 +508,80 @@ impl PleCache {
                 retained as i32,
                 (retained + state_len) as i32,
             )?);
+        }
+        Ok(())
+    }
+
+    /// Commits a possibly non-contiguous accepted [`VerifyTree`] path `accepted_rows`
+    /// (e.g. `[0, 1, 5, 11]`), compacting `token_history`, `gpu_token_history`, and
+    /// `dilation = 3` `conv_state` (len 9) along ONLY the accepted rows with zero sibling pollution.
+    pub fn commit_accepted_path(&mut self, accepted_rows: &[usize]) -> Result<(), MlxError> {
+        if accepted_rows.is_empty() {
+            return Err(MlxError::InvalidArg(
+                "PleCache::commit_accepted_path requires non-empty accepted_rows".into(),
+            ));
+        }
+        if accepted_rows.iter().enumerate().all(|(i, &r)| r == i) {
+            return self.rollback(accepted_rows.len() - 1);
+        }
+        let snap = self.speculative_snapshot.take().ok_or_else(|| {
+            MlxError::InvalidArg(
+                "PleCache::commit_accepted_path called without active speculative snapshot".into(),
+            )
+        })?;
+        let mut path_i32 = Vec::with_capacity(accepted_rows.len());
+        for &r in accepted_rows {
+            if r >= snap.window {
+                return Err(MlxError::InvalidArg(format!(
+                    "PleCache::commit_accepted_path row {r} out of bounds for window {}",
+                    snap.window
+                )));
+            }
+            path_i32.push(r as i32);
+        }
+        let l_acc = accepted_rows.len();
+        let path_idx = MlxArray::from_slice_i32(&path_i32, &[l_acc as i32])?;
+
+        if !snap.history.is_empty() && !snap.input_ids.is_empty() {
+            let mut restored_history = Vec::with_capacity(snap.batch * snap.context_len);
+            for b in 0..snap.batch {
+                let mut full = Vec::with_capacity(snap.context_len + l_acc);
+                full.extend_from_slice(
+                    &snap.history[b * snap.context_len..(b + 1) * snap.context_len],
+                );
+                let row_ids = &snap.input_ids[b * snap.window..(b + 1) * snap.window];
+                for &r in accepted_rows {
+                    full.push(row_ids[r]);
+                }
+                restored_history.extend_from_slice(&full[l_acc..l_acc + snap.context_len]);
+            }
+            self.token_history = Some(restored_history);
+        } else {
+            self.token_history = None;
+        }
+
+        if let (Some(gpu_hist), Some(gpu_ids)) = (&snap.gpu_history, &snap.gpu_input_ids) {
+            let acc_gpu_ids = ops::take_axis(gpu_ids, &path_idx, 1)?;
+            let full_gpu = ops::concatenate(&[gpu_hist, &acc_gpu_ids], 1)?;
+            self.gpu_token_history = Some(full_gpu.slice_axis(
+                1,
+                l_acc as i32,
+                (l_acc + snap.context_len) as i32,
+            )?);
+        } else {
+            self.gpu_token_history = None;
+        }
+        self.batch_size = snap.batch;
+
+        let state_len = snap.conv_state.dim(1) as usize;
+        if state_len > 0 {
+            let acc_inputs = ops::take_axis(&snap.conv_inputs, &path_idx, 1)?;
+            let combined = ops::concatenate(&[&snap.conv_state, &acc_inputs], 1)?;
+            self.conv_state = Some(
+                combined
+                    .slice_axis(1, l_acc as i32, (l_acc + state_len) as i32)?
+                    .contiguous()?,
+            );
         }
         Ok(())
     }
@@ -2543,6 +2618,205 @@ impl Qwen4PleLayer {
                 input_ids: host_ids.to_vec(),
                 gpu_history: prev_gpu_snap,
                 gpu_input_ids: ids_gpu_snap,
+                batch,
+                context_len: ctx_len,
+                window: seq_len,
+                conv_state: prev_conv_state,
+                conv_inputs: normed,
+            });
+        }
+
+        Ok(delta)
+    }
+
+    /// Executes PLE over a [`VerifyTree`] with exact ancestor-chain backtracking:
+    /// - 3-gram hashing walks each row's `parent` chain back `1..ngram_size-1` steps
+    ///   (falling back into pre-verify `token_history` and clamping at `ple_eos_token_id`).
+    /// - Dilated depthwise causal `conv1d(K=4, dilation=3)` walks each row's `parent` chain
+    ///   back `3, 6, 9` steps (falling back into pre-verify `conv_state` of length 9).
+    /// - Never pollutes committed `cache.token_history` or `cache.conv_state` with sibling
+    ///   branches; captures [`PleSpeculativeSnapshot`] for [`PleCache::commit_accepted_path`].
+    pub fn forward_with_verify_tree(
+        &self,
+        hidden_states: &MlxArray,
+        host_ids: &[i64],
+        mut cache: Option<&mut PleCache>,
+        tree: &VerifyTree,
+    ) -> Result<MlxArray, MlxError> {
+        let shape = hidden_states.shape();
+        if shape.len() != 3 || shape[2] as usize != self.config.hc_hidden_size() {
+            return Err(MlxError::ShapeMismatch(format!(
+                "PLE tree forward expects hidden_states [B, L, {}], got {shape:?}",
+                self.config.hc_hidden_size()
+            )));
+        }
+        let batch = shape[0] as usize;
+        let seq_len = shape[1] as usize;
+        tree.validate(seq_len)?;
+        if tree.is_linear_chain() {
+            return self.forward_with_host_ids(hidden_states, host_ids, cache, true);
+        }
+        if host_ids.len() != batch * seq_len {
+            return Err(MlxError::ShapeMismatch(format!(
+                "PLE tree host_ids len ({}) != B*L ({})",
+                host_ids.len(),
+                batch * seq_len
+            )));
+        }
+
+        if let Some(c) = cache.as_deref_mut() {
+            c.speculative_snapshot = None;
+        }
+
+        let ctx_len = self.config.context_len();
+        let prev_ctx = self.previous_context(batch, cache.as_deref())?;
+        let prev_gpu = self.previous_gpu_context(batch, cache.as_deref())?;
+        let ids_gpu = MlxArray::from_slice_i64(host_ids, &[batch as i32, seq_len as i32])?;
+
+        // Build ancestor chains once for all tree rows
+        let mut chains: Vec<Vec<usize>> = Vec::with_capacity(seq_len);
+        for r in 0..seq_len {
+            let mut chain = Vec::new();
+            let mut cur = r as i32;
+            while cur >= 0 {
+                chain.push(cur as usize);
+                cur = tree.parent[cur as usize];
+            }
+            chain.reverse();
+            chains.push(chain);
+        }
+
+        // 1. Exact tree 3-gram hashing along `parent` chains (zero sibling pollution)
+        let ngram_size = self.config.ngram_size;
+        let hpn = self.config.heads_per_ngram;
+        let ngram_heads = self.config.ngram_heads();
+        let eos = self.config.eos_token_id;
+        let mut flat_indices = vec![0i64; batch * seq_len * ngram_heads];
+        for b in 0..batch {
+            let prev_row = &prev_ctx[b * ctx_len..(b + 1) * ctx_len];
+            let ids_row = &host_ids[b * seq_len..(b + 1) * seq_len];
+            for (r, chain) in chains.iter().enumerate() {
+                let d = chain.len() - 1;
+                let mut shifted = vec![eos; ngram_size];
+                shifted[0] = ids_row[chain[d]];
+                let mut hit_eos = false;
+                for (s, slot) in shifted.iter_mut().enumerate().skip(1) {
+                    let tok = if s <= d {
+                        ids_row[chain[d - s]]
+                    } else {
+                        let back_in_prev = s - d;
+                        if back_in_prev <= ctx_len {
+                            prev_row[ctx_len - back_in_prev]
+                        } else {
+                            eos
+                        }
+                    };
+                    if tok == eos {
+                        hit_eos = true;
+                    }
+                    *slot = if hit_eos { eos } else { tok };
+                }
+
+                let dst_base = (b * seq_len + r) * ngram_heads;
+                let mut mixed_u = (shifted[0] as u64).wrapping_mul(self.layer_multipliers[0] as u64);
+                for ngram in 2..=ngram_size {
+                    mixed_u ^= (shifted[ngram - 1] as u64)
+                        .wrapping_mul(self.layer_multipliers[ngram - 1] as u64);
+                    let mixed = mixed_u as i64;
+                    let start_h = (ngram - 2) * hpn;
+                    for i in 0..hpn {
+                        let h = start_h + i;
+                        let v = self.head_vocab_sizes[h];
+                        let rem = mixed.rem_euclid(v);
+                        flat_indices[dst_base + h] = rem + self.head_offsets[h];
+                    }
+                }
+            }
+        }
+
+        let flat_embeds = self.backend.lookup_flat(&flat_indices)?;
+        let embeddings = flat_embeds
+            .reshape(&[batch as i32, seq_len as i32, self.config.ple_embed_dim as i32])?
+            .astype(hidden_states.dtype())?;
+
+        // 2. Shared key/value projection + signed-sqrt gating + norm_conv
+        let b_i32 = batch as i32;
+        let l_i32 = seq_len as i32;
+        let hc_count = self.config.hc_count as i32;
+        let hidden_size = self.config.hidden_size as i32;
+        let mut proj_outs =
+            MaybeQuantizedLinear::grouped_forward(&[&self.key_proj, &self.value_proj], &embeddings)?;
+        let values = proj_outs.pop().unwrap();
+        let keys_flat = proj_outs.pop().unwrap();
+        let keys = self
+            .norm_key
+            .forward(&keys_flat)?
+            .reshape(&[b_i32, l_i32, hc_count, hidden_size])?;
+        let queries = self
+            .norm_query
+            .forward(hidden_states)?
+            .reshape(&[b_i32, l_i32, hc_count, hidden_size])?;
+        let inv_sqrt_h = MlxArray::from_f32((self.config.hidden_size as f32).sqrt().recip());
+        let values_exp = values.expand_dims(2)?;
+        let gated_values = compiled_ple_signed_sqrt_gate_fn()?
+            .call_one(&[&keys, &queries, &values_exp, &inv_sqrt_h])?
+            .reshape(&shape)?;
+        let normed = self.norm_conv.forward(&gated_values)?;
+
+        // 3. Exact tree dilated depthwise causal conv1d (`K = 4, dilation = 3`, steps back `9, 6, 3, 0`)
+        //    along `parent` chains without mutating committed `cache.conv_state`!
+        let channels = normed.dim(2);
+        let k_sz = self.config.conv_kernel_size;
+        let dilation = self.config.conv_dilation();
+        let state_len = self.config.short_conv_state_len() as i32;
+        let prev_conv_state = match cache.as_deref().and_then(|c| c.conv_state.as_ref()) {
+            Some(s) => s.clone(),
+            None => MlxArray::zeros(&[b_i32, state_len, channels], normed.dtype())?,
+        };
+        let combined = if state_len > 0 {
+            ops::concatenate(&[&prev_conv_state, &normed], 1)?
+        } else {
+            normed.clone()
+        };
+        let combined_f32 = combined.astype(Dtype::Float32)?;
+        let w_f32 = self
+            .conv1d_weight_nlc
+            .reshape(&[channels, k_sz as i32])?
+            .astype(Dtype::Float32)?;
+
+        let mut tap_indices: Vec<Vec<i32>> = vec![Vec::with_capacity(seq_len); k_sz];
+        for chain in &chains {
+            let d = chain.len() - 1;
+            for (k, tap_vec) in tap_indices.iter_mut().enumerate().take(k_sz) {
+                let back = (k_sz - 1 - k) * dilation;
+                let src_idx = if back <= d {
+                    state_len + chain[d - back] as i32
+                } else {
+                    state_len - (back - d) as i32
+                };
+                tap_vec.push(src_idx);
+            }
+        }
+
+        let mut conv_acc = MlxArray::zeros(&[b_i32, l_i32, channels], Dtype::Float32)?;
+        for (k, idxs) in tap_indices.iter().enumerate() {
+            let idx_arr = MlxArray::from_slice_i32(idxs, &[l_i32])?;
+            let tap_vals = ops::take_axis(&combined_f32, &idx_arr, 1)?;
+            let w_k = w_f32
+                .slice_axis(1, k as i32, k as i32 + 1)?
+                .reshape(&[1, 1, channels])?;
+            conv_acc = conv_acc.add(&tap_vals.mul(&w_k)?)?;
+        }
+        let conv_out = ops::silu(&conv_acc)?.astype(normed.dtype())?;
+        let delta = gated_values.add(&conv_out)?;
+
+        // 4. Preserve pre-tree committed state and capture snapshot for `commit_accepted_path`
+        if let Some(c) = cache {
+            c.speculative_snapshot = Some(PleSpeculativeSnapshot {
+                history: prev_ctx,
+                input_ids: host_ids.to_vec(),
+                gpu_history: Some(prev_gpu),
+                gpu_input_ids: Some(ids_gpu),
                 batch,
                 context_len: ctx_len,
                 window: seq_len,

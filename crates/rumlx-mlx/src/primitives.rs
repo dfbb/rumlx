@@ -5,12 +5,38 @@
 //!   (`nax_skinny_qmm`, `m5_gather_qmm_nax`, `oq_a8_nax`), strictly gated by
 //!   [`has_nax_jit_consecutive`].
 
+use std::cell::Cell;
 use std::os::raw::c_int;
 
 use crate::array::{MlxArray, default_gpu_stream};
 use crate::error::{MlxError, check_status, clear_last_error};
 use crate::metallib::{ensure_all_metallibs_loaded, has_nax_jit_consecutive};
 use crate::runtime::has_metal4_nax;
+
+thread_local! {
+    static DFLASH_SELECT_FUSED_COUNT: Cell<u64> = const { Cell::new(0) };
+    static DFLASH_BLOCK_ATTN_COUNT: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Resets the thread-local dispatch counter for [`dflash2_select_prim`].
+pub fn reset_dflash_select_fused_dispatch_count() {
+    DFLASH_SELECT_FUSED_COUNT.with(|c| c.set(0));
+}
+
+/// Returns how many times the fused Metal 3.2 `rumlx_dflash2_select` primitive fired.
+pub fn dflash_select_fused_dispatch_count() -> u64 {
+    DFLASH_SELECT_FUSED_COUNT.with(Cell::get)
+}
+
+/// Resets the thread-local dispatch counter for [`dflash_block_attention_prim`].
+pub fn reset_dflash_block_attention_dispatch_count() {
+    DFLASH_BLOCK_ATTN_COUNT.with(|c| c.set(0));
+}
+
+/// Returns how many times the zero-copy ring `rumlx_dflash_block_attention` primitive fired.
+pub fn dflash_block_attention_dispatch_count() -> u64 {
+    DFLASH_BLOCK_ATTN_COUNT.with(Cell::get)
+}
 
 /// Smoke-test custom `RumlxMetalPrimitive`: computes elementwise `a + b` (F32).
 pub fn smoke_add(a: &MlxArray, b: &MlxArray) -> Result<MlxArray, MlxError> {
@@ -740,4 +766,95 @@ pub fn ple_hash_gather_16head_prim(
             MlxArray::from_raw(out_next),
         )
     })
+}
+
+/// Metal 3.2 single-launch fused DFlash2 left-to-right `CandidateSelector`
+/// (`rumlx_mlx_base.metallib`).
+///
+/// Returns `(tokens [B, P] i32, logq [B, P, C] f32, conf [B, P] f32)`.
+#[allow(clippy::too_many_arguments)]
+pub fn dflash2_select_prim(
+    cand: &MlxArray,
+    unary: &MlxArray,
+    proj: &MlxArray,
+    anchors: &MlxArray,
+    pcb: &MlxArray,
+    scb: &MlxArray,
+    row_params: &MlxArray,
+    uniforms: &MlxArray,
+) -> Result<(MlxArray, MlxArray, MlxArray), MlxError> {
+    let _ = ensure_all_metallibs_loaded()?;
+    let mut out_tokens = MlxArray::new_empty_raw();
+    let mut out_logq = MlxArray::new_empty_raw();
+    let mut out_conf = MlxArray::new_empty_raw();
+
+    clear_last_error();
+    let rc = unsafe {
+        mlx_sys::rumlx_prim_dflash2_select(
+            &mut out_tokens,
+            &mut out_logq,
+            &mut out_conf,
+            cand.raw(),
+            unary.raw(),
+            proj.raw(),
+            anchors.raw(),
+            pcb.raw(),
+            scb.raw(),
+            row_params.raw(),
+            uniforms.raw(),
+            default_gpu_stream(),
+        )
+    };
+    if let Err(e) = check_status(rc, "rumlx_prim_dflash2_select") {
+        unsafe {
+            mlx_sys::mlx_array_free(out_tokens);
+            mlx_sys::mlx_array_free(out_logq);
+            mlx_sys::mlx_array_free(out_conf);
+        }
+        return Err(e);
+    }
+    DFLASH_SELECT_FUSED_COUNT.with(|c| c.set(c.get() + 1));
+    Ok(unsafe {
+        (
+            MlxArray::from_raw(out_tokens),
+            MlxArray::from_raw(out_logq),
+            MlxArray::from_raw(out_conf),
+        )
+    })
+}
+
+/// Metal 3.2 zero-copy in-place ring-cache DFlash2 `block_attention`
+/// (`rumlx_mlx_base.metallib`), eliminating KV history concatenation copies.
+#[allow(clippy::too_many_arguments)]
+pub fn dflash_block_attention_prim(
+    q: &MlxArray,
+    ring_k: &MlxArray,
+    ring_v: &MlxArray,
+    block_k: &MlxArray,
+    block_v: &MlxArray,
+    mask: &MlxArray,
+    scale: f32,
+) -> Result<MlxArray, MlxError> {
+    let _ = ensure_all_metallibs_loaded()?;
+    let mut out = MlxArray::new_empty_raw();
+    clear_last_error();
+    let rc = unsafe {
+        mlx_sys::rumlx_prim_dflash_block_attention(
+            &mut out,
+            q.raw(),
+            ring_k.raw(),
+            ring_v.raw(),
+            block_k.raw(),
+            block_v.raw(),
+            mask.raw(),
+            scale,
+            default_gpu_stream(),
+        )
+    };
+    if let Err(e) = check_status(rc, "rumlx_prim_dflash_block_attention") {
+        unsafe { mlx_sys::mlx_array_free(out) };
+        return Err(e);
+    }
+    DFLASH_BLOCK_ATTN_COUNT.with(|c| c.set(c.get() + 1));
+    Ok(unsafe { MlxArray::from_raw(out) })
 }
