@@ -1,5 +1,5 @@
-// Runtime-JIT Metal 4.0 NAX skinny quantized matmul (`M in 9..=48`, GS64,
-// 4/5/6/8-bit affine, `N >= 1024`, `N % 32 == 0`, `K % 64 == 0`).
+// Runtime-JIT Metal 4.0 NAX skinny quantized matmul (`M in 9..=48`, GS64/GS128,
+// 4/5/6/8-bit affine, `N >= 32`, `N % 32 == 0`, `K % GS == 0`, `K % 64 == 0`).
 //
 // IMPORTANT: Uses singular `metal::execution_simdgroup` register-level
 // `mpp::tensor_ops::matmul2d` and therefore MUST ONLY be compiled online via
@@ -8,6 +8,7 @@
 // Specialized via preprocessor macros supplied in `MTL::CompileOptions`:
 //   RUMLX_T    : bfloat | half
 //   RUMLX_BITS : 4 | 5 | 6 | 8
+//   RUMLX_GS   : 64 | 128
 //   RUMLX_RF   : 1 | 2 | 3   (ceil(M / 16))
 //   RUMLX_S    : 2 | 4 | 8   (simdgroups per threadgroup splitting K)
 
@@ -23,6 +24,9 @@ using namespace metal;
 #endif
 #ifndef RUMLX_BITS
 #define RUMLX_BITS 4
+#endif
+#ifndef RUMLX_GS
+#define RUMLX_GS 64
 #endif
 #ifndef RUMLX_RF
 #define RUMLX_RF 1
@@ -107,12 +111,15 @@ kernel void rumlx_nax_skinny_qmm(
   using T = RUMLX_T;
   using Frag = rumlx_nax::BaseNAXFrag;
   constexpr int BITS = RUMLX_BITS;
+  constexpr int GS = RUMLX_GS;
+  constexpr int GS_BLK_SHIFT = (GS == 128) ? 1 : 0;
   constexpr int RF = RUMLX_RF;
   constexpr int S = RUMLX_S;
   constexpr int WORDS = (2 * BITS + 3) / 4;
   constexpr uint MASK = (1u << BITS) - 1u;
 
-  const int groups = K >> 6;
+  const int k_blocks = K >> 6;
+  const int groups = K / GS;
   const int sg = int(sg_u);
   const short2 coord = Frag::get_coord();
   const int fm = int(coord.y);
@@ -157,7 +164,8 @@ kernel void rumlx_nax_skinny_qmm(
     acc[t][1] = Frag::dtype_frag_t<float>(0);
   }
 
-  for (int g = sg; g < groups; g += S) {
+  for (int kb = sg; kb < k_blocks; kb += S) {
+    const int g = kb >> GS_BLK_SHIFT;
     uint wv[2][2][WORDS];
     float s[2][2];
     float b[2][2];
@@ -165,7 +173,7 @@ kernel void rumlx_nax_skinny_qmm(
     for (int f = 0; f < 2; ++f) {
 #pragma clang loop unroll(full)
       for (int i = 0; i < 2; ++i) {
-        const device uchar* p = wrow[f][i] + size_t(g) * size_t(8 * BITS);
+        const device uchar* p = wrow[f][i] + size_t(kb) * size_t(8 * BITS);
         if constexpr (BITS == 4) {
           const uint2 v = *reinterpret_cast<const device uint2*>(p);
           wv[f][i][0] = v.x;
@@ -205,7 +213,7 @@ kernel void rumlx_nax_skinny_qmm(
 #pragma clang loop unroll(full)
         for (int i = 0; i < 2; ++i) {
           const vec<T, 4> xv =
-              *reinterpret_cast<const device vec<T, 4>*>(xrow[t][i] + size_t(64 * g + 4 * j));
+              *reinterpret_cast<const device vec<T, 4>*>(xrow[t][i] + size_t(64 * kb + 4 * j));
 #pragma clang loop unroll(full)
           for (int c = 0; c < 4; ++c) {
             A[t][4 * i + c] = xv[c];

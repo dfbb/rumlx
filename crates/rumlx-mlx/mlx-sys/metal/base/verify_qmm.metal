@@ -4,9 +4,9 @@
 //
 // Contains:
 //   1. `rumlx_vk_msg_*`        : 8-simdgroup barrier-free lm_head QMM (N>=16384, M=2..8, 4/5/6/8-bit)
-//   2. `rumlx_vk_sg8_*`        : register `128+q` simdgroup_matrix QMM (M=4..8, 2/3/4/5/6-bit)
-//   3. `rumlx_vk_swiglu_sg8_*` : fused gate+up+SwiGLU `128+q` single-launch MLP
-//   4. `rumlx_vk_group_sg8_*`  : 2/3/4-way grouped multi-projection `128+q` single-launch (mixed bits)
+//   2. `rumlx_vk_sg8_*`        : register `128+q` (2..6-bit) & direct uchar->T (8-bit) simdgroup_matrix QMM (M=2..8, 2/3/4/5/6/8-bit)
+//   3. `rumlx_vk_swiglu_sg8_*` : fused gate+up+SwiGLU single-launch MLP (2/3/4/5/6/8-bit)
+//   4. `rumlx_vk_group_sg8_*`  : 2/3/4-way grouped multi-projection single-launch (mixed 2/3/4/5/6/8-bit)
 //   5. `rumlx_row_exact_qmv_*` : bit-exact M=1 qmv_fast/qmv arithmetic (single + 2/3/4-way grouped)
 //   6. `rumlx_oq_a8_quantize_*`: single-launch INT8 Stage-A activation quantizer (natural + v8 perm)
 
@@ -200,6 +200,10 @@ template <int BITS>
 inline void sg8_load_words(const device uchar* wg, int qd, uint fn, thread uint* wds) {
   if (BITS == 4) {
     wds[0] = reinterpret_cast<const device uint*>(wg + qd * 16)[fn >> 1];
+  } else if (BITS == 8) {
+    const uint2 v = reinterpret_cast<const device uint2*>(wg + qd * 32)[fn >> 1];
+    wds[0] = v.x;
+    wds[1] = v.y;
   } else {
     const device uint* wp = reinterpret_cast<const device uint*>(wg + qd * 4 * BITS);
     uint at = (fn >> 1) * uint(BITS);
@@ -225,10 +229,33 @@ inline uint sg8_operand_pair(const thread uint* wds, int j) {
   }
 }
 
+template <typename T, int BITS>
+inline void sg8_fill_a_matrix(
+    const thread uint* wds,
+    int j,
+    thread simdgroup_matrix<T, 8, 8>& a) {
+  if (BITS == 8) {
+    // Direct exact uchar -> T conversion (bfloat16/half represent all integers
+    // 0..=255 bit-exactly; never use the 7-bit-mantissa 0x4300 offset trick).
+    const uchar q0 = uchar((wds[0] >> (8 * j)) & 0xFFu);
+    const uchar q1 = uchar((wds[1] >> (8 * j)) & 0xFFu);
+    a.thread_elements()[0] = static_cast<T>(q0);
+    a.thread_elements()[1] = static_cast<T>(q1);
+  } else {
+    uint pair = sg8_operand_pair<T, BITS>(wds, j);
+    a.thread_elements()[0] = as_type<T>(ushort(pair));
+    a.thread_elements()[1] = as_type<T>(ushort(pair >> 16));
+  }
+}
+
 inline void sg8_load_words_dyn(const device uchar* wg, int qd, uint fn, int bits, thread uint* wds) {
   if (bits == 4) {
     wds[0] = reinterpret_cast<const device uint*>(wg + qd * 16)[fn >> 1];
     wds[1] = 0u;
+  } else if (bits == 8) {
+    const uint2 v = reinterpret_cast<const device uint2*>(wg + qd * 32)[fn >> 1];
+    wds[0] = v.x;
+    wds[1] = v.y;
   } else {
     const device uint* wp = reinterpret_cast<const device uint*>(wg + qd * 4 * bits);
     uint at = (fn >> 1) * uint(bits);
@@ -251,6 +278,24 @@ inline uint sg8_operand_pair_dyn(const thread uint* wds, int j, int bits) {
   uint mask = (1u << bits) - 1u;
   uint pair = ((wds[0] >> (bits * j)) & mask) | (((wds[1] >> (bits * j)) & mask) << 16);
   return sg8_encode_128_plus_q<T>(pair);
+}
+
+template <typename T>
+inline void sg8_fill_a_matrix_dyn(
+    const thread uint* wds,
+    int j,
+    int bits,
+    thread simdgroup_matrix<T, 8, 8>& a) {
+  if (bits == 8) {
+    const uchar q0 = uchar((wds[0] >> (8 * j)) & 0xFFu);
+    const uchar q1 = uchar((wds[1] >> (8 * j)) & 0xFFu);
+    a.thread_elements()[0] = static_cast<T>(q0);
+    a.thread_elements()[1] = static_cast<T>(q1);
+  } else {
+    uint pair = sg8_operand_pair_dyn<T>(wds, j, bits);
+    a.thread_elements()[0] = as_type<T>(ushort(pair));
+    a.thread_elements()[1] = as_type<T>(ushort(pair >> 16));
+  }
 }
 
 // Single-projection `sg8` kernel (handles arbitrary K % GS == 0 via strided g loop).
@@ -317,9 +362,7 @@ kernel void rumlx_vk_sg8_impl(
 #pragma clang loop unroll(full)
         for (int j = 0; j < 4; ++j) {
           simdgroup_matrix<T, 8, 8> a, b;
-          uint pair = sg8_operand_pair<T, BITS>(wds, j);
-          a.thread_elements()[0] = as_type<T>(ushort(pair));
-          a.thread_elements()[1] = as_type<T>(ushort(pair >> 16));
+          sg8_fill_a_matrix<T, BITS>(wds, j, a);
           b.thread_elements()[0] = va[j];
           b.thread_elements()[1] = vb[j];
           simdgroup_multiply_accumulate(acc[c], a, b, acc[c]);
@@ -337,7 +380,8 @@ kernel void rumlx_vk_sg8_impl(
       float s = float(scales[n * size_t(groups) + size_t(g)]);
       float bias = float(biases[n * size_t(groups) + size_t(g)]);
       float2 a2 = float2(acc[c].thread_elements()[0], acc[c].thread_elements()[1]);
-      out[c] += s * a2 + (bias - 128.0f * s) * xsum;
+      float bias_eff = (BITS == 8) ? bias : (bias - 128.0f * s);
+      out[c] += s * a2 + bias_eff * xsum;
     }
   }
 
@@ -381,7 +425,8 @@ kernel void rumlx_vk_sg8_impl(
   INSTANTIATE_SG8_BITS(TNAME, T, 3);   \
   INSTANTIATE_SG8_BITS(TNAME, T, 4);   \
   INSTANTIATE_SG8_BITS(TNAME, T, 5);   \
-  INSTANTIATE_SG8_BITS(TNAME, T, 6)
+  INSTANTIATE_SG8_BITS(TNAME, T, 6);   \
+  INSTANTIATE_SG8_BITS(TNAME, T, 8)
 
 INSTANTIATE_SG8_TYPE(bf16, bfloat);
 INSTANTIATE_SG8_TYPE(fp16, half);
@@ -449,13 +494,9 @@ kernel void rumlx_vk_swiglu_sg8_impl(
         simdgroup_matrix<T, 8, 8> ag, au, b;
         b.thread_elements()[0] = va[j];
         b.thread_elements()[1] = vb[j];
-        uint pg = sg8_operand_pair<T, BITS>(wds_g, j);
-        ag.thread_elements()[0] = as_type<T>(ushort(pg));
-        ag.thread_elements()[1] = as_type<T>(ushort(pg >> 16));
+        sg8_fill_a_matrix<T, BITS>(wds_g, j, ag);
         simdgroup_multiply_accumulate(acc_g, ag, b, acc_g);
-        uint pu = sg8_operand_pair<T, BITS>(wds_u, j);
-        au.thread_elements()[0] = as_type<T>(ushort(pu));
-        au.thread_elements()[1] = as_type<T>(ushort(pu >> 16));
+        sg8_fill_a_matrix<T, BITS>(wds_u, j, au);
         simdgroup_multiply_accumulate(acc_u, au, b, acc_u);
       }
     }
@@ -468,12 +509,14 @@ kernel void rumlx_vk_swiglu_sg8_impl(
     float s_g = float(sg_scales[meta_idx]);
     float b_g = float(bg_biases[meta_idx]);
     float2 ag2 = float2(acc_g.thread_elements()[0], acc_g.thread_elements()[1]);
-    out_g += s_g * ag2 + (b_g - 128.0f * s_g) * xsum;
+    float bg_eff = (BITS == 8) ? b_g : (b_g - 128.0f * s_g);
+    out_g += s_g * ag2 + bg_eff * xsum;
 
     float s_u = float(su_scales[meta_idx]);
     float b_u = float(bu_biases[meta_idx]);
     float2 au2 = float2(acc_u.thread_elements()[0], acc_u.thread_elements()[1]);
-    out_u += s_u * au2 + (b_u - 128.0f * s_u) * xsum;
+    float bu_eff = (BITS == 8) ? b_u : (b_u - 128.0f * s_u);
+    out_u += s_u * au2 + bu_eff * xsum;
   }
 
   threadgroup float2 part[2 * NSG * 32];
@@ -510,7 +553,8 @@ kernel void rumlx_vk_swiglu_sg8_impl(
   INSTANTIATE_SWIGLU_SG8(TNAME, T, 3);        \
   INSTANTIATE_SWIGLU_SG8(TNAME, T, 4);        \
   INSTANTIATE_SWIGLU_SG8(TNAME, T, 5);        \
-  INSTANTIATE_SWIGLU_SG8(TNAME, T, 6)
+  INSTANTIATE_SWIGLU_SG8(TNAME, T, 6);        \
+  INSTANTIATE_SWIGLU_SG8(TNAME, T, 8)
 
 INSTANTIATE_SWIGLU_SG8_TYPE(bf16, bfloat);
 INSTANTIATE_SWIGLU_SG8_TYPE(fp16, half);
@@ -575,10 +619,8 @@ inline void vk_group_sg8_run(
 #pragma clang loop unroll(full)
       for (int j = 0; j < 4; ++j) {
         xsum += float2(float(va[j]), float(vb[j]));
-        uint pair = sg8_operand_pair_dyn<T>(wds, j, wbits);
         simdgroup_matrix<T, 8, 8> a, b;
-        a.thread_elements()[0] = as_type<T>(ushort(pair));
-        a.thread_elements()[1] = as_type<T>(ushort(pair >> 16));
+        sg8_fill_a_matrix_dyn<T>(wds, j, wbits, a);
         b.thread_elements()[0] = va[j];
         b.thread_elements()[1] = vb[j];
         simdgroup_multiply_accumulate(acc, a, b, acc);
@@ -591,7 +633,8 @@ inline void vk_group_sg8_run(
     float s = float(sp[size_t(n_safe) * size_t(groups) + size_t(g)]);
     float bias = float(bp[size_t(n_safe) * size_t(groups) + size_t(g)]);
     float2 a2 = float2(acc.thread_elements()[0], acc.thread_elements()[1]);
-    out += s * a2 + (bias - 128.0f * s) * xsum;
+    float bias_eff = (wbits == 8) ? bias : (bias - 128.0f * s);
+    out += s * a2 + bias_eff * xsum;
   }
 
   part[int(sg) * 32 + int(lane)] = out;

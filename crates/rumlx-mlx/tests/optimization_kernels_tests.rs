@@ -2133,14 +2133,14 @@ fn test_verify_qmm_msg_sg8_nax_skinny_and_grouped_row_exact_parity() {
                     });
                     eval(&[&got]).unwrap();
 
-                    let expected_kernel = if matches!(m, 4 | 8) && matches!(bits, 3..=6) {
+                    let expected_kernel = if matches!(m, 2 | 4 | 8) {
                         VerifyQmmKernelKind::Sg8
-                    } else if matches!(m, 12 | 16)
-                        && nax_on
-                        && gs == 64
-                        && matches!(bits, 4 | 5 | 6 | 8)
-                    {
-                        VerifyQmmKernelKind::NaxSkinnyQmm
+                    } else if matches!(m, 12 | 16) {
+                        if nax_on && gs == 64 && matches!(bits, 4 | 5 | 6 | 8) {
+                            VerifyQmmKernelKind::NaxSkinnyQmm
+                        } else {
+                            VerifyQmmKernelKind::Sg8
+                        }
                     } else {
                         VerifyQmmKernelKind::StockQuantizedMatmul
                     };
@@ -2185,12 +2185,20 @@ fn test_verify_qmm_msg_sg8_nax_skinny_and_grouped_row_exact_parity() {
             });
             eval(&[&got]).unwrap();
 
-            let expected_kernel = if matches!(m, 2 | 4 | 8) && matches!(bits, 4 | 5 | 6 | 8) {
-                VerifyQmmKernelKind::Msg
-            } else if matches!(m, 4 | 8) && bits == 3 {
-                VerifyQmmKernelKind::Sg8
-            } else if m == 12 && nax_on && gs == 64 && matches!(bits, 4 | 5 | 6 | 8) {
-                VerifyQmmKernelKind::NaxSkinnyQmm
+            let expected_kernel = if matches!(m, 2 | 4 | 8) {
+                if matches!(bits, 4 | 5 | 6 | 8) {
+                    VerifyQmmKernelKind::Msg
+                } else {
+                    VerifyQmmKernelKind::Sg8
+                }
+            } else if m == 12 {
+                if nax_on && gs == 64 && matches!(bits, 4 | 5 | 6 | 8) {
+                    VerifyQmmKernelKind::NaxSkinnyQmm
+                } else if matches!(bits, 4 | 5 | 6 | 8) {
+                    VerifyQmmKernelKind::Msg
+                } else {
+                    VerifyQmmKernelKind::Sg8
+                }
             } else {
                 VerifyQmmKernelKind::StockQuantizedMatmul
             };
@@ -2557,13 +2565,13 @@ fn test_m5_gather_qmm_nax_swiglu_row_map_and_oq_a8_whitelist_parity() {
         safe_clear_cache().unwrap();
     }
 
-    // 2. `oq_a8_nax` Prefill Whitelist: K=2048, AF4/AF5/AF8 GS64 at M=128 (and non-whitelist fallback)
+    // 2. `oq_a8_nax` Prefill Whitelist: K=2048, AF4/AF5/AF6/AF8 GS64 at M=128 (and non-whitelist fallback)
     let k = 2048i32;
     let n = 2048i32;
     let x128 = gpu_rand_bf16(&[1, 128, k], 0.35);
     eval(&[&x128]).unwrap();
 
-    for &bits in &[4i32, 5, 8] {
+    for &bits in &[4i32, 5, 6, 8] {
         let ql = make_quant_linear_gpu(n, k, 64, bits);
         let ref_y = stock_qmm_ref(&ql, &x128);
         eval(&[&ref_y]).unwrap();
@@ -3095,4 +3103,1251 @@ fn test_gdn_single_launch_fused_matches_ops_for_sigmoid_silu_neg_exp_and_tiled_h
         replay_diff < 1e-2,
         "GDN fused deferred replay round-2 mismatch vs serial reference: diff={replay_diff:.4e}"
     );
+}
+
+// ============================================================================
+// Phase 1 Carbon Audit Fatal-Issue Regression Suite (All 6 Issues)
+// ============================================================================
+
+fn make_quant_linear_gpu_dtype(
+    out_features: i32,
+    in_features: i32,
+    gs: i32,
+    bits: i32,
+    dtype: Dtype,
+) -> QuantizedLinear {
+    let std = (1.0 / (in_features as f32)).sqrt() * 0.5;
+    let w = ops::random_normal(&[out_features, in_features], dtype, 0.0, std, None).unwrap();
+    let (wq, scales, biases) = ops::quantize(&w, Some(gs), Some(bits), "affine").unwrap();
+    let ql = QuantizedLinear::from_parts(wq, scales, biases, None, gs, bits, QuantMode::Affine);
+    let mut to_eval: Vec<&MlxArray> = vec![&ql.weight, &ql.scales];
+    if let Some(b) = &ql.biases {
+        to_eval.push(b);
+    }
+    eval(&to_eval).unwrap();
+    ql
+}
+
+#[test]
+fn test_carbon_p1_1_oq6e_real_shapes_8bit_sg8_nax_skinny_shared_mlp_af6g64() {
+    let _guard = init_test_mlx();
+    ops::random_seed(20261215).unwrap();
+    let nax_on = has_metal4_nax();
+
+    // 1a/1b/1c: Real Qwen4-35B-A3B-oQ6e-mtp 8-bit GS64 GDN/QSA projections:
+    //   k/v_proj (N=512), index_qk (N=640), in_proj_a/b (N=32), q_proj (N=2048),
+    //   plus Q4 DFlash2 (bits=4, GS=64, N=512), across BF16 & FP16 and M in {2, 3, 4, 8, 9, 12, 16}.
+    let k = 2048i32;
+    for &(dtype, tol) in &[(Dtype::BFloat16, 2.5e-2f32), (Dtype::Float16, 1.5e-2f32)] {
+        for &(n, gs, bits) in &[
+            (512i32, 64i32, 8i32),  // k/v_proj
+            (640, 64, 8),           // index_qk
+            (32, 64, 8),            // in_proj_a/b
+            (2048, 64, 8),          // q_proj
+            (512, 64, 4),           // DFlash2 Q4 linear
+            (512, 128, 8),          // SharedMlp gate/up
+        ] {
+            let ql = make_quant_linear_gpu_dtype(n, k, gs, bits, dtype);
+            for &m in &[2i32, 3, 4, 8, 9, 12, 16] {
+                let x = ops::random_normal(&[1, m, k], dtype, 0.0, 0.35, None).unwrap();
+                eval(&[&x]).unwrap();
+                let ref_y = stock_qmm_ref(&ql, &x);
+                eval(&[&ref_y]).unwrap();
+
+                reset_verify_qmm_dispatch_stats();
+                let got = with_qmm_dispatch_mode(QmmDispatchMode::VerifyFast, || {
+                    ql.forward(&x).unwrap()
+                });
+                eval(&[&got]).unwrap();
+
+                let expected = if (2..=8).contains(&m) {
+                    VerifyQmmKernelKind::Sg8
+                } else if nax_on {
+                    VerifyQmmKernelKind::NaxSkinnyQmm
+                } else {
+                    VerifyQmmKernelKind::Sg8
+                };
+                assert_eq!(
+                    verify_qmm_last_dispatched_kernel(),
+                    Some(expected),
+                    "oQ6e single dispatch mismatch (dtype={dtype:?}, N={n}, GS={gs}, bits={bits}, M={m}, nax={nax_on})"
+                );
+                assert_eq!(
+                    verify_qmm_dispatch_count(VerifyQmmKernelKind::StockQuantizedMatmul),
+                    0,
+                    "oQ6e VerifyFast MUST NOT silently fall back to StockQuantizedMatmul (N={n}, GS={gs}, bits={bits}, M={m})"
+                );
+                let diff = max_abs_diff(&got, &ref_y);
+                assert!(
+                    diff < tol,
+                    "oQ6e parity mismatch (dtype={dtype:?}, N={n}, GS={gs}, bits={bits}, M={m}): max_diff={diff:.4e}"
+                );
+            }
+        }
+    }
+
+    // 1a (grouped): 8-bit GS64 GDN 4-way (`qkv`, `z`, `a=32`, `b=32`) & QSA 3-way (`q=2048, k=512, v=512`)
+    //   at M in {2, 4, 8} must hit `VkGroupSg8`, and at M in {9, 12, 16} hit `NaxSkinnyQmm` (NAX ON) or `VkGroupSg8` (NAX OFF).
+    {
+        let qkv = MaybeQuantizedLinear::Quantized(make_quant_linear_gpu(2048, k, 64, 8));
+        let z = MaybeQuantizedLinear::Quantized(make_quant_linear_gpu(2048, k, 64, 8));
+        let a = MaybeQuantizedLinear::Quantized(make_quant_linear_gpu(32, k, 64, 8));
+        let b = MaybeQuantizedLinear::Quantized(make_quant_linear_gpu(32, k, 64, 8));
+        let qsa_q = MaybeQuantizedLinear::Quantized(make_quant_linear_gpu(2048, k, 64, 8));
+        let qsa_k = MaybeQuantizedLinear::Quantized(make_quant_linear_gpu(512, k, 64, 8));
+        let qsa_v = MaybeQuantizedLinear::Quantized(make_quant_linear_gpu(512, k, 64, 8));
+
+        for &m in &[2i32, 4, 8, 12, 16] {
+            let x = gpu_rand_bf16(&[1, m, k], 0.35);
+            eval(&[&x]).unwrap();
+
+            for (label, group) in [
+                ("GDN 4-way 8-bit GS64", vec![&qkv, &z, &a, &b]),
+                ("QSA 3-way 8-bit GS64", vec![&qsa_q, &qsa_k, &qsa_v]),
+            ] {
+                let refs: Vec<MlxArray> = group
+                    .iter()
+                    .map(|l| match l {
+                        MaybeQuantizedLinear::Quantized(ql) => stock_qmm_ref(ql, &x),
+                        _ => unreachable!(),
+                    })
+                    .collect();
+                let ref_ptrs: Vec<&MlxArray> = refs.iter().collect();
+                eval(&ref_ptrs).unwrap();
+
+                reset_verify_qmm_dispatch_stats();
+                let got = with_qmm_dispatch_mode(QmmDispatchMode::VerifyFast, || {
+                    MaybeQuantizedLinear::grouped_forward(&group, &x).unwrap()
+                });
+                let got_ptrs: Vec<&MlxArray> = got.iter().collect();
+                eval(&got_ptrs).unwrap();
+
+                if m <= 8 {
+                    assert!(
+                        verify_qmm_dispatch_count(VerifyQmmKernelKind::VkGroupSg8) >= 1,
+                        "{label} M={m} must hit VkGroupSg8"
+                    );
+                } else if nax_on {
+                    assert_eq!(
+                        verify_qmm_dispatch_count(VerifyQmmKernelKind::NaxSkinnyQmm),
+                        group.len() as u64,
+                        "{label} M={m} with NAX ON must hit NaxSkinnyQmm for all projections"
+                    );
+                } else {
+                    assert!(
+                        verify_qmm_dispatch_count(VerifyQmmKernelKind::VkGroupSg8) >= 1,
+                        "{label} M={m} with NAX OFF must hit 2-tile VkGroupSg8"
+                    );
+                }
+                assert_eq!(
+                    verify_qmm_dispatch_count(VerifyQmmKernelKind::StockQuantizedMatmul),
+                    0,
+                    "{label} M={m} must not fall back to StockQuantizedMatmul"
+                );
+                for (i, (g, r)) in got.iter().zip(refs.iter()).enumerate() {
+                    let diff = max_abs_diff(g, r);
+                    assert!(
+                        diff < 2.5e-2,
+                        "{label} proj {i} M={m} mismatch: diff={diff:.4e}"
+                    );
+                }
+            }
+        }
+    }
+
+    // 1a/1b/1e: Real `SharedMlp` (`bits=8, GS=128, N=512, K=2048`) standalone AND inside `MoeLayer`
+    //   under M5/M6 NAX `M in 4..=16`!
+    {
+        let sg_ql = make_quant_linear_gpu(512, k, 128, 8);
+        let su_ql = make_quant_linear_gpu(512, k, 128, 8);
+        let sd_ql = make_quant_linear_gpu(k, 512, 128, 8);
+        let shared = SharedMlp {
+            gate_proj: MaybeQuantizedLinear::Quantized(sg_ql.clone()),
+            up_proj: MaybeQuantizedLinear::Quantized(su_ql.clone()),
+            down_proj: MaybeQuantizedLinear::Quantized(sd_ql.clone()),
+        };
+
+        for &m in &[2i32, 4, 8, 9, 12, 16] {
+            let x = gpu_rand_bf16(&[1, m, k], 0.35);
+            eval(&[&x]).unwrap();
+
+            let ref_h = fused_swiglu(&stock_qmm_ref(&sg_ql, &x), &stock_qmm_ref(&su_ql, &x)).unwrap();
+            let ref_out = stock_qmm_ref(&sd_ql, &ref_h);
+            eval(&[&ref_out]).unwrap();
+
+            reset_verify_qmm_dispatch_stats();
+            let got = with_qmm_dispatch_mode(QmmDispatchMode::VerifyFast, || {
+                shared.forward(&x).unwrap()
+            });
+            eval(&[&got]).unwrap();
+
+            if m <= 8 {
+                assert_eq!(
+                    verify_qmm_dispatch_count(VerifyQmmKernelKind::VkSwigluSg8),
+                    1,
+                    "8-bit GS128 N=512 SharedMlp M={m} must hit VkSwigluSg8"
+                );
+                assert_eq!(
+                    verify_qmm_dispatch_count(VerifyQmmKernelKind::Sg8),
+                    1,
+                    "8-bit GS128 SharedMlp down_proj M={m} must hit Sg8"
+                );
+            } else if nax_on {
+                assert_eq!(
+                    verify_qmm_dispatch_count(VerifyQmmKernelKind::NaxSkinnyQmm),
+                    3,
+                    "8-bit GS128 N=512 SharedMlp M={m} with NAX ON must hit NaxSkinnyQmm (gate, up, down)"
+                );
+            } else {
+                assert_eq!(
+                    verify_qmm_dispatch_count(VerifyQmmKernelKind::VkSwigluSg8),
+                    1,
+                    "8-bit GS128 N=512 SharedMlp M={m} with NAX OFF must hit 2-tile VkSwigluSg8"
+                );
+                assert_eq!(
+                    verify_qmm_dispatch_count(VerifyQmmKernelKind::Sg8),
+                    1,
+                    "8-bit GS128 SharedMlp down_proj M={m} with NAX OFF must hit 2-tile Sg8"
+                );
+            }
+            assert_eq!(
+                verify_qmm_dispatch_count(VerifyQmmKernelKind::StockQuantizedMatmul),
+                0,
+                "8-bit GS128 N=512 SharedMlp M={m} must never fall back to StockQuantizedMatmul"
+            );
+            let diff = max_abs_diff(&got, &ref_out);
+            assert!(
+                diff < 2.5e-2,
+                "8-bit GS128 N=512 SharedMlp M={m} mismatch: diff={diff:.4e}"
+            );
+        }
+
+        // End-to-end `MoeLayer` with peeled-off 8-bit GS128 N=512 `shared_expert` at M in {4, 8, 12, 16}
+        let num_experts = 16i32;
+        let top_k = 4i32;
+        let ni = 256i32;
+        let gate_w = gpu_rand_bf16(&[num_experts, k], 0.05);
+        let shared_gate_w = gpu_rand_bf16(&[1, k], 0.05);
+        let std_gu = (1.0 / (k as f32)).sqrt() * 0.5;
+        let std_dn = (1.0 / (ni as f32)).sqrt() * 0.5;
+        let (gw_q, gw_s, gw_b) =
+            ops::quantize(&gpu_rand_bf16(&[num_experts, ni, k], std_gu), Some(64), Some(6), "affine")
+                .unwrap();
+        let (uw_q, uw_s, uw_b) =
+            ops::quantize(&gpu_rand_bf16(&[num_experts, ni, k], std_gu), Some(64), Some(6), "affine")
+                .unwrap();
+        let (dw_q, dw_s, dw_b) =
+            ops::quantize(&gpu_rand_bf16(&[num_experts, k, ni], std_dn), Some(64), Some(6), "affine")
+                .unwrap();
+        let ref_switch = SwitchGlu {
+            gate_proj: SwitchLinear::from_quantized(gw_q, gw_s, gw_b, 64, 6, QuantMode::Affine),
+            up_proj: SwitchLinear::from_quantized(uw_q, uw_s, uw_b, 64, 6, QuantMode::Affine),
+            down_proj: SwitchLinear::from_quantized(dw_q, dw_s, dw_b, 64, 6, QuantMode::Affine),
+        };
+        let mut fused_switch = ref_switch.clone();
+        assert!(fused_switch.fuse_gate_up().unwrap());
+        let moe = MoeLayer::from_parts(
+            num_experts,
+            top_k,
+            true,
+            MaybeQuantizedLinear::Dense(Linear::from_weights(gate_w.clone(), None)),
+            fused_switch,
+            Some(shared),
+            Some(MaybeQuantizedLinear::Dense(Linear::from_weights(
+                shared_gate_w.clone(),
+                None,
+            ))),
+        );
+
+        for &m in &[4i32, 8, 12, 16] {
+            let x = gpu_rand_bf16(&[1, m, k], 0.35);
+            eval(&[&x]).unwrap();
+
+            let ref_logits = router_gemv(&x, &gate_w).unwrap();
+            let (ref_idx, ref_w) = router_softmax_topk(&ref_logits, top_k, true).unwrap();
+            let ref_routed = ref_switch
+                .forward(&x, &ref_idx)
+                .unwrap()
+                .astype(Dtype::Float32)
+                .unwrap()
+                .mul(&ref_w.expand_dims(-1).unwrap().astype(Dtype::Float32).unwrap())
+                .unwrap()
+                .sum_axis(-2, false)
+                .unwrap()
+                .astype(Dtype::BFloat16)
+                .unwrap();
+            let ref_sh_h =
+                fused_swiglu(&stock_qmm_ref(&sg_ql, &x), &stock_qmm_ref(&su_ql, &x)).unwrap();
+            let ref_sh_raw = stock_qmm_ref(&sd_ql, &ref_sh_h);
+            let ref_sh_gate = ops::sigmoid(
+                &Linear::from_weights(shared_gate_w.clone(), None)
+                    .forward(&x)
+                    .unwrap(),
+            )
+            .unwrap();
+            let ref_total = ref_routed.add(&ref_sh_raw.mul(&ref_sh_gate).unwrap()).unwrap();
+            eval(&[&ref_total]).unwrap();
+
+            // Test BOTH standalone Normal mode AND VerifyFast mode!
+            for &use_vf in &[false, true] {
+                reset_verify_qmm_dispatch_stats();
+                let got = if use_vf {
+                    with_qmm_dispatch_mode(QmmDispatchMode::VerifyFast, || {
+                        moe.forward_with_indices(&x).unwrap()
+                    })
+                } else {
+                    moe.forward_with_indices(&x).unwrap()
+                };
+                eval(&[&got.hidden]).unwrap();
+
+                if nax_on {
+                    assert!(
+                        verify_qmm_dispatch_count(VerifyQmmKernelKind::M5GatherQmmNaxSwiglu) >= 1,
+                        "MoeLayer M={m} must hit M5GatherQmmNaxSwiglu"
+                    );
+                    if m <= 8 {
+                        assert_eq!(
+                            verify_qmm_dispatch_count(VerifyQmmKernelKind::VkSwigluSg8),
+                            1,
+                            "MoeLayer peeled shared_expert M={m} (use_vf={use_vf}) must hit VkSwigluSg8"
+                        );
+                    } else {
+                        assert_eq!(
+                            verify_qmm_dispatch_count(VerifyQmmKernelKind::NaxSkinnyQmm),
+                            3,
+                            "MoeLayer peeled shared_expert M={m} (use_vf={use_vf}) must hit NaxSkinnyQmm"
+                        );
+                    }
+                    assert_eq!(
+                        verify_qmm_dispatch_count(VerifyQmmKernelKind::StockQuantizedMatmul),
+                        0,
+                        "MoeLayer peeled shared_expert M={m} (use_vf={use_vf}) must not fall back to stock QMM"
+                    );
+                }
+                let diff = max_abs_diff(&got.hidden, &ref_total);
+                assert!(
+                    diff < 3e-2,
+                    "MoeLayer + 8-bit GS128 shared_expert M={m} (use_vf={use_vf}) mismatch: diff={diff:.4e}"
+                );
+            }
+        }
+    }
+
+    // 1d: AF6G64 (`bits=6, GS=64`) at `M=128` hits `OqA8Nax` in BOTH `Normal` and `VerifyFast` modes!
+    {
+        let ql6 = make_quant_linear_gpu(2048, k, 64, 6);
+        let x128 = gpu_rand_bf16(&[1, 128, k], 0.35);
+        eval(&[&x128]).unwrap();
+        let ref_y = stock_qmm_ref(&ql6, &x128);
+        eval(&[&ref_y]).unwrap();
+
+        for mode in [QmmDispatchMode::Normal, QmmDispatchMode::VerifyFast] {
+            reset_verify_qmm_dispatch_stats();
+            let got = with_qmm_dispatch_mode(mode, || ql6.forward(&x128).unwrap());
+            eval(&[&got]).unwrap();
+            let expected = if nax_on {
+                VerifyQmmKernelKind::OqA8Nax
+            } else {
+                VerifyQmmKernelKind::StockQuantizedMatmul
+            };
+            assert_eq!(
+                verify_qmm_last_dispatched_kernel(),
+                Some(expected),
+                "AF6G64 M=128 dispatch mismatch (mode={mode:?}, nax={nax_on})"
+            );
+            let diff = max_abs_diff(&got, &ref_y);
+            assert!(
+                diff < 2.5e-2,
+                "AF6G64 M=128 parity mismatch (mode={mode:?}, nax={nax_on}): diff={diff:.4e}"
+            );
+        }
+    }
+    safe_clear_cache().unwrap();
+}
+
+#[test]
+fn test_carbon_p1_2_and_4_ple_non_contiguous_shards_and_no_bias_guards() {
+    use rumlx_mlx::primitives;
+
+    let _guard = init_test_mlx();
+    let mut rng = DetRng::new(20261216);
+
+    let b = 2i32;
+    let l = 4i32;
+    let ngram_size = 3i32;
+    let heads_per_ngram = 8i32;
+    let h = (ngram_size - 1) * heads_per_ngram; // 16
+    let head_dim = 64i32;
+    let rows_per_shard = 16i32;
+    let num_shards = 10usize; // > 8 to exercise 2 window chunks!
+    let total_rows = (rows_per_shard as usize * num_shards) as i64;
+
+    let prev_hist = MlxArray::from_slice_i64(&[11, 22, 33, 44], &[b, ngram_size - 1]).unwrap();
+    let input_ids =
+        MlxArray::from_slice_i32(&[101, 102, 103, 104, 201, 202, 203, 204], &[b, l]).unwrap();
+    let mults = MlxArray::from_slice_i64(&[131, 257, 521], &[ngram_size]).unwrap();
+    let vocab_sizes = MlxArray::from_slice_i64(&vec![10i64; h as usize], &[h]).unwrap();
+    let head_offsets_vec: Vec<i64> = (0..h as i64).map(|i| (i * 10) % total_rows).collect();
+    let head_offsets = MlxArray::from_slice_i64(&head_offsets_vec, &[h]).unwrap();
+    let w_scale = MlxArray::from_slice_f32(&[0.75], &[1]).unwrap();
+    let shard_offsets: Vec<i64> = (0..=num_shards)
+        .map(|i| (i as i64) * (rows_per_shard as i64))
+        .collect();
+
+    // 2a. Dense non-contiguous strided shard views (stride-2 slice along axis 0 -> !is_row_contiguous)
+    let mut dense_contig = Vec::with_capacity(num_shards);
+    let mut dense_non_contig = Vec::with_capacity(num_shards);
+    for _ in 0..num_shards {
+        let double_mat = rng.tensor(&[rows_per_shard * 2, head_dim], -1.0, 1.0, Dtype::BFloat16);
+        eval(&[&double_mat]).unwrap();
+        let strided = double_mat
+            .slice(&[0, 0], &[rows_per_shard * 2, head_dim], &[2, 1])
+            .unwrap();
+        eval(&[&strided]).unwrap();
+        assert!(
+            !strided.is_row_contiguous().unwrap(),
+            "test fixture dense shard must be non-row-contiguous"
+        );
+        let contig = strided.contiguous().unwrap();
+        eval(&[&contig]).unwrap();
+        dense_non_contig.push(strided);
+        dense_contig.push(contig);
+    }
+    let dc_refs: Vec<&MlxArray> = dense_contig.iter().collect();
+    let dnc_refs: Vec<&MlxArray> = dense_non_contig.iter().collect();
+
+    let (emb_ref, rows_ref, next_ref) = primitives::ple_hash_gather_16head_prim(
+        &prev_hist,
+        &input_ids,
+        &mults,
+        &vocab_sizes,
+        &head_offsets,
+        &w_scale,
+        &dc_refs,
+        None,
+        None,
+        &shard_offsets,
+        ngram_size,
+        heads_per_ngram,
+        head_dim,
+        999,
+        0,
+        0,
+        false,
+        true,
+    )
+    .unwrap();
+    let (emb_nc, rows_nc, next_nc) = primitives::ple_hash_gather_16head_prim(
+        &prev_hist,
+        &input_ids,
+        &mults,
+        &vocab_sizes,
+        &head_offsets,
+        &w_scale,
+        &dnc_refs,
+        None,
+        None,
+        &shard_offsets,
+        ngram_size,
+        heads_per_ngram,
+        head_dim,
+        999,
+        0,
+        0,
+        false,
+        true,
+    )
+    .unwrap();
+    eval(&[&emb_ref, &rows_ref, &next_ref, &emb_nc, &rows_nc, &next_nc]).unwrap();
+    assert_eq!(
+        max_abs_diff(&emb_nc, &emb_ref),
+        0.0,
+        "non-contiguous dense PLE shards must match contiguous exact output"
+    );
+    assert_eq!(
+        rows_nc.to_vec_i64().unwrap(),
+        rows_ref.to_vec_i64().unwrap()
+    );
+    assert_eq!(
+        next_nc.to_vec_i64().unwrap(),
+        next_ref.to_vec_i64().unwrap()
+    );
+
+    // 2b & 4a. Quantized non-contiguous shards AND `has_biases=false, shard_biases=None` (NO SIGSEGV!)
+    let mut qw_c = Vec::with_capacity(num_shards);
+    let mut qs_c = Vec::with_capacity(num_shards);
+    let mut qb_c = Vec::with_capacity(num_shards);
+    let mut qw_nc = Vec::with_capacity(num_shards);
+    let mut qs_nc = Vec::with_capacity(num_shards);
+    let mut qb_nc = Vec::with_capacity(num_shards);
+    for _ in 0..num_shards {
+        let dense2 = rng.tensor(&[rows_per_shard * 2, head_dim], -1.0, 1.0, Dtype::BFloat16);
+        let (wq, sc, bi) = ops::quantize(&dense2, Some(32), Some(4), "affine").unwrap();
+        let bi = bi.unwrap();
+        eval(&[&wq, &sc, &bi]).unwrap();
+        let w_s = wq
+            .slice(&[0, 0], &[rows_per_shard * 2, wq.dim(1)], &[2, 1])
+            .unwrap();
+        let s_s = sc
+            .slice(&[0, 0], &[rows_per_shard * 2, sc.dim(1)], &[2, 1])
+            .unwrap();
+        let b_s = bi
+            .slice(&[0, 0], &[rows_per_shard * 2, bi.dim(1)], &[2, 1])
+            .unwrap();
+        eval(&[&w_s, &s_s, &b_s]).unwrap();
+        assert!(!w_s.is_row_contiguous().unwrap());
+        qw_c.push(w_s.contiguous().unwrap());
+        qs_c.push(s_s.contiguous().unwrap());
+        qb_c.push(b_s.contiguous().unwrap());
+        qw_nc.push(w_s);
+        qs_nc.push(s_s);
+        qb_nc.push(b_s);
+    }
+    let qwc_r: Vec<&MlxArray> = qw_c.iter().collect();
+    let qsc_r: Vec<&MlxArray> = qs_c.iter().collect();
+    let qbc_r: Vec<&MlxArray> = qb_c.iter().collect();
+    let qwnc_r: Vec<&MlxArray> = qw_nc.iter().collect();
+    let qsnc_r: Vec<&MlxArray> = qs_nc.iter().collect();
+    let qbnc_r: Vec<&MlxArray> = qb_nc.iter().collect();
+
+    // Non-contiguous quantized WITH biases
+    let (qemb_ref, _, _) = primitives::ple_hash_gather_16head_prim(
+        &prev_hist,
+        &input_ids,
+        &mults,
+        &vocab_sizes,
+        &head_offsets,
+        &w_scale,
+        &qwc_r,
+        Some(&qsc_r),
+        Some(&qbc_r),
+        &shard_offsets,
+        ngram_size,
+        heads_per_ngram,
+        head_dim,
+        999,
+        4,
+        32,
+        true,
+        true,
+    )
+    .unwrap();
+    let (qemb_nc, _, _) = primitives::ple_hash_gather_16head_prim(
+        &prev_hist,
+        &input_ids,
+        &mults,
+        &vocab_sizes,
+        &head_offsets,
+        &w_scale,
+        &qwnc_r,
+        Some(&qsnc_r),
+        Some(&qbnc_r),
+        &shard_offsets,
+        ngram_size,
+        heads_per_ngram,
+        head_dim,
+        999,
+        4,
+        32,
+        true,
+        true,
+    )
+    .unwrap();
+    eval(&[&qemb_ref, &qemb_nc]).unwrap();
+    assert_eq!(
+        max_abs_diff(&qemb_nc, &qemb_ref),
+        0.0,
+        "non-contiguous quantized PLE shards must match contiguous exact output"
+    );
+
+    // Issue 4: Quantized with `has_biases = false` AND `shard_biases = None` (formerly SIGSEGV at 0x8!)
+    let (qemb_nobias_none, _, _) = primitives::ple_hash_gather_16head_prim(
+        &prev_hist,
+        &input_ids,
+        &mults,
+        &vocab_sizes,
+        &head_offsets,
+        &w_scale,
+        &qwc_r,
+        Some(&qsc_r),
+        None,
+        &shard_offsets,
+        ngram_size,
+        heads_per_ngram,
+        head_dim,
+        999,
+        4,
+        32,
+        false,
+        false,
+    )
+    .unwrap();
+    let (qemb_nobias_some, _, _) = primitives::ple_hash_gather_16head_prim(
+        &prev_hist,
+        &input_ids,
+        &mults,
+        &vocab_sizes,
+        &head_offsets,
+        &w_scale,
+        &qwc_r,
+        Some(&qsc_r),
+        Some(&qbc_r),
+        &shard_offsets,
+        ngram_size,
+        heads_per_ngram,
+        head_dim,
+        999,
+        4,
+        32,
+        false,
+        false,
+    )
+    .unwrap();
+    eval(&[&qemb_nobias_none, &qemb_nobias_some]).unwrap();
+    assert_eq!(
+        max_abs_diff(&qemb_nobias_none, &qemb_nobias_some),
+        0.0,
+        "has_biases=false with shard_biases=None must safely match has_biases=false with dummy biases"
+    );
+
+    // Issue 4: Short slices & inconsistent `has_biases` MUST return Err cleanly (never OOB/SIGSEGV).
+    assert!(
+        primitives::ple_hash_gather_16head_prim(
+            &prev_hist,
+            &input_ids,
+            &mults,
+            &vocab_sizes,
+            &head_offsets,
+            &w_scale,
+            &qwc_r,
+            Some(&qsc_r[..num_shards - 1]),
+            None,
+            &shard_offsets,
+            ngram_size,
+            heads_per_ngram,
+            head_dim,
+            999,
+            4,
+            32,
+            false,
+            false,
+        )
+        .is_err(),
+        "short shard_scales slice must be rejected"
+    );
+    assert!(
+        primitives::ple_hash_gather_16head_prim(
+            &prev_hist,
+            &input_ids,
+            &mults,
+            &vocab_sizes,
+            &head_offsets,
+            &w_scale,
+            &qwc_r,
+            Some(&qsc_r),
+            None,
+            &shard_offsets,
+            ngram_size,
+            heads_per_ngram,
+            head_dim,
+            999,
+            4,
+            32,
+            true,
+            false,
+        )
+        .is_err(),
+        "has_biases=true with shard_biases=None must be rejected"
+    );
+    assert!(
+        primitives::ple_hash_gather_16head_prim(
+            &prev_hist,
+            &input_ids,
+            &mults,
+            &vocab_sizes,
+            &head_offsets,
+            &w_scale,
+            &qwc_r,
+            Some(&qsc_r),
+            Some(&qbc_r[..num_shards - 1]),
+            &shard_offsets,
+            ngram_size,
+            heads_per_ngram,
+            head_dim,
+            999,
+            4,
+            32,
+            true,
+            false,
+        )
+        .is_err(),
+        "has_biases=true with short shard_biases slice must be rejected"
+    );
+    assert!(
+        primitives::ple_hash_gather_16head_prim(
+            &prev_hist,
+            &input_ids,
+            &mults,
+            &vocab_sizes,
+            &head_offsets,
+            &w_scale,
+            &qwc_r,
+            Some(&qsc_r),
+            Some(&qbc_r[..num_shards - 1]),
+            &shard_offsets,
+            ngram_size,
+            heads_per_ngram,
+            head_dim,
+            999,
+            4,
+            32,
+            false,
+            false,
+        )
+        .is_err(),
+        "has_biases=false with short shard_biases slice must be rejected"
+    );
+}
+
+#[test]
+fn test_carbon_p1_3_nvfp4_quantized_embedding_global_scale_and_tied_dispatch() {
+    use rumlx_mlx::{MaybeQuantizedEmbedding, QuantizedEmbedding};
+
+    let _guard = init_test_mlx();
+    ops::random_seed(20261217).unwrap();
+
+    // 1. NVFP4 QuantizedEmbedding round-trip through SafetensorsLoader::load_embedding
+    //    with non-unit global_scale = 1344.0 (factor = 0.5, so dropping it produces 2x error!).
+    let vocab = 64i32;
+    let dim = 128i32;
+    let w_dense = ops::random_normal(&[vocab, dim], Dtype::BFloat16, 0.0, 0.25, None).unwrap();
+    let gs_val = 1344.0f32;
+    let gs_arr = MlxArray::from_f32(gs_val);
+    let (wq, scales, biases) =
+        ops::quantize_with_global_scale(&w_dense, Some(16), Some(4), "nvfp4", Some(&gs_arr))
+            .unwrap();
+    assert!(biases.is_none());
+    eval(&[&wq, &scales, &gs_arr]).unwrap();
+
+    // Serialize into temporary safetensors directory
+    let tmp = tempfile::tempdir().unwrap();
+    let st_path = tmp.path().join("model.safetensors");
+    let wq_u32 = wq.to_vec_u32().unwrap();
+    let mut wq_bytes = Vec::with_capacity(wq_u32.len() * 4);
+    for v in &wq_u32 {
+        wq_bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    let sc_u8 = scales.to_vec_u8().unwrap();
+    let gs_bytes = gs_val.to_le_bytes();
+
+    let wq_shape: Vec<usize> = wq.shape().iter().map(|&d| d as usize).collect();
+    let sc_shape: Vec<usize> = scales.shape().iter().map(|&d| d as usize).collect();
+    let views = vec![
+        (
+            "model.embed_tokens.weight",
+            safetensors::tensor::TensorView::new(safetensors::Dtype::U32, wq_shape, &wq_bytes)
+                .unwrap(),
+        ),
+        (
+            "model.embed_tokens.scales",
+            safetensors::tensor::TensorView::new(safetensors::Dtype::U8, sc_shape, &sc_u8)
+                .unwrap(),
+        ),
+        (
+            "model.embed_tokens.global_scale",
+            safetensors::tensor::TensorView::new(safetensors::Dtype::F32, vec![], &gs_bytes)
+                .unwrap(),
+        ),
+    ];
+    std::fs::write(&st_path, safetensors::serialize(views, None).unwrap()).unwrap();
+
+    let loader = SafetensorsLoader::open(tmp.path()).unwrap();
+    let loaded = loader.load_embedding("model.embed_tokens").unwrap();
+    let MaybeQuantizedEmbedding::Quantized(qe) = loaded else {
+        panic!("expected QuantizedEmbedding for NVFP4 embed_tokens");
+    };
+    assert_eq!(qe.mode, QuantMode::Nvfp4);
+    assert!(
+        qe.global_scale.is_some(),
+        "SafetensorsLoader::load_embedding MUST preserve NVFP4 global_scale"
+    );
+
+    // Verify `forward()` preserves global_scale (error < 1e-2 vs exact dequantized reference)
+    let full_deq = ops::dequantize_with_global_scale(
+        &wq,
+        &scales,
+        None,
+        Some(16),
+        Some(4),
+        "nvfp4",
+        Some(&gs_arr),
+        None,
+    )
+    .unwrap();
+    let idx = MlxArray::from_slice_i32(&[0, 7, 15, 63], &[1, 4]).unwrap();
+    let ref_emb = ops::take_axis(&full_deq, &idx, 0).unwrap();
+    let got_emb = qe.forward(&idx).unwrap();
+    eval(&[&ref_emb, &got_emb]).unwrap();
+    let emb_diff = max_abs_diff(&got_emb, &ref_emb);
+    assert!(
+        emb_diff < 1e-2,
+        "NVFP4 QuantizedEmbedding::forward global_scale mismatch: diff={emb_diff:.4e}"
+    );
+
+    // Verify `as_linear()` preserves global_scale / 2688.0 (error < 1e-2 vs dequantized matmul)
+    let x = gpu_rand_bf16(&[1, 4, dim], 0.4);
+    let ref_lin = x
+        .matmul(&full_deq.astype(Dtype::BFloat16).unwrap().transpose().unwrap())
+        .unwrap();
+    let got_lin = with_qmm_dispatch_mode(QmmDispatchMode::VerifyFast, || {
+        qe.as_linear(&x).unwrap()
+    });
+    eval(&[&ref_lin, &got_lin]).unwrap();
+    let lin_diff = max_abs_diff(&got_lin, &ref_lin);
+    assert!(
+        lin_diff < 1e-2,
+        "NVFP4 QuantizedEmbedding::as_linear global_scale mismatch: diff={lin_diff:.4e}"
+    );
+
+    // 2. Affine tied QuantizedEmbedding::as_linear must dispatch through fast verify kernels
+    //    (`Msg` for large vocab N=16384 in VerifyFast, `RowExactQmv` in VerifyRowExact)!
+    let affine_vocab = 16384i32;
+    let affine_dim = 512i32;
+    let w_aff = gpu_rand_bf16(&[affine_vocab, affine_dim], 0.03);
+    let (aw, asc, abi) = ops::quantize(&w_aff, Some(64), Some(4), "affine").unwrap();
+    let qe_aff = QuantizedEmbedding::from_parts(aw, asc, abi, 64, 4, QuantMode::Affine);
+    let xa = gpu_rand_bf16(&[1, 4, affine_dim], 0.35);
+    eval(&[&xa, &qe_aff.weight, &qe_aff.scales, qe_aff.biases.as_ref().unwrap()]).unwrap();
+
+    reset_verify_qmm_dispatch_stats();
+    let y_vf = with_qmm_dispatch_mode(QmmDispatchMode::VerifyFast, || {
+        qe_aff.as_linear(&xa).unwrap()
+    });
+    eval(&[&y_vf]).unwrap();
+    assert_eq!(
+        verify_qmm_last_dispatched_kernel(),
+        Some(VerifyQmmKernelKind::Msg),
+        "tied affine QuantizedEmbedding::as_linear (N=16384, M=4) in VerifyFast must hit Msg"
+    );
+
+    reset_verify_qmm_dispatch_stats();
+    let y_re = with_qmm_dispatch_mode(QmmDispatchMode::VerifyRowExact, || {
+        qe_aff.as_linear(&xa).unwrap()
+    });
+    eval(&[&y_re]).unwrap();
+    assert_eq!(
+        verify_qmm_last_dispatched_kernel(),
+        Some(VerifyQmmKernelKind::RowExactQmv),
+        "tied affine QuantizedEmbedding::as_linear (M=4) in VerifyRowExact must hit RowExactQmv"
+    );
+    assert!(
+        max_abs_diff(&y_vf, &y_re) < 2e-2,
+        "tied QuantizedEmbedding::as_linear VerifyFast vs VerifyRowExact mismatch"
+    );
+}
+
+#[test]
+fn test_carbon_p1_5_concurrent_metallib_runtime_init_stress() {
+    use std::sync::{Arc, Barrier};
+    use std::thread;
+
+    use rumlx_mlx::metallib::{
+        current_metallib_path, ensure_all_metallibs_loaded, has_nax_jit_consecutive,
+    };
+
+    let _guard = init_test_mlx();
+    let n_threads = 8usize;
+    let barrier = Arc::new(Barrier::new(n_threads));
+    let mut handles = Vec::with_capacity(n_threads);
+
+    for _ in 0..n_threads {
+        let b = Arc::clone(&barrier);
+        handles.push(thread::spawn(move || {
+            b.wait();
+            let mut last_path = String::new();
+            for _ in 0..32 {
+                let p = init_embedded_mlx_runtime(None, None).expect("init_embedded_mlx_runtime");
+                let inv = ensure_all_metallibs_loaded().expect("ensure_all_metallibs_loaded");
+                let cur = current_metallib_path().expect("current_metallib_path");
+                let _ = has_nax_jit_consecutive();
+                assert_eq!(cur, p.to_string_lossy());
+                assert_eq!(inv.mlx.path, p);
+                last_path = cur;
+            }
+            last_path
+        }));
+    }
+
+    let results: Vec<String> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    for p in &results[1..] {
+        assert_eq!(p, &results[0]);
+    }
+}
+
+#[test]
+fn test_carbon_p1_6_dflash2_greedy_logq_and_cpp_ffi_boundary_guards() {
+    use rumlx_mlx::primitives;
+
+    let _guard = init_test_mlx();
+    let nax_on = has_metal4_nax();
+
+    // 6a. Greedy `dflash2_select_prim` (`temp = 0.0`): selected slot MUST have `logq == 0.0`,
+    //     all other candidate slots MUST have `logq == -inf` across BF16 / FP16 / F32!
+    for dtype in [Dtype::BFloat16, Dtype::Float16, Dtype::Float32] {
+        let b = 2i32;
+        let p = 3i32;
+        let c = 6i32;
+        let r = 16i32;
+        let v = 32i32;
+
+        // Distinct candidate IDs per row so argmax slot is unambiguous.
+        let mut cand_vec = Vec::with_capacity((b * p * c) as usize);
+        let mut unary_vec = Vec::with_capacity((b * p * c) as usize);
+        let mut expected_picks = Vec::with_capacity((b * p) as usize);
+        for row in 0..(b * p) {
+            let pick = (row * 2 + 1) % c;
+            expected_picks.push(pick as usize);
+            for j in 0..c {
+                cand_vec.push((row * c + j) % v);
+                // Strong unary peak at `pick` (with zero codebooks -> deterministic argmax at `pick`)
+                unary_vec.push(if j == pick { 5.0f32 } else { -1.0f32 });
+            }
+        }
+
+        let cand = MlxArray::from_slice_i32(&cand_vec, &[b, p, c]).unwrap();
+        let unary = MlxArray::from_slice_f32(&unary_vec, &[b, p, c]).unwrap();
+        let proj = MlxArray::zeros(&[b, p, r], dtype).unwrap();
+        let anchors = MlxArray::from_slice_i32(&[0, 1], &[b]).unwrap();
+        let pcb = MlxArray::zeros(&[v, r], dtype).unwrap();
+        let scb = MlxArray::zeros(&[v, r], dtype).unwrap();
+        // row_params: [temp=0.0, top_p=1.0, top_k=0.0, min_p=0.0, post_softcap=0.0]
+        let row_params =
+            MlxArray::from_slice_f32(&[0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0], &[b, 5])
+                .unwrap();
+        let uniforms = MlxArray::zeros(&[b, p], Dtype::Float32).unwrap();
+
+        let (tokens, logq, conf) = primitives::dflash2_select_prim(
+            &cand,
+            &unary,
+            &proj,
+            &anchors,
+            &pcb,
+            &scb,
+            &row_params,
+            &uniforms,
+        )
+        .unwrap();
+        eval(&[&tokens, &logq, &conf]).unwrap();
+
+        let tok_v = tokens.to_vec_i32().unwrap();
+        let logq_v = logq.to_vec_f32().unwrap();
+        for (row, &pick) in expected_picks.iter().enumerate() {
+            let expected_tok = cand_vec[row * (c as usize) + pick];
+            assert_eq!(
+                tok_v[row], expected_tok,
+                "greedy dflash2_select token mismatch (dtype={dtype:?}, row={row})"
+            );
+            for slot in 0..(c as usize) {
+                let lq = logq_v[row * (c as usize) + slot];
+                if slot == pick {
+                    assert_eq!(
+                        lq, 0.0f32,
+                        "greedy dflash2_select out_logq[pick] MUST be 0.0 (dtype={dtype:?}, row={row}, slot={slot}), got {lq}"
+                    );
+                } else {
+                    assert!(
+                        lq.is_infinite() && lq.is_sign_negative(),
+                        "greedy dflash2_select non-picked out_logq MUST be -inf (dtype={dtype:?}, row={row}, slot={slot}), got {lq}"
+                    );
+                }
+            }
+        }
+    }
+
+    // 6b. C++ Primitive FFI & `eval_gpu` boundary guards (all must fail with Err, zero UB/SIGFPE/crash).
+    let ql_ok = make_quant_linear_gpu(64, 64, 64, 4);
+    let scalar_bf16 = MlxArray::from_f32(1.0).astype(Dtype::BFloat16).unwrap();
+    let zero_k_bf16 = MlxArray::zeros(&[2, 0], Dtype::BFloat16).unwrap();
+    eval(&[&scalar_bf16, &zero_k_bf16]).unwrap();
+
+    // 0-D scalar and K==0 forbidden
+    assert!(
+        primitives::verify_msg(
+            &scalar_bf16,
+            &ql_ok.weight,
+            &ql_ok.scales,
+            ql_ok.biases.as_ref().unwrap(),
+            64,
+            4
+        )
+        .is_err(),
+        "verify_msg must reject 0-D x"
+    );
+    assert!(
+        primitives::verify_sg8(
+            &zero_k_bf16,
+            &ql_ok.weight,
+            &ql_ok.scales,
+            ql_ok.biases.as_ref().unwrap(),
+            64,
+            4
+        )
+        .is_err(),
+        "verify_sg8 must reject K==0"
+    );
+    assert!(
+        primitives::oq_a8_quantize(&scalar_bf16, 0, false).is_err(),
+        "oq_a8_quantize must reject 0-D x"
+    );
+
+    if nax_on {
+        // NaxSkinnyQmm guards: invalid GS=32, N%32!=0, M>48
+        let ql_gs32 = make_quant_linear_gpu(64, 64, 32, 4);
+        let x4 = gpu_rand_bf16(&[4, 64], 0.2);
+        assert!(
+            primitives::nax_skinny_qmm(
+                &x4,
+                &ql_gs32.weight,
+                &ql_gs32.scales,
+                ql_gs32.biases.as_ref().unwrap(),
+                32,
+                4
+            )
+            .is_err(),
+            "nax_skinny_qmm must reject GS=32"
+        );
+        let ql_n48 = make_quant_linear_gpu(48, 64, 64, 4);
+        assert!(
+            primitives::nax_skinny_qmm(
+                &x4,
+                &ql_n48.weight,
+                &ql_n48.scales,
+                ql_n48.biases.as_ref().unwrap(),
+                64,
+                4
+            )
+            .is_err(),
+            "nax_skinny_qmm must reject N%32!=0"
+        );
+        let x49 = gpu_rand_bf16(&[49, 64], 0.2);
+        assert!(
+            primitives::nax_skinny_qmm(
+                &x49,
+                &ql_ok.weight,
+                &ql_ok.scales,
+                ql_ok.biases.as_ref().unwrap(),
+                64,
+                4
+            )
+            .is_err(),
+            "nax_skinny_qmm must reject M > 48"
+        );
+
+        // OqA8NaxQmm guards: N%64!=0
+        let (qa, sa, ra) = primitives::oq_a8_quantize(&x4, 0, true).unwrap();
+        let sc48_t = ql_n48.scales.transpose().unwrap().contiguous().unwrap();
+        let bi48_t = ql_n48
+            .biases
+            .as_ref()
+            .unwrap()
+            .transpose()
+            .unwrap()
+            .contiguous()
+            .unwrap();
+        assert!(
+            primitives::oq_a8_nax_qmm(&qa, &sa, &ra, &ql_n48.weight, &sc48_t, &bi48_t, 4, 0)
+                .is_err(),
+            "oq_a8_nax_qmm must reject N%64!=0"
+        );
+
+        // M5GatherQmmNax guards: num_experts > 2048 AND undersized 1-expert view backing buffer!
+        let idx = MlxArray::from_slice_u32(&[0, 1], &[2]).unwrap();
+        let rmap = MlxArray::from_slice_u32(&[0, 1], &[2]).unwrap();
+        let x_moe = gpu_rand_bf16(&[2, 1, 64], 0.2);
+        let (w1, s1, b1) =
+            ops::quantize(&gpu_rand_bf16(&[1, 64, 64], 0.2), Some(64), Some(4), "affine").unwrap();
+        let b1 = b1.unwrap();
+        eval(&[&x_moe, &w1, &s1, &b1, &idx, &rmap]).unwrap();
+        assert!(
+            primitives::m5_gather_qmm_nax(
+                &x_moe, &w1, &s1, &b1, &idx, &rmap, 2049, 64, 64, 64, 4, 0, true
+            )
+            .is_err(),
+            "m5_gather_qmm_nax must reject num_experts > 2048"
+        );
+        // Undersized buffer: only 1 expert allocated, claiming num_experts = 4 -> eval_gpu MUST fail!
+        let bad_view_res = primitives::m5_gather_qmm_nax(
+            &x_moe, &w1, &s1, &b1, &idx, &rmap, 4, 64, 64, 64, 4, 0, true,
+        );
+        let eval_failed = match bad_view_res {
+            Err(_) => true,
+            Ok(arr) => eval(&[&arr]).is_err(),
+        };
+        assert!(
+            eval_failed,
+            "m5_gather_qmm_nax must reject undersized 1-expert view backing buffer"
+        );
+    }
+
+    // GdnStepFused guards: Dk > 128, Dk % 32 != 0, Hk == 0, Hv % Hk != 0
+    {
+        let dummy_f32 = MlxArray::zeros(&[1, 1], Dtype::Float32).unwrap();
+        let dummy_i32 = MlxArray::zeros(&[1], Dtype::Int32).unwrap();
+        let dummy_u32 = MlxArray::zeros(&[1], Dtype::UInt32).unwrap();
+        let qkv_big = MlxArray::zeros(&[1, 2, 1024], Dtype::BFloat16).unwrap();
+        for (hk, hv, dk, dv, label) in [
+            (1, 2, 160, 64, "Dk > 128"),
+            (1, 2, 48, 64, "Dk % 32 != 0"),
+            (0, 2, 64, 64, "Hk == 0"),
+            (3, 4, 64, 64, "Hv % Hk != 0"),
+        ] {
+            assert!(
+                primitives::gdn_step_fused_prim(
+                    &qkv_big, &dummy_f32, &dummy_f32, &dummy_f32, &dummy_f32, &dummy_f32,
+                    &dummy_f32, &dummy_f32, &dummy_f32, &dummy_f32, &dummy_i32, &dummy_u32,
+                    &dummy_f32, &dummy_f32, &dummy_f32, &dummy_f32, hk, hv, dk, dv, 0, 1e-6, 0,
+                )
+                .is_err(),
+                "gdn_step_fused_prim must reject {label}"
+            );
+        }
+    }
+
+    // QsaPrepQkMrope guards: D > 512, Hkv == 0
+    {
+        let qp = MlxArray::zeros(&[1, 2, 576], Dtype::BFloat16).unwrap();
+        let kp = MlxArray::zeros(&[1, 2, 576], Dtype::BFloat16).unwrap();
+        let nw = MlxArray::ones(&[576], Dtype::Float32).unwrap();
+        let pos = MlxArray::zeros(&[1, 2], Dtype::Int32).unwrap();
+        let f1 = MlxArray::zeros(&[1], Dtype::Float32).unwrap();
+        assert!(
+            primitives::qsa_prep_qk_mrope_prim(
+                &qp, &kp, &nw, &nw, &pos, &f1, &f1, &f1, 1, 1, 576, 64, 1e-6, 0
+            )
+            .is_err(),
+            "qsa_prep_qk_mrope_prim must reject D > 512"
+        );
+        assert!(
+            primitives::qsa_prep_qk_mrope_prim(
+                &qp, &kp, &nw, &nw, &pos, &f1, &f1, &f1, 1, 0, 64, 64, 1e-6, 0
+            )
+            .is_err(),
+            "qsa_prep_qk_mrope_prim must reject Hkv == 0"
+        );
+    }
+
+    // QsaVerifySdpa guards: D < 32, D > 256, D % 32 != 0, Hq % Hkv != 0, kv_len > k.shape(2), negative strides
+    {
+        let anc = MlxArray::zeros(&[2], Dtype::UInt32).unwrap();
+        for (hq, hkv, d, k_len, kv_len, label) in [
+            (4, 2, 16, 8, 8, "D < 32"),
+            (4, 2, 288, 8, 8, "D > 256"),
+            (4, 2, 48, 8, 8, "D % 32 != 0"),
+            (5, 2, 64, 8, 8, "Hq % Hkv != 0"),
+            (4, 2, 64, 8, 9, "kv_len > k.shape(2)"),
+        ] {
+            let q = MlxArray::zeros(&[1, hq, 2, d], Dtype::BFloat16).unwrap();
+            let k = MlxArray::zeros(&[1, hkv, k_len, d], Dtype::BFloat16).unwrap();
+            let v = MlxArray::zeros(&[1, hkv, k_len, d], Dtype::BFloat16).unwrap();
+            assert!(
+                primitives::qsa_verify_sdpa_prim(&q, &k, &v, &anc, kv_len, 0.125, false).is_err(),
+                "qsa_verify_sdpa_prim must reject {label}"
+            );
+        }
+        // Negative stride on keys along sequence axis 2
+        let q = MlxArray::zeros(&[1, 4, 2, 64], Dtype::BFloat16).unwrap();
+        let k_base = MlxArray::zeros(&[1, 2, 8, 64], Dtype::BFloat16).unwrap();
+        let v_base = MlxArray::zeros(&[1, 2, 8, 64], Dtype::BFloat16).unwrap();
+        eval(&[&q, &k_base, &v_base, &anc]).unwrap();
+        let k_neg = k_base
+            .slice(&[0, 0, 7, 0], &[1, 2, -9, 64], &[1, 1, -1, 1])
+            .unwrap();
+        eval(&[&k_neg]).unwrap();
+        let neg_res = primitives::qsa_verify_sdpa_prim(&q, &k_neg, &v_base, &anc, 8, 0.125, false);
+        let neg_failed = match neg_res {
+            Err(_) => true,
+            Ok(out) => eval(&[&out]).is_err(),
+        };
+        assert!(
+            neg_failed,
+            "qsa_verify_sdpa_prim must reject negative strides on k"
+        );
+    }
+
+    // PleHashGather16Head guards: ngram_size < 2 or > 8
+    {
+        let prev = MlxArray::zeros(&[1, 2], Dtype::Int64).unwrap();
+        let ids = MlxArray::zeros(&[1, 2], Dtype::Int32).unwrap();
+        let z64 = MlxArray::ones(&[8], Dtype::Int64).unwrap();
+        let ws = MlxArray::ones(&[1], Dtype::Float32).unwrap();
+        let shard = MlxArray::zeros(&[8, 16], Dtype::BFloat16).unwrap();
+        for bad_ng in [1i32, 9] {
+            assert!(
+                primitives::ple_hash_gather_16head_prim(
+                    &prev,
+                    &ids,
+                    &z64,
+                    &z64,
+                    &z64,
+                    &ws,
+                    &[&shard],
+                    None,
+                    None,
+                    &[0, 8],
+                    bad_ng,
+                    2,
+                    16,
+                    0,
+                    0,
+                    0,
+                    false,
+                    false,
+                )
+                .is_err(),
+                "ple_hash_gather_16head_prim must reject ngram_size={bad_ng}"
+            );
+        }
+    }
+
+    // DFlashBlockAttn guards: dtype mismatch, mask element count mismatch, negative rk strides
+    {
+        let q = MlxArray::zeros(&[1, 4, 4, 32], Dtype::BFloat16).unwrap();
+        let rk_ok = MlxArray::zeros(&[1, 2, 8, 32], Dtype::BFloat16).unwrap();
+        let rv_ok = MlxArray::zeros(&[1, 2, 8, 32], Dtype::BFloat16).unwrap();
+        let pk_ok = MlxArray::zeros(&[1, 2, 4, 32], Dtype::BFloat16).unwrap();
+        let pv_ok = MlxArray::zeros(&[1, 2, 4, 32], Dtype::BFloat16).unwrap();
+        let mask_ok = MlxArray::ones(&[1, 1, 4, 12], Dtype::Bool).unwrap();
+        let rk_f32 = MlxArray::zeros(&[1, 2, 8, 32], Dtype::Float32).unwrap();
+        let mask_bad = MlxArray::ones(&[1, 1, 4, 10], Dtype::Bool).unwrap();
+        assert!(
+            primitives::dflash_block_attention_prim(
+                &q, &rk_f32, &rv_ok, &pk_ok, &pv_ok, &mask_ok, 0.125
+            )
+            .is_err(),
+            "dflash_block_attention_prim must reject rk dtype != q.dtype"
+        );
+        assert!(
+            primitives::dflash_block_attention_prim(
+                &q, &rk_ok, &rv_ok, &pk_ok, &pv_ok, &mask_bad, 0.125
+            )
+            .is_err(),
+            "dflash_block_attention_prim must reject wrong mask element count"
+        );
+        eval(&[&q, &rk_ok, &rv_ok, &pk_ok, &pv_ok, &mask_ok]).unwrap();
+        let rk_neg = rk_ok
+            .slice(&[0, 0, 7, 0], &[1, 2, -9, 32], &[1, 1, -1, 1])
+            .unwrap();
+        eval(&[&rk_neg]).unwrap();
+        let neg_res = primitives::dflash_block_attention_prim(
+            &q, &rk_neg, &rv_ok, &pk_ok, &pv_ok, &mask_ok, 0.125,
+        );
+        let neg_failed = match neg_res {
+            Err(_) => true,
+            Ok(out) => eval(&[&out]).is_err(),
+        };
+        assert!(
+            neg_failed,
+            "dflash_block_attention_prim must reject negative rk strides"
+        );
+    }
 }

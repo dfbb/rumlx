@@ -514,6 +514,7 @@ impl SafetensorsLoader {
                 group_size,
                 mode,
                 has_biases,
+                has_global_scale,
                 ..
             } => {
                 let weight = self.load_tensor(&format!("{prefix}.weight"))?;
@@ -523,8 +524,21 @@ impl SafetensorsLoader {
                 } else {
                     None
                 };
+                let global_scale = if mode == QuantMode::Nvfp4 && has_global_scale {
+                    Some(self.load_tensor(&format!("{prefix}.global_scale"))?)
+                } else {
+                    None
+                };
                 Ok(MaybeQuantizedEmbedding::Quantized(
-                    QuantizedEmbedding::from_parts(weight, scales, biases, group_size, bits, mode),
+                    QuantizedEmbedding::from_parts_with_global_scale(
+                        weight,
+                        scales,
+                        biases,
+                        global_scale,
+                        group_size,
+                        bits,
+                        mode,
+                    ),
                 ))
             }
         }

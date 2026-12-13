@@ -420,12 +420,14 @@ impl Embedding {
     }
 }
 
-/// Quantized token embedding table (e.g. `cohere-transcribe-2.0-8bit` `embed_tokens`).
+/// Quantized token embedding table (e.g. `cohere-transcribe-2.0-8bit` or NVFP4 `embed_tokens`).
 #[derive(Debug, Clone)]
 pub struct QuantizedEmbedding {
     pub weight: MlxArray,
     pub scales: MlxArray,
     pub biases: Option<MlxArray>,
+    /// Optional float32 scalar tensor scale for [`QuantMode::Nvfp4`].
+    pub global_scale: Option<MlxArray>,
     pub group_size: i32,
     pub bits: i32,
     pub mode: QuantMode,
@@ -440,14 +442,41 @@ impl QuantizedEmbedding {
         bits: i32,
         mode: QuantMode,
     ) -> Self {
+        Self::from_parts_with_global_scale(weight, scales, biases, None, group_size, bits, mode)
+    }
+
+    pub fn from_parts_with_global_scale(
+        weight: MlxArray,
+        scales: MlxArray,
+        biases: Option<MlxArray>,
+        global_scale: Option<MlxArray>,
+        group_size: i32,
+        bits: i32,
+        mode: QuantMode,
+    ) -> Self {
+        let global_scale = if mode == QuantMode::Nvfp4 {
+            global_scale
+        } else {
+            None
+        };
         Self {
             weight,
             scales,
             biases,
+            global_scale,
             group_size,
             bits,
             mode,
         }
+    }
+
+    pub fn with_global_scale(mut self, global_scale: Option<MlxArray>) -> Self {
+        self.global_scale = if self.mode == QuantMode::Nvfp4 {
+            global_scale
+        } else {
+            None
+        };
+        self
     }
 
     pub fn forward(&self, indices: &MlxArray) -> Result<MlxArray, MlxError> {
@@ -457,29 +486,39 @@ impl QuantizedEmbedding {
             Some(b) => Some(ops::take_axis(b, indices, 0)?),
             None => None,
         };
-        ops::dequantize(
+        let gs = if self.mode == QuantMode::Nvfp4 {
+            self.global_scale.as_ref()
+        } else {
+            None
+        };
+        ops::dequantize_with_global_scale(
             &w_sel,
             &s_sel,
             b_sel.as_ref(),
             Some(self.group_size),
             Some(self.bits),
             self.mode.as_str(),
+            gs,
             None,
         )
     }
 
-    /// Projects `x` using `quantized_matmul` against the tied quantized embedding table.
+    /// Projects `x` against the tied quantized embedding table via
+    /// [`quantized_linear_forward_dispatched`], hitting verify/NAX fast kernels
+    /// (`msg`/`sg8`/`row_exact_qmv`/`nax_skinny_qmm`/`oq_a8_nax`) and preserving
+    /// NVFP4 `global_scale / 2688.0` normalization.
     pub fn as_linear(&self, x: &MlxArray) -> Result<MlxArray, MlxError> {
-        ops::quantized_matmul(
-            x,
-            &self.weight,
-            &self.scales,
-            self.biases.as_ref(),
-            true,
-            Some(self.group_size),
-            Some(self.bits),
-            self.mode.as_str(),
-        )
+        let ql = QuantizedLinear::from_parts_with_global_scale(
+            self.weight.clone(),
+            self.scales.clone(),
+            self.biases.clone(),
+            None,
+            self.global_scale.clone(),
+            self.group_size,
+            self.bits,
+            self.mode,
+        );
+        quantized_linear_forward_dispatched(&ql, x)
     }
 }
 

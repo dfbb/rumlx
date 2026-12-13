@@ -165,6 +165,7 @@ unsafe extern "C" {
         w: mlx_array,
         scales: mlx_array,
         biases: mlx_array,
+        group_size: c_int,
         bits: c_int,
         s: mlx_stream,
     ) -> c_int;

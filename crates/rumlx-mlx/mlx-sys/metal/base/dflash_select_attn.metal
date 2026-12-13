@@ -115,6 +115,7 @@ kernel void rumlx_dflash2_select_impl(
         if (pick >= C) {
           pick = 0;
         }
+        q = (int(lane) == pick) ? 0.0f : -INFINITY;
         const float sum_exp = simd_sum(live ? metal::precise::exp(s - m) : 0.0f);
         sure = (sum_exp > 0.0f) ? (1.0f / sum_exp) : 0.0f;
       } else {

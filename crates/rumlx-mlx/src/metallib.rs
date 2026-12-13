@@ -2,7 +2,7 @@ use std::ffi::{CStr, CString};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 use sha2::{Digest, Sha256};
 use tracing::{debug, info};
@@ -19,6 +19,7 @@ pub const RUMLX_MLX_BASE_METALLIB_BYTES: &[u8] = mlx_sys::RUMLX_MLX_BASE_METALLI
 /// Embedded Metal 4.0 NAX custom MLX shader library (`rumlx_mlx_nax.metallib`, macOS 26.2+).
 pub const RUMLX_MLX_NAX_METALLIB_BYTES: &[u8] = mlx_sys::RUMLX_MLX_NAX_METALLIB_BYTES;
 
+static INIT_MTX: Mutex<()> = Mutex::new(());
 static INITIALIZED_METALLIB_PATH: OnceLock<PathBuf> = OnceLock::new();
 static METALLIB_INVENTORY: OnceLock<MetallibInventory> = OnceLock::new();
 static NAX_JIT_CONSECUTIVE: OnceLock<bool> = OnceLock::new();
@@ -180,6 +181,35 @@ pub fn extract_all_metallibs_to(cache_root: &Path) -> Result<MetallibInventory, 
     })
 }
 
+fn init_embedded_mlx_runtime_locked() -> Result<PathBuf, MlxError> {
+    if let Some(existing) = INITIALIZED_METALLIB_PATH.get() {
+        return Ok(existing.clone());
+    }
+
+    let cache_root = default_metallib_cache_dir();
+    let extracted = extract_embedded_metallib_to(&cache_root)?;
+    let c_path = CString::new(extracted.to_string_lossy().as_bytes()).map_err(|e| {
+        MlxError::Metallib(format!(
+            "metallib path {} contains interior NUL: {e}",
+            extracted.display()
+        ))
+    })?;
+
+    clear_last_error();
+    // SAFETY: `c_path` is a valid NUL-terminated UTF-8 filesystem path,
+    // and `INIT_MTX` serializes slow-path initialization against concurrent callers.
+    let rc = unsafe { mlx_sys::rumlx_mlx_set_metallib_path(c_path.as_ptr()) };
+    check_status(rc, "rumlx_mlx_set_metallib_path")?;
+
+    info!(
+        metallib = %extracted.display(),
+        bytes = MLX_METALLIB_BYTES.len(),
+        "Initialized embedded MLX metallib runtime"
+    );
+    let _ = INITIALIZED_METALLIB_PATH.set(extracted.clone());
+    Ok(extracted)
+}
+
 /// Initializes the embedded MLX runtime for a standalone single-binary process.
 ///
 /// 1. Atomically extracts `mlx_sys::MLX_METALLIB_BYTES` by SHA-256 to
@@ -199,27 +229,8 @@ pub fn init_embedded_mlx_runtime(
     let path = if let Some(existing) = INITIALIZED_METALLIB_PATH.get() {
         existing.clone()
     } else {
-        let cache_root = default_metallib_cache_dir();
-        let extracted = extract_embedded_metallib_to(&cache_root)?;
-        let c_path = CString::new(extracted.to_string_lossy().as_bytes()).map_err(|e| {
-            MlxError::Metallib(format!(
-                "metallib path {} contains interior NUL: {e}",
-                extracted.display()
-            ))
-        })?;
-
-        clear_last_error();
-        // SAFETY: `c_path` is a valid NUL-terminated UTF-8 filesystem path.
-        let rc = unsafe { mlx_sys::rumlx_mlx_set_metallib_path(c_path.as_ptr()) };
-        check_status(rc, "rumlx_mlx_set_metallib_path")?;
-
-        info!(
-            metallib = %extracted.display(),
-            bytes = MLX_METALLIB_BYTES.len(),
-            "Initialized embedded MLX metallib runtime"
-        );
-        let _ = INITIALIZED_METALLIB_PATH.set(extracted.clone());
-        extracted
+        let _guard = INIT_MTX.lock().unwrap_or_else(|e| e.into_inner());
+        init_embedded_mlx_runtime_locked()?
     };
 
     if let Some(mem_cap) = memory_cap_bytes {
@@ -251,8 +262,14 @@ pub fn ensure_all_metallibs_loaded() -> Result<MetallibInventory, MlxError> {
         return Ok(inv.clone());
     }
 
+    let _guard = INIT_MTX.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(inv) = METALLIB_INVENTORY.get() {
+        return Ok(inv.clone());
+    }
+
+    ensure_error_handler_installed();
     // Ensure `mlx.metallib` path override is registered BEFORE touching MLX Metal device.
-    let _ = init_embedded_mlx_runtime(None, None)?;
+    let _ = init_embedded_mlx_runtime_locked()?;
 
     let cache_root = default_metallib_cache_dir();
     let inv = extract_all_metallibs_to(&cache_root)?;

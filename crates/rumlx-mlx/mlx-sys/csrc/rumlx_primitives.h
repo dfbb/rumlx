@@ -68,7 +68,7 @@ int rumlx_prim_smoke_add(
     const mlx_stream s);
 
 /**
- * Metal 3.2 `msg` verify QMM (`N >= 16384`, `M in 2..=8`, 4/5/6/8-bit affine).
+ * Metal 3.2 `msg` verify QMM (`N >= 16384`, `M in 1..=16`, 4/5/6/8-bit affine).
  */
 int rumlx_prim_verify_msg(
     mlx_array* res,
@@ -81,7 +81,7 @@ int rumlx_prim_verify_msg(
     const mlx_stream s);
 
 /**
- * Metal 3.2 `sg8` register `128+q` verify QMM (`M in 1..=8`, 2..=6-bit affine).
+ * Metal 3.2 `sg8` verify QMM (`M in 1..=16`, 2/3/4/5/6/8-bit affine).
  */
 int rumlx_prim_verify_sg8(
     mlx_array* res,
@@ -111,7 +111,7 @@ int rumlx_prim_verify_swiglu_sg8(
 
 /**
  * Metal 3.2 `vk_group_sg8` 2/3/4-way grouped multi-projection single launch
- * supporting mixed bit widths in `{2, 3, 4, 5, 6}` with shared `group_size`.
+ * supporting mixed bit widths in `{2, 3, 4, 5, 6, 8}` with shared `group_size`.
  * `out_res[0..count]` must be valid `mlx_array` handles.
  */
 int rumlx_prim_verify_group_sg8(
@@ -156,7 +156,7 @@ int rumlx_prim_oq_a8_quantize(
     const mlx_stream s);
 
 /**
- * Metal 4.0 NAX runtime-JIT `nax_skinny_qmm` (`M in 9..=48`, 4/5/6/8-bit GS64).
+ * Metal 4.0 NAX runtime-JIT `nax_skinny_qmm` (`M in 1..=48`, 4/5/6/8-bit GS64/GS128).
  */
 int rumlx_prim_nax_skinny_qmm(
     mlx_array* res,
@@ -164,6 +164,7 @@ int rumlx_prim_nax_skinny_qmm(
     const mlx_array w,
     const mlx_array scales,
     const mlx_array biases,
+    int group_size,
     int bits,
     const mlx_stream s);
 

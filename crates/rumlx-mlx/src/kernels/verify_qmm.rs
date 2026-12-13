@@ -3,11 +3,11 @@
 //! - Thread-local kernel hit probe ([`VerifyQmmKernelKind`],
 //!   [`verify_qmm_last_dispatched_kernel`], [`verify_qmm_dispatch_count`])
 //! - Automatic dispatch for [`QuantizedLinear::forward`] across:
-//!   - `msg` (`N >= 16384`, `M in 2..=8`, 4/5/6/8-bit affine)
-//!   - `sg8` (`M in 4..=8`, 2..=6-bit affine, `N >= 1024`, `128+q` register trick)
+//!   - `msg` (`N >= 16384`, `M in 2..=8` & 2-tile `9..=16`, 4/5/6/8-bit affine)
+//!   - `sg8` (`M in 2..=8` & 2-tile `9..=16`, 2/3/4/5/6/8-bit affine, `N % 8 == 0`)
 //!   - `row_exact_qmv` (`VerifyRowExact` bit-exact M=1 `qmv_fast`/`qmv` arithmetic)
-//!   - `nax_skinny_qmm` (M5/M6 `M in 9..=48`, 4/5/6/8-bit GS64, `N >= 1024`)
-//!   - `oq_a8_nax` (M5/M6 whitelist `AF4/5/8G64` long Prefill `M >= 128`)
+//!   - `nax_skinny_qmm` (M5/M6 `M in 9..=48`, 4/5/6/8-bit GS64/GS128, `N >= 32`, `N % 32 == 0`)
+//!   - `oq_a8_nax` (M5/M6 whitelist `AF4/5/6/8G64` long Prefill `M >= 128`)
 //! - Carrier-safe [`grouped_linear_forward`] (`row_exact_qmv` / `vk_group_sg8` +
 //!   mixed Dense/Quantized splitting) and [`swiglu_mlp_forward_dispatched`]
 //!   (`vk_swiglu_sg8`).
@@ -231,6 +231,17 @@ fn stock_quantized_linear_raw(ql: &QuantizedLinear, x: &MlxArray) -> Result<MlxA
     Ok(raw_out)
 }
 
+#[inline]
+fn nax_skinny_eligible(bits: i32, group_size: i32, m: i32, n: i32, k: i32) -> bool {
+    (9..=48).contains(&m)
+        && matches!(bits, 4 | 5 | 6 | 8)
+        && matches!(group_size, 64 | 128)
+        && k % group_size == 0
+        && k % 64 == 0
+        && n >= 32
+        && n % 32 == 0
+}
+
 fn oq_a8_nax_linear_raw(
     ql: &QuantizedLinear,
     biases: &MlxArray,
@@ -319,10 +330,10 @@ pub fn quantized_linear_forward_dispatched(
                     return apply_linear_bias(y, ql.bias.as_ref());
                 }
 
-                // 2. Narrow-batch `sg8` (`128+q` trick): M in 4..=8, bits 2..=6, N >= 1024, N % 8 == 0
-                if (4..=8).contains(&m)
-                    && matches!(ql.bits, 2..=6)
-                    && n >= 1024
+                // 2. Narrow-batch `sg8`: M in 2..=8, bits in {2,3,4,5,6,8}, N % 8 == 0
+                if (2..=8).contains(&m)
+                    && matches!(ql.bits, 2..=6 | 8)
+                    && n >= 8
                     && n % 8 == 0
                 {
                     record_dispatched_kernel(VerifyQmmKernelKind::Sg8);
@@ -337,24 +348,53 @@ pub fn quantized_linear_forward_dispatched(
                     return apply_linear_bias(y, ql.bias.as_ref());
                 }
 
-                // 3. M5/M6 NAX skinny QMM: M in 9..=48, bits 4/5/6/8 GS64, N >= 1024, N % 32 == 0
-                if has_nax
-                    && (9..=48).contains(&m)
-                    && matches!(ql.bits, 4 | 5 | 6 | 8)
-                    && ql.group_size == 64
-                    && k % 64 == 0
-                    && n >= 1024
-                    && n % 32 == 0
-                {
+                // 3. M5/M6 NAX skinny QMM: M in 9..=48, bits 4/5/6/8 GS64/GS128, N >= 32, N % 32 == 0
+                if has_nax && nax_skinny_eligible(ql.bits, ql.group_size, m, n, k) {
                     record_dispatched_kernel(VerifyQmmKernelKind::NaxSkinnyQmm);
-                    let y = primitives::nax_skinny_qmm(x, &ql.weight, &ql.scales, biases, ql.bits)?;
+                    let y = primitives::nax_skinny_qmm(
+                        x,
+                        &ql.weight,
+                        &ql.scales,
+                        biases,
+                        ql.group_size,
+                        ql.bits,
+                    )?;
                     return apply_linear_bias(y, ql.bias.as_ref());
                 }
 
-                // 4. M5/M6 NAX INT8-activation Prefill whitelist: M >= 128, AF4/5/8G64
+                // 4. M1–M4 / NAX-disabled (or GS32 / bits 2..=3 / N%32!=0) 2-tile `msg` / `sg8`
+                //    for M in 9..=16 (splits into 2 zero-copy 8-row dispatches inside eval_gpu).
+                if (9..=16).contains(&m) {
+                    if n >= 16384 && matches!(ql.bits, 4 | 5 | 6 | 8) && k % 8 == 0 {
+                        record_dispatched_kernel(VerifyQmmKernelKind::Msg);
+                        let y = primitives::verify_msg(
+                            x,
+                            &ql.weight,
+                            &ql.scales,
+                            biases,
+                            ql.group_size,
+                            ql.bits,
+                        )?;
+                        return apply_linear_bias(y, ql.bias.as_ref());
+                    }
+                    if matches!(ql.bits, 2..=6 | 8) && n >= 8 && n % 8 == 0 {
+                        record_dispatched_kernel(VerifyQmmKernelKind::Sg8);
+                        let y = primitives::verify_sg8(
+                            x,
+                            &ql.weight,
+                            &ql.scales,
+                            biases,
+                            ql.group_size,
+                            ql.bits,
+                        )?;
+                        return apply_linear_bias(y, ql.bias.as_ref());
+                    }
+                }
+
+                // 5. M5/M6 NAX INT8-activation Prefill whitelist: M >= 128, AF4/5/6/8G64
                 if has_nax
                     && m >= 128
-                    && matches!(ql.bits, 4 | 5 | 8)
+                    && matches!(ql.bits, 4 | 5 | 6 | 8)
                     && ql.group_size == 64
                     && k % 64 == 0
                     && n % 64 == 0
@@ -364,10 +404,10 @@ pub fn quantized_linear_forward_dispatched(
                 }
             }
             QmmDispatchMode::Normal => {
-                // M5/M6 NAX INT8-activation Prefill whitelist: M >= 128, AF4/5/8G64
+                // M5/M6 NAX INT8-activation Prefill whitelist: M >= 128, AF4/5/6/8G64
                 if has_nax
                     && m >= 128
-                    && matches!(ql.bits, 4 | 5 | 8)
+                    && matches!(ql.bits, 4 | 5 | 6 | 8)
                     && ql.group_size == 64
                     && k % 64 == 0
                     && n % 64 == 0
@@ -454,17 +494,21 @@ pub fn grouped_linear_forward(
                     }
                 }
             }
-            QmmDispatchMode::VerifyFast if (4..=8).contains(&m) => {
-                // Bucket compatible bias-free affine quantized layers (2..=6 bits) by shared GS.
-                // `vk_group_sg8` natively supports mixed bit widths within the same group launch!
+            QmmDispatchMode::VerifyFast if (2..=16).contains(&m) => {
+                // Bucket compatible bias-free affine quantized layers ({2,3,4,5,6,8}-bit) by shared GS.
+                // `vk_group_sg8` natively supports mixed bit widths (including 8-bit) within one launch.
+                // For M in 9..=16 on M5/M6 NAX, leave `nax_skinny_qmm`-eligible layers unbucketed so
+                // they dispatch into `NaxSkinnyQmm`; non-NAX / GS32 / 2..3-bit layers still hit 2-tile `vk_group_sg8`.
+                let has_nax = m > 8 && has_nax_jit_consecutive();
                 let mut buckets: Vec<(i32, Vec<usize>)> = Vec::new();
                 for (idx, layer) in layers.iter().enumerate() {
                     if let MaybeQuantizedLinear::Quantized(ql) = layer
                         && ql.bias.is_none()
-                        && matches!(ql.bits, 2..=6)
+                        && matches!(ql.bits, 2..=6 | 8)
                         && let Some((_, n, lk, _)) = affine_common_eligible(ql, x)
                         && lk == k
                         && n % 8 == 0
+                        && !(has_nax && nax_skinny_eligible(ql.bits, ql.group_size, m, n, k))
                     {
                         if let Some((_, list)) =
                             buckets.iter_mut().find(|(bgs, _)| *bgs == ql.group_size)
@@ -518,7 +562,8 @@ pub fn grouped_linear_forward(
 }
 
 /// Fused SwiGLU MLP projection `silu(gate(x)) * up(x)` using 1-launch `vk_swiglu_sg8`
-/// in `VerifyFast` (`M in 4..=8`) when `gate` and `up` share compatible affine quantization,
+/// in `VerifyFast` (`M in 2..=8`, plus 2-tile `M in 9..=16` when not using `nax_skinny_qmm`)
+/// when `gate` and `up` share compatible affine quantization (`bits in {2,3,4,5,6,8}`),
 /// or `grouped_forward` + `fused_swiglu` otherwise.
 pub fn swiglu_mlp_forward_dispatched(
     gate: &MaybeQuantizedLinear,
@@ -532,15 +577,18 @@ pub fn swiglu_mlp_forward_dispatched(
         && uq.bias.is_none()
         && gq.bits == uq.bits
         && gq.group_size == uq.group_size
-        && matches!(gq.bits, 2..=6)
+        && matches!(gq.bits, 2..=6 | 8)
         && let (Some((m, gn, gk, gb)), Some((_, un, uk, ub))) = (
             affine_common_eligible(gq, x),
             affine_common_eligible(uq, x),
         )
-        && (4..=8).contains(&m)
         && gn == un
         && gk == uk
         && gn % 8 == 0
+        && ((2..=8).contains(&m)
+            || ((9..=16).contains(&m)
+                && !(has_nax_jit_consecutive()
+                    && nax_skinny_eligible(gq.bits, gq.group_size, m, gn, gk))))
     {
         record_dispatched_kernel(VerifyQmmKernelKind::VkSwigluSg8);
         return primitives::verify_swiglu_sg8(

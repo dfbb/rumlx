@@ -8,7 +8,9 @@ use crate::kernels::moe::{
     moe_routed_decode_verify_inline_router, moe_weighted_sum_tiled, router_gemv, router_gemv_topk,
     router_softmax_topk,
 };
-use crate::kernels::verify_qmm::m5_gather_qmm_nax_dispatch;
+use crate::kernels::verify_qmm::{
+    QmmDispatchMode, current_qmm_dispatch_mode, m5_gather_qmm_nax_dispatch, with_qmm_dispatch_mode,
+};
 use crate::metallib::has_nax_jit_consecutive;
 use crate::nn::linear::{Linear, MaybeQuantizedLinear};
 use crate::ops;
@@ -945,13 +947,24 @@ impl MoeLayer {
                 self.num_experts,
             )?
         {
+            // Ensure peeled-off `shared_expert` (e.g. Qwen4-35B `bits=8, GS=128, N=512`)
+            // dispatches into `vk_swiglu_sg8` / `sg8` (`M in 4..=8`) or `nax_skinny_qmm`
+            // (`M in 9..=48`) via `swiglu_mlp_forward` instead of falling back to stock QMM
+            // when called outside an outer `VerifyFast` scope (never overriding `VerifyRowExact`).
+            let run_shared = |shared: &SharedMlp| -> Result<MlxArray, MlxError> {
+                if (4..=48).contains(&M) && current_qmm_dispatch_mode() == QmmDispatchMode::Normal {
+                    with_qmm_dispatch_mode(QmmDispatchMode::VerifyFast, || shared.forward(x))
+                } else {
+                    shared.forward(x)
+                }
+            };
             let hidden = match (&self.shared_expert, &self.shared_expert_gate) {
                 (Some(shared), Some(gate_lin)) => {
-                    let shared_raw = shared.forward(x)?;
+                    let shared_raw = run_shared(shared)?;
                     let shared_gate = ops::sigmoid(&gate_lin.forward(x)?)?;
                     routed.add(&shared_raw.mul(&shared_gate)?)?
                 }
-                (Some(shared), None) => routed.add(&shared.forward(x)?)?,
+                (Some(shared), None) => routed.add(&run_shared(shared)?)?,
                 _ => routed,
             };
             return Ok(MoeOutput {

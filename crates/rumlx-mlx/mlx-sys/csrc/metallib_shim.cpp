@@ -16,7 +16,12 @@
 #include <cstddef>
 #include <cstring>
 #include <exception>
+#include <mutex>
 #include <string>
+
+namespace {
+std::mutex g_metallib_path_mtx;
+} // namespace
 
 extern "C" int rumlx_mlx_set_metallib_path(const char* path) {
   if (path == nullptr || path[0] == '\0') {
@@ -24,7 +29,12 @@ extern "C" int rumlx_mlx_set_metallib_path(const char* path) {
     return 1;
   }
   try {
-    mlx::core::metal::set_metallib_path(std::string(path));
+    std::lock_guard<std::mutex> lock(g_metallib_path_mtx);
+    std::string next_path(path);
+    if (mlx::core::metal::get_metallib_path() == next_path) {
+      return 0;
+    }
+    mlx::core::metal::set_metallib_path(next_path);
     return 0;
   } catch (const std::exception& e) {
     mlx_error(e.what());
@@ -40,6 +50,7 @@ extern "C" int rumlx_mlx_get_metallib_path(char* buf, size_t buf_len) {
     return 1;
   }
   try {
+    std::lock_guard<std::mutex> lock(g_metallib_path_mtx);
     const std::string& p = mlx::core::metal::get_metallib_path();
     std::strncpy(buf, p.c_str(), buf_len - 1);
     buf[buf_len - 1] = '\0';

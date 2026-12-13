@@ -100,7 +100,7 @@ pub fn verify_msg(
     Ok(unsafe { MlxArray::from_raw(res) })
 }
 
-/// Metal 3.2 `sg8` register `128+q` verify QMM (`M in 1..=8`, 2..=6-bit affine).
+/// Metal 3.2 `sg8` verify QMM (`M in 1..=16`, 2/3/4/5/6/8-bit affine).
 pub fn verify_sg8(
     x: &MlxArray,
     w: &MlxArray,
@@ -170,7 +170,7 @@ pub fn verify_swiglu_sg8(
 }
 
 /// Metal 3.2 `vk_group_sg8` 2/3/4-way grouped multi-projection single launch
-/// supporting mixed bit widths in `{2, 3, 4, 5, 6}` with shared `group_size`.
+/// supporting mixed bit widths in `{2, 3, 4, 5, 6, 8}` with shared `group_size`.
 pub fn verify_group_sg8(
     x: &MlxArray,
     projections: &[(&MlxArray, &MlxArray, &MlxArray, i32)],
@@ -306,12 +306,13 @@ pub fn oq_a8_quantize(
     })
 }
 
-/// Metal 4.0 NAX runtime-JIT `nax_skinny_qmm` (`M in 9..=48`, 4/5/6/8-bit GS64).
+/// Metal 4.0 NAX runtime-JIT `nax_skinny_qmm` (`M in 1..=48`, 4/5/6/8-bit GS64/GS128).
 pub fn nax_skinny_qmm(
     x: &MlxArray,
     w: &MlxArray,
     scales: &MlxArray,
     biases: &MlxArray,
+    group_size: i32,
     bits: i32,
 ) -> Result<MlxArray, MlxError> {
     if !has_nax_jit_consecutive() {
@@ -328,6 +329,7 @@ pub fn nax_skinny_qmm(
             w.raw(),
             scales.raw(),
             biases.raw(),
+            group_size as c_int,
             bits as c_int,
             default_gpu_stream(),
         )
@@ -699,9 +701,48 @@ pub fn ple_hash_gather_16head_prim(
             shard_offsets.len()
         )));
     }
+    let is_quantized = shard_scales.is_some();
+    if let Some(scales) = shard_scales
+        && scales.len() != num_shards
+    {
+        return Err(MlxError::InvalidArg(format!(
+            "ple_hash_gather_16head_prim shard_scales len ({}) != num_shards ({num_shards})",
+            scales.len()
+        )));
+    }
+    if has_biases {
+        if !is_quantized {
+            return Err(MlxError::InvalidArg(
+                "ple_hash_gather_16head_prim has_biases=true requires quantized shard_scales"
+                    .into(),
+            ));
+        }
+        match shard_biases {
+            Some(biases) if biases.len() == num_shards => {}
+            Some(biases) => {
+                return Err(MlxError::InvalidArg(format!(
+                    "ple_hash_gather_16head_prim shard_biases len ({}) != num_shards ({num_shards})",
+                    biases.len()
+                )));
+            }
+            None => {
+                return Err(MlxError::InvalidArg(
+                    "ple_hash_gather_16head_prim has_biases=true requires shard_biases=Some(..)"
+                        .into(),
+                ));
+            }
+        }
+    } else if let Some(biases) = shard_biases
+        && biases.len() != num_shards
+    {
+        return Err(MlxError::InvalidArg(format!(
+            "ple_hash_gather_16head_prim shard_biases len ({}) != num_shards ({num_shards})",
+            biases.len()
+        )));
+    }
+
     let _ = ensure_all_metallibs_loaded()?;
 
-    let is_quantized = shard_scales.is_some();
     let w_raws: Vec<mlx_sys::mlx_array> = shard_weights.iter().map(|a| a.raw()).collect();
     let sc_raws: Vec<mlx_sys::mlx_array> = shard_scales
         .map(|s| s.iter().map(|a| a.raw()).collect())
@@ -732,7 +773,7 @@ pub fn ple_hash_gather_16head_prim(
             } else {
                 std::ptr::null()
             },
-            if is_quantized {
+            if is_quantized && !bi_raws.is_empty() {
                 bi_raws.as_ptr()
             } else {
                 std::ptr::null()

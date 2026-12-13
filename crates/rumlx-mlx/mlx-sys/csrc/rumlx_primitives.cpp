@@ -400,6 +400,196 @@ int gs_to_shift(int group_size) {
   }
 }
 
+bool is_valid_sg8_bits(int bits) {
+  return bits == 2 || bits == 3 || bits == 4 || bits == 5 || bits == 6 || bits == 8;
+}
+
+bool is_valid_nax_bits(int bits) {
+  return bits == 4 || bits == 5 || bits == 6 || bits == 8;
+}
+
+void validate_affine_qmm_inputs(
+    const mlx::core::array& x,
+    const mlx::core::array& w,
+    const mlx::core::array& s,
+    const mlx::core::array& b,
+    int group_size,
+    int bits,
+    const char* ctx,
+    int* out_m,
+    int* out_n,
+    int* out_k) {
+  if (x.ndim() < 1) {
+    throw std::invalid_argument(std::string(ctx) + ": x must have ndim >= 1 (0-D forbidden)");
+  }
+  if (w.ndim() != 2 || s.ndim() != 2 || b.ndim() != 2) {
+    throw std::invalid_argument(std::string(ctx) + ": w, scales, biases must be 2-D");
+  }
+  (void)metal_dtype_tag(x.dtype());
+  if (w.dtype() != mlx::core::uint32 || s.dtype() != x.dtype() || b.dtype() != x.dtype()) {
+    throw std::invalid_argument(std::string(ctx) + ": invalid weight/scale/bias dtype");
+  }
+  (void)gs_to_shift(group_size);
+  const int K = x.shape(-1);
+  if (K <= 0 || (K % group_size) != 0) {
+    throw std::invalid_argument(
+        std::string(ctx) + ": K must be positive and divisible by group_size");
+  }
+  const int N = w.shape(0);
+  if (N < 0) {
+    throw std::invalid_argument(std::string(ctx) + ": N must be non-negative");
+  }
+  const int groups = K / group_size;
+  const int packed_k = (K * bits) / 32;
+  if (w.shape(1) != packed_k || s.shape(0) != N || b.shape(0) != N ||
+      s.shape(1) != groups || b.shape(1) != groups) {
+    throw std::invalid_argument(std::string(ctx) + ": weight/scale/bias shape mismatch");
+  }
+  const int M = static_cast<int>(x.size() / static_cast<size_t>(K));
+  if (out_m) *out_m = M;
+  if (out_n) *out_n = N;
+  if (out_k) *out_k = K;
+}
+
+void validate_nax_skinny_inputs(
+    const mlx::core::array& x,
+    const mlx::core::array& w,
+    const mlx::core::array& sc,
+    const mlx::core::array& bi,
+    int group_size,
+    int bits,
+    const char* ctx,
+    int* out_m,
+    int* out_n,
+    int* out_k) {
+  if (group_size != 64 && group_size != 128) {
+    throw std::invalid_argument(
+        std::string(ctx) + ": group_size must be 64 or 128");
+  }
+  if (!is_valid_nax_bits(bits)) {
+    throw std::invalid_argument(
+        std::string(ctx) + ": bits must be in {4, 5, 6, 8}");
+  }
+  int M = 0, N = 0, K = 0;
+  validate_affine_qmm_inputs(x, w, sc, bi, group_size, bits, ctx, &M, &N, &K);
+  if ((K % group_size) != 0 || (bits == 6 && (K % 64) != 0) || (K % 64) != 0) {
+    throw std::invalid_argument(
+        std::string(ctx) + ": K must be divisible by group_size and 64");
+  }
+  if (N <= 0 || (N % 32) != 0) {
+    throw std::invalid_argument(
+        std::string(ctx) + ": N must be a positive multiple of 32");
+  }
+  if (M > 48) {
+    throw std::invalid_argument(
+        std::string(ctx) + ": M must be <= 48");
+  }
+  if (out_m) *out_m = M;
+  if (out_n) *out_n = N;
+  if (out_k) *out_k = K;
+}
+
+void validate_oq_a8_nax_inputs(
+    const mlx::core::array& qa,
+    const mlx::core::array& sa,
+    const mlx::core::array& ra,
+    const mlx::core::array& w,
+    const mlx::core::array& scales,
+    const mlx::core::array& biases,
+    int bits,
+    int act_mode,
+    const char* ctx,
+    int* out_m,
+    int* out_n,
+    int* out_k) {
+  if (qa.ndim() < 1) {
+    throw std::invalid_argument(std::string(ctx) + ": qa must have ndim >= 1 (0-D forbidden)");
+  }
+  if (w.ndim() != 2 || scales.ndim() != 2 || biases.ndim() != 2) {
+    throw std::invalid_argument(std::string(ctx) + ": w, scales, biases must be 2-D");
+  }
+  if (!is_valid_nax_bits(bits)) {
+    throw std::invalid_argument(std::string(ctx) + ": bits must be in {4, 5, 6, 8}");
+  }
+  if (act_mode != 0 && act_mode != 1) {
+    throw std::invalid_argument(std::string(ctx) + ": act_mode must be 0 or 1");
+  }
+  if (qa.dtype() != mlx::core::int8 || sa.dtype() != mlx::core::float32 ||
+      ra.dtype() != mlx::core::int16 || w.dtype() != mlx::core::uint32 ||
+      biases.dtype() != scales.dtype()) {
+    throw std::invalid_argument(std::string(ctx) + ": input dtype mismatch");
+  }
+  (void)metal_dtype_tag(scales.dtype());
+  const int K = qa.shape(-1);
+  const int N = w.shape(0);
+  if (K <= 0 || (K % 64) != 0) {
+    throw std::invalid_argument(std::string(ctx) + ": K must be a positive multiple of 64");
+  }
+  if (N <= 0 || (N % 64) != 0) {
+    throw std::invalid_argument(std::string(ctx) + ": N must be a positive multiple of 64");
+  }
+  const int groups = K / 64;
+  if (w.shape(1) != (K * bits) / 32) {
+    throw std::invalid_argument(std::string(ctx) + ": packed weight shape mismatch");
+  }
+  if (bits == 8) {
+    if (scales.shape(0) != N || scales.shape(1) != groups ||
+        biases.shape(0) != N || biases.shape(1) != groups) {
+      throw std::invalid_argument(std::string(ctx) + ": AF8G64 scales/biases shape mismatch");
+    }
+  } else {
+    if (scales.shape(0) != groups || scales.shape(1) != N ||
+        biases.shape(0) != groups || biases.shape(1) != N) {
+      throw std::invalid_argument(std::string(ctx) + ": transposed scales/biases shape mismatch");
+    }
+  }
+  const int M = static_cast<int>(qa.size() / static_cast<size_t>(K));
+  if (out_m) *out_m = M;
+  if (out_n) *out_n = N;
+  if (out_k) *out_k = K;
+}
+
+void validate_m5_gather_qmm_inputs(
+    const mlx::core::array& x,
+    const mlx::core::array& w_view,
+    const mlx::core::array& s_view,
+    const mlx::core::array& b_view,
+    const mlx::core::array& indices,
+    const mlx::core::array& rmap,
+    int num_experts,
+    int n_out,
+    int k_in,
+    int group_size,
+    int bits,
+    int epi,
+    const char* ctx) {
+  if (num_experts <= 0 || num_experts > 2048) {
+    throw std::invalid_argument(std::string(ctx) + ": num_experts must be in 1..=2048");
+  }
+  if (!is_valid_nax_bits(bits)) {
+    throw std::invalid_argument(std::string(ctx) + ": bits must be in {4, 5, 6, 8}");
+  }
+  (void)gs_to_shift(group_size);
+  if (epi != 0 && epi != 1) {
+    throw std::invalid_argument(std::string(ctx) + ": epi must be 0 or 1");
+  }
+  if (n_out <= 0 || (n_out % 32) != 0 || (epi != 0 && (n_out % 2) != 0)) {
+    throw std::invalid_argument(std::string(ctx) + ": invalid n_out");
+  }
+  if (k_in <= 0 || (k_in % 32) != 0 || (k_in % group_size) != 0) {
+    throw std::invalid_argument(std::string(ctx) + ": invalid k_in");
+  }
+  if (x.ndim() < 2 || w_view.ndim() < 2 || s_view.ndim() < 2 || b_view.ndim() < 2 ||
+      indices.ndim() < 1 || rmap.ndim() < 1) {
+    throw std::invalid_argument(std::string(ctx) + ": invalid input tensor ranks");
+  }
+  (void)metal_dtype_tag(x.dtype());
+  if (w_view.dtype() != mlx::core::uint32 || s_view.dtype() != x.dtype() ||
+      b_view.dtype() != x.dtype()) {
+    throw std::invalid_argument(std::string(ctx) + ": input dtype mismatch");
+  }
+}
+
 struct GroupSg8ParamsHost {
   int32_t M;
   int32_t K;
@@ -639,6 +829,17 @@ class RumlxVerifyMsgPrimitive final : public RumlxMetalPrimitive {
   void eval_gpu(
       const std::vector<mlx::core::array>& inputs,
       std::vector<mlx::core::array>& outputs) override {
+    if (!is_valid_nax_bits(bits_)) {
+      throw std::invalid_argument("[RumlxVerifyMsg] bits must be in {4, 5, 6, 8}");
+    }
+    int M = 0, N = 0, K = 0;
+    validate_affine_qmm_inputs(
+        inputs[0], inputs[1], inputs[2], inputs[3], group_size_, bits_,
+        "[RumlxVerifyMsg]", &M, &N, &K);
+    if ((K % 8) != 0 || M > 16) {
+      throw std::invalid_argument("[RumlxVerifyMsg] requires K % 8 == 0 and M <= 16");
+    }
+
     auto& enc = command_encoder();
     auto x = ensure_row_contiguous(inputs[0], enc);
     auto w = ensure_row_contiguous(inputs[1], enc);
@@ -647,33 +848,40 @@ class RumlxVerifyMsgPrimitive final : public RumlxMetalPrimitive {
     auto& out = outputs[0];
     allocate_output(out);
 
-    const int K = x.shape(-1);
-    const int M = static_cast<int>(x.size() / static_cast<size_t>(K));
-    const int N = w.shape(0);
     if (M == 0 || N == 0) {
       return;
     }
-    const int m_max = (M <= 4) ? 4 : 8;
     const int gs_shift = gs_to_shift(group_size_);
-
-    std::ostringstream kname;
-    kname << "rumlx_vk_msg_" << metal_dtype_tag(x.dtype()) << "_q" << bits_
-          << "_m" << m_max;
-    auto* kernel = get_kernel("rumlx_mlx_base", kname.str());
-
-    enc.set_compute_pipeline_state(kernel);
-    enc.set_input_array(x, 0);
-    enc.set_input_array(w, 1);
-    enc.set_input_array(s, 2);
-    enc.set_input_array(b, 3);
-    enc.set_output_array(out, 4);
-    enc.set_bytes(M, 5);
-    enc.set_bytes(N, 6);
-    enc.set_bytes(K, 7);
-    enc.set_bytes(gs_shift, 8);
-
     const int n_tgs = (N + 31) / 32;
-    enc.dispatch_threadgroups(MTL::Size(n_tgs, 1, 1), MTL::Size(256, 1, 1));
+
+    // 8-row tile loop: 1 launch for M in 1..=8, 2 zero-copy tiles for M in 9..=16.
+    for (int row_off = 0; row_off < M; row_off += 8) {
+      const int m_chunk = std::min(8, M - row_off);
+      const int m_max = (m_chunk <= 4) ? 4 : 8;
+
+      std::ostringstream kname;
+      kname << "rumlx_vk_msg_" << metal_dtype_tag(x.dtype()) << "_q" << bits_
+            << "_m" << m_max;
+      auto* kernel = get_kernel("rumlx_mlx_base", kname.str());
+
+      const int64_t x_off = static_cast<int64_t>(row_off) * static_cast<int64_t>(K) *
+          static_cast<int64_t>(x.itemsize());
+      const int64_t y_off = static_cast<int64_t>(row_off) * static_cast<int64_t>(N) *
+          static_cast<int64_t>(out.itemsize());
+
+      enc.set_compute_pipeline_state(kernel);
+      enc.set_input_array(x, 0, x_off);
+      enc.set_input_array(w, 1);
+      enc.set_input_array(s, 2);
+      enc.set_input_array(b, 3);
+      enc.set_output_array(out, 4, y_off);
+      enc.set_bytes(m_chunk, 5);
+      enc.set_bytes(N, 6);
+      enc.set_bytes(K, 7);
+      enc.set_bytes(gs_shift, 8);
+
+      enc.dispatch_threadgroups(MTL::Size(n_tgs, 1, 1), MTL::Size(256, 1, 1));
+    }
   }
 
  private:
@@ -709,6 +917,17 @@ class RumlxVerifySg8Primitive final : public RumlxMetalPrimitive {
   void eval_gpu(
       const std::vector<mlx::core::array>& inputs,
       std::vector<mlx::core::array>& outputs) override {
+    if (!is_valid_sg8_bits(bits_)) {
+      throw std::invalid_argument("[RumlxVerifySg8] bits must be in {2, 3, 4, 5, 6, 8}");
+    }
+    int M = 0, N = 0, K = 0;
+    validate_affine_qmm_inputs(
+        inputs[0], inputs[1], inputs[2], inputs[3], group_size_, bits_,
+        "[RumlxVerifySg8]", &M, &N, &K);
+    if (M > 16) {
+      throw std::invalid_argument("[RumlxVerifySg8] requires M <= 16");
+    }
+
     auto& enc = command_encoder();
     auto x = ensure_row_contiguous(inputs[0], enc);
     auto w = ensure_row_contiguous(inputs[1], enc);
@@ -717,9 +936,6 @@ class RumlxVerifySg8Primitive final : public RumlxMetalPrimitive {
     auto& out = outputs[0];
     allocate_output(out);
 
-    const int K = x.shape(-1);
-    const int M = static_cast<int>(x.size() / static_cast<size_t>(K));
-    const int N = w.shape(0);
     if (M == 0 || N == 0) {
       return;
     }
@@ -731,21 +947,29 @@ class RumlxVerifySg8Primitive final : public RumlxMetalPrimitive {
     kname << "rumlx_vk_sg8_" << metal_dtype_tag(x.dtype()) << "_q" << bits_
           << "_nsg" << nsg << "_ct" << ct;
     auto* kernel = get_kernel("rumlx_mlx_base", kname.str());
-
-    enc.set_compute_pipeline_state(kernel);
-    enc.set_input_array(x, 0);
-    enc.set_input_array(w, 1);
-    enc.set_input_array(s, 2);
-    enc.set_input_array(b, 3);
-    enc.set_output_array(out, 4);
-    enc.set_bytes(M, 5);
-    enc.set_bytes(N, 6);
-    enc.set_bytes(K, 7);
-    enc.set_bytes(group_size_, 8);
-
     const int tiles = (N + 8 * ct - 1) / (8 * ct);
-    enc.dispatch_threadgroups(
-        MTL::Size(1, tiles, 1), MTL::Size(32 * nsg, 1, 1));
+
+    for (int row_off = 0; row_off < M; row_off += 8) {
+      const int m_chunk = std::min(8, M - row_off);
+      const int64_t x_off = static_cast<int64_t>(row_off) * static_cast<int64_t>(K) *
+          static_cast<int64_t>(x.itemsize());
+      const int64_t y_off = static_cast<int64_t>(row_off) * static_cast<int64_t>(N) *
+          static_cast<int64_t>(out.itemsize());
+
+      enc.set_compute_pipeline_state(kernel);
+      enc.set_input_array(x, 0, x_off);
+      enc.set_input_array(w, 1);
+      enc.set_input_array(s, 2);
+      enc.set_input_array(b, 3);
+      enc.set_output_array(out, 4, y_off);
+      enc.set_bytes(m_chunk, 5);
+      enc.set_bytes(N, 6);
+      enc.set_bytes(K, 7);
+      enc.set_bytes(group_size_, 8);
+
+      enc.dispatch_threadgroups(
+          MTL::Size(1, tiles, 1), MTL::Size(32 * nsg, 1, 1));
+    }
   }
 
  private:
@@ -781,6 +1005,20 @@ class RumlxVerifySwigluSg8Primitive final : public RumlxMetalPrimitive {
   void eval_gpu(
       const std::vector<mlx::core::array>& inputs,
       std::vector<mlx::core::array>& outputs) override {
+    if (!is_valid_sg8_bits(bits_)) {
+      throw std::invalid_argument("[RumlxVerifySwigluSg8] bits must be in {2, 3, 4, 5, 6, 8}");
+    }
+    int M = 0, N = 0, K = 0, Nu = 0;
+    validate_affine_qmm_inputs(
+        inputs[0], inputs[1], inputs[2], inputs[3], group_size_, bits_,
+        "[RumlxVerifySwigluSg8]", &M, &N, &K);
+    validate_affine_qmm_inputs(
+        inputs[0], inputs[4], inputs[5], inputs[6], group_size_, bits_,
+        "[RumlxVerifySwigluSg8]", nullptr, &Nu, nullptr);
+    if (Nu != N || M > 16) {
+      throw std::invalid_argument("[RumlxVerifySwigluSg8] gate/up N mismatch or M > 16");
+    }
+
     auto& enc = command_encoder();
     auto x = ensure_row_contiguous(inputs[0], enc);
     auto wg = ensure_row_contiguous(inputs[1], enc);
@@ -792,9 +1030,6 @@ class RumlxVerifySwigluSg8Primitive final : public RumlxMetalPrimitive {
     auto& out = outputs[0];
     allocate_output(out);
 
-    const int K = x.shape(-1);
-    const int M = static_cast<int>(x.size() / static_cast<size_t>(K));
-    const int N = wg.shape(0);
     if (M == 0 || N == 0) {
       return;
     }
@@ -802,23 +1037,31 @@ class RumlxVerifySwigluSg8Primitive final : public RumlxMetalPrimitive {
     std::ostringstream kname;
     kname << "rumlx_vk_swiglu_sg8_" << metal_dtype_tag(x.dtype()) << "_q" << bits_;
     auto* kernel = get_kernel("rumlx_mlx_base", kname.str());
-
-    enc.set_compute_pipeline_state(kernel);
-    enc.set_input_array(x, 0);
-    enc.set_input_array(wg, 1);
-    enc.set_input_array(sg, 2);
-    enc.set_input_array(bg, 3);
-    enc.set_input_array(wu, 4);
-    enc.set_input_array(su, 5);
-    enc.set_input_array(bu, 6);
-    enc.set_output_array(out, 7);
-    enc.set_bytes(M, 8);
-    enc.set_bytes(N, 9);
-    enc.set_bytes(K, 10);
-    enc.set_bytes(group_size_, 11);
-
     const int tiles = (N + 7) / 8;
-    enc.dispatch_threadgroups(MTL::Size(1, tiles, 1), MTL::Size(256, 1, 1));
+
+    for (int row_off = 0; row_off < M; row_off += 8) {
+      const int m_chunk = std::min(8, M - row_off);
+      const int64_t x_off = static_cast<int64_t>(row_off) * static_cast<int64_t>(K) *
+          static_cast<int64_t>(x.itemsize());
+      const int64_t y_off = static_cast<int64_t>(row_off) * static_cast<int64_t>(N) *
+          static_cast<int64_t>(out.itemsize());
+
+      enc.set_compute_pipeline_state(kernel);
+      enc.set_input_array(x, 0, x_off);
+      enc.set_input_array(wg, 1);
+      enc.set_input_array(sg, 2);
+      enc.set_input_array(bg, 3);
+      enc.set_input_array(wu, 4);
+      enc.set_input_array(su, 5);
+      enc.set_input_array(bu, 6);
+      enc.set_output_array(out, 7, y_off);
+      enc.set_bytes(m_chunk, 8);
+      enc.set_bytes(N, 9);
+      enc.set_bytes(K, 10);
+      enc.set_bytes(group_size_, 11);
+
+      enc.dispatch_threadgroups(MTL::Size(1, tiles, 1), MTL::Size(256, 1, 1));
+    }
   }
 
  private:
@@ -867,6 +1110,19 @@ class RumlxVerifyGroupSg8Primitive final : public RumlxMetalPrimitive {
   void eval_gpu(
       const std::vector<mlx::core::array>& inputs,
       std::vector<mlx::core::array>& outputs) override {
+    int M = 0, K = 0;
+    for (int i = 0; i < count_; ++i) {
+      if (!is_valid_sg8_bits(bits_[i])) {
+        throw std::invalid_argument("[RumlxVerifyGroupSg8] bits must be in {2, 3, 4, 5, 6, 8}");
+      }
+      validate_affine_qmm_inputs(
+          inputs[0], inputs[1 + 3 * i], inputs[2 + 3 * i], inputs[3 + 3 * i],
+          group_size_, bits_[i], "[RumlxVerifyGroupSg8]", &M, nullptr, &K);
+    }
+    if (M > 16) {
+      throw std::invalid_argument("[RumlxVerifyGroupSg8] requires M <= 16");
+    }
+
     auto& enc = command_encoder();
     auto x = ensure_row_contiguous(inputs[0], enc);
     std::vector<mlx::core::array> ws, ss, bs;
@@ -880,14 +1136,11 @@ class RumlxVerifyGroupSg8Primitive final : public RumlxMetalPrimitive {
       allocate_output(outputs[i]);
     }
 
-    const int K = x.shape(-1);
-    const int M = static_cast<int>(x.size() / static_cast<size_t>(K));
     if (M == 0) {
       return;
     }
 
     GroupSg8ParamsHost params{};
-    params.M = M;
     params.K = K;
     params.GS = group_size_;
     params.count = count_;
@@ -913,24 +1166,33 @@ class RumlxVerifyGroupSg8Primitive final : public RumlxMetalPrimitive {
         std::string("rumlx_vk_group_sg8_") + metal_dtype_tag(x.dtype());
     auto* kernel = get_kernel("rumlx_mlx_base", kname);
 
-    enc.set_compute_pipeline_state(kernel);
-    enc.set_input_array(x, 0);
-    for (int i = 0; i < 4; ++i) {
-      const int src = (i < count_) ? i : 0;
-      enc.set_input_array(ws[src], 1 + 3 * i);
-      enc.set_input_array(ss[src], 2 + 3 * i);
-      enc.set_input_array(bs[src], 3 + 3 * i);
-    }
-    for (int i = 0; i < 4; ++i) {
-      if (i < count_) {
-        enc.set_output_array(outputs[i], 13 + i);
-      } else {
-        // Unwritten slot: bind read-only `x` to avoid aliasing live output buffers.
-        enc.set_input_array(x, 13 + i);
+    for (int row_off = 0; row_off < M; row_off += 8) {
+      params.M = std::min(8, M - row_off);
+      const int64_t x_off = static_cast<int64_t>(row_off) * static_cast<int64_t>(K) *
+          static_cast<int64_t>(x.itemsize());
+
+      enc.set_compute_pipeline_state(kernel);
+      enc.set_input_array(x, 0, x_off);
+      for (int i = 0; i < 4; ++i) {
+        const int src = (i < count_) ? i : 0;
+        enc.set_input_array(ws[src], 1 + 3 * i);
+        enc.set_input_array(ss[src], 2 + 3 * i);
+        enc.set_input_array(bs[src], 3 + 3 * i);
       }
+      for (int i = 0; i < 4; ++i) {
+        if (i < count_) {
+          const int64_t y_off = static_cast<int64_t>(row_off) *
+              static_cast<int64_t>(params.n_out[i]) *
+              static_cast<int64_t>(outputs[i].itemsize());
+          enc.set_output_array(outputs[i], 13 + i, y_off);
+        } else {
+          // Unwritten slot: bind read-only `x` to avoid aliasing live output buffers.
+          enc.set_input_array(x, 13 + i);
+        }
+      }
+      enc.set_bytes(params, 17);
+      enc.dispatch_threadgroups(MTL::Size(1, total_tiles, 1), MTL::Size(256, 1, 1));
     }
-    enc.set_bytes(params, 17);
-    enc.dispatch_threadgroups(MTL::Size(1, total_tiles, 1), MTL::Size(256, 1, 1));
   }
 
  private:
@@ -982,6 +1244,19 @@ class RumlxRowExactQmvPrimitive final : public RumlxMetalPrimitive {
   void eval_gpu(
       const std::vector<mlx::core::array>& inputs,
       std::vector<mlx::core::array>& outputs) override {
+    if (!is_valid_sg8_bits(bits_)) {
+      throw std::invalid_argument("[RumlxRowExactQmv] bits must be in {2, 3, 4, 5, 6, 8}");
+    }
+    int M = 0, K = 0;
+    for (int i = 0; i < count_; ++i) {
+      validate_affine_qmm_inputs(
+          inputs[0], inputs[1 + 3 * i], inputs[2 + 3 * i], inputs[3 + 3 * i],
+          group_size_, bits_, "[RumlxRowExactQmv]", &M, nullptr, &K);
+    }
+    if ((K % 8) != 0) {
+      throw std::invalid_argument("[RumlxRowExactQmv] K must be a multiple of 8");
+    }
+
     auto& enc = command_encoder();
     auto x = ensure_row_contiguous(inputs[0], enc);
     std::vector<mlx::core::array> ws, ss, bs;
@@ -995,8 +1270,6 @@ class RumlxRowExactQmvPrimitive final : public RumlxMetalPrimitive {
       allocate_output(outputs[i]);
     }
 
-    const int K = x.shape(-1);
-    const int M = static_cast<int>(x.size() / static_cast<size_t>(K));
     if (M == 0) {
       return;
     }
@@ -1094,6 +1367,18 @@ class RumlxOqA8QuantizePrimitive final : public RumlxMetalPrimitive {
   void eval_gpu(
       const std::vector<mlx::core::array>& inputs,
       std::vector<mlx::core::array>& outputs) override {
+    if (inputs[0].ndim() < 1) {
+      throw std::invalid_argument("[RumlxOqA8Quantize] x must have ndim >= 1 (0-D forbidden)");
+    }
+    if (act_mode_ != 0 && act_mode_ != 1) {
+      throw std::invalid_argument("[RumlxOqA8Quantize] act_mode must be 0 or 1");
+    }
+    const int K = inputs[0].shape(-1);
+    if (K <= 0 || (K % 64) != 0) {
+      throw std::invalid_argument(
+          "[RumlxOqA8Quantize] K must be a positive multiple of 64");
+    }
+
     auto& enc = command_encoder();
     auto x = ensure_row_contiguous(inputs[0], enc);
     auto& qa = outputs[0];
@@ -1103,7 +1388,6 @@ class RumlxOqA8QuantizePrimitive final : public RumlxMetalPrimitive {
     allocate_output(sa);
     allocate_output(ra);
 
-    const int K = x.shape(-1);
     const int M = static_cast<int>(x.size() / static_cast<size_t>(K));
     if (M == 0) {
       return;
@@ -1135,8 +1419,8 @@ class RumlxOqA8QuantizePrimitive final : public RumlxMetalPrimitive {
 
 class RumlxNaxSkinnyQmmPrimitive final : public RumlxMetalPrimitive {
  public:
-  RumlxNaxSkinnyQmmPrimitive(mlx::core::Stream stream, int bits)
-      : RumlxMetalPrimitive(stream), bits_(bits) {}
+  RumlxNaxSkinnyQmmPrimitive(mlx::core::Stream stream, int group_size, int bits)
+      : RumlxMetalPrimitive(stream), group_size_(group_size), bits_(bits) {}
 
   const char* name() const override {
     return "RumlxNaxSkinnyQmm";
@@ -1151,12 +1435,17 @@ class RumlxNaxSkinnyQmmPrimitive final : public RumlxMetalPrimitive {
 
   bool is_equivalent(const mlx::core::Primitive& other) const override {
     const auto* o = dynamic_cast<const RumlxNaxSkinnyQmmPrimitive*>(&other);
-    return o != nullptr && bits_ == o->bits_;
+    return o != nullptr && group_size_ == o->group_size_ && bits_ == o->bits_;
   }
 
   void eval_gpu(
       const std::vector<mlx::core::array>& inputs,
       std::vector<mlx::core::array>& outputs) override {
+    int M = 0, N = 0, K = 0;
+    validate_nax_skinny_inputs(
+        inputs[0], inputs[1], inputs[2], inputs[3], group_size_, bits_,
+        "[RumlxNaxSkinnyQmm]", &M, &N, &K);
+
     auto& enc = command_encoder();
     auto x = ensure_row_contiguous(inputs[0], enc);
     auto w = ensure_row_contiguous(inputs[1], enc);
@@ -1165,9 +1454,6 @@ class RumlxNaxSkinnyQmmPrimitive final : public RumlxMetalPrimitive {
     auto& out = outputs[0];
     allocate_output(out);
 
-    const int K = x.shape(-1);
-    const int M = static_cast<int>(x.size() / static_cast<size_t>(K));
-    const int N = w.shape(0);
     if (M == 0 || N == 0) {
       return;
     }
@@ -1178,6 +1464,7 @@ class RumlxNaxSkinnyQmmPrimitive final : public RumlxMetalPrimitive {
     std::ostringstream defs;
     defs << "#define RUMLX_T " << metal_dtype_cpp(x.dtype()) << "\n"
          << "#define RUMLX_BITS " << bits_ << "\n"
+         << "#define RUMLX_GS " << group_size_ << "\n"
          << "#define RUMLX_RF " << rf << "\n"
          << "#define RUMLX_S " << s_split << "\n";
 
@@ -1200,6 +1487,7 @@ class RumlxNaxSkinnyQmmPrimitive final : public RumlxMetalPrimitive {
   }
 
  private:
+  int group_size_;
   int bits_;
 };
 
@@ -1231,6 +1519,11 @@ class RumlxOqA8NaxQmmPrimitive final : public RumlxMetalPrimitive {
   void eval_gpu(
       const std::vector<mlx::core::array>& inputs,
       std::vector<mlx::core::array>& outputs) override {
+    int M = 0, N = 0, K = 0;
+    validate_oq_a8_nax_inputs(
+        inputs[0], inputs[1], inputs[2], inputs[3], inputs[4], inputs[5],
+        bits_, act_mode_, "[RumlxOqA8NaxQmm]", &M, &N, &K);
+
     auto& enc = command_encoder();
     auto qa = ensure_row_contiguous(inputs[0], enc);
     auto sa = ensure_row_contiguous(inputs[1], enc);
@@ -1241,9 +1534,6 @@ class RumlxOqA8NaxQmmPrimitive final : public RumlxMetalPrimitive {
     auto& out = outputs[0];
     allocate_output(out);
 
-    const int K = qa.shape(-1);
-    const int N = w.shape(0);
-    const int M = static_cast<int>(qa.size() / static_cast<size_t>(K));
     if (M == 0 || N == 0) {
       return;
     }
@@ -1339,6 +1629,11 @@ class RumlxM5GatherQmmNaxPrimitive final : public RumlxMetalPrimitive {
   void eval_gpu(
       const std::vector<mlx::core::array>& inputs,
       std::vector<mlx::core::array>& outputs) override {
+    validate_m5_gather_qmm_inputs(
+        inputs[0], inputs[1], inputs[2], inputs[3], inputs[4], inputs[5],
+        num_experts_, n_out_, k_in_, group_size_, bits_, epi_,
+        "[RumlxM5GatherQmmNax]");
+
     auto& enc = command_encoder();
     auto x = ensure_row_contiguous(inputs[0], enc);
     // CRITICAL 50 MiB Flush Guard: `w_view`, `s_view`, `b_view` are zero-copy
@@ -1352,6 +1647,33 @@ class RumlxM5GatherQmmNaxPrimitive final : public RumlxMetalPrimitive {
       throw std::invalid_argument(
           "[RumlxM5GatherQmmNax] expert weight/scale/bias views must be row-contiguous");
     }
+    const size_t w_all_bytes = static_cast<size_t>(num_experts_) *
+        static_cast<size_t>(n_out_) *
+        ((static_cast<size_t>(k_in_) * static_cast<size_t>(bits_)) / 8u);
+    const size_t s_all_bytes = static_cast<size_t>(num_experts_) *
+        static_cast<size_t>(n_out_) *
+        static_cast<size_t>(k_in_ / group_size_) *
+        s_view.itemsize();
+    const size_t b_all_bytes = static_cast<size_t>(num_experts_) *
+        static_cast<size_t>(n_out_) *
+        static_cast<size_t>(k_in_ / group_size_) *
+        b_view.itemsize();
+    auto check_backing = [](const mlx::core::array& arr, size_t need, const char* tag) {
+      if (arr.offset() < 0) {
+        throw std::invalid_argument(
+            std::string("[RumlxM5GatherQmmNax] negative buffer offset for ") + tag);
+      }
+      const size_t off = static_cast<size_t>(arr.offset());
+      const size_t bsz = arr.buffer_size();
+      if (off > bsz || (bsz - off) < need) {
+        throw std::invalid_argument(
+            std::string("[RumlxM5GatherQmmNax] 1-expert view backing buffer too small for ") + tag);
+      }
+    };
+    check_backing(w_view, w_all_bytes, "w_view");
+    check_backing(s_view, s_all_bytes, "scales_view");
+    check_backing(b_view, b_all_bytes, "biases_view");
+
     auto indices = ensure_row_contiguous(inputs[4], enc);
     auto rmap = ensure_row_contiguous(inputs[5], enc);
     auto& out = outputs[0];
@@ -1595,9 +1917,18 @@ extern "C" int rumlx_prim_verify_msg(
     const auto& aw = mlx_array_get_(w);
     const auto& as = mlx_array_get_(scales);
     const auto& ab = mlx_array_get_(biases);
+    if (!rumlx::is_valid_nax_bits(bits)) {
+      throw std::invalid_argument("[rumlx_prim_verify_msg] bits must be in {4, 5, 6, 8}");
+    }
+    int M = 0, N = 0, K = 0;
+    rumlx::validate_affine_qmm_inputs(
+        ax, aw, as, ab, group_size, bits, "[rumlx_prim_verify_msg]", &M, &N, &K);
+    if ((K % 8) != 0 || M > 16) {
+      throw std::invalid_argument("[rumlx_prim_verify_msg] requires K % 8 == 0 and M <= 16");
+    }
     auto stream = mlx_stream_get_(s);
     auto out_sh = ax.shape();
-    out_sh.back() = aw.shape(0);
+    out_sh.back() = N;
     auto prim = std::make_shared<rumlx::RumlxVerifyMsgPrimitive>(
         stream, group_size, bits);
     auto outputs = mlx::core::array::make_arrays(
@@ -1627,9 +1958,18 @@ extern "C" int rumlx_prim_verify_sg8(
     const auto& aw = mlx_array_get_(w);
     const auto& as = mlx_array_get_(scales);
     const auto& ab = mlx_array_get_(biases);
+    if (!rumlx::is_valid_sg8_bits(bits)) {
+      throw std::invalid_argument("[rumlx_prim_verify_sg8] bits must be in {2, 3, 4, 5, 6, 8}");
+    }
+    int M = 0, N = 0, K = 0;
+    rumlx::validate_affine_qmm_inputs(
+        ax, aw, as, ab, group_size, bits, "[rumlx_prim_verify_sg8]", &M, &N, &K);
+    if (M > 16) {
+      throw std::invalid_argument("[rumlx_prim_verify_sg8] requires M <= 16");
+    }
     auto stream = mlx_stream_get_(s);
     auto out_sh = ax.shape();
-    out_sh.back() = aw.shape(0);
+    out_sh.back() = N;
     auto prim = std::make_shared<rumlx::RumlxVerifySg8Primitive>(
         stream, group_size, bits);
     auto outputs = mlx::core::array::make_arrays(
@@ -1665,9 +2005,22 @@ extern "C" int rumlx_prim_verify_swiglu_sg8(
     const auto& awu = mlx_array_get_(wu);
     const auto& asu = mlx_array_get_(su);
     const auto& abu = mlx_array_get_(bu);
+    if (!rumlx::is_valid_sg8_bits(bits)) {
+      throw std::invalid_argument(
+          "[rumlx_prim_verify_swiglu_sg8] bits must be in {2, 3, 4, 5, 6, 8}");
+    }
+    int M = 0, N = 0, Nu = 0;
+    rumlx::validate_affine_qmm_inputs(
+        ax, awg, asg, abg, group_size, bits, "[rumlx_prim_verify_swiglu_sg8]", &M, &N, nullptr);
+    rumlx::validate_affine_qmm_inputs(
+        ax, awu, asu, abu, group_size, bits, "[rumlx_prim_verify_swiglu_sg8]", nullptr, &Nu, nullptr);
+    if (Nu != N || M > 16) {
+      throw std::invalid_argument(
+          "[rumlx_prim_verify_swiglu_sg8] gate/up N mismatch or M > 16");
+    }
     auto stream = mlx_stream_get_(s);
     auto out_sh = ax.shape();
-    out_sh.back() = awg.shape(0);
+    out_sh.back() = N;
     auto prim = std::make_shared<rumlx::RumlxVerifySwigluSg8Primitive>(
         stream, group_size, bits);
     auto outputs = mlx::core::array::make_arrays(
@@ -1713,12 +2066,24 @@ extern "C" int rumlx_prim_verify_group_sg8(
     out_dtypes.reserve(count);
     bits_vec.reserve(count);
     for (int i = 0; i < count; ++i) {
+      if (!rumlx::is_valid_sg8_bits(bits_arr[i])) {
+        throw std::invalid_argument(
+            "[rumlx_prim_verify_group_sg8] bits must be in {2, 3, 4, 5, 6, 8}");
+      }
       const auto& wi = mlx_array_get_(ws[i]);
+      const auto& si = mlx_array_get_(ss[i]);
+      const auto& bi = mlx_array_get_(bs[i]);
+      int M = 0, ni = 0;
+      rumlx::validate_affine_qmm_inputs(
+          ax, wi, si, bi, group_size, bits_arr[i], "[rumlx_prim_verify_group_sg8]", &M, &ni, nullptr);
+      if (M > 16) {
+        throw std::invalid_argument("[rumlx_prim_verify_group_sg8] requires M <= 16");
+      }
       inputs.push_back(wi);
-      inputs.push_back(mlx_array_get_(ss[i]));
-      inputs.push_back(mlx_array_get_(bs[i]));
+      inputs.push_back(si);
+      inputs.push_back(bi);
       auto sh = ax.shape();
-      sh.back() = wi.shape(0);
+      sh.back() = ni;
       out_shapes.push_back(std::move(sh));
       out_dtypes.push_back(ax.dtype());
       bits_vec.push_back(bits_arr[i]);
@@ -1756,6 +2121,10 @@ extern "C" int rumlx_prim_row_exact_qmv(
       throw std::invalid_argument(
           "[rumlx_prim_row_exact_qmv] count must be in 1..=4");
     }
+    if (!rumlx::is_valid_sg8_bits(bits)) {
+      throw std::invalid_argument(
+          "[rumlx_prim_row_exact_qmv] bits must be in {2, 3, 4, 5, 6, 8}");
+    }
     const auto& ax = mlx_array_get_(x);
     auto stream = mlx_stream_get_(s);
     std::vector<mlx::core::array> inputs;
@@ -1767,11 +2136,19 @@ extern "C" int rumlx_prim_row_exact_qmv(
     out_dtypes.reserve(count);
     for (int i = 0; i < count; ++i) {
       const auto& wi = mlx_array_get_(ws[i]);
+      const auto& si = mlx_array_get_(ss[i]);
+      const auto& bi = mlx_array_get_(bs[i]);
+      int ni = 0, K = 0;
+      rumlx::validate_affine_qmm_inputs(
+          ax, wi, si, bi, group_size, bits, "[rumlx_prim_row_exact_qmv]", nullptr, &ni, &K);
+      if ((K % 8) != 0) {
+        throw std::invalid_argument("[rumlx_prim_row_exact_qmv] K must be a multiple of 8");
+      }
       inputs.push_back(wi);
-      inputs.push_back(mlx_array_get_(ss[i]));
-      inputs.push_back(mlx_array_get_(bs[i]));
+      inputs.push_back(si);
+      inputs.push_back(bi);
       auto sh = ax.shape();
-      sh.back() = wi.shape(0);
+      sh.back() = ni;
       out_shapes.push_back(std::move(sh));
       out_dtypes.push_back(ax.dtype());
     }
@@ -1802,6 +2179,14 @@ extern "C" int rumlx_prim_oq_a8_quantize(
     const mlx_stream s) {
   try {
     const auto& ax = mlx_array_get_(x);
+    if (ax.ndim() < 1) {
+      throw std::invalid_argument(
+          "[rumlx_prim_oq_a8_quantize] x must have ndim >= 1 (0-D forbidden)");
+    }
+    if (act_mode != 0 && act_mode != 1) {
+      throw std::invalid_argument("[rumlx_prim_oq_a8_quantize] act_mode must be 0 or 1");
+    }
+    (void)rumlx::metal_dtype_tag(ax.dtype());
     const int K = ax.shape(-1);
     if (K <= 0 || K % 64 != 0) {
       throw std::invalid_argument(
@@ -1841,6 +2226,7 @@ extern "C" int rumlx_prim_nax_skinny_qmm(
     const mlx_array w,
     const mlx_array scales,
     const mlx_array biases,
+    int group_size,
     int bits,
     const mlx_stream s) {
   try {
@@ -1848,10 +2234,15 @@ extern "C" int rumlx_prim_nax_skinny_qmm(
     const auto& aw = mlx_array_get_(w);
     const auto& as = mlx_array_get_(scales);
     const auto& ab = mlx_array_get_(biases);
+    int N = 0;
+    rumlx::validate_nax_skinny_inputs(
+        ax, aw, as, ab, group_size, bits, "[rumlx_prim_nax_skinny_qmm]",
+        nullptr, &N, nullptr);
     auto stream = mlx_stream_get_(s);
     auto out_sh = ax.shape();
-    out_sh.back() = aw.shape(0);
-    auto prim = std::make_shared<rumlx::RumlxNaxSkinnyQmmPrimitive>(stream, bits);
+    out_sh.back() = N;
+    auto prim = std::make_shared<rumlx::RumlxNaxSkinnyQmmPrimitive>(
+        stream, group_size, bits);
     auto outputs = mlx::core::array::make_arrays(
         {std::move(out_sh)}, {ax.dtype()}, prim, {ax, aw, as, ab});
     mlx_array_set_(*res, std::move(outputs[0]));
@@ -1883,9 +2274,13 @@ extern "C" int rumlx_prim_oq_a8_nax_qmm(
     const auto& aw = mlx_array_get_(w);
     const auto& asc = mlx_array_get_(scales);
     const auto& abi = mlx_array_get_(biases);
+    int N = 0;
+    rumlx::validate_oq_a8_nax_inputs(
+        aqa, asa, ara, aw, asc, abi, bits, act_mode, "[rumlx_prim_oq_a8_nax_qmm]",
+        nullptr, &N, nullptr);
     auto stream = mlx_stream_get_(s);
     auto out_sh = aqa.shape();
-    out_sh.back() = aw.shape(0);
+    out_sh.back() = N;
     auto prim = std::make_shared<rumlx::RumlxOqA8NaxQmmPrimitive>(
         stream, bits, act_mode);
     auto outputs = mlx::core::array::make_arrays(
@@ -1927,6 +2322,9 @@ extern "C" int rumlx_prim_m5_gather_qmm_nax(
     const auto& ab = mlx_array_get_(biases_view);
     const auto& aidx = mlx_array_get_(sorted_indices);
     const auto& armap = mlx_array_get_(row_map);
+    rumlx::validate_m5_gather_qmm_inputs(
+        ax, aw, as, ab, aidx, armap, num_experts, n_out, k_in, group_size, bits, epi,
+        "[rumlx_prim_m5_gather_qmm_nax]");
     auto stream = mlx_stream_get_(s);
     const int m_sorted = aidx.shape(0);
     const int out_cols = (epi != 0) ? (n_out / 2) : n_out;
@@ -1949,6 +2347,215 @@ extern "C" int rumlx_prim_m5_gather_qmm_nax(
 }
 
 namespace rumlx {
+
+namespace {
+
+void validate_gdn_step_fused_inputs(
+    const mlx::core::array& qkv,
+    int num_k_heads,
+    int num_v_heads,
+    int key_head_dim,
+    int value_head_dim,
+    const char* ctx) {
+  if (qkv.ndim() != 3) {
+    throw std::invalid_argument(std::string(ctx) + ": qkv must be 3-D [B, L, conv_dim]");
+  }
+  if (num_k_heads <= 0 || num_v_heads <= 0 || (num_v_heads % num_k_heads) != 0) {
+    throw std::invalid_argument(
+        std::string(ctx) + ": requires Hk > 0, Hv > 0, and Hv % Hk == 0");
+  }
+  if (key_head_dim <= 0 || key_head_dim > 128 || (key_head_dim % 32) != 0 ||
+      value_head_dim <= 0 || value_head_dim > 128 || (value_head_dim % 32) != 0) {
+    throw std::invalid_argument(
+        std::string(ctx) + ": requires Dk/Dv in {32, 64, 96, 128}");
+  }
+  (void)metal_float_dtype_tag(qkv.dtype());
+  const int L = qkv.shape(1);
+  if (L > 16) {
+    throw std::invalid_argument(std::string(ctx) + ": L must be <= 16");
+  }
+  if (L > 8 && qkv.dtype() == mlx::core::float32) {
+    throw std::invalid_argument(
+        std::string(ctx) + ": L > 8 fused kernel supports bf16/fp16 (L <= 8 for f32)");
+  }
+  const int min_conv_dim = 2 * num_k_heads * key_head_dim + num_v_heads * value_head_dim;
+  if (qkv.shape(2) < min_conv_dim) {
+    throw std::invalid_argument(std::string(ctx) + ": conv_dim smaller than 2*Hk*Dk + Hv*Dv");
+  }
+}
+
+void validate_qsa_prep_inputs(
+    const mlx::core::array& q_proj,
+    const mlx::core::array& k_proj,
+    int n_heads,
+    int n_kv_heads,
+    int head_dim,
+    int rotary_dim,
+    const char* ctx) {
+  if (q_proj.ndim() < 2 || k_proj.ndim() < 2) {
+    throw std::invalid_argument(std::string(ctx) + ": q_proj/k_proj must have ndim >= 2");
+  }
+  if (n_heads <= 0 || n_kv_heads <= 0) {
+    throw std::invalid_argument(std::string(ctx) + ": requires n_heads > 0 and n_kv_heads > 0");
+  }
+  if (head_dim <= 0 || head_dim > 512) {
+    throw std::invalid_argument(std::string(ctx) + ": requires 1 <= head_dim <= 512");
+  }
+  if (rotary_dim < 0 || rotary_dim > head_dim || (rotary_dim % 2) != 0) {
+    throw std::invalid_argument(std::string(ctx) + ": invalid rotary_dim");
+  }
+  (void)metal_float_dtype_tag(q_proj.dtype());
+  if (k_proj.dtype() != q_proj.dtype()) {
+    throw std::invalid_argument(std::string(ctx) + ": k_proj dtype must match q_proj");
+  }
+}
+
+void validate_qsa_verify_sdpa_inputs(
+    const mlx::core::array& q,
+    const mlx::core::array& k,
+    const mlx::core::array& v,
+    int kv_len,
+    const char* ctx) {
+  if (q.ndim() != 4 || k.ndim() != 4 || v.ndim() != 4) {
+    throw std::invalid_argument(std::string(ctx) + ": q, k, v must be 4-D [B, H, S/T, D]");
+  }
+  (void)metal_float_dtype_tag(q.dtype());
+  if (k.dtype() != q.dtype() || v.dtype() != q.dtype()) {
+    throw std::invalid_argument(std::string(ctx) + ": k/v dtype must match q");
+  }
+  const int B = q.shape(0);
+  const int Hq = q.shape(1);
+  const int D = q.shape(3);
+  const int Hkv = k.shape(1);
+  if (D < 32 || D > 256 || (D % 32) != 0) {
+    throw std::invalid_argument(
+        std::string(ctx) + ": requires 32 <= D <= 256 and D % 32 == 0");
+  }
+  if (Hkv <= 0 || Hq <= 0 || (Hq % Hkv) != 0) {
+    throw std::invalid_argument(
+        std::string(ctx) + ": requires Hkv > 0, Hq > 0, and Hq % Hkv == 0");
+  }
+  if (kv_len < 0 || kv_len > k.shape(2) || kv_len > v.shape(2)) {
+    throw std::invalid_argument(
+        std::string(ctx) + ": requires 0 <= kv_len <= min(k.shape(2), v.shape(2))");
+  }
+  if (k.shape(0) != B || v.shape(0) != B || v.shape(1) != Hkv ||
+      k.shape(3) != D || v.shape(3) != D) {
+    throw std::invalid_argument(std::string(ctx) + ": q/k/v shape mismatch");
+  }
+}
+
+void validate_ple_params(
+    const mlx::core::array& prev_history,
+    const mlx::core::array& input_ids,
+    int num_shards,
+    int ngram_size,
+    int heads_per_ngram,
+    int head_dim,
+    bool is_quantized,
+    int bits,
+    int group_size,
+    const char* ctx) {
+  if (num_shards <= 0) {
+    throw std::invalid_argument(std::string(ctx) + ": num_shards must be > 0");
+  }
+  if (ngram_size < 2 || ngram_size > 8) {
+    throw std::invalid_argument(std::string(ctx) + ": requires 2 <= ngram_size <= 8");
+  }
+  if (heads_per_ngram <= 0 || head_dim <= 0) {
+    throw std::invalid_argument(std::string(ctx) + ": heads_per_ngram and head_dim must be > 0");
+  }
+  if (prev_history.ndim() != 2 || input_ids.ndim() != 2) {
+    throw std::invalid_argument(std::string(ctx) + ": prev_history and input_ids must be 2-D");
+  }
+  if (input_ids.dtype() != mlx::core::int32 && input_ids.dtype() != mlx::core::int64) {
+    throw std::invalid_argument(std::string(ctx) + ": input_ids must be int32 or int64");
+  }
+  if (is_quantized) {
+    if (!is_valid_sg8_bits(bits)) {
+      throw std::invalid_argument(std::string(ctx) + ": quantized bits must be in {2,3,4,5,6,8}");
+    }
+    (void)gs_to_shift(group_size);
+  }
+}
+
+void validate_dflash_select_inputs(
+    const mlx::core::array& cand,
+    const mlx::core::array& unary,
+    const mlx::core::array& proj,
+    const mlx::core::array& anchors,
+    const mlx::core::array& pcb,
+    const mlx::core::array& scb,
+    const mlx::core::array& row_params,
+    const mlx::core::array& uniforms,
+    const char* ctx) {
+  if (cand.ndim() != 3 || unary.ndim() != 3 || proj.ndim() != 3 ||
+      pcb.ndim() != 2 || scb.ndim() != 2 || anchors.ndim() < 1 ||
+      row_params.ndim() < 2 || uniforms.ndim() < 1) {
+    throw std::invalid_argument(std::string(ctx) + ": invalid input tensor ranks");
+  }
+  if (cand.shape(2) > 32) {
+    throw std::invalid_argument(std::string(ctx) + ": supports at most C <= 32 candidates");
+  }
+  (void)metal_float_dtype_tag(proj.dtype());
+  if (pcb.dtype() != proj.dtype() || scb.dtype() != proj.dtype()) {
+    throw std::invalid_argument(std::string(ctx) + ": pcb/scb dtype must match proj");
+  }
+}
+
+void validate_dflash_block_attn_inputs(
+    const mlx::core::array& q,
+    const mlx::core::array& rk,
+    const mlx::core::array& rv,
+    const mlx::core::array& pk,
+    const mlx::core::array& pv,
+    const mlx::core::array& mask,
+    const char* ctx) {
+  if (q.ndim() != 4 || rk.ndim() != 4 || rv.ndim() != 4 ||
+      pk.ndim() != 4 || pv.ndim() != 4 || mask.ndim() < 1) {
+    throw std::invalid_argument(std::string(ctx) + ": invalid input tensor ranks");
+  }
+  (void)metal_float_dtype_tag(q.dtype());
+  if (rk.dtype() != q.dtype() || rv.dtype() != q.dtype() ||
+      pk.dtype() != q.dtype() || pv.dtype() != q.dtype()) {
+    throw std::invalid_argument(std::string(ctx) + ": rk/rv/pk/pv dtype must match q");
+  }
+  if (mask.dtype() != mlx::core::bool_ && mask.dtype() != mlx::core::uint8) {
+    throw std::invalid_argument(std::string(ctx) + ": mask must be bool or uint8");
+  }
+  const int B_batch = q.shape(0);
+  const int H = q.shape(1);
+  const int B_blk = q.shape(2);
+  const int D = q.shape(3);
+  const int KV = pk.shape(1);
+  const int C = rk.shape(2);
+  if (D < 0 || D > 512) {
+    throw std::invalid_argument(std::string(ctx) + ": head_dim D must be in 0..=512");
+  }
+  if (C < 0 || rv.shape(2) != C) {
+    throw std::invalid_argument(std::string(ctx) + ": rk/rv ring capacity mismatch");
+  }
+  if (rk.shape(0) != B_batch || rv.shape(0) != B_batch ||
+      pk.shape(0) != B_batch || pv.shape(0) != B_batch ||
+      rk.shape(1) != KV || rv.shape(1) != KV || pv.shape(1) != KV ||
+      pk.shape(2) != B_blk || pv.shape(2) != B_blk ||
+      rk.shape(3) != D || rv.shape(3) != D || pk.shape(3) != D || pv.shape(3) != D) {
+    throw std::invalid_argument(std::string(ctx) + ": q/rk/rv/pk/pv shape mismatch");
+  }
+  if (B_batch > 0 && H > 0 && B_blk > 0 && D > 0) {
+    if (KV <= 0 || (H % KV) != 0) {
+      throw std::invalid_argument(std::string(ctx) + ": requires KV > 0 and H % KV == 0");
+    }
+  }
+  const size_t expected_mask_elems = static_cast<size_t>(B_batch) *
+      static_cast<size_t>(B_blk) * static_cast<size_t>(C + B_blk);
+  if (mask.size() != expected_mask_elems) {
+    throw std::invalid_argument(
+        std::string(ctx) + ": mask element count must equal B_batch * B_blk * (C + B_blk)");
+  }
+}
+
+} // namespace
 
 // ============================================================================
 // 10. Metal 3.2 Single-Launch Fused GDN Step Primitive (Task 3)
@@ -2009,6 +2616,10 @@ class RumlxGdnStepFusedPrimitive final : public RumlxMetalPrimitive {
   void eval_gpu(
       const std::vector<mlx::core::array>& inputs,
       std::vector<mlx::core::array>& outputs) override {
+    validate_gdn_step_fused_inputs(
+        inputs[0], num_k_heads_, num_v_heads_, key_head_dim_, value_head_dim_,
+        "[RumlxGdnStepFused]");
+
     auto& enc = command_encoder();
     std::vector<mlx::core::array> ins;
     ins.reserve(inputs.size());
@@ -2029,13 +2640,6 @@ class RumlxGdnStepFusedPrimitive final : public RumlxMetalPrimitive {
     const mlx::core::Dtype in_dt = ins[0].dtype();
     const char* dt_tag = metal_float_dtype_tag(in_dt);
     const bool use_l16 = (L > 8);
-    if (use_l16 && in_dt == mlx::core::float32) {
-      throw std::invalid_argument(
-          "[RumlxGdnStepFused] L > 8 fused kernel supports bf16/fp16 (L <= 8 for f32)");
-    }
-    if (L > 16) {
-      throw std::invalid_argument("[RumlxGdnStepFused] L must be <= 16");
-    }
 
     const std::string kname = std::string("rumlx_gdn_step_fused_") +
         (use_l16 ? "l16_" : "l8_") + dt_tag;
@@ -2149,6 +2753,10 @@ class RumlxQsaPrepQkMropePrimitive final : public RumlxMetalPrimitive {
   void eval_gpu(
       const std::vector<mlx::core::array>& inputs,
       std::vector<mlx::core::array>& outputs) override {
+    validate_qsa_prep_inputs(
+        inputs[0], inputs[1], n_heads_, n_kv_heads_, head_dim_, rotary_dim_,
+        "[RumlxQsaPrepQkMrope]");
+
     auto& enc = command_encoder();
     std::vector<mlx::core::array> ins;
     ins.reserve(inputs.size());
@@ -2238,6 +2846,14 @@ class RumlxQsaVerifySdpaPrimitive final : public RumlxMetalPrimitive {
   void eval_gpu(
       const std::vector<mlx::core::array>& inputs,
       std::vector<mlx::core::array>& outputs) override {
+    validate_qsa_verify_sdpa_inputs(
+        inputs[0], inputs[1], inputs[2], kv_len_, "[RumlxQsaVerifySdpa]");
+    if (inputs[1].strides()[0] < 0 || inputs[1].strides()[1] < 0 || inputs[1].strides()[2] < 0 ||
+        inputs[2].strides()[0] < 0 || inputs[2].strides()[1] < 0 || inputs[2].strides()[2] < 0) {
+      throw std::invalid_argument(
+          "[RumlxQsaVerifySdpa] keys/values strides[0..2] must be non-negative");
+    }
+
     auto& enc = command_encoder();
     mlx::core::array q = ensure_row_contiguous(inputs[0], enc);
     // Zero-copy on strided KV cache views as long as innermost head-dim stride == 1!
@@ -2415,6 +3031,10 @@ class RumlxPleHashGather16HeadPrimitive final : public RumlxMetalPrimitive {
   void eval_gpu(
       const std::vector<mlx::core::array>& inputs,
       std::vector<mlx::core::array>& outputs) override {
+    validate_ple_params(
+        inputs[0], inputs[1], num_shards_, ngram_size_, heads_per_ngram_, head_dim_,
+        is_quantized_, bits_, group_size_, "[RumlxPleHashGather16Head]");
+
     auto& enc = command_encoder();
     // inputs[0..6]: prev_history, input_ids, layer_mults, head_vocab_sizes, head_offsets, weight_scale
     // inputs[6..]: shard_weights[0..S], (if quantized: shard_scales[0..S], shard_biases[0..S])
@@ -2499,6 +3119,35 @@ class RumlxPleHashGather16HeadPrimitive final : public RumlxMetalPrimitive {
       gp.groups_per_row = 0;
       gp.flags = gflags;
 
+      // CRITICAL: Materialize all non-contiguous window shard tensors BEFORE
+      // binding `gather_kernel` PSO and buffers, because `ensure_row_contiguous`
+      // invokes MLX `copy_gpu` on the shared CommandEncoder (which overwrites
+      // the active PSO and buffer bindings!).
+      std::vector<mlx::core::array> sw_arrs;
+      std::vector<mlx::core::array> ssc_arrs;
+      std::vector<mlx::core::array> sbi_arrs;
+      sw_arrs.reserve(static_cast<size_t>(k));
+      if (!is_quantized_) {
+        for (int i = 0; i < k; ++i) {
+          sw_arrs.push_back(ensure_row_contiguous(inputs[6 + chunk_start + i], enc));
+        }
+      } else {
+        ssc_arrs.reserve(static_cast<size_t>(k));
+        sbi_arrs.reserve(static_cast<size_t>(k));
+        for (int i = 0; i < k; ++i) {
+          const int sidx = chunk_start + i;
+          sw_arrs.push_back(ensure_row_contiguous(inputs[6 + sidx], enc));
+          ssc_arrs.push_back(ensure_row_contiguous(inputs[6 + num_shards_ + sidx], enc));
+          if (has_biases_) {
+            sbi_arrs.push_back(ensure_row_contiguous(inputs[6 + 2 * num_shards_ + sidx], enc));
+          } else {
+            sbi_arrs.push_back(ssc_arrs.back());
+          }
+        }
+        gp.packed_row_bytes = sw_arrs[0].shape(1) * 4; // uint32 words -> bytes
+        gp.groups_per_row = ssc_arrs[0].shape(1);
+      }
+
       enc.set_compute_pipeline_state(gather_kernel);
       enc.set_input_array(out_rows, 0);
       enc.set_output_array(out_embeds, 1);
@@ -2507,24 +3156,15 @@ class RumlxPleHashGather16HeadPrimitive final : public RumlxMetalPrimitive {
 
       if (!is_quantized_) {
         for (int i = 0; i < 8; ++i) {
-          const int sidx = chunk_start + (i < k ? i : 0);
-          mlx::core::array sw = ensure_row_contiguous(inputs[6 + sidx], enc);
-          enc.set_input_array(sw, 4 + i);
+          enc.set_input_array(sw_arrs[static_cast<size_t>(i < k ? i : 0)], 4 + i);
         }
         enc.set_bytes(gp, 12);
       } else {
-        const mlx::core::array& first_w = inputs[6 + chunk_start];
-        const mlx::core::array& first_sc = inputs[6 + num_shards_ + chunk_start];
-        gp.packed_row_bytes = first_w.shape(1) * 4; // uint32 words -> bytes
-        gp.groups_per_row = first_sc.shape(1);
         for (int i = 0; i < 8; ++i) {
-          const int sidx = chunk_start + (i < k ? i : 0);
-          mlx::core::array sw = ensure_row_contiguous(inputs[6 + sidx], enc);
-          mlx::core::array ssc = ensure_row_contiguous(inputs[6 + num_shards_ + sidx], enc);
-          mlx::core::array sbi = ensure_row_contiguous(inputs[6 + 2 * num_shards_ + sidx], enc);
-          enc.set_input_array(sw, 4 + i);
-          enc.set_input_array(ssc, 12 + i);
-          enc.set_input_array(sbi, 20 + i);
+          const size_t slot = static_cast<size_t>(i < k ? i : 0);
+          enc.set_input_array(sw_arrs[slot], 4 + i);
+          enc.set_input_array(ssc_arrs[slot], 12 + i);
+          enc.set_input_array(sbi_arrs[slot], 20 + i);
         }
         enc.set_bytes(gp, 28);
       }
@@ -2590,6 +3230,10 @@ class RumlxDFlashSelectPrimitive final : public RumlxMetalPrimitive {
   void eval_gpu(
       const std::vector<mlx::core::array>& inputs,
       std::vector<mlx::core::array>& outputs) override {
+    validate_dflash_select_inputs(
+        inputs[0], inputs[1], inputs[2], inputs[3], inputs[4], inputs[5],
+        inputs[6], inputs[7], "[RumlxDFlashSelect]");
+
     auto& enc = command_encoder();
     std::vector<mlx::core::array> ins;
     ins.reserve(inputs.size());
@@ -2682,9 +3326,20 @@ class RumlxDFlashBlockAttnPrimitive final : public RumlxMetalPrimitive {
   void eval_gpu(
       const std::vector<mlx::core::array>& inputs,
       std::vector<mlx::core::array>& outputs) override {
+    validate_dflash_block_attn_inputs(
+        inputs[0], inputs[1], inputs[2], inputs[3], inputs[4], inputs[5],
+        "[RumlxDFlashBlockAttn]");
+    const int C = inputs[1].shape(2);
+    if (C > 0) {
+      if (inputs[1].strides()[0] < 0 || inputs[1].strides()[1] < 0 || inputs[1].strides()[2] < 0 ||
+          inputs[2].strides()[0] < 0 || inputs[2].strides()[1] < 0 || inputs[2].strides()[2] < 0) {
+        throw std::invalid_argument(
+            "[RumlxDFlashBlockAttn] rk/rv strides[0..2] must be non-negative");
+      }
+    }
+
     auto& enc = command_encoder();
     mlx::core::array q = ensure_row_contiguous(inputs[0], enc);
-    const int C = inputs[1].shape(2);
     mlx::core::array rk = (C > 0 && inputs[1].ndim() == 4 && inputs[1].strides()[3] == 1)
         ? inputs[1]
         : (C > 0 ? ensure_row_contiguous(inputs[1], enc)
@@ -2705,12 +3360,14 @@ class RumlxDFlashBlockAttnPrimitive final : public RumlxMetalPrimitive {
     const int B_blk = q.shape(2);
     const int D = q.shape(3);
     const int KV = pk.shape(1);
+    const size_t expected_mask_elems = static_cast<size_t>(B_batch) *
+        static_cast<size_t>(B_blk) * static_cast<size_t>(C + B_blk);
+    if (mask.data_size() != expected_mask_elems) {
+      throw std::invalid_argument(
+          "[RumlxDFlashBlockAttn] mask physical element count mismatch");
+    }
     if (B_batch == 0 || H == 0 || B_blk == 0 || D == 0) {
       return;
-    }
-    if (D > 512) {
-      throw std::invalid_argument(
-          "RumlxDFlashBlockAttn supports head_dim D <= 512");
     }
 
     const bool use_d256 = (D <= 256);
@@ -2807,6 +3464,9 @@ extern "C" int rumlx_prim_gdn_step_fused(
     const auto& apv = mlx_array_get_(prev_v);
     const auto& apd = mlx_array_get_(prev_decay);
     const auto& apb = mlx_array_get_(prev_beta);
+    rumlx::validate_gdn_step_fused_inputs(
+        aqkv, num_k_heads, num_v_heads, key_head_dim, value_head_dim,
+        "[rumlx_prim_gdn_step_fused]");
     auto stream = mlx_stream_get_(s);
 
     const int B = aqkv.shape(0);
@@ -2900,6 +3560,9 @@ extern "C" int rumlx_prim_qsa_prep_qk_mrope(
     const auto& aif = mlx_array_get_(inv_freq);
     const auto& acos = mlx_array_get_(cos_buf);
     const auto& asin = mlx_array_get_(sin_buf);
+    rumlx::validate_qsa_prep_inputs(
+        aqp, akp, n_heads, n_kv_heads, head_dim, rotary_dim,
+        "[rumlx_prim_qsa_prep_qk_mrope]");
     auto stream = mlx_stream_get_(s);
 
     const int B = aqp.shape(0);
@@ -2947,6 +3610,8 @@ extern "C" int rumlx_prim_qsa_verify_sdpa(
     const auto& ak = mlx_array_get_(keys);
     const auto& av = mlx_array_get_(values);
     const auto& aanc = mlx_array_get_(ancestors);
+    rumlx::validate_qsa_verify_sdpa_inputs(
+        aq, ak, av, kv_len, "[rumlx_prim_qsa_verify_sdpa]");
     auto stream = mlx_stream_get_(s);
 
     auto prim = std::make_shared<rumlx::RumlxQsaVerifySdpaPrimitive>(
@@ -3001,6 +3666,9 @@ extern "C" int rumlx_prim_ple_hash_gather_16head(
     const auto& asizes = mlx_array_get_(head_vocab_sizes);
     const auto& aoffs = mlx_array_get_(head_offsets);
     const auto& awsc = mlx_array_get_(weight_scale);
+    rumlx::validate_ple_params(
+        aprev, aids, num_shards, ngram_size, heads_per_ngram, head_dim,
+        is_quantized, bits, group_size, "[rumlx_prim_ple_hash_gather_16head]");
     auto stream = mlx_stream_get_(s);
 
     std::vector<mlx::core::array> all_inputs;
@@ -3012,20 +3680,44 @@ extern "C" int rumlx_prim_ple_hash_gather_16head(
     all_inputs.push_back(aoffs);
     all_inputs.push_back(awsc);
     for (int i = 0; i < num_shards; ++i) {
-      all_inputs.push_back(mlx_array_get_(shard_weights[i]));
+      const auto& sw = mlx_array_get_(shard_weights[i]);
+      if (sw.ndim() != 2) {
+        throw std::invalid_argument(
+            "[rumlx_prim_ple_hash_gather_16head] shard_weights must be 2-D");
+      }
+      all_inputs.push_back(sw);
     }
     mlx::core::Dtype out_dt = mlx_array_get_(shard_weights[0]).dtype();
     if (is_quantized) {
-      if (shard_scales == nullptr || shard_biases == nullptr) {
-        mlx_error("rumlx_prim_ple_hash_gather_16head: quantized shards require scales/biases");
-        return 1;
+      if (shard_scales == nullptr) {
+        throw std::invalid_argument(
+            "[rumlx_prim_ple_hash_gather_16head] quantized shards require shard_scales");
+      }
+      if (has_biases && shard_biases == nullptr) {
+        throw std::invalid_argument(
+            "[rumlx_prim_ple_hash_gather_16head] has_biases=true requires shard_biases");
       }
       out_dt = mlx_array_get_(shard_scales[0]).dtype();
       for (int i = 0; i < num_shards; ++i) {
-        all_inputs.push_back(mlx_array_get_(shard_scales[i]));
+        const auto& ssc = mlx_array_get_(shard_scales[i]);
+        if (ssc.ndim() != 2) {
+          throw std::invalid_argument(
+              "[rumlx_prim_ple_hash_gather_16head] shard_scales must be 2-D");
+        }
+        all_inputs.push_back(ssc);
       }
       for (int i = 0; i < num_shards; ++i) {
-        all_inputs.push_back(mlx_array_get_(shard_biases[i]));
+        if (has_biases || shard_biases != nullptr) {
+          const auto& sbi = mlx_array_get_(shard_biases[i]);
+          if (sbi.ndim() != 2) {
+            throw std::invalid_argument(
+                "[rumlx_prim_ple_hash_gather_16head] shard_biases must be 2-D");
+          }
+          all_inputs.push_back(sbi);
+        } else {
+          // Safe dummy alias when `!has_biases` and `shard_biases == nullptr`.
+          all_inputs.push_back(mlx_array_get_(shard_scales[i]));
+        }
       }
     }
 
@@ -3094,6 +3786,9 @@ extern "C" int rumlx_prim_dflash2_select(
     const auto& ascb = mlx_array_get_(scb);
     const auto& aparams = mlx_array_get_(row_params);
     const auto& aunif = mlx_array_get_(uniforms);
+    rumlx::validate_dflash_select_inputs(
+        acand, aunary, aproj, aanch, apcb, ascb, aparams, aunif,
+        "[rumlx_prim_dflash2_select]");
     auto stream = mlx_stream_get_(s);
 
     const int B = acand.shape(0);
@@ -3141,6 +3836,8 @@ extern "C" int rumlx_prim_dflash_block_attention(
     const auto& apk = mlx_array_get_(pk);
     const auto& apv = mlx_array_get_(pv);
     const auto& amask = mlx_array_get_(mask);
+    rumlx::validate_dflash_block_attn_inputs(
+        aq, ark, arv, apk, apv, amask, "[rumlx_prim_dflash_block_attention]");
     auto stream = mlx_stream_get_(s);
 
     auto prim = std::make_shared<rumlx::RumlxDFlashBlockAttnPrimitive>(stream, scale);
