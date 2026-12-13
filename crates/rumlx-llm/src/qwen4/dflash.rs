@@ -642,19 +642,30 @@ impl CandidateSelector {
         } else {
             draft_logits.clone()
         };
-        let logits_f32 = search_logits.astype(Dtype::Float32)?; // [B, P, valid_vocab]
         let c = (self.top_k as i32).min(valid_vocab).clamp(1, 32);
 
-        let local_cands = if c < valid_vocab {
-            ops::argpartition_axis(&logits_f32.neg()?, c - 1, -1)?
-                .slice_axis(2, 0, c)?
-                .astype(Dtype::Int32)?
+        let (local_cands, unary) = if c < valid_vocab
+            && metal_is_available()
+            && matches!(
+                search_logits.dtype(),
+                Dtype::BFloat16 | Dtype::Float16 | Dtype::Float32
+            )
+        {
+            rumlx_mlx::topk_indices_prim(&search_logits, c)?
         } else {
-            let ar = MlxArray::arange(0.0, valid_vocab as f64, 1.0, Dtype::Int32)?
-                .reshape(&[1, 1, valid_vocab])?;
-            ops::broadcast_to(&ar, &[batch, p_len, valid_vocab])?
+            let logits_f32 = search_logits.astype(Dtype::Float32)?; // [B, P, valid_vocab]
+            let lc = if c < valid_vocab {
+                ops::argpartition_axis(&logits_f32.neg()?, c - 1, -1)?
+                    .slice_axis(2, 0, c)?
+                    .astype(Dtype::Int32)?
+            } else {
+                let ar = MlxArray::arange(0.0, valid_vocab as f64, 1.0, Dtype::Int32)?
+                    .reshape(&[1, 1, valid_vocab])?;
+                ops::broadcast_to(&ar, &[batch, p_len, valid_vocab])?
+            };
+            let u = ops::take_along_axis(&logits_f32, &lc, -1)?; // [B, P, C] f32
+            (lc, u)
         };
-        let unary = ops::take_along_axis(&logits_f32, &local_cands, -1)?; // [B, P, C] f32
 
         // CRITICAL: Map local pruned-vocab indices -> global token IDs BEFORE codebook lookup,
         // predecessor chaining, and sparse q construction!
@@ -759,6 +770,7 @@ struct DFlash2Layer {
     mlp_conv: Option<GroupedDynamicCausalConv>,
     gate_proj: MaybeQuantizedLinear,
     up_proj: MaybeQuantizedLinear,
+    gate_up_fused: Option<QuantizedLinear>,
     down_proj: MaybeQuantizedLinear,
     n_heads: i32,
     n_kv_heads: i32,
@@ -798,6 +810,7 @@ impl DFlash2Layer {
             mlp_conv,
             gate_proj: MaybeQuantizedLinear::Dense(Linear::new(h, cfg.intermediate_size, false)?),
             up_proj: MaybeQuantizedLinear::Dense(Linear::new(h, cfg.intermediate_size, false)?),
+            gate_up_fused: None,
             down_proj: MaybeQuantizedLinear::Dense(Linear::new(cfg.intermediate_size, h, false)?),
             n_heads: cfg.num_attention_heads,
             n_kv_heads: cfg.num_key_value_heads,
@@ -904,6 +917,7 @@ impl DFlash2Layer {
             mlp_conv,
             gate_proj: loader.load_linear(&format!("{prefix}.mlp.gate_proj"))?,
             up_proj: loader.load_linear(&format!("{prefix}.mlp.up_proj"))?,
+            gate_up_fused: None,
             down_proj: loader.load_linear(&format!("{prefix}.mlp.down_proj"))?,
             n_heads: cfg.num_attention_heads,
             n_kv_heads: cfg.num_key_value_heads,
@@ -1081,7 +1095,15 @@ impl DFlash2Layer {
         } else {
             None
         };
-        let mlp_h = MaybeQuantizedLinear::swiglu_mlp_forward(&self.gate_proj, &self.up_proj, &n2)?;
+        let mlp_h = if let Some(ref gu) = self.gate_up_fused {
+            let gu_out = gu.forward(&n2)?;
+            let mid = gu_out.dim(2) / 2;
+            let g = gu_out.slice_axis(2, 0, mid)?;
+            let u = gu_out.slice_axis(2, mid, mid * 2)?;
+            rumlx_mlx::fused_swiglu(&g, &u)?
+        } else {
+            MaybeQuantizedLinear::swiglu_mlp_forward(&self.gate_proj, &self.up_proj, &n2)?
+        };
         let mut mlp_out = self.down_proj.forward(&mlp_h)?;
         if let (Some(conv), Some(dyn_k)) = (&self.mlp_conv, mlp_conv_dyn.as_ref()) {
             mlp_out = conv.finish(&mlp_out, dyn_k)?;
@@ -1100,6 +1122,7 @@ impl DFlash2Layer {
         ring_v: &MlxArray,
         base_fed: usize,
         ring_capacity: usize,
+        ring_wrapped: bool,
         query_positions: &MlxArray, // [B, L] Int32
         mask: &MlxArray,            // [B, 1, L, C + L] Bool
     ) -> Result<(MlxArray, MlxArray, MlxArray), MlxError> {
@@ -1205,11 +1228,17 @@ impl DFlash2Layer {
             v_noise.astype(q_dt)?
         };
 
-        // Zero-copy in-place ring block attention (NO concat!)
-        let attn = if metal_is_available()
+        // Use MLX v0.32.5 stock SDPA for `blk <= 4`, while the dynamic 128-slot ring
+        // has not wrapped, or on M5/M6 Metal 4 NAX where stock SDPA beats the custom
+        // ring kernel by 3.18x–10.1x. Retain `dflash_block_attention_prim` for M1–M4
+        // wrapped long-window blocks (`blk > 4`).
+        let use_ring_kernel = L > 4
+            && ring_wrapped
+            && !rumlx_mlx::has_metal4_nax()
+            && metal_is_available()
             && self.head_dim <= 512
-            && matches!(q_dt, Dtype::BFloat16 | Dtype::Float16 | Dtype::Float32)
-        {
+            && matches!(q_dt, Dtype::BFloat16 | Dtype::Float16 | Dtype::Float32);
+        let attn = if use_ring_kernel {
             dflash_block_attention_prim(&q, &rk_in, &rv_in, &kn_in, &vn_in, mask, self.scale)?
         } else {
             let keys = ops::concatenate(&[&rk_in, &kn_in], 2)?;
@@ -1243,7 +1272,15 @@ impl DFlash2Layer {
         } else {
             None
         };
-        let mlp_h = MaybeQuantizedLinear::swiglu_mlp_forward(&self.gate_proj, &self.up_proj, &n2)?;
+        let mlp_h = if let Some(ref gu) = self.gate_up_fused {
+            let gu_out = gu.forward(&n2)?;
+            let mid = gu_out.dim(2) / 2;
+            let g = gu_out.slice_axis(2, 0, mid)?;
+            let u = gu_out.slice_axis(2, mid, mid * 2)?;
+            rumlx_mlx::fused_swiglu(&g, &u)?
+        } else {
+            MaybeQuantizedLinear::swiglu_mlp_forward(&self.gate_proj, &self.up_proj, &n2)?
+        };
         let mut mlp_out = self.down_proj.forward(&mlp_h)?;
         if let (Some(conv), Some(dyn_k)) = (&self.mlp_conv, mlp_conv_dyn.as_ref()) {
             mlp_out = conv.finish(&mlp_out, dyn_k)?;
@@ -1265,6 +1302,13 @@ impl DFlash2Layer {
             if quantize_single_linear_q4_gs64(lin)? {
                 count += 1;
             }
+        }
+        if let Some((fused, mut views, _)) =
+            QuantizedLinear::try_concat_homogeneous(&[&self.gate_proj, &self.up_proj])?
+        {
+            self.up_proj = MaybeQuantizedLinear::Quantized(views.pop().unwrap());
+            self.gate_proj = MaybeQuantizedLinear::Quantized(views.pop().unwrap());
+            self.gate_up_fused = Some(fused);
         }
         Ok(count)
     }
@@ -1333,39 +1377,124 @@ fn quantize_single_linear_q4_gs64(lin: &mut MaybeQuantizedLinear) -> Result<bool
 // 4. Confidence Sizer & Top-Level `DFlash2DraftModel`
 // ============================================================================
 
-/// Zero-sync dynamic draft window controller for DFlash2 parallel block drafting (P1-8).
+/// Dynamic verify-window controller for DFlash2 parallel block drafting (`block=8`, P1-1).
+///
+/// Drafts the full parallel block (`draft_block_len`, up to `max_block = 7` for `block=8`,
+/// which costs only +0.14ms over `block=4`), then uses the per-position top-1 probabilities
+/// `conf_2d` emitted by `dflash2_select_prim` to truncate the target verify window to the
+/// prefix `k*` maximizing calibrated expected throughput `E[tokens(k)] / T_cost(k)`.
 #[derive(Debug, Clone)]
 pub struct DFlashConfidenceSizer {
     max_block: usize,
-    cur_block: usize,
     ema_accept_ratio: f64,
+    conf_calibration: f64,
 }
 
 impl DFlashConfidenceSizer {
-    pub fn new(max_block: usize) -> Self {
-        let max_b = max_block.clamp(2, 15);
-        Self {
-            max_block: max_b,
-            cur_block: max_b.min(7),
-            ema_accept_ratio: 0.5,
+    /// Empirical per-round latency curve (ms, verify + parallel draft) on Apple Silicon
+    /// capturing the `M=4 -> M=5` (`k=3 -> k=4`) step so low-confidence tails stay at
+    /// `k=2..3` (`M=3..4`) while high-confidence spans jump cleanly to `k=5..7` (`M=6..8`).
+    #[inline]
+    fn est_round_ms(k: usize) -> f64 {
+        match k {
+            0 => 10.5,
+            1 => 14.5,
+            2 => 15.5,
+            3 => 16.8,
+            4 => 19.2,
+            5 => 19.8,
+            6 => 20.8,
+            7 => 21.8,
+            n => 21.8 + 1.0 * ((n - 7) as f64),
         }
     }
 
-    pub fn current_draft_len(&self, limit: usize) -> usize {
-        self.cur_block.min(self.max_block).min(limit).max(1)
+    pub fn new(max_block: usize) -> Self {
+        let max_b = max_block.clamp(1, 15);
+        Self {
+            max_block: max_b,
+            ema_accept_ratio: 0.5,
+            conf_calibration: 0.92,
+        }
     }
 
-    pub fn observe(&mut self, drafted: usize, accepted: usize) {
+    /// Full parallel draft length for DFlash2 block forward (capped by `limit`).
+    pub fn draft_block_len(&self, limit: usize) -> usize {
+        self.max_block.min(limit).max(1)
+    }
+
+    /// Backward-compatible alias returning the full parallel draft length (never locks down to `k=2`).
+    pub fn current_draft_len(&self, limit: usize) -> usize {
+        self.draft_block_len(limit)
+    }
+
+    /// Selects the optimal verify prefix length `k* in [min(2, max_k)..=max_k]` from
+    /// per-position selector confidence probabilities `confs` (`P_draft(token_i)`).
+    pub fn select_verify_len(&self, confs: &[f32], max_len: usize) -> usize {
+        let max_k = confs.len().min(max_len).min(self.max_block);
+        if max_k <= 2 {
+            return max_k.max(1);
+        }
+        let min_k = 2usize.min(max_k);
+        let mut cum = 1.0f64;
+        let mut expected_toks = 1.0f64; // bonus token is always emitted
+        let mut best_k = min_k;
+        let mut best_score = -1.0f64;
+
+        for (i, &c_raw) in confs.iter().take(max_k).enumerate() {
+            let p = if c_raw.is_finite() {
+                ((c_raw as f64) * self.conf_calibration).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            cum *= p;
+            expected_toks += cum;
+            let k = i + 1;
+            if k >= min_k {
+                let score = expected_toks / Self::est_round_ms(k);
+                if score > best_score {
+                    best_score = score;
+                    best_k = k;
+                }
+            }
+        }
+        best_k
+    }
+
+    /// Updates online acceptance statistics and smooth confidence calibration factor
+    /// from the verified prefix's `confs` and actual `accepted` count.
+    pub fn observe_with_confs(&mut self, confs: Option<&[f32]>, drafted: usize, accepted: usize) {
         if drafted == 0 {
             return;
         }
         let ratio = (accepted as f64) / (drafted as f64);
         self.ema_accept_ratio = 0.8 * self.ema_accept_ratio + 0.2 * ratio;
-        if self.ema_accept_ratio > 0.72 && self.cur_block < self.max_block {
-            self.cur_block = (self.cur_block + 2).min(self.max_block);
-        } else if self.ema_accept_ratio < 0.28 && self.cur_block > 2 {
-            self.cur_block = (self.cur_block - 1).max(2);
+
+        if let Some(cs) = confs {
+            let n = cs.len().min(drafted);
+            if n > 0 {
+                let mut cum = 1.0f64;
+                let mut raw_expected = 0.0f64;
+                for &c in cs.iter().take(n) {
+                    let p = if c.is_finite() {
+                        (c as f64).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    cum *= p;
+                    raw_expected += cum;
+                }
+                if raw_expected > 0.25 {
+                    let obs_cal = ((accepted as f64) / raw_expected).clamp(0.55, 1.08);
+                    self.conf_calibration =
+                        (0.85 * self.conf_calibration + 0.15 * obs_cal).clamp(0.60, 1.05);
+                }
+            }
         }
+    }
+
+    pub fn observe(&mut self, drafted: usize, accepted: usize) {
+        self.observe_with_confs(None, drafted, accepted);
     }
 }
 
@@ -1638,7 +1767,9 @@ impl DFlash2DraftModel {
         let L = noise_embeddings.dim(1);
         let ctx_len = concat_target_hiddens.dim(1) as usize;
         let base_fed = ring_cache.fed;
+        ring_cache.ensure_capacity(base_fed + ctx_len)?;
         let capacity = ring_cache.capacity;
+        let ring_wrapped = ring_cache.is_wrapped_for(base_fed + ctx_len);
 
         let ctx = if ctx_len > 0 {
             self.hidden_norm
@@ -1718,6 +1849,7 @@ impl DFlash2DraftModel {
                 &ring_cache.values[idx],
                 base_fed,
                 capacity,
+                ring_wrapped,
                 &query_positions,
                 &full_mask,
             )?;

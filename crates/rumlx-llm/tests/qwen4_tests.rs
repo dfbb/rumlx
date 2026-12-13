@@ -4703,6 +4703,7 @@ fn test_ple_16head_gpu_hash_concat_matches_cpu_with_dedicated_ple_eos() {
         q_norm: RmsNorm::new(qsa_cfg.head_dim as usize, RmsNormConfig::qwen4(1e-6, None)).unwrap(),
         k_norm: RmsNorm::new(qsa_cfg.head_dim as usize, RmsNormConfig::qwen4(1e-6, None)).unwrap(),
         indexer: Some(sep_indexer),
+        fused_in_proj: None,
     };
     let x_qsa = ops::random_normal(&[1, 4, h_qsa], Dtype::Float32, 0.0, 0.3, None)
         .unwrap()
@@ -4717,17 +4718,38 @@ fn test_ple_16head_gpu_hash_concat_matches_cpu_with_dedicated_ple_eos() {
     })
     .unwrap();
     eval(&[&y_qsa]).unwrap();
-    assert!(
-        verify_qmm_dispatch_count(VerifyQmmKernelKind::VkGroupSg8) >= 1,
-        "mixed-carrier QSA (quant Q/K/V + BF16 separate indexer.{{q,k}}_proj) must fuse Q/K/V into VkGroupSg8"
-    );
+    if !rumlx_mlx::has_metal4_nax() {
+        assert!(
+            verify_qmm_dispatch_count(VerifyQmmKernelKind::VkGroupSg8) >= 1,
+            "mixed-carrier QSA on non-NAX must fuse Q/K/V into VkGroupSg8"
+        );
+    } else {
+        assert!(
+            verify_qmm_dispatch_count(VerifyQmmKernelKind::StockQuantizedMatmul) >= 1,
+            "mixed-carrier QSA on M5 NAX must route quantized Q/K/V to stock NAX QMM"
+        );
+    }
     assert!(
         qsa_prep_qk_mrope_fused_dispatch_count() >= 1,
         "QsaAttention::forward_with_options must hit prep_qk_mrope_fused"
     );
+    assert_eq!(
+        qsa_verify_sdpa_fused_dispatch_count(),
+        0,
+        "P0-3: contiguous QSA verify (ancestors_mask=None) must use chunked stock causal SDPA, not verify_sdpa_fused"
+    );
+    // Also verify load-time QSA fusion on mixed-carrier QSA keeps BF16 indexer separate while fusing Q/K/V!
+    let mut qsa_mixed_fused = qsa_mixed.clone();
+    assert!(qsa_mixed_fused.try_fuse_in_proj().unwrap());
+    let mut qsa_cache_f = QsaCache::new(None);
+    let y_qsa_f = with_qmm_dispatch_mode(QmmDispatchMode::VerifyFast, || {
+        qsa_mixed_fused.forward_with_options(&x_qsa, &mut qsa_cache_f, QsaRopeInput::Offset(0), 0, true)
+    })
+    .unwrap();
+    eval(&[&y_qsa_f]).unwrap();
     assert!(
-        qsa_verify_sdpa_fused_dispatch_count() >= 1,
-        "QsaAttention::forward_with_options must hit verify_sdpa_fused"
+        max_abs_diff(&y_qsa, &y_qsa_f) < 2e-2,
+        "mixed-carrier fused QKV QSA must match unfused output"
     );
 
     // 4. End-to-end `Qwen4Model` full-entry closure check (9 layers => triggers every-8-layer
@@ -4806,7 +4828,7 @@ fn test_ple_16head_gpu_hash_concat_matches_cpu_with_dedicated_ple_eos() {
         eval(&[&dec.logits]).unwrap();
         assert!(gdn_step_fused_dispatch_count() >= 1);
         assert!(qsa_prep_qk_mrope_fused_dispatch_count() >= 1);
-        assert!(qsa_verify_sdpa_fused_dispatch_count() >= 1);
+        assert_eq!(qsa_verify_sdpa_fused_dispatch_count(), 0);
         assert!(ple_gpu_hash_gather_dispatch_count() >= 1);
 
         // 4b. Deferred verify (`capture_verify=true`, L=4): compare host-ID vs zero-sync GPU-ID entry!
@@ -4824,17 +4846,24 @@ fn test_ple_16head_gpu_hash_concat_matches_cpu_with_dedicated_ple_eos() {
             .forward_tokens(&verify_toks, &mut cache_host, true, None)
             .unwrap();
         eval(&[&v_host.logits]).unwrap();
-        assert!(
-            verify_qmm_dispatch_count(VerifyQmmKernelKind::VkSwigluSg8) >= 1,
-            "Qwen4Model verify entry must hit VkSwigluSg8 on quantized shared MLP"
-        );
-        assert!(
-            verify_qmm_dispatch_count(VerifyQmmKernelKind::VkGroupSg8) >= 1,
-            "Qwen4Model verify entry must hit VkGroupSg8 on quantized GDN 4-way projections"
-        );
+        if !rumlx_mlx::has_metal4_nax() {
+            assert!(
+                verify_qmm_dispatch_count(VerifyQmmKernelKind::VkSwigluSg8) >= 1,
+                "Qwen4Model verify entry on non-NAX must hit VkSwigluSg8 on quantized shared MLP"
+            );
+            assert!(
+                verify_qmm_dispatch_count(VerifyQmmKernelKind::VkGroupSg8) >= 1,
+                "Qwen4Model verify entry on non-NAX must hit VkGroupSg8 on quantized GDN 4-way projections"
+            );
+        } else {
+            assert!(
+                verify_qmm_dispatch_count(VerifyQmmKernelKind::StockQuantizedMatmul) >= 1,
+                "Qwen4Model verify entry on M5 NAX must hit stock NAX QMM"
+            );
+        }
         assert!(gdn_step_fused_dispatch_count() >= 1);
         assert!(qsa_prep_qk_mrope_fused_dispatch_count() >= 1);
-        assert!(qsa_verify_sdpa_fused_dispatch_count() >= 1);
+        assert_eq!(qsa_verify_sdpa_fused_dispatch_count(), 0);
         assert!(ple_gpu_hash_gather_dispatch_count() >= 1);
 
         let verify_gpu_ids =
@@ -4874,10 +4903,17 @@ fn test_ple_16head_gpu_hash_concat_matches_cpu_with_dedicated_ple_eos() {
             .forward_tokens_batched(&[5u32, 9, 13, 19], &mut bcache, None)
             .unwrap();
         eval(&[&b_out.logits]).unwrap();
-        assert!(
-            verify_qmm_dispatch_count(VerifyQmmKernelKind::VkSwigluSg8) >= 1,
-            "Qwen4Model::forward_tokens_batched must hit VkSwigluSg8"
-        );
+        if !rumlx_mlx::has_metal4_nax() {
+            assert!(
+                verify_qmm_dispatch_count(VerifyQmmKernelKind::VkSwigluSg8) >= 1,
+                "Qwen4Model::forward_tokens_batched on non-NAX must hit VkSwigluSg8"
+            );
+        } else {
+            assert!(
+                verify_qmm_dispatch_count(VerifyQmmKernelKind::StockQuantizedMatmul) >= 1,
+                "Qwen4Model::forward_tokens_batched on M5 NAX must hit stock NAX QMM"
+            );
+        }
         assert!(gdn_step_fused_dispatch_count() >= 1);
         assert!(qsa_prep_qk_mrope_fused_dispatch_count() >= 1);
         assert!(ple_gpu_hash_gather_dispatch_count() >= 1);
@@ -5119,12 +5155,12 @@ fn test_dflash2_turbo_linear_only_q4_vocab_global_id_fused_selector_and_predraft
         eval(&[&sel.predecessor_codebook, &sel.successor_codebook]).unwrap();
     }
 
-    // 1. Default causal block limit is 4 even when trained block_size == 8.
-    assert_eq!(DEFAULT_CAUSAL_DFLASH2_BLOCK, 4);
+    // 1. Default causal block limit is 8 (paired with GPU conf_2d dynamic verify truncation).
+    assert_eq!(DEFAULT_CAUSAL_DFLASH2_BLOCK, 8);
     assert_eq!(
         dflash.default_causal_block_size(),
-        4,
-        "Causal DFlash2 default block window must be 4"
+        8,
+        "Causal DFlash2 default block window must be 8"
     );
 
     // 2. Linear-only Q4 quantization whitelist (GS64): MUST NOT quantize codebooks, 3D conv, or Norm!
@@ -5398,10 +5434,11 @@ fn test_dflash2_turbo_linear_only_q4_vocab_global_id_fused_selector_and_predraft
             "F32 in-place ring block_attention step {step} must match concat RotatingKvCache reference, diff={diff:.4e} cos={cos:.6}"
         );
     }
-    assert!(
-        dflash_block_attention_dispatch_count() >= 12,
-        "Zero-copy in-place ring block_attention Metal kernel must fire on every F32 layer/step (count={})",
-        dflash_block_attention_dispatch_count()
+    // P1-1: blk <= 4 uses fast stock SDPA over the dynamic ring (never slow custom ring attn)
+    assert_eq!(
+        dflash_block_attention_dispatch_count(),
+        0,
+        "blk <= 4 must use stock SDPA instead of custom dflash_block_attention"
     );
 
     let mut ref_cache = dflash.make_cache();
@@ -5433,10 +5470,10 @@ fn test_dflash2_turbo_linear_only_q4_vocab_global_id_fused_selector_and_predraft
             "BF16 Q4 in-place ring block_attention step {step} cosine similarity must exceed 0.999 (got {cos:.6})"
         );
     }
-    assert!(
-        dflash_block_attention_dispatch_count() >= 12,
-        "Zero-copy in-place ring block_attention Metal kernel must fire on every BF16 layer/step (count={})",
-        dflash_block_attention_dispatch_count()
+    assert_eq!(
+        dflash_block_attention_dispatch_count(),
+        0,
+        "blk <= 4 BF16 must use stock SDPA"
     );
 
     // 5. Async `predraft` + `adopt_predraft` + `discard_predraft` parity
@@ -5448,7 +5485,7 @@ fn test_dflash2_turbo_linear_only_q4_vocab_global_id_fused_selector_and_predraft
 
     let mut session_sync = DFlashTurboSession::new(&dflash, Some(draft_vocab.clone()), Dtype::BFloat16).unwrap();
     let mut session_pre = DFlashTurboSession::new(&dflash, Some(draft_vocab), Dtype::BFloat16).unwrap();
-    assert_eq!(session_pre.default_block_size(), 4);
+    assert_eq!(session_pre.default_block_size(), 8);
 
     let seed_ctx = ops::random_normal(&[1, 5, 2 * h_dim], Dtype::Float32, 0.0, 0.15, None)
         .unwrap()
@@ -7466,10 +7503,16 @@ fn test_carbon_p1_dflash2_msg_kernel_nvfp4_global_scale_and_mtp_replay_dispatch(
     };
 
     let fast_hits = || {
-        verify_qmm_dispatch_count(VerifyQmmKernelKind::Sg8)
-            + verify_qmm_dispatch_count(VerifyQmmKernelKind::VkGroupSg8)
-            + verify_qmm_dispatch_count(VerifyQmmKernelKind::VkSwigluSg8)
-            + verify_qmm_dispatch_count(VerifyQmmKernelKind::NaxSkinnyQmm)
+        if rumlx_mlx::has_metal4_nax() {
+            verify_qmm_dispatch_count(VerifyQmmKernelKind::StockQuantizedMatmul)
+                + verify_qmm_dispatch_count(VerifyQmmKernelKind::NaxSkinnyQmm)
+                + verify_qmm_dispatch_count(VerifyQmmKernelKind::Msg)
+        } else {
+            verify_qmm_dispatch_count(VerifyQmmKernelKind::Sg8)
+                + verify_qmm_dispatch_count(VerifyQmmKernelKind::VkGroupSg8)
+                + verify_qmm_dispatch_count(VerifyQmmKernelKind::VkSwigluSg8)
+                + verify_qmm_dispatch_count(VerifyQmmKernelKind::NaxSkinnyQmm)
+        }
     };
     let row_exact_hits = || {
         verify_qmm_dispatch_count(VerifyQmmKernelKind::RowExactQmv)
@@ -7588,4 +7631,146 @@ fn test_carbon_p1_dflash2_msg_kernel_nvfp4_global_scale_and_mtp_replay_dispatch(
             "PendingMtpCatchup::flush_into_mtp under VerifyRowExact MUST hit RowExactQmv kernels"
         );
     }
+}
+
+#[test]
+fn test_dflash2_dynamic_ring_block8_conf_sizer_and_metal_topk() {
+    use rumlx_llm::speculative::{
+        CoarseDraftHead, DEFAULT_CAUSAL_DFLASH2_BLOCK, DFlashRingCache, DFlashTurboSession,
+    };
+    use rumlx_llm::DFlashConfidenceSizer;
+    use rumlx_mlx::{
+        Dtype, GpuSamplingConfig, Linear, MaybeQuantizedEmbedding, MaybeQuantizedLinear,
+        VerifyQmmKernelKind, eval, ops, reset_topk_indices_dispatch_count,
+        reset_verify_qmm_dispatch_stats, topk_indices_dispatch_count, verify_qmm_dispatch_count,
+    };
+
+    let _guard = mlx_lock();
+    ops::random_seed(5601).unwrap();
+
+    // 1. Dynamic 128-slot ring cache (starts at 128 instead of 2064, grows cleanly 128 -> 256)
+    let h_dim = 64i32;
+    let vocab = 512i32;
+    let df_cfg = rumlx_llm::DFlash2Config {
+        hidden_size: h_dim,
+        vocab_size: vocab,
+        draft_vocab_size: None,
+        num_hidden_layers: 2,
+        num_attention_heads: 4,
+        num_key_value_heads: 2,
+        head_dim: 32,
+        intermediate_size: 128,
+        rms_norm_eps: 1e-6,
+        rope_theta: 10_000.0,
+        block_size: 8,
+        is_causal: true,
+        sliding_window: 2048,
+        use_sliding_window: true,
+        dflash_config: Some(rumlx_llm::config::DFlash2InnerConfig {
+            block_size: 8,
+            target_layer_ids: vec![0],
+            mask_token_id: (vocab - 1) as u32,
+            conv_kernel_size: 2,
+            conv_group_size: 16,
+            selector_rank: 32,
+            selector_top_k: 16,
+            output_multiplier: 1.0,
+            final_logit_softcapping: Some(30.0),
+        }),
+    };
+    let mut dflash = rumlx_llm::DFlash2DraftModel::new_synthetic(df_cfg).unwrap();
+    if let Some(ref mut sel) = dflash.candidate_selector {
+        sel.predecessor_codebook = sel.predecessor_codebook.astype(Dtype::BFloat16).unwrap();
+        sel.successor_codebook = sel.successor_codebook.astype(Dtype::BFloat16).unwrap();
+        eval(&[&sel.predecessor_codebook, &sel.successor_codebook]).unwrap();
+    }
+    let _ = dflash.quantize_linear_layers_only_q4().unwrap();
+    assert_eq!(DEFAULT_CAUSAL_DFLASH2_BLOCK, 8);
+    assert_eq!(dflash.default_causal_block_size(), 8);
+
+    let mut ring = DFlashRingCache::new(&dflash, Dtype::BFloat16).unwrap();
+    assert_eq!(
+        ring.capacity, 128,
+        "DFlashRingCache must start at 128 slots, not 2064"
+    );
+    assert_eq!(ring.max_capacity, 2064);
+    ring.ensure_capacity(140).unwrap();
+    assert_eq!(ring.capacity, 256, "ring must grow dynamically in 128-slot steps");
+    assert_eq!(ring.pos.dim(1), 256);
+
+    // 2. DFlashConfidenceSizer expected-throughput conf_2d selection (no k=2 deadlock!)
+    let mut sizer = DFlashConfidenceSizer::new(7);
+    assert_eq!(sizer.draft_block_len(32), 7);
+    let low_conf = [0.40f32, 0.30, 0.20, 0.15, 0.10, 0.10, 0.10];
+    let med_conf = [0.85f32, 0.75, 0.65, 0.35, 0.25, 0.20, 0.15];
+    let high_conf = [0.98f32, 0.97, 0.95, 0.94, 0.92, 0.90, 0.88];
+    assert_eq!(sizer.select_verify_len(&low_conf, 7), 2);
+    assert_eq!(sizer.select_verify_len(&med_conf, 7), 3);
+    assert!(
+        sizer.select_verify_len(&high_conf, 7) >= 6,
+        "high-confidence block must unlock verify_k >= 6"
+    );
+    // Even after many low-accept rounds, draft_block_len stays at 7 (never trapped at k=2)
+    for _ in 0..20 {
+        sizer.observe_with_confs(Some(&low_conf[..2]), 2, 0);
+    }
+    assert_eq!(sizer.draft_block_len(32), 7);
+
+    // 3. DFlashTurboSession draft_step (block=8 -> draft_k=7):
+    //    - NEVER routes 4-bit DFlash2 layers to Metal 3.2 `sg8` / `vk_group_sg8` / `vk_swiglu_sg8`
+    //    - Hits Metal `rumlx_topk_indices` inside CandidateSelector
+    //    - `truncate_to` cleanly narrows all draft tensors to `verify_k`
+    let emb_w = ops::random_normal(&[vocab, h_dim], Dtype::BFloat16, 0.0, 0.05, None).unwrap();
+    let embed = MaybeQuantizedEmbedding::Dense(rumlx_mlx::Embedding::from_weight(emb_w));
+    let head_w = ops::random_normal(&[vocab, h_dim], Dtype::BFloat16, 0.0, 0.05, None).unwrap();
+    let lm_head = MaybeQuantizedLinear::Dense(Linear::from_weights(head_w, None));
+    let ctx_h = ops::random_normal(&[1, 16, h_dim], Dtype::BFloat16, 0.0, 0.15, None).unwrap();
+
+    let mut sess = DFlashTurboSession::new(&dflash, None, Dtype::BFloat16).unwrap();
+    reset_verify_qmm_dispatch_stats();
+    reset_topk_indices_dispatch_count();
+    let mut draft = sess
+        .draft_step(
+            &dflash,
+            &embed,
+            &lm_head,
+            &ctx_h,
+            7,
+            7,
+            &[7],
+            &GpuSamplingConfig::default(),
+            None,
+        )
+        .unwrap();
+    eval(&[&draft.tokens_cat]).unwrap();
+    assert_eq!(
+        verify_qmm_dispatch_count(VerifyQmmKernelKind::Sg8)
+            + verify_qmm_dispatch_count(VerifyQmmKernelKind::VkGroupSg8)
+            + verify_qmm_dispatch_count(VerifyQmmKernelKind::VkSwigluSg8),
+        0,
+        "P0-2: DFlash2 4-bit backbone must NEVER route into sg8/vk_group_sg8/vk_swiglu_sg8"
+    );
+    assert!(
+        topk_indices_dispatch_count() >= 1,
+        "P1-1: DFlash2 CandidateSelector must dispatch Metal rumlx_topk_indices"
+    );
+    assert_eq!(draft.draft_k, 7);
+    draft.truncate_to(4).unwrap();
+    assert_eq!(draft.draft_k, 4);
+    assert_eq!(draft.tokens_cat.dim(0), 4);
+    assert_eq!(draft.draft_tok_arrs.len(), 4);
+    assert_eq!(draft.confidences.as_ref().unwrap().dim(1), 4);
+
+    // 4. CoarseDraftHead must also dispatch Metal `rumlx_topk_indices`
+    let ch_w = ops::random_normal(&[512, 256], Dtype::BFloat16, 0.0, 0.05, None).unwrap();
+    let ch_head = MaybeQuantizedLinear::Dense(Linear::from_weights(ch_w, None));
+    let coarse = CoarseDraftHead::build(&ch_head).unwrap().unwrap();
+    let ch_x = ops::random_normal(&[1, 256], Dtype::BFloat16, 0.0, 0.3, None).unwrap();
+    reset_topk_indices_dispatch_count();
+    let res = coarse.rescore_topk(&ch_x, &ch_head, 64).unwrap();
+    eval(&[&res.candidate_ids, &res.exact_logits]).unwrap();
+    assert!(
+        topk_indices_dispatch_count() >= 1,
+        "P1-1: CoarseDraftHead::rescore_topk must dispatch Metal rumlx_topk_indices"
+    );
 }

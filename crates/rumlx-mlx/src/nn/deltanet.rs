@@ -8,7 +8,7 @@ use crate::kernels::{
 };
 use crate::metallib::metal_is_available;
 use crate::nn::cache::{DeltaNetCache, DeltaNetDeferredVerify, DeltaNetSpeculativeSnapshot};
-use crate::nn::linear::{Linear, MaybeQuantizedLinear};
+use crate::nn::linear::{Linear, MaybeQuantizedLinear, QuantizedLinear};
 use crate::nn::norm::{OutputGateAct, RmsNormGated};
 use crate::ops;
 
@@ -113,6 +113,9 @@ pub struct GatedDeltaNetLayer {
     pub in_proj_z: MaybeQuantizedLinear,
     pub in_proj_a: MaybeQuantizedLinear,
     pub in_proj_b: MaybeQuantizedLinear,
+    /// Load-time concatenated `[in_proj_qkv, in_proj_z, in_proj_a, in_proj_b]` when all four
+    /// are homogeneous unbiased `QuantMode::Affine` projections (1 launch instead of 4!).
+    in_proj_fused: Option<QuantizedLinear>,
     /// Depthwise causal conv1d weight normalized to `[conv_dim, conv_kernel_size]`.
     pub conv1d_weight: MlxArray,
     /// Pre-cast Float32 `[conv_dim, conv_kernel_size]` weight for single-launch fused GDN step.
@@ -252,11 +255,32 @@ impl GatedDeltaNetLayer {
         };
         let dt_bias_f32 = dt_bias.astype(Dtype::Float32)?;
         let norm_weight_f32 = norm.weight.astype(Dtype::Float32)?;
+        let mut in_proj_qkv = in_proj_qkv;
+        let mut in_proj_z = in_proj_z;
+        let mut in_proj_a = in_proj_a;
+        let mut in_proj_b = in_proj_b;
+        let in_proj_fused = if let Some((fused, mut views, _)) =
+            QuantizedLinear::try_concat_homogeneous(&[
+                &in_proj_qkv,
+                &in_proj_z,
+                &in_proj_a,
+                &in_proj_b,
+            ])? {
+            in_proj_b = MaybeQuantizedLinear::Quantized(views.pop().unwrap());
+            in_proj_a = MaybeQuantizedLinear::Quantized(views.pop().unwrap());
+            in_proj_z = MaybeQuantizedLinear::Quantized(views.pop().unwrap());
+            in_proj_qkv = MaybeQuantizedLinear::Quantized(views.pop().unwrap());
+            Some(fused)
+        } else {
+            None
+        };
+
         Ok(Self {
             in_proj_qkv,
             in_proj_z,
             in_proj_a,
             in_proj_b,
+            in_proj_fused,
             conv1d_weight,
             conv1d_weight_f32,
             conv1d_weight_nlc,
@@ -283,12 +307,35 @@ impl GatedDeltaNetLayer {
         }
     }
 
-    /// Projects `(qkv, z, a, b)` together via carrier-safe [`MaybeQuantizedLinear::grouped_forward`],
-    /// fusing compatible quantized projections into single-launch `vk_group_sg8` / `row_exact_qmv`.
+    /// Returns `true` if `in_proj_{qkv,z,a,b}` were fused at load time into one
+    /// concatenated homogeneous affine `QuantizedLinear`.
+    #[inline]
+    pub fn is_in_proj_fused(&self) -> bool {
+        self.in_proj_fused.is_some()
+    }
+
+    /// Projects `(qkv, z, a, b)` together via either the load-time concatenated
+    /// homogeneous `QuantizedLinear` (1 launch across M=1, VerifyFast, and VerifyRowExact!)
+    /// or carrier-safe [`MaybeQuantizedLinear::grouped_forward`] for dense/mixed carriers.
     fn project_inputs(
         &self,
         x: &MlxArray,
     ) -> Result<(MlxArray, MlxArray, MlxArray, MlxArray), MlxError> {
+        if let Some(ref fused) = self.in_proj_fused {
+            let all = fused.forward(x)?;
+            let d_qkv = self.config.conv_dim();
+            let d_z = self.config.value_dim();
+            let d_ab = self.config.num_v_heads;
+            let o1 = d_qkv;
+            let o2 = o1 + d_z;
+            let o3 = o2 + d_ab;
+            let o4 = o3 + d_ab;
+            let qkv = all.slice_axis(-1, 0, o1)?;
+            let z = all.slice_axis(-1, o1, o2)?;
+            let a = all.slice_axis(-1, o2, o3)?;
+            let b = all.slice_axis(-1, o3, o4)?;
+            return Ok((qkv, z, a, b));
+        }
         let mut outs = MaybeQuantizedLinear::grouped_forward(
             &[
                 &self.in_proj_qkv,

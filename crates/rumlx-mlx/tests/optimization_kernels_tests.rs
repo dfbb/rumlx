@@ -2134,10 +2134,18 @@ fn test_verify_qmm_msg_sg8_nax_skinny_and_grouped_row_exact_parity() {
                     eval(&[&got]).unwrap();
 
                     let expected_kernel = if matches!(m, 2 | 4 | 8) {
-                        VerifyQmmKernelKind::Sg8
+                        if nax_on {
+                            VerifyQmmKernelKind::StockQuantizedMatmul
+                        } else {
+                            VerifyQmmKernelKind::Sg8
+                        }
                     } else if matches!(m, 12 | 16) {
-                        if nax_on && gs == 64 && matches!(bits, 4 | 5 | 6 | 8) {
-                            VerifyQmmKernelKind::NaxSkinnyQmm
+                        if nax_on {
+                            if gs == 64 && matches!(bits, 4 | 5 | 6 | 8) {
+                                VerifyQmmKernelKind::NaxSkinnyQmm
+                            } else {
+                                VerifyQmmKernelKind::StockQuantizedMatmul
+                            }
                         } else {
                             VerifyQmmKernelKind::Sg8
                         }
@@ -2154,6 +2162,24 @@ fn test_verify_qmm_msg_sg8_nax_skinny_and_grouped_row_exact_parity() {
                         diff < 2e-2,
                         "VerifyFast parity mismatch (K={k}, GS={gs}, N={n}, bits={bits}, M={m}): max_diff={diff:.4e}"
                     );
+                    // Always directly verify Metal 3.2 `verify_sg8` kernel correctness even on M5 NAX.
+                    if m == 4 && n == 2048 {
+                        let sg8_direct = rumlx_mlx::primitives::verify_sg8(
+                            &x,
+                            &ql.weight,
+                            &ql.scales,
+                            ql.biases.as_ref().unwrap(),
+                            ql.group_size,
+                            ql.bits,
+                        )
+                        .unwrap();
+                        eval(&[&sg8_direct]).unwrap();
+                        let sg8_diff = max_abs_diff(&sg8_direct, &ref_y);
+                        assert!(
+                            sg8_diff < 2e-2,
+                            "direct verify_sg8 parity mismatch (K={k}, GS={gs}, N={n}, bits={bits}): max_diff={sg8_diff:.4e}"
+                        );
+                    }
                 }
             }
         }
@@ -2185,17 +2211,27 @@ fn test_verify_qmm_msg_sg8_nax_skinny_and_grouped_row_exact_parity() {
             });
             eval(&[&got]).unwrap();
 
-            let expected_kernel = if matches!(m, 2 | 4 | 8) {
+            let expected_kernel = if matches!(m, 2 | 4) {
                 if matches!(bits, 4 | 5 | 6 | 8) {
                     VerifyQmmKernelKind::Msg
+                } else if nax_on {
+                    VerifyQmmKernelKind::StockQuantizedMatmul
+                } else {
+                    VerifyQmmKernelKind::Sg8
+                }
+            } else if m == 8 {
+                if nax_on {
+                    VerifyQmmKernelKind::StockQuantizedMatmul
                 } else {
                     VerifyQmmKernelKind::Sg8
                 }
             } else if m == 12 {
-                if nax_on && gs == 64 && matches!(bits, 4 | 5 | 6 | 8) {
-                    VerifyQmmKernelKind::NaxSkinnyQmm
-                } else if matches!(bits, 4 | 5 | 6 | 8) {
-                    VerifyQmmKernelKind::Msg
+                if nax_on {
+                    if gs == 64 && matches!(bits, 4 | 5 | 6 | 8) {
+                        VerifyQmmKernelKind::NaxSkinnyQmm
+                    } else {
+                        VerifyQmmKernelKind::StockQuantizedMatmul
+                    }
                 } else {
                     VerifyQmmKernelKind::Sg8
                 }
@@ -2347,10 +2383,39 @@ fn test_verify_qmm_msg_sg8_nax_skinny_and_grouped_row_exact_parity() {
         MaybeQuantizedLinear::grouped_forward(&[&l_q4, &l_q5, &l_dense, &l_q8], &x4).unwrap()
     });
     assert_eq!(got_mixed.len(), 4);
-    assert!(
-        verify_qmm_dispatch_count(VerifyQmmKernelKind::VkGroupSg8) >= 1,
-        "mixed grouped_forward must fuse compatible Q4+Q5 subset via VkGroupSg8"
-    );
+    if !nax_on {
+        assert!(
+            verify_qmm_dispatch_count(VerifyQmmKernelKind::VkGroupSg8) >= 1,
+            "mixed grouped_forward on non-NAX must fuse compatible Q4+Q5+Q8 subset via VkGroupSg8"
+        );
+    } else {
+        assert_eq!(
+            verify_qmm_dispatch_count(VerifyQmmKernelKind::VkGroupSg8),
+            0,
+            "M5 NAX must not route dense grouped_forward into Metal 3.2 VkGroupSg8"
+        );
+        // Directly verify `verify_group_sg8` kernel correctness even when NAX is active.
+        if let (
+            MaybeQuantizedLinear::Quantized(q4),
+            MaybeQuantizedLinear::Quantized(q5),
+            MaybeQuantizedLinear::Quantized(q8),
+        ) = (&l_q4, &l_q5, &l_q8)
+        {
+            let direct_grp = rumlx_mlx::primitives::verify_group_sg8(
+                &x4,
+                &[
+                    (&q4.weight, &q4.scales, q4.biases.as_ref().unwrap(), q4.bits),
+                    (&q5.weight, &q5.scales, q5.biases.as_ref().unwrap(), q5.bits),
+                    (&q8.weight, &q8.scales, q8.biases.as_ref().unwrap(), q8.bits),
+                ],
+                64,
+            )
+            .unwrap();
+            for (g, r) in direct_grp.iter().zip([&ref_mixed[0], &ref_mixed[1], &ref_mixed[3]]) {
+                assert!(max_abs_diff(g, r) < 2e-2);
+            }
+        }
+    }
     for (i, (g, r)) in got_mixed.iter().zip(ref_mixed.iter()).enumerate() {
         let diff = max_abs_diff(g, r);
         assert!(
@@ -2359,7 +2424,7 @@ fn test_verify_qmm_msg_sg8_nax_skinny_and_grouped_row_exact_parity() {
         );
     }
 
-    // Fused SwiGLU MLP forward (`vk_swiglu_sg8`)
+    // Fused SwiGLU MLP forward (`vk_swiglu_sg8` on non-NAX, stock NAX on M5/M6)
     let gate_m = MaybeQuantizedLinear::Quantized(make_quant_linear_gpu(2048, k, 64, 4));
     let up_m = MaybeQuantizedLinear::Quantized(make_quant_linear_gpu(2048, k, 64, 4));
     let ref_swiglu = {
@@ -2374,11 +2439,36 @@ fn test_verify_qmm_msg_sg8_nax_skinny_and_grouped_row_exact_parity() {
     let got_swiglu = with_qmm_dispatch_mode(QmmDispatchMode::VerifyFast, || {
         MaybeQuantizedLinear::swiglu_mlp_forward(&gate_m, &up_m, &x4).unwrap()
     });
-    assert_eq!(
-        verify_qmm_last_dispatched_kernel(),
-        Some(VerifyQmmKernelKind::VkSwigluSg8),
-        "swiglu_mlp_forward in VerifyFast M=4 must hit VkSwigluSg8"
-    );
+    if !nax_on {
+        assert_eq!(
+            verify_qmm_last_dispatched_kernel(),
+            Some(VerifyQmmKernelKind::VkSwigluSg8),
+            "swiglu_mlp_forward in VerifyFast M=4 on non-NAX must hit VkSwigluSg8"
+        );
+    } else {
+        assert_eq!(
+            verify_qmm_dispatch_count(VerifyQmmKernelKind::VkSwigluSg8),
+            0,
+            "M5 NAX must not route swiglu_mlp_forward into Metal 3.2 VkSwigluSg8"
+        );
+        if let (MaybeQuantizedLinear::Quantized(gq), MaybeQuantizedLinear::Quantized(uq)) =
+            (&gate_m, &up_m)
+        {
+            let sw_direct = rumlx_mlx::primitives::verify_swiglu_sg8(
+                &x4,
+                &gq.weight,
+                &gq.scales,
+                gq.biases.as_ref().unwrap(),
+                &uq.weight,
+                &uq.scales,
+                uq.biases.as_ref().unwrap(),
+                64,
+                4,
+            )
+            .unwrap();
+            assert!(max_abs_diff(&sw_direct, &ref_swiglu) < 2e-2);
+        }
+    }
     let sw_diff = max_abs_diff(&got_swiglu, &ref_swiglu);
     assert!(sw_diff < 2e-2, "vk_swiglu_sg8 mismatch: {sw_diff:.4e}");
 
@@ -2494,7 +2584,7 @@ fn test_m5_gather_qmm_nax_swiglu_row_map_and_oq_a8_whitelist_parity() {
             None,
         );
 
-        for &m in &[1i32, 3, 8, 128] {
+        for &m in &[1i32, 3, 4, 8, 64, 128] {
             let x = gpu_rand_bf16(&[1, m, k], 0.35);
             eval(&[&x]).unwrap();
 
@@ -2531,15 +2621,43 @@ fn test_m5_gather_qmm_nax_swiglu_row_map_and_oq_a8_whitelist_parity() {
                     ref_idx.to_vec_i32().unwrap(),
                     "MoE M={m} inline router indices must match standalone router_softmax_topk exactly"
                 );
+            } else if m <= 16 {
+                // P0-1: M=4..=16 MUST use 2-launch MoeRoutedDecodeVerify (never m5_gather_qmm_nax!)
+                assert!(
+                    verify_qmm_dispatch_count(VerifyQmmKernelKind::MoeRoutedDecodeVerify) >= 1,
+                    "MoE M={m} (K={k}, GS={gs}) must hit 2-launch MoeRoutedDecodeVerify"
+                );
+                assert_eq!(
+                    verify_qmm_dispatch_count(VerifyQmmKernelKind::M5GatherQmmNaxSwiglu),
+                    0,
+                    "MoE M={m} (<64) must NEVER dispatch M5GatherQmmNaxSwiglu"
+                );
+                assert_eq!(
+                    verify_qmm_dispatch_count(VerifyQmmKernelKind::M5GatherQmmNax),
+                    0,
+                    "MoE M={m} (<64) must NEVER dispatch M5GatherQmmNax"
+                );
             } else if nax_on {
                 assert!(
                     verify_qmm_dispatch_count(VerifyQmmKernelKind::M5GatherQmmNaxSwiglu) >= 1,
-                    "MoE M={m} (K={k}, GS={gs}) on M5 must hit M5GatherQmmNaxSwiglu with row_map"
+                    "MoE M={m} (K={k}, GS={gs}) on M5 Prefill must hit M5GatherQmmNaxSwiglu with row_map"
                 );
                 assert!(
                     verify_qmm_dispatch_count(VerifyQmmKernelKind::M5GatherQmmNax) >= 1,
-                    "MoE M={m} (K={k}, GS={gs}) on M5 must hit M5GatherQmmNax for down_proj"
+                    "MoE M={m} (K={k}, GS={gs}) on M5 Prefill must hit M5GatherQmmNax for down_proj"
                 );
+                // VerifyRowExact MUST suppress m5_gather_qmm_nax even at M >= 64
+                if m == 64 {
+                    reset_verify_qmm_dispatch_stats();
+                    let _ = with_qmm_dispatch_mode(QmmDispatchMode::VerifyRowExact, || {
+                        moe.forward_with_indices(&x).unwrap()
+                    });
+                    assert_eq!(
+                        verify_qmm_dispatch_count(VerifyQmmKernelKind::M5GatherQmmNaxSwiglu),
+                        0,
+                        "VerifyRowExact must never dispatch M5GatherQmmNaxSwiglu"
+                    );
+                }
             } else {
                 assert_eq!(
                     verify_qmm_dispatch_count(VerifyQmmKernelKind::M5GatherQmmNaxSwiglu),
@@ -3063,18 +3181,40 @@ fn test_gdn_single_launch_fused_matches_ops_for_sigmoid_silu_neg_exp_and_tiled_h
     let mut def_cache = DeltaNetCache::new();
     reset_verify_qmm_dispatch_stats();
     reset_gdn_step_fused_dispatch_count();
+    assert!(
+        q_layer.is_in_proj_fused(),
+        "homogeneous 4-bit GatedDeltaNetLayer in_proj_{{qkv,z,a,b}} must fuse at load time"
+    );
     let def_y1 = with_qmm_dispatch_mode(QmmDispatchMode::VerifyFast, || {
         q_layer.forward_verify_deferred(&x_w1, &mut def_cache)
     })
     .unwrap();
     eval(&[&def_y1]).unwrap();
-    assert!(
-        verify_qmm_dispatch_count(VerifyQmmKernelKind::VkGroupSg8) >= 1,
-        "GatedDeltaNetLayer 4-way projections in VerifyFast M=4 must hit VkGroupSg8"
-    );
+    if !has_metal4_nax() {
+        assert!(
+            verify_qmm_dispatch_count(VerifyQmmKernelKind::Sg8) >= 1,
+            "fused GatedDeltaNetLayer 4-way projection in VerifyFast M=4 on non-NAX must hit Sg8"
+        );
+    } else {
+        assert!(
+            verify_qmm_dispatch_count(VerifyQmmKernelKind::StockQuantizedMatmul) >= 1,
+            "fused GatedDeltaNetLayer 4-way projection on M5 NAX must hit stock NAX QMM"
+        );
+    }
     assert!(
         gdn_step_fused_dispatch_count() >= 1,
-        "GatedDeltaNetLayer::forward_verify_deferred must hit 1-launch gdn_step_fused"
+        "GatedDeltaNetLayer::forward_verify_deferred must hit gdn_step_fused"
+    );
+    let def_rec = def_cache.deferred_verify.as_ref().unwrap();
+    assert_eq!(
+        def_rec.k.dtype(),
+        Dtype::Float32,
+        "P0-4: deferred step_k MUST be Float32 to eliminate BF16 rollback drift"
+    );
+    assert_eq!(
+        def_rec.v.dtype(),
+        Dtype::Float32,
+        "P0-4: deferred step_v MUST be Float32 to eliminate BF16 rollback drift"
     );
 
     // Commit accepted=1 (retaining 2 tokens) and run second verify window (exercises in-register replay!)
@@ -3161,7 +3301,11 @@ fn test_carbon_p1_1_oq6e_real_shapes_8bit_sg8_nax_skinny_shared_mlp_af6g64() {
                 eval(&[&got]).unwrap();
 
                 let expected = if (2..=8).contains(&m) {
-                    VerifyQmmKernelKind::Sg8
+                    if nax_on {
+                        VerifyQmmKernelKind::StockQuantizedMatmul
+                    } else {
+                        VerifyQmmKernelKind::Sg8
+                    }
                 } else if nax_on {
                     VerifyQmmKernelKind::NaxSkinnyQmm
                 } else {
@@ -3172,11 +3316,13 @@ fn test_carbon_p1_1_oq6e_real_shapes_8bit_sg8_nax_skinny_shared_mlp_af6g64() {
                     Some(expected),
                     "oQ6e single dispatch mismatch (dtype={dtype:?}, N={n}, GS={gs}, bits={bits}, M={m}, nax={nax_on})"
                 );
-                assert_eq!(
-                    verify_qmm_dispatch_count(VerifyQmmKernelKind::StockQuantizedMatmul),
-                    0,
-                    "oQ6e VerifyFast MUST NOT silently fall back to StockQuantizedMatmul (N={n}, GS={gs}, bits={bits}, M={m})"
-                );
+                if !nax_on {
+                    assert_eq!(
+                        verify_qmm_dispatch_count(VerifyQmmKernelKind::StockQuantizedMatmul),
+                        0,
+                        "non-NAX VerifyFast MUST NOT fall back to StockQuantizedMatmul (N={n}, GS={gs}, bits={bits}, M={m})"
+                    );
+                }
                 let diff = max_abs_diff(&got, &ref_y);
                 assert!(
                     diff < tol,
@@ -3223,10 +3369,28 @@ fn test_carbon_p1_1_oq6e_real_shapes_8bit_sg8_nax_skinny_shared_mlp_af6g64() {
                 eval(&got_ptrs).unwrap();
 
                 if m <= 8 {
-                    assert!(
-                        verify_qmm_dispatch_count(VerifyQmmKernelKind::VkGroupSg8) >= 1,
-                        "{label} M={m} must hit VkGroupSg8"
-                    );
+                    if nax_on {
+                        assert_eq!(
+                            verify_qmm_dispatch_count(VerifyQmmKernelKind::VkGroupSg8),
+                            0,
+                            "{label} M={m} on M5 NAX must not route to VkGroupSg8"
+                        );
+                        assert_eq!(
+                            verify_qmm_dispatch_count(VerifyQmmKernelKind::StockQuantizedMatmul),
+                            group.len() as u64,
+                            "{label} M={m} on M5 NAX must hit stock NAX QMM"
+                        );
+                    } else {
+                        assert!(
+                            verify_qmm_dispatch_count(VerifyQmmKernelKind::VkGroupSg8) >= 1,
+                            "{label} M={m} on non-NAX must hit VkGroupSg8"
+                        );
+                        assert_eq!(
+                            verify_qmm_dispatch_count(VerifyQmmKernelKind::StockQuantizedMatmul),
+                            0,
+                            "{label} M={m} on non-NAX must not fall back to StockQuantizedMatmul"
+                        );
+                    }
                 } else if nax_on {
                     assert_eq!(
                         verify_qmm_dispatch_count(VerifyQmmKernelKind::NaxSkinnyQmm),
@@ -3239,11 +3403,6 @@ fn test_carbon_p1_1_oq6e_real_shapes_8bit_sg8_nax_skinny_shared_mlp_af6g64() {
                         "{label} M={m} with NAX OFF must hit 2-tile VkGroupSg8"
                     );
                 }
-                assert_eq!(
-                    verify_qmm_dispatch_count(VerifyQmmKernelKind::StockQuantizedMatmul),
-                    0,
-                    "{label} M={m} must not fall back to StockQuantizedMatmul"
-                );
                 for (i, (g, r)) in got.iter().zip(refs.iter()).enumerate() {
                     let diff = max_abs_diff(g, r);
                     assert!(
@@ -3282,16 +3441,29 @@ fn test_carbon_p1_1_oq6e_real_shapes_8bit_sg8_nax_skinny_shared_mlp_af6g64() {
             eval(&[&got]).unwrap();
 
             if m <= 8 {
-                assert_eq!(
-                    verify_qmm_dispatch_count(VerifyQmmKernelKind::VkSwigluSg8),
-                    1,
-                    "8-bit GS128 N=512 SharedMlp M={m} must hit VkSwigluSg8"
-                );
-                assert_eq!(
-                    verify_qmm_dispatch_count(VerifyQmmKernelKind::Sg8),
-                    1,
-                    "8-bit GS128 SharedMlp down_proj M={m} must hit Sg8"
-                );
+                if nax_on {
+                    assert_eq!(
+                        verify_qmm_dispatch_count(VerifyQmmKernelKind::VkSwigluSg8),
+                        0,
+                        "M5 NAX must not route SharedMlp M={m} to Metal 3.2 VkSwigluSg8"
+                    );
+                    assert_eq!(
+                        verify_qmm_dispatch_count(VerifyQmmKernelKind::StockQuantizedMatmul),
+                        3,
+                        "8-bit GS128 N=512 SharedMlp M={m} on M5 NAX must hit stock NAX QMM"
+                    );
+                } else {
+                    assert_eq!(
+                        verify_qmm_dispatch_count(VerifyQmmKernelKind::VkSwigluSg8),
+                        1,
+                        "8-bit GS128 N=512 SharedMlp M={m} on non-NAX must hit VkSwigluSg8"
+                    );
+                    assert_eq!(
+                        verify_qmm_dispatch_count(VerifyQmmKernelKind::Sg8),
+                        1,
+                        "8-bit GS128 SharedMlp down_proj M={m} on non-NAX must hit Sg8"
+                    );
+                }
             } else if nax_on {
                 assert_eq!(
                     verify_qmm_dispatch_count(VerifyQmmKernelKind::NaxSkinnyQmm),
@@ -3310,11 +3482,13 @@ fn test_carbon_p1_1_oq6e_real_shapes_8bit_sg8_nax_skinny_shared_mlp_af6g64() {
                     "8-bit GS128 SharedMlp down_proj M={m} with NAX OFF must hit 2-tile Sg8"
                 );
             }
-            assert_eq!(
-                verify_qmm_dispatch_count(VerifyQmmKernelKind::StockQuantizedMatmul),
-                0,
-                "8-bit GS128 N=512 SharedMlp M={m} must never fall back to StockQuantizedMatmul"
-            );
+            if !nax_on {
+                assert_eq!(
+                    verify_qmm_dispatch_count(VerifyQmmKernelKind::StockQuantizedMatmul),
+                    0,
+                    "8-bit GS128 N=512 SharedMlp M={m} on non-NAX must never fall back to StockQuantizedMatmul"
+                );
+            }
             let diff = max_abs_diff(&got, &ref_out);
             assert!(
                 diff < 2.5e-2,
@@ -3400,30 +3574,15 @@ fn test_carbon_p1_1_oq6e_real_shapes_8bit_sg8_nax_skinny_shared_mlp_af6g64() {
                 };
                 eval(&[&got.hidden]).unwrap();
 
-                if nax_on {
-                    assert!(
-                        verify_qmm_dispatch_count(VerifyQmmKernelKind::M5GatherQmmNaxSwiglu) >= 1,
-                        "MoeLayer M={m} must hit M5GatherQmmNaxSwiglu"
-                    );
-                    if m <= 8 {
-                        assert_eq!(
-                            verify_qmm_dispatch_count(VerifyQmmKernelKind::VkSwigluSg8),
-                            1,
-                            "MoeLayer peeled shared_expert M={m} (use_vf={use_vf}) must hit VkSwigluSg8"
-                        );
-                    } else {
-                        assert_eq!(
-                            verify_qmm_dispatch_count(VerifyQmmKernelKind::NaxSkinnyQmm),
-                            3,
-                            "MoeLayer peeled shared_expert M={m} (use_vf={use_vf}) must hit NaxSkinnyQmm"
-                        );
-                    }
-                    assert_eq!(
-                        verify_qmm_dispatch_count(VerifyQmmKernelKind::StockQuantizedMatmul),
-                        0,
-                        "MoeLayer peeled shared_expert M={m} (use_vf={use_vf}) must not fall back to stock QMM"
-                    );
-                }
+                assert!(
+                    verify_qmm_dispatch_count(VerifyQmmKernelKind::MoeRoutedDecodeVerify) >= 1,
+                    "MoeLayer M={m} (<=16) must fold shared_expert into 2-launch MoeRoutedDecodeVerify"
+                );
+                assert_eq!(
+                    verify_qmm_dispatch_count(VerifyQmmKernelKind::M5GatherQmmNaxSwiglu),
+                    0,
+                    "MoeLayer M={m} (<64) must never dispatch M5GatherQmmNaxSwiglu"
+                );
                 let diff = max_abs_diff(&got.hidden, &ref_total);
                 assert!(
                     diff < 3e-2,
@@ -4349,5 +4508,252 @@ fn test_carbon_p1_6_dflash2_greedy_logq_and_cpp_ffi_boundary_guards() {
             neg_failed,
             "dflash_block_attention_prim must reject negative rk strides"
         );
+    }
+}
+
+#[test]
+fn test_rumlx_topk_indices_exact_parity_and_dispatch() {
+    use rumlx_mlx::{
+        reset_topk_indices_dispatch_count, topk_indices_dispatch_count, topk_indices_prim,
+    };
+
+    let _guard = init_test_mlx();
+    ops::random_seed(20261220).unwrap();
+
+    // Helper: CPU exact top-K reference (descending value, ascending index tie-break, NaN last)
+    let cpu_topk = |vals: &[f32], k: usize| -> (Vec<i32>, Vec<f32>) {
+        let mut pairs: Vec<(f32, i32)> = vals
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| (v, i as i32))
+            .collect();
+        pairs.sort_by(|a, b| match (a.0.is_nan(), b.0.is_nan()) {
+            (true, true) => a.1.cmp(&b.1),
+            (true, false) => std::cmp::Ordering::Greater,
+            (false, true) => std::cmp::Ordering::Less,
+            (false, false) => b
+                .0
+                .partial_cmp(&a.0)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.1.cmp(&b.1)),
+        });
+        pairs.truncate(k);
+        (
+            pairs.iter().map(|p| p.1).collect(),
+            pairs.iter().map(|p| p.0).collect(),
+        )
+    };
+
+    // 1. Small 1-stage (V=500, K=32), 3D DFlash2 shape ([1, 7, 148608], K=16),
+    //    and 2D CoarseDraftHead shape ([1, 248320], K=64) across BF16, FP16, F32!
+    let cases: &[(&[i32], i32, Dtype)] = &[
+        (&[2, 3, 500], 32, Dtype::Float32),
+        (&[2, 3, 500], 32, Dtype::BFloat16),
+        (&[1, 7, 148_608], 16, Dtype::BFloat16),
+        (&[1, 248_320], 64, Dtype::BFloat16),
+        (&[1, 248_320], 64, Dtype::Float16),
+    ];
+
+    for &(shape, k, dt) in cases {
+        let x = ops::random_normal(shape, dt, 0.0, 2.5, None).unwrap();
+        eval(&[&x]).unwrap();
+
+        reset_topk_indices_dispatch_count();
+        let (got_idx, got_val) = topk_indices_prim(&x, k).unwrap();
+        eval(&[&got_idx, &got_val]).unwrap();
+        assert_eq!(
+            topk_indices_dispatch_count(),
+            1,
+            "topk_indices_prim must record dispatch for shape={shape:?} k={k} dt={dt:?}"
+        );
+        let mut expected_shape = shape.to_vec();
+        *expected_shape.last_mut().unwrap() = k;
+        assert_eq!(got_idx.shape(), expected_shape);
+        assert_eq!(got_val.shape(), expected_shape);
+        assert_eq!(got_idx.dtype(), Dtype::Int32);
+        assert_eq!(got_val.dtype(), Dtype::Float32);
+
+        let v = *shape.last().unwrap() as usize;
+        let rows = x.size() / v;
+        let x_f32 = x.astype(Dtype::Float32).unwrap().to_vec_f32().unwrap();
+        let g_idx = got_idx.to_vec_i32().unwrap();
+        let g_val = got_val.to_vec_f32().unwrap();
+        for r in 0..rows {
+            let (ref_i, ref_v) = cpu_topk(&x_f32[r * v..(r + 1) * v], k as usize);
+            let ri = &g_idx[r * k as usize..(r + 1) * k as usize];
+            let rv = &g_val[r * k as usize..(r + 1) * k as usize];
+            assert_eq!(
+                ri,
+                ref_i.as_slice(),
+                "topk_indices mismatch (shape={shape:?}, k={k}, dt={dt:?}, row={r})"
+            );
+            assert_eq!(
+                rv,
+                ref_v.as_slice(),
+                "topk_values mismatch (shape={shape:?}, k={k}, dt={dt:?}, row={r})"
+            );
+        }
+    }
+
+    // 2. Adversarial monotonic ascending array [0..4096], ties, and NaN resilience
+    let mut adv: Vec<f32> = (0..4096).map(|i| i as f32).collect();
+    adv[100] = 5000.0;
+    adv[2000] = 5000.0; // tie with 100 -> 100 must win before 2000
+    adv[3000] = f32::NAN;
+    let x_adv = MlxArray::from_slice_f32(&adv, &[1, 4096]).unwrap();
+    let (gi, gv) = topk_indices_prim(&x_adv, 64).unwrap();
+    eval(&[&gi, &gv]).unwrap();
+    let (ref_i, ref_v) = cpu_topk(&adv, 64);
+    assert_eq!(gi.to_vec_i32().unwrap(), ref_i);
+    assert_eq!(gv.to_vec_f32().unwrap(), ref_v);
+
+    // 3. Invalid k rejected cleanly
+    assert!(topk_indices_prim(&x_adv, 0).is_err());
+    assert!(topk_indices_prim(&x_adv, 65).is_err());
+}
+
+#[test]
+fn test_gdn_step_fused_fp32_deferred_rollback_zero_drift() {
+    let _guard = init_test_mlx();
+    ops::random_seed(20261221).unwrap();
+
+    // Real Qwen4-35B GDN head geometry (Hk=16, Hv=32, Dk=128, Dv=128) with homogeneous
+    // 8-bit GS64 fused in_proj + VerifyRowExact: 8 rounds of M=4 deferred verify + rollback
+    // (accepting 0/1/2 tokens) MUST match M=1 serial decode with 0.000e0 exact FP32 state!
+    let cfg = GatedDeltaNetConfig {
+        hidden_size: 512,
+        num_k_heads: 16,
+        num_v_heads: 32,
+        key_head_dim: 128,
+        value_head_dim: 128,
+        conv_kernel_size: 4,
+        rms_norm_eps: 1e-6,
+        gate_act: OutputGateAct::Sigmoid,
+    };
+    let rand_u = |shape: &[i32], lo: f32, hi: f32, dt: Dtype| -> MlxArray {
+        ops::random_uniform(&MlxArray::from_f32(lo), &MlxArray::from_f32(hi), shape, dt, None)
+            .unwrap()
+    };
+    let layer = GatedDeltaNetLayer::from_parts_with_options(
+        cfg,
+        MaybeQuantizedLinear::Quantized(make_quant_linear_gpu(cfg.conv_dim(), 512, 64, 8)),
+        MaybeQuantizedLinear::Quantized(make_quant_linear_gpu(cfg.value_dim(), 512, 64, 8)),
+        MaybeQuantizedLinear::Quantized(make_quant_linear_gpu(cfg.num_v_heads, 512, 64, 8)),
+        MaybeQuantizedLinear::Quantized(make_quant_linear_gpu(cfg.num_v_heads, 512, 64, 8)),
+        rand_u(&[cfg.conv_dim(), 4], -0.2, 0.2, Dtype::Float32),
+        rand_u(&[cfg.num_v_heads], -2.0, -0.5, Dtype::Float32),
+        rand_u(&[cfg.num_v_heads], -0.5, 0.5, Dtype::Float32),
+        RmsNormGated::from_weight(
+            rand_u(&[128], 0.8, 1.2, Dtype::Float32),
+            cfg.rms_norm_eps,
+            OutputGateAct::Sigmoid,
+        ),
+        MaybeQuantizedLinear::Quantized(make_quant_linear_gpu(512, cfg.value_dim(), 64, 8)),
+        false,
+        false,
+    )
+    .unwrap();
+    assert!(
+        layer.is_in_proj_fused(),
+        "homogeneous 8-bit GS64 GDN in_proj must fuse at load time"
+    );
+
+    let mut serial_cache = DeltaNetCache::new();
+    let mut verify_cache = DeltaNetCache::new();
+
+    // Run 8 speculative rounds with varying accepted counts (including acc=0 worst-case rollback!)
+    let accepted_plan = [0usize, 1, 2, 0, 3, 1, 0, 2];
+    for (round, &acc) in accepted_plan.iter().enumerate() {
+        let x_win = rand_u(&[1, 4, 512], -0.35, 0.35, Dtype::BFloat16);
+        eval(&[&x_win]).unwrap();
+
+        let y_ver = with_qmm_dispatch_mode(QmmDispatchMode::VerifyRowExact, || {
+            layer.forward_verify_deferred(&x_win, &mut verify_cache)
+        })
+        .unwrap();
+        let rec = verify_cache.deferred_verify.as_ref().unwrap();
+        assert_eq!(rec.k.dtype(), Dtype::Float32);
+        assert_eq!(rec.v.dtype(), Dtype::Float32);
+        verify_cache.commit_deferred(acc).unwrap();
+
+        // Advance serial M=1 cache by exact `acc + 1` accepted tokens
+        let mut serial_outs = Vec::with_capacity(acc + 1);
+        for t in 0..=(acc as i32) {
+            let xt = x_win.slice_axis(1, t, t + 1).unwrap().contiguous().unwrap();
+            let ys = layer.forward(&xt, &mut serial_cache).unwrap();
+            serial_outs.push(ys);
+        }
+        let s_refs: Vec<&MlxArray> = serial_outs.iter().collect();
+        let y_ser = if s_refs.len() == 1 {
+            s_refs[0].clone()
+        } else {
+            ops::concatenate(&s_refs, 1).unwrap()
+        };
+        let y_ver_acc = y_ver.slice_axis(1, 0, (acc + 1) as i32).unwrap();
+        let st_ver = verify_cache.state.as_ref().unwrap().clone();
+        let st_ser = serial_cache.state.as_ref().unwrap().clone();
+        eval(&[&y_ver_acc, &y_ser, &st_ver, &st_ser]).unwrap();
+
+        let y_diff = max_abs_diff(&y_ver_acc, &y_ser);
+        let st_diff = max_abs_diff(&st_ver, &st_ser);
+        assert_eq!(
+            y_diff, 0.0,
+            "GDN FP32 deferred verify output drift at round {round} (acc={acc}): diff={y_diff:.4e}"
+        );
+        assert_eq!(
+            st_diff, 0.0,
+            "GDN FP32 deferred rollback state drift at round {round} (acc={acc}): diff={st_diff:.4e}"
+        );
+    }
+}
+
+#[test]
+fn test_row_exact_qmv_multirow_weight_sharing_bit_exact() {
+    let _guard = init_test_mlx();
+    ops::random_seed(20261222).unwrap();
+
+    // Test multi-row weight-sharing row_exact_qmv across r1 (N=512), r2 (4-bit N=2048),
+    // and r4 (6/8-bit N=2048), including non-divisible row counts M in {2, 3, 4, 5, 7, 8}!
+    let k = 2048i32;
+    for &(n, bits) in &[(512i32, 8i32), (2048, 4), (2048, 6), (2048, 8)] {
+        let ql = make_quant_linear_gpu(n, k, 64, bits);
+        for &m in &[2i32, 3, 4, 5, 7, 8] {
+            let xm = gpu_rand_bf16(&[1, m, k], 0.35);
+            eval(&[&xm]).unwrap();
+
+            reset_verify_qmm_dispatch_stats();
+            let got = with_qmm_dispatch_mode(QmmDispatchMode::VerifyRowExact, || {
+                ql.forward(&xm).unwrap()
+            });
+            eval(&[&got]).unwrap();
+            assert_eq!(
+                verify_qmm_last_dispatched_kernel(),
+                Some(VerifyQmmKernelKind::RowExactQmv),
+                "VerifyRowExact M={m} N={n} bits={bits} must hit RowExactQmv"
+            );
+
+            for r in 0..m {
+                let x1 = xm.slice_axis(1, r, r + 1).unwrap().contiguous().unwrap();
+                let ref1 = stock_qmm_ref(&ql, &x1);
+                let got1 = got.slice_axis(1, r, r + 1).unwrap().contiguous().unwrap();
+                eval(&[&ref1, &got1]).unwrap();
+                let gb: Vec<u32> = got1
+                    .to_vec_f32()
+                    .unwrap()
+                    .into_iter()
+                    .map(f32::to_bits)
+                    .collect();
+                let rb: Vec<u32> = ref1
+                    .to_vec_f32()
+                    .unwrap()
+                    .into_iter()
+                    .map(f32::to_bits)
+                    .collect();
+                assert_eq!(
+                    gb, rb,
+                    "multi-row row_exact_qmv NOT 0-ULP bit-exact (N={n}, bits={bits}, M={m}, row={r})"
+                );
+            }
+        }
     }
 }

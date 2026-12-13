@@ -1699,6 +1699,35 @@ fn ingest_raw_keys_with_meta(
 // QsaAttention
 // ============================================================================
 
+/// Load-time concatenated homogeneous affine quantized input projection for [`QsaAttention`].
+#[derive(Debug, Clone)]
+pub enum QsaFusedInProj {
+    /// Homogeneous `[q_proj, k_proj, v_proj]` (used when `indexer` is absent or mixed-carrier BF16).
+    Qkv {
+        fused: rumlx_mlx::QuantizedLinear,
+        q_dim: i32,
+        k_dim: i32,
+        v_dim: i32,
+    },
+    /// Homogeneous `[q_proj, k_proj, v_proj, index_qk_proj]` in a single launch.
+    QkvIdxFused {
+        fused: rumlx_mlx::QuantizedLinear,
+        q_dim: i32,
+        k_dim: i32,
+        v_dim: i32,
+        idx_dim: i32,
+    },
+    /// Homogeneous `[q_proj, k_proj, v_proj, indexer.q_proj, indexer.k_proj]` in a single launch.
+    QkvIdxSep {
+        fused: rumlx_mlx::QuantizedLinear,
+        q_dim: i32,
+        k_dim: i32,
+        v_dim: i32,
+        idx_q_dim: i32,
+        idx_k_dim: i32,
+    },
+}
+
 /// Qwen Sparse Attention (QSA) layer (`self_attn`).
 #[derive(Debug, Clone)]
 pub struct QsaAttention {
@@ -1717,6 +1746,7 @@ pub struct QsaAttention {
     pub q_norm: RmsNorm,
     pub k_norm: RmsNorm,
     pub indexer: Option<QsaIndexer>,
+    pub fused_in_proj: Option<QsaFusedInProj>,
 }
 
 impl QsaAttention {
@@ -1776,6 +1806,7 @@ impl QsaAttention {
             q_norm,
             k_norm,
             indexer,
+            fused_in_proj: None,
         })
     }
 
@@ -1826,7 +1857,7 @@ impl QsaAttention {
             None
         };
 
-        Ok(Self {
+        let mut attn = Self {
             n_heads,
             n_kv_heads,
             head_dim,
@@ -1841,7 +1872,99 @@ impl QsaAttention {
             q_norm,
             k_norm,
             indexer,
-        })
+            fused_in_proj: None,
+        };
+        let _ = attn.try_fuse_in_proj()?;
+        Ok(attn)
+    }
+
+    /// Attempts load-time concatenation of homogeneous unbiased `QuantMode::Affine`
+    /// `{q_proj, k_proj, v_proj}` (plus `indexer` projections when also homogeneous!)
+    /// into a single `QuantizedLinear`, replacing individual fields with zero-copy views.
+    ///
+    /// Mixed carriers (e.g. GGUF BF16 indexer with quantized Q/K/V) cleanly retain
+    /// independent indexer projection while still fusing homogeneous Q/K/V!
+    pub fn try_fuse_in_proj(&mut self) -> Result<bool, MlxError> {
+        if let Some(ref mut idx) = self.indexer {
+            match &mut idx.projection {
+                QsaIndexerProjection::Fused(idx_qk) => {
+                    if let Some((fused, mut views, dims)) =
+                        rumlx_mlx::QuantizedLinear::try_concat_homogeneous(&[
+                            &self.q_proj,
+                            &self.k_proj,
+                            &self.v_proj,
+                            idx_qk,
+                        ])?
+                    {
+                        *idx_qk = MaybeQuantizedLinear::Quantized(views.pop().unwrap());
+                        self.v_proj = MaybeQuantizedLinear::Quantized(views.pop().unwrap());
+                        self.k_proj = MaybeQuantizedLinear::Quantized(views.pop().unwrap());
+                        self.q_proj = MaybeQuantizedLinear::Quantized(views.pop().unwrap());
+                        self.fused_in_proj = Some(QsaFusedInProj::QkvIdxFused {
+                            fused,
+                            q_dim: dims[0],
+                            k_dim: dims[1],
+                            v_dim: dims[2],
+                            idx_dim: dims[3],
+                        });
+                        return Ok(true);
+                    }
+                }
+                QsaIndexerProjection::Separate { q_proj, k_proj } => {
+                    if let Some((fused, mut views, dims)) =
+                        rumlx_mlx::QuantizedLinear::try_concat_homogeneous(&[
+                            &self.q_proj,
+                            &self.k_proj,
+                            &self.v_proj,
+                            q_proj,
+                            k_proj,
+                        ])?
+                    {
+                        *k_proj = MaybeQuantizedLinear::Quantized(views.pop().unwrap());
+                        *q_proj = MaybeQuantizedLinear::Quantized(views.pop().unwrap());
+                        self.v_proj = MaybeQuantizedLinear::Quantized(views.pop().unwrap());
+                        self.k_proj = MaybeQuantizedLinear::Quantized(views.pop().unwrap());
+                        self.q_proj = MaybeQuantizedLinear::Quantized(views.pop().unwrap());
+                        self.fused_in_proj = Some(QsaFusedInProj::QkvIdxSep {
+                            fused,
+                            q_dim: dims[0],
+                            k_dim: dims[1],
+                            v_dim: dims[2],
+                            idx_q_dim: dims[3],
+                            idx_k_dim: dims[4],
+                        });
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+
+        if let Some((fused, mut views, dims)) =
+            rumlx_mlx::QuantizedLinear::try_concat_homogeneous(&[
+                &self.q_proj,
+                &self.k_proj,
+                &self.v_proj,
+            ])?
+        {
+            self.v_proj = MaybeQuantizedLinear::Quantized(views.pop().unwrap());
+            self.k_proj = MaybeQuantizedLinear::Quantized(views.pop().unwrap());
+            self.q_proj = MaybeQuantizedLinear::Quantized(views.pop().unwrap());
+            self.fused_in_proj = Some(QsaFusedInProj::Qkv {
+                fused,
+                q_dim: dims[0],
+                k_dim: dims[1],
+                v_dim: dims[2],
+            });
+            return Ok(true);
+        }
+
+        self.fused_in_proj = None;
+        Ok(false)
+    }
+
+    #[inline]
+    pub fn is_in_proj_fused(&self) -> bool {
+        self.fused_in_proj.is_some()
     }
 
     #[allow(non_snake_case)]
@@ -1872,6 +1995,112 @@ impl QsaAttention {
     ) -> Result<(MlxArray, MlxArray, MlxArray, Option<(MlxArray, MlxArray)>), MlxError> {
         let shape = x.shape();
         let (B, S) = (shape[0], shape[1]);
+
+        if let Some(ref fused_in) = self.fused_in_proj {
+            match (fused_in, &self.indexer) {
+                (
+                    QsaFusedInProj::QkvIdxFused {
+                        fused,
+                        q_dim,
+                        k_dim,
+                        v_dim,
+                        idx_dim,
+                    },
+                    Some(idx),
+                ) => {
+                    let all = fused.forward(x)?;
+                    let o1 = *q_dim;
+                    let o2 = o1 + *k_dim;
+                    let o3 = o2 + *v_dim;
+                    let o4 = o3 + *idx_dim;
+                    let q = all.slice_axis(-1, 0, o1)?;
+                    let k = all.slice_axis(-1, o1, o2)?;
+                    let v = all.slice_axis(-1, o2, o3)?;
+                    let split = idx.n_heads * idx.head_dim;
+                    let idx_q = all
+                        .slice_axis(-1, o3, o3 + split)?
+                        .reshape(&[B, S, idx.n_heads, idx.head_dim])?;
+                    let idx_k = all
+                        .slice_axis(-1, o3 + split, o4)?
+                        .reshape(&[B, S, idx.head_dim])?;
+                    return Ok((q, k, v, Some((idx_q, idx_k))));
+                }
+                (
+                    QsaFusedInProj::QkvIdxSep {
+                        fused,
+                        q_dim,
+                        k_dim,
+                        v_dim,
+                        idx_q_dim,
+                        idx_k_dim,
+                    },
+                    Some(idx),
+                ) => {
+                    let all = fused.forward(x)?;
+                    let o1 = *q_dim;
+                    let o2 = o1 + *k_dim;
+                    let o3 = o2 + *v_dim;
+                    let o4 = o3 + *idx_q_dim;
+                    let o5 = o4 + *idx_k_dim;
+                    let q = all.slice_axis(-1, 0, o1)?;
+                    let k = all.slice_axis(-1, o1, o2)?;
+                    let v = all.slice_axis(-1, o2, o3)?;
+                    let idx_q = all
+                        .slice_axis(-1, o3, o4)?
+                        .reshape(&[B, S, idx.n_heads, idx.head_dim])?;
+                    let idx_k = all
+                        .slice_axis(-1, o4, o5)?
+                        .reshape(&[B, S, idx.head_dim])?;
+                    return Ok((q, k, v, Some((idx_q, idx_k))));
+                }
+                (
+                    QsaFusedInProj::Qkv {
+                        fused,
+                        q_dim,
+                        k_dim,
+                        v_dim,
+                    },
+                    idx_opt,
+                ) => {
+                    let all = fused.forward(x)?;
+                    let o1 = *q_dim;
+                    let o2 = o1 + *k_dim;
+                    let o3 = o2 + *v_dim;
+                    let q = all.slice_axis(-1, 0, o1)?;
+                    let k = all.slice_axis(-1, o1, o2)?;
+                    let v = all.slice_axis(-1, o2, o3)?;
+                    let idx_out = match idx_opt {
+                        None => None,
+                        Some(idx) => match &idx.projection {
+                            QsaIndexerProjection::Fused(idx_qk) => {
+                                let out = idx_qk.forward(x)?;
+                                let split = idx.n_heads * idx.head_dim;
+                                let idx_q = out
+                                    .slice_axis(2, 0, split)?
+                                    .reshape(&[B, S, idx.n_heads, idx.head_dim])?;
+                                let idx_k = out
+                                    .slice_axis(2, split, out.dim(2))?
+                                    .reshape(&[B, S, idx.head_dim])?;
+                                Some((idx_q, idx_k))
+                            }
+                            QsaIndexerProjection::Separate { q_proj, k_proj } => {
+                                let mut outs =
+                                    MaybeQuantizedLinear::grouped_forward(&[q_proj, k_proj], x)?;
+                                let idx_k = outs.pop().unwrap().reshape(&[B, S, idx.head_dim])?;
+                                let idx_q = outs
+                                    .pop()
+                                    .unwrap()
+                                    .reshape(&[B, S, idx.n_heads, idx.head_dim])?;
+                                Some((idx_q, idx_k))
+                            }
+                        },
+                    };
+                    return Ok((q, k, v, idx_out));
+                }
+                _ => {}
+            }
+        }
+
         match &self.indexer {
             None => {
                 let mut outs = MaybeQuantizedLinear::grouped_forward(
@@ -2051,7 +2280,7 @@ impl QsaAttention {
             (QsaKvStorage::Full(kv), None) => {
                 let (keys, values) = kv.update_and_fetch(&k, &v)?;
                 let kv_len = keys.dim(2);
-                if (S <= 32 || ancestors_mask.is_some())
+                if ancestors_mask.is_some()
                     && (32..=256).contains(&self.head_dim)
                     && self.head_dim % 32 == 0
                 {
@@ -2059,6 +2288,17 @@ impl QsaAttention {
                 } else if S == 1 {
                     fast::scaled_dot_product_attention(
                         &q, &keys, &values, self.scale, "", None, None,
+                    )?
+                } else if S <= 32 && ancestors_mask.is_none() {
+                    chunked_causal_verify_sdpa(
+                        &q,
+                        &keys,
+                        &values,
+                        self.scale,
+                        self.n_heads,
+                        self.n_kv_heads,
+                        rumlx_mlx::current_qmm_dispatch_mode()
+                            == rumlx_mlx::QmmDispatchMode::VerifyRowExact,
                     )?
                 } else if offset == 0 && ancestors_mask.is_none() {
                     fast::scaled_dot_product_attention(
@@ -2224,14 +2464,49 @@ impl QsaAttention {
                 (q, k, v, idx_qk.map(|(_, ik)| ik))
             }
             _ => {
-                let mut outs = MaybeQuantizedLinear::grouped_forward(
-                    &[&self.q_proj, &self.k_proj, &self.v_proj],
-                    x,
-                )?;
-                let v = outs.pop().unwrap();
-                let k = outs.pop().unwrap();
-                let q = outs.pop().unwrap();
-                (q, k, v, None)
+                if let Some(ref fused_in) = self.fused_in_proj {
+                    let (fused, q_dim, k_dim, v_dim) = match fused_in {
+                        QsaFusedInProj::Qkv {
+                            fused,
+                            q_dim,
+                            k_dim,
+                            v_dim,
+                        }
+                        | QsaFusedInProj::QkvIdxFused {
+                            fused,
+                            q_dim,
+                            k_dim,
+                            v_dim,
+                            ..
+                        }
+                        | QsaFusedInProj::QkvIdxSep {
+                            fused,
+                            q_dim,
+                            k_dim,
+                            v_dim,
+                            ..
+                        } => (fused, *q_dim, *k_dim, *v_dim),
+                    };
+                    let all = fused.forward(x)?;
+                    let o1 = q_dim;
+                    let o2 = o1 + k_dim;
+                    let o3 = o2 + v_dim;
+                    (
+                        all.slice_axis(-1, 0, o1)?,
+                        all.slice_axis(-1, o1, o2)?,
+                        all.slice_axis(-1, o2, o3)?,
+                        None,
+                    )
+                } else {
+                    let mut outs = MaybeQuantizedLinear::grouped_forward(
+                        &[&self.q_proj, &self.k_proj, &self.v_proj],
+                        x,
+                    )?;
+                    let v = outs.pop().unwrap();
+                    let k = outs.pop().unwrap();
+                    let q = outs.pop().unwrap();
+                    (q, k, v, None)
+                }
             }
         };
 
@@ -2295,6 +2570,114 @@ impl QsaAttention {
             .reshape(&[B, S, self.n_heads * self.head_dim])?;
         let gated = compiled_output_gate_fn()?.call_one(&[&out, &gate])?;
         self.o_proj.forward(&gated)
+    }
+}
+
+/// MLX v0.32.5 vector-SDPA kernel plan (`(passes, blocks)`) for `rows` query rows over
+/// `key_len` keys (aligned with `3rd/omlx/omlx/patches/qwen35_verify_sdpa_split.py:104-135`).
+#[inline]
+fn mlx_vector_sdpa_plan(key_len: i32, gqa_factor: i32, rows: i32) -> (i32, i32) {
+    if key_len < 1024 {
+        return (1, 1);
+    }
+    let n_simds = gqa_factor * rows;
+    if rumlx_mlx::has_metal4_nax() {
+        // Apple10 (M5/M6, devc == 'd')
+        let blocks = if n_simds <= 2 && key_len > 8192 {
+            256
+        } else if n_simds >= 6 {
+            if (16384..65536).contains(&key_len) {
+                512
+            } else if key_len >= 65536 {
+                1024
+            } else {
+                128
+            }
+        } else {
+            128
+        };
+        (2, blocks)
+    } else {
+        // Conservative M1–M4 multi-tier partition boundaries
+        let blocks = if key_len > 1024 && n_simds > 4 {
+            if key_len <= 8192 {
+                128
+            } else if key_len <= 32768 {
+                256
+            } else if key_len <= 65536 {
+                512
+            } else {
+                1024
+            }
+        } else {
+            64
+        };
+        (2, blocks)
+    }
+}
+
+/// 4-row (budget `q_len * gqa_factor <= 32`) chunked stock causal vector SDPA
+/// (`3rd/omlx/omlx/patches/qwen35_verify_sdpa_split.py:73-182`).
+///
+/// Replaces the slower `verify_sdpa_fused` on contiguous causal verify windows (`S <= 32`,
+/// `ancestors_mask.is_none()`), yielding 1.65x–14.6x lower latency on MLX v0.32.5 while
+/// keeping every row on its exact `M=1` kernel plan when `row_exact == true`.
+fn chunked_causal_verify_sdpa(
+    queries: &MlxArray,
+    keys: &MlxArray,
+    values: &MlxArray,
+    scale: f32,
+    n_heads: i32,
+    n_kv_heads: i32,
+    row_exact: bool,
+) -> Result<MlxArray, MlxError> {
+    let q_len = queries.dim(2);
+    let kv_len = keys.dim(2);
+    let gqa_factor = (n_heads / n_kv_heads.max(1)).max(1);
+    let limit = (32 / gqa_factor).max(1);
+
+    let mut outs: Vec<MlxArray> = Vec::with_capacity(((q_len + limit - 1) / limit) as usize);
+    let mut c0 = 0i32;
+    while c0 < q_len {
+        let mut c1 = (c0 + limit).min(q_len);
+        if row_exact && kv_len >= 1024 {
+            while c1 - c0 > 1 {
+                let kv_end = kv_len - (q_len - c1);
+                let plan = mlx_vector_sdpa_plan(kv_end, gqa_factor, c1 - c0);
+                let all_match = (0..(c1 - c0))
+                    .all(|off| mlx_vector_sdpa_plan(kv_end - off, gqa_factor, 1) == plan);
+                if all_match {
+                    break;
+                }
+                c1 -= 1;
+            }
+        }
+        let kv_end = kv_len - (q_len - c1);
+        let q_chunk = if c0 == 0 && c1 == q_len {
+            queries.clone()
+        } else {
+            queries.slice_axis(2, c0, c1)?
+        };
+        let (k_chunk, v_chunk) = if kv_end == kv_len {
+            (keys.clone(), values.clone())
+        } else {
+            (
+                keys.slice_axis(2, 0, kv_end)?,
+                values.slice_axis(2, 0, kv_end)?,
+            )
+        };
+        let chunk_out = fast::scaled_dot_product_attention(
+            &q_chunk, &k_chunk, &v_chunk, scale, "causal", None, None,
+        )?;
+        outs.push(chunk_out);
+        c0 = c1;
+    }
+
+    if outs.len() == 1 {
+        Ok(outs.pop().unwrap())
+    } else {
+        let refs: Vec<&MlxArray> = outs.iter().collect();
+        ops::concatenate(&refs, 2)
     }
 }
 

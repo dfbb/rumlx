@@ -396,3 +396,338 @@ kernel void rumlx_dflash_block_attention_impl<float, 8, 512>(
     const device float*, const device float*, const device float*,
     const device float*, const device float*, const device uchar*,
     device float*, constant DFlashBlockAttnParams&, uint3, uint3);
+
+// ============================================================================
+// 3. Fast Single/Two-Pass Metal 3.2 Exact Top-K (`rumlx_topk_indices_*`)
+//    Replaces 287us `ops::argpartition_axis` for CoarseDraftHead (248K top-64)
+//    and DFlash2 CandidateSelector (148K/248K top-16/32), directly returning
+//    sorted descending `(indices [..., K] Int32, values [..., K] Float32)` from
+//    BF16 / FP16 / F32 logits with zero extra casts or negations.
+// ============================================================================
+
+struct TopkIndicesParams {
+  int32_t R;
+  int32_t V;
+  int32_t K;
+  int32_t chunks;
+};
+
+inline bool topk_better(float va, int ia, float vb, int ib) {
+  if (ia < 0) {
+    return false;
+  }
+  if (ib < 0) {
+    return true;
+  }
+  const bool na = isnan(va);
+  const bool nb = isnan(vb);
+  if (na != nb) {
+    return nb;
+  }
+  if (na && nb) {
+    return ia < ib;
+  }
+  return (va > vb) || (va == vb && ia < ib);
+}
+
+inline void topk_bitonic_sort_256(
+    threadgroup float* vals,
+    threadgroup int* idxs,
+    uint tid) {
+  for (uint k = 2u; k <= 256u; k <<= 1u) {
+    for (uint j = k >> 1u; j > 0u; j >>= 1u) {
+      const uint ixj = tid ^ j;
+      if (ixj > tid) {
+        const bool asc = ((tid & k) == 0u);
+        const float va = vals[tid];
+        const int ia = idxs[tid];
+        const float vb = vals[ixj];
+        const int ib = idxs[ixj];
+        const bool do_swap = asc ? topk_better(vb, ib, va, ia)
+                                 : topk_better(va, ia, vb, ib);
+        if (do_swap) {
+          vals[tid] = vb;
+          idxs[tid] = ib;
+          vals[ixj] = va;
+          idxs[ixj] = ia;
+        }
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+  }
+}
+
+template <typename T>
+kernel void rumlx_topk_stage1_impl(
+    const device T* x [[buffer(0)]],
+    device int* out_idxs [[buffer(1)]],
+    device float* out_vals [[buffer(2)]],
+    constant TopkIndicesParams& p [[buffer(3)]],
+    uint2 tg_pos [[threadgroup_position_in_grid]],
+    uint2 lid [[thread_position_in_threadgroup]]) {
+  const int chunk = int(tg_pos.x);
+  const int row = int(tg_pos.y);
+  if (row >= p.R || chunk >= p.chunks) {
+    return;
+  }
+
+  const uint lane = lid.x; // 0..31
+  const uint sg = lid.y;   // 0..7
+  const uint tid = sg * 32u + lane;
+  const int V = p.V;
+  const int K = p.K;
+  const int chunk_size = (V + p.chunks - 1) / p.chunks;
+  const int start = chunk * chunk_size;
+  const int end = min(start + chunk_size, V);
+
+  const device T* row_ptr = x + size_t(row) * size_t(V);
+  const size_t out_base = (size_t(row) * size_t(p.chunks) + size_t(chunk)) * size_t(K);
+
+  threadgroup float buf_val[256];
+  threadgroup int buf_idx[256];
+  threadgroup uint sg_counts[2][8];
+
+  buf_val[tid] = -INFINITY;
+  buf_idx[tid] = -1;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  uint tg_count = 0u;
+  float thr_val = -INFINITY;
+  int thr_idx = -1;
+  const uint cap = 256u - uint(K);
+  uint ping = 0u;
+
+  for (int base = start; base < end; base += 256) {
+    const int pos = base + int(tid);
+    const float v = (pos < end) ? float(row_ptr[pos]) : -INFINITY;
+    const int id = (pos < end) ? pos : -1;
+    const bool hit = (id >= 0) && ((thr_idx < 0) || topk_better(v, id, thr_val, thr_idx));
+
+    const uint lh = hit ? 1u : 0u;
+    const uint lane_pre = simd_prefix_exclusive_sum(lh);
+    const uint sg_tot = simd_sum(lh);
+    if (lane == 0u) {
+      sg_counts[ping][sg] = sg_tot;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint sg_base = 0u;
+    uint batch_hits = 0u;
+    for (uint s = 0u; s < 8u; ++s) {
+      const uint c = sg_counts[ping][s];
+      if (s < sg) {
+        sg_base += c;
+      }
+      batch_hits += c;
+    }
+    ping ^= 1u;
+
+    if (batch_hits == 0u) {
+      continue;
+    }
+
+    const uint my_off = sg_base + lane_pre;
+    if (tg_count + batch_hits > cap && tg_count > 0u) {
+      if (tid >= uint(K) + tg_count) {
+        buf_val[tid] = -INFINITY;
+        buf_idx[tid] = -1;
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      topk_bitonic_sort_256(buf_val, buf_idx, tid);
+      tg_count = 0u;
+      thr_val = buf_val[K - 1];
+      thr_idx = buf_idx[K - 1];
+    }
+
+    if (batch_hits <= cap) {
+      if (hit) {
+        buf_val[uint(K) + tg_count + my_off] = v;
+        buf_idx[uint(K) + tg_count + my_off] = id;
+      }
+      tg_count += batch_hits;
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    } else {
+      if (hit && my_off < 128u) {
+        buf_val[uint(K) + my_off] = v;
+        buf_idx[uint(K) + my_off] = id;
+      }
+      if (tid >= uint(K) + 128u) {
+        buf_val[tid] = -INFINITY;
+        buf_idx[tid] = -1;
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      topk_bitonic_sort_256(buf_val, buf_idx, tid);
+
+      const uint w2_cnt = batch_hits - 128u;
+      if (hit && my_off >= 128u) {
+        buf_val[uint(K) + (my_off - 128u)] = v;
+        buf_idx[uint(K) + (my_off - 128u)] = id;
+      }
+      if (tid >= uint(K) + w2_cnt) {
+        buf_val[tid] = -INFINITY;
+        buf_idx[tid] = -1;
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      topk_bitonic_sort_256(buf_val, buf_idx, tid);
+      thr_val = buf_val[K - 1];
+      thr_idx = buf_idx[K - 1];
+    }
+  }
+
+  if (tg_count > 0u) {
+    if (tid >= uint(K) + tg_count) {
+      buf_val[tid] = -INFINITY;
+      buf_idx[tid] = -1;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    topk_bitonic_sort_256(buf_val, buf_idx, tid);
+  }
+
+  if (int(tid) < K) {
+    out_idxs[out_base + size_t(tid)] = buf_idx[tid];
+    out_vals[out_base + size_t(tid)] = buf_val[tid];
+  }
+}
+
+template [[host_name("rumlx_topk_stage1_bf16")]]
+kernel void rumlx_topk_stage1_impl<bfloat>(
+    const device bfloat*, device int*, device float*,
+    constant TopkIndicesParams&, uint2, uint2);
+
+template [[host_name("rumlx_topk_stage1_fp16")]]
+kernel void rumlx_topk_stage1_impl<half>(
+    const device half*, device int*, device float*,
+    constant TopkIndicesParams&, uint2, uint2);
+
+template [[host_name("rumlx_topk_stage1_f32")]]
+kernel void rumlx_topk_stage1_impl<float>(
+    const device float*, device int*, device float*,
+    constant TopkIndicesParams&, uint2, uint2);
+
+kernel void rumlx_topk_stage2_f32(
+    const device int* in_idxs [[buffer(0)]],
+    const device float* in_vals [[buffer(1)]],
+    device int* out_idxs [[buffer(2)]],
+    device float* out_vals [[buffer(3)]],
+    constant TopkIndicesParams& p [[buffer(4)]],
+    uint2 tg_pos [[threadgroup_position_in_grid]],
+    uint2 lid [[thread_position_in_threadgroup]]) {
+  const int row = int(tg_pos.x);
+  if (row >= p.R) {
+    return;
+  }
+
+  const uint lane = lid.x; // 0..31
+  const uint sg = lid.y;   // 0..7
+  const uint tid = sg * 32u + lane;
+  const int K = p.K;
+  const int total = p.chunks * K;
+
+  const size_t in_base = size_t(row) * size_t(total);
+  const size_t out_base = size_t(row) * size_t(K);
+
+  threadgroup float buf_val[256];
+  threadgroup int buf_idx[256];
+  threadgroup uint sg_counts[2][8];
+
+  buf_val[tid] = -INFINITY;
+  buf_idx[tid] = -1;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  uint tg_count = 0u;
+  float thr_val = -INFINITY;
+  int thr_idx = -1;
+  const uint cap = 256u - uint(K);
+  uint ping = 0u;
+
+  for (int base = 0; base < total; base += 256) {
+    const int pos = base + int(tid);
+    const int id = (pos < total) ? in_idxs[in_base + size_t(pos)] : -1;
+    const float v = (id >= 0) ? in_vals[in_base + size_t(pos)] : -INFINITY;
+    const bool hit = (id >= 0) && ((thr_idx < 0) || topk_better(v, id, thr_val, thr_idx));
+
+    const uint lh = hit ? 1u : 0u;
+    const uint lane_pre = simd_prefix_exclusive_sum(lh);
+    const uint sg_tot = simd_sum(lh);
+    if (lane == 0u) {
+      sg_counts[ping][sg] = sg_tot;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint sg_base = 0u;
+    uint batch_hits = 0u;
+    for (uint s = 0u; s < 8u; ++s) {
+      const uint c = sg_counts[ping][s];
+      if (s < sg) {
+        sg_base += c;
+      }
+      batch_hits += c;
+    }
+    ping ^= 1u;
+
+    if (batch_hits == 0u) {
+      continue;
+    }
+
+    const uint my_off = sg_base + lane_pre;
+    if (tg_count + batch_hits > cap && tg_count > 0u) {
+      if (tid >= uint(K) + tg_count) {
+        buf_val[tid] = -INFINITY;
+        buf_idx[tid] = -1;
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      topk_bitonic_sort_256(buf_val, buf_idx, tid);
+      tg_count = 0u;
+      thr_val = buf_val[K - 1];
+      thr_idx = buf_idx[K - 1];
+    }
+
+    if (batch_hits <= cap) {
+      if (hit) {
+        buf_val[uint(K) + tg_count + my_off] = v;
+        buf_idx[uint(K) + tg_count + my_off] = id;
+      }
+      tg_count += batch_hits;
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    } else {
+      if (hit && my_off < 128u) {
+        buf_val[uint(K) + my_off] = v;
+        buf_idx[uint(K) + my_off] = id;
+      }
+      if (tid >= uint(K) + 128u) {
+        buf_val[tid] = -INFINITY;
+        buf_idx[tid] = -1;
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      topk_bitonic_sort_256(buf_val, buf_idx, tid);
+
+      const uint w2_cnt = batch_hits - 128u;
+      if (hit && my_off >= 128u) {
+        buf_val[uint(K) + (my_off - 128u)] = v;
+        buf_idx[uint(K) + (my_off - 128u)] = id;
+      }
+      if (tid >= uint(K) + w2_cnt) {
+        buf_val[tid] = -INFINITY;
+        buf_idx[tid] = -1;
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      topk_bitonic_sort_256(buf_val, buf_idx, tid);
+      thr_val = buf_val[K - 1];
+      thr_idx = buf_idx[K - 1];
+    }
+  }
+
+  if (tg_count > 0u) {
+    if (tid >= uint(K) + tg_count) {
+      buf_val[tid] = -INFINITY;
+      buf_idx[tid] = -1;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    topk_bitonic_sort_256(buf_val, buf_idx, tid);
+  }
+
+  if (int(tid) < K) {
+    out_idxs[out_base + size_t(tid)] = buf_idx[tid];
+    out_vals[out_base + size_t(tid)] = buf_val[tid];
+  }
+}

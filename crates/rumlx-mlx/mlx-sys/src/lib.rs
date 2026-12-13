@@ -321,4 +321,12 @@ unsafe extern "C" {
         scale: f32,
         s: mlx_stream,
     ) -> c_int;
+
+    pub fn rumlx_prim_topk_indices(
+        out_indices: *mut mlx_array,
+        out_values: *mut mlx_array,
+        x: mlx_array,
+        k: c_int,
+        s: mlx_stream,
+    ) -> c_int;
 }

@@ -168,15 +168,15 @@ pub fn fused_gdn_step_single_launch(
 
     let (prev_k, prev_v, prev_decay, prev_beta, keep_steps) = match pending_replay {
         Some((pk, pv, pd, pb, keep)) if keep > 0 => (
-            if pk.dtype() == in_dtype {
+            if pk.dtype() == Dtype::Float32 {
                 pk.clone()
             } else {
-                pk.astype(in_dtype)?
+                pk.astype(Dtype::Float32)?
             },
-            if pv.dtype() == in_dtype {
+            if pv.dtype() == Dtype::Float32 {
                 pv.clone()
             } else {
-                pv.astype(in_dtype)?
+                pv.astype(Dtype::Float32)?
             },
             if pd.dtype() == Dtype::Float32 {
                 pd.clone()
@@ -191,9 +191,8 @@ pub fn fused_gdn_step_single_launch(
             keep.min(pk.dim(1)),
         ),
         _ => {
-            let dummy_t = MlxArray::zeros(&[1], in_dtype)?;
             let dummy_f = MlxArray::zeros(&[1], Dtype::Float32)?;
-            (dummy_t.clone(), dummy_t, dummy_f.clone(), dummy_f, 0)
+            (dummy_f.clone(), dummy_f.clone(), dummy_f.clone(), dummy_f, 0)
         }
     };
 
@@ -941,20 +940,20 @@ const GDN_VERIFY_WITH_REPLAY_SOURCE: &str = r#"
     float st[NK];
     for (int i = 0; i < NK; ++i) st[i] = s_in[i];
 
-    // 1. In-register replay of previously accepted verify steps
+    // 1. In-register replay of previously accepted verify steps (exact FP32 p_k / p_v)
     for (int t = 0; t < keep; ++t) {
         const float gt = float(p_decay[((size_t)b_idx * P + t) * Hv + hv]);
         const float bt = float(p_beta[((size_t)b_idx * P + t) * Hv + hv]);
-        const device InT* kp = p_k + (((size_t)b_idx * P + t) * Hk + hk) * Dk + lane * NK;
+        const device float* kp = p_k + (((size_t)b_idx * P + t) * Hk + hk) * Dk + lane * NK;
         float kv_mem = 0.0f;
         float kv[NK];
         for (int i = 0; i < NK; ++i) {
-            kv[i] = float(kp[i]);
+            kv[i] = kp[i];
             st[i] *= gt;
             kv_mem += st[i] * kv[i];
         }
         kv_mem = simd_sum(kv_mem);
-        const float v_val = float(p_v[(((size_t)b_idx * P + t) * Hv + hv) * Dv + dv]);
+        const float v_val = p_v[(((size_t)b_idx * P + t) * Hv + hv) * Dv + dv];
         const float delta = (v_val - kv_mem) * bt;
         for (int i = 0; i < NK; ++i) {
             st[i] += kv[i] * delta;
@@ -1130,8 +1129,8 @@ pub fn fused_gdn_verify_with_replay(
         && matches!(in_dtype, Dtype::Float16 | Dtype::BFloat16 | Dtype::Float32)
     {
         let kernel = get_gdn_verify_replay_kernel()?;
-        let pk_c = prev_k.astype(in_dtype)?;
-        let pv_c = prev_v.astype(in_dtype)?;
+        let pk_c = prev_k.astype(Dtype::Float32)?;
+        let pv_c = prev_v.astype(Dtype::Float32)?;
         let pd_f32 = prev_decay.astype(Dtype::Float32)?;
         let pb_f32 = prev_beta.astype(Dtype::Float32)?;
         let k_c = k.astype(in_dtype)?;

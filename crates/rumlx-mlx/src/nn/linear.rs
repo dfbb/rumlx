@@ -279,6 +279,102 @@ impl QuantizedLinear {
         })
     }
 
+    /// Attempts to fuse 2 or more homogeneous unbiased `QuantMode::Affine` quantized
+    /// linear projections sharing `(in_features, bits, group_size, weight/scales/biases dtypes)`
+    /// by concatenating `(weight, scales, biases)` along `axis=0`, evaluating the fused buffer
+    /// once at load time, and returning `(fused, zero_copy_views, out_dims)`.
+    ///
+    /// Returns `Ok(None)` if any layer is Dense, biased, non-Affine, or heterogeneous
+    /// (preserving carrier-safe fallback for mixed carriers like GGUF BF16 indexers).
+    #[allow(clippy::type_complexity)]
+    pub fn try_concat_homogeneous(
+        layers: &[&MaybeQuantizedLinear],
+    ) -> Result<Option<(Self, Vec<Self>, Vec<i32>)>, MlxError> {
+        if layers.len() < 2 {
+            return Ok(None);
+        }
+        let MaybeQuantizedLinear::Quantized(first) = layers[0] else {
+            return Ok(None);
+        };
+        if first.mode != QuantMode::Affine
+            || first.global_scale.is_some()
+            || first.bias.is_some()
+        {
+            return Ok(None);
+        }
+        let Some(first_biases) = first.biases.as_ref() else {
+            return Ok(None);
+        };
+        let in_feat = first.in_features();
+        let w_dt = first.weight.dtype();
+        let s_dt = first.scales.dtype();
+        let b_dt = first_biases.dtype();
+
+        let mut qls: Vec<&QuantizedLinear> = Vec::with_capacity(layers.len());
+        let mut dims: Vec<i32> = Vec::with_capacity(layers.len());
+        for layer in layers {
+            let MaybeQuantizedLinear::Quantized(ql) = layer else {
+                return Ok(None);
+            };
+            let Some(bi) = ql.biases.as_ref() else {
+                return Ok(None);
+            };
+            if ql.mode != QuantMode::Affine
+                || ql.global_scale.is_some()
+                || ql.bias.is_some()
+                || ql.bits != first.bits
+                || ql.group_size != first.group_size
+                || ql.in_features() != in_feat
+                || ql.weight.dtype() != w_dt
+                || ql.scales.dtype() != s_dt
+                || bi.dtype() != b_dt
+            {
+                return Ok(None);
+            }
+            qls.push(ql);
+            dims.push(ql.out_features());
+        }
+
+        let ws: Vec<&MlxArray> = qls.iter().map(|l| &l.weight).collect();
+        let ss: Vec<&MlxArray> = qls.iter().map(|l| &l.scales).collect();
+        let bs: Vec<&MlxArray> = qls.iter().map(|l| l.biases.as_ref().unwrap()).collect();
+        let weight = ops::concatenate(&ws, 0)?;
+        let scales = ops::concatenate(&ss, 0)?;
+        let biases = ops::concatenate(&bs, 0)?;
+        crate::array::eval(&[&weight, &scales, &biases])?;
+
+        let mut views = Vec::with_capacity(qls.len());
+        let mut off = 0i32;
+        for &n in &dims {
+            let w_v = weight.slice_axis(0, off, off + n)?;
+            let s_v = scales.slice_axis(0, off, off + n)?;
+            let b_v = biases.slice_axis(0, off, off + n)?;
+            views.push(Self {
+                weight: w_v,
+                scales: s_v,
+                biases: Some(b_v),
+                bias: None,
+                global_scale: None,
+                group_size: first.group_size,
+                bits: first.bits,
+                mode: QuantMode::Affine,
+            });
+            off += n;
+        }
+
+        let fused = Self {
+            weight,
+            scales,
+            biases: Some(biases),
+            bias: None,
+            global_scale: None,
+            group_size: first.group_size,
+            bits: first.bits,
+            mode: QuantMode::Affine,
+        };
+        Ok(Some((fused, views, dims)))
+    }
+
     /// Dequantizes the packed weight matrix back into a dense float tensor.
     pub fn dequantize(&self, dtype: Option<Dtype>) -> Result<MlxArray, MlxError> {
         let gs = if self.mode == QuantMode::Nvfp4 {

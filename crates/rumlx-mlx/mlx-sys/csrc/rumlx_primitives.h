@@ -354,6 +354,18 @@ int rumlx_prim_dflash_block_attention(
     float scale,
     const mlx_stream s);
 
+/**
+ * Metal 3.2 exact Top-K (`1 <= k <= min(64, V)`) over the last axis of
+ * BF16/FP16/F32 logits (`rumlx_mlx_base.metallib`), returning sorted descending
+ * `(out_indices [..., k] Int32, out_values [..., k] Float32)`.
+ */
+int rumlx_prim_topk_indices(
+    mlx_array* out_indices,
+    mlx_array* out_values,
+    const mlx_array x,
+    int k,
+    const mlx_stream s);
+
 #ifdef __cplusplus
 }
 #endif

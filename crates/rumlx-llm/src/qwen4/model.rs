@@ -34,6 +34,17 @@ use rumlx_mlx::{
 /// Metal GPU starts executing earlier layers while CPU encodes later layers.
 const BACKBONE_ASYNC_EVAL_INTERVAL: usize = 8;
 
+/// Eager inter-layer `async_eval` predicate (aligned with `qwen4_exp/language.py:5567`):
+/// triggers an early lightweight commit right after layer 2 (`layer_idx == 1`) so the
+/// GPU pipeline spins up immediately without waiting for 8 layers of CPU graph encoding,
+/// followed by every 8 layers thereafter on decode/verify shapes (`m_rows <= 64`).
+#[inline]
+fn should_eager_async_eval(layer_idx: usize, n_layers: usize, m_rows: i32) -> bool {
+    layer_idx + 1 < n_layers
+        && ((m_rows <= 64 && layer_idx == 1)
+            || (layer_idx + 1).is_multiple_of(BACKBONE_ASYNC_EVAL_INTERVAL))
+}
+
 use crate::config::{
     LayerType, PreprocessorConfig, Qwen4MoeConfig, Qwen4TextConfig, ResolvedPleMode,
     should_quantize_kv_layer,
@@ -2286,7 +2297,7 @@ impl Qwen4Model {
                 if let Some(topk) = topk_opt {
                     expert_indices.push((node_id, topk));
                 }
-                if (i + 1) % BACKBONE_ASYNC_EVAL_INTERVAL == 0 && i + 1 < n_layers {
+                if should_eager_async_eval(i, n_layers, b as i32) {
                     if let Some((ref blk, ref beta)) = pending {
                         async_eval(&[&h, blk, beta])?;
                     } else {
@@ -2454,9 +2465,9 @@ impl Qwen4Model {
                     captured_pre_mixer = Some(h.clone());
                 }
 
-                // Every 8 layers, kick off lightweight asynchronous Metal execution so GPU
-                // processes earlier layers while CPU encodes the remainder of the backbone.
-                if (i + 1) % BACKBONE_ASYNC_EVAL_INTERVAL == 0 && i + 1 < n_layers {
+                // Early layer-2 + every-8-layers lightweight asynchronous Metal commit so
+                // GPU pipeline starts executing immediately while CPU encodes later layers.
+                if should_eager_async_eval(i, n_layers, m_rows) {
                     if let Some((ref blk, ref beta)) = pending {
                         async_eval(&[&h, blk, beta])?;
                     } else {
@@ -2654,7 +2665,7 @@ impl Qwen4Model {
                     }
                     captured_pre_mixer = Some(h.clone());
                 }
-                if (i + 1) % BACKBONE_ASYNC_EVAL_INTERVAL == 0 && i + 1 < n_layers {
+                if should_eager_async_eval(i, n_layers, seq_len as i32) {
                     if let Some((ref blk, ref beta)) = pending {
                         async_eval(&[&h, blk, beta])?;
                     } else {
@@ -2805,7 +2816,7 @@ impl Qwen4Model {
                     }
                     captured_pre_mixer = Some(h.clone());
                 }
-                if (i + 1) % BACKBONE_ASYNC_EVAL_INTERVAL == 0 && i + 1 < n_layers {
+                if should_eager_async_eval(i, n_layers, (batch * max_w) as i32) {
                     if let Some((ref blk, ref beta)) = pending {
                         async_eval(&[&h, blk, beta])?;
                     } else {

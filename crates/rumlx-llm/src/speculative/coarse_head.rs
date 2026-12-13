@@ -267,11 +267,23 @@ impl CoarseDraftHead {
         }
 
         let k = (top_k.max(1) as i32).min(self.vocab_size);
-        let approx = self.coarse.forward(&h_2d)?.astype(Dtype::Float32)?; // [B, V]
+        let approx = self.coarse.forward(&h_2d)?; // [B, V]
         let candidate_ids = if k < self.vocab_size {
-            ops::argpartition_axis(&approx.neg()?, k - 1, -1)?
-                .slice_axis(1, 0, k)?
-                .astype(Dtype::Int32)?
+            if rumlx_mlx::metal_is_available()
+                && k <= 64
+                && matches!(
+                    approx.dtype(),
+                    Dtype::BFloat16 | Dtype::Float16 | Dtype::Float32
+                )
+            {
+                let (ids, _vals) = rumlx_mlx::topk_indices_prim(&approx, k)?;
+                ids
+            } else {
+                let approx_f32 = approx.astype(Dtype::Float32)?;
+                ops::argpartition_axis(&approx_f32.neg()?, k - 1, -1)?
+                    .slice_axis(1, 0, k)?
+                    .astype(Dtype::Int32)?
+            }
         } else {
             let ar = MlxArray::arange(0.0, self.vocab_size as f64, 1.0, Dtype::Int32)?
                 .reshape(&[1, self.vocab_size])?;

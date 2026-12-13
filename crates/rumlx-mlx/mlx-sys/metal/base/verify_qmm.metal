@@ -952,18 +952,163 @@ inline float re_qdot_n(
   return scale * accum + sum * bias;
 }
 
-template <typename T, int BITS, int FAST>
+template <int VPT, int BITS>
+constexpr int re_w_terms() {
+  return (BITS == 3) ? (10 * VPT / 8)
+       : ((BITS == 5) ? (12 * VPT / 8)
+       : ((BITS == 6) ? (6 * VPT / 4) : VPT));
+}
+
+template <int VPT, int BITS>
+inline void re_decode_w(const device uint8_t* w, thread float* wq) {
+  if (BITS == 2) {
+    for (int i = 0; i < (VPT / 4); i++) {
+      wq[4 * i] = float(w[i] & 0x03);
+      wq[4 * i + 1] = float(w[i] & 0x0c);
+      wq[4 * i + 2] = float(w[i] & 0x30);
+      wq[4 * i + 3] = float(w[i] & 0xc0);
+    }
+  } else if (BITS == 3) {
+    for (int i = 0; i < (VPT / 8); i++) {
+      const device uint8_t* wb = w + 3 * i;
+      thread float* wv = wq + 10 * i;
+      wv[0] = float(wb[0] & 0x07);
+      wv[1] = float(wb[0] & 0x38);
+      wv[2] = float(wb[0] & 0xc0);
+      wv[3] = float(wb[1] & 0x01);
+      wv[4] = float(wb[1] & 0x0e);
+      wv[5] = float(wb[1] & 0x70);
+      wv[6] = float(wb[1] & 0x80);
+      wv[7] = float(wb[2] & 0x03);
+      wv[8] = float(wb[2] & 0x1c);
+      wv[9] = float(wb[2] & 0xe0);
+    }
+  } else if (BITS == 4) {
+    const device uint16_t* ws = reinterpret_cast<const device uint16_t*>(w);
+    for (int i = 0; i < (VPT / 4); i++) {
+      wq[4 * i] = float(ws[i] & 0x000f);
+      wq[4 * i + 1] = float(ws[i] & 0x00f0);
+      wq[4 * i + 2] = float(ws[i] & 0x0f00);
+      wq[4 * i + 3] = float(ws[i] & 0xf000);
+    }
+  } else if (BITS == 5) {
+    for (int i = 0; i < (VPT / 8); i++) {
+      const device uint8_t* wb = w + 5 * i;
+      thread float* wv = wq + 12 * i;
+      wv[0] = float(wb[0] & 0x1f);
+      wv[1] = float(wb[0] & 0xe0);
+      wv[2] = float(wb[1] & 0x03);
+      wv[3] = float(wb[1] & 0x7c);
+      wv[4] = float(wb[1] & 0x80);
+      wv[5] = float(wb[2] & 0x0f);
+      wv[6] = float(wb[2] & 0xf0);
+      wv[7] = float(wb[3] & 0x01);
+      wv[8] = float(wb[3] & 0x3e);
+      wv[9] = float(wb[3] & 0xc0);
+      wv[10] = float(wb[4] & 0x07);
+      wv[11] = float(wb[4] & 0xf8);
+    }
+  } else if (BITS == 6) {
+    for (int i = 0; i < (VPT / 4); i++) {
+      const device uint8_t* wb = w + 3 * i;
+      thread float* wv = wq + 6 * i;
+      wv[0] = float(wb[0] & 0x3f);
+      wv[1] = float(wb[0] & 0xc0);
+      wv[2] = float(wb[1] & 0x0f);
+      wv[3] = float(wb[1] & 0xf0);
+      wv[4] = float(wb[2] & 0x03);
+      wv[5] = float(wb[2] & 0xfc);
+    }
+  } else if (BITS == 8) {
+    for (int i = 0; i < VPT; i++) {
+      wq[i] = float(w[i]);
+    }
+  }
+}
+
+template <int VPT, int BITS>
+inline float re_wdot(const thread float* wq, const thread float* x_thread) {
+  float accum = 0.0f;
+  if (BITS == 2) {
+    for (int i = 0; i < (VPT / 4); i++) {
+      accum +=
+          (x_thread[4 * i] * wq[4 * i] +
+           x_thread[4 * i + 1] * wq[4 * i + 1] +
+           x_thread[4 * i + 2] * wq[4 * i + 2] +
+           x_thread[4 * i + 3] * wq[4 * i + 3]);
+    }
+  } else if (BITS == 3) {
+    for (int i = 0; i < (VPT / 8); i++) {
+      const thread float* xt = x_thread + 8 * i;
+      const thread float* wv = wq + 10 * i;
+      accum += wv[0] * xt[0];
+      accum += wv[1] * xt[1];
+      accum += wv[2] * xt[2];
+      accum += wv[3] * (xt[2] * 256.0f);
+      accum += wv[4] * xt[3];
+      accum += wv[5] * xt[4];
+      accum += wv[6] * xt[5];
+      accum += wv[7] * (xt[5] * 256.0f);
+      accum += wv[8] * xt[6];
+      accum += wv[9] * xt[7];
+    }
+  } else if (BITS == 4) {
+    for (int i = 0; i < (VPT / 4); i++) {
+      accum +=
+          (x_thread[4 * i] * wq[4 * i] +
+           x_thread[4 * i + 1] * wq[4 * i + 1] +
+           x_thread[4 * i + 2] * wq[4 * i + 2] +
+           x_thread[4 * i + 3] * wq[4 * i + 3]);
+    }
+  } else if (BITS == 5) {
+    for (int i = 0; i < (VPT / 8); i++) {
+      const thread float* xt = x_thread + 8 * i;
+      const thread float* wv = wq + 12 * i;
+      accum += wv[0] * xt[0];
+      accum += wv[1] * xt[1];
+      accum += wv[2] * (xt[1] * 256.0f);
+      accum += wv[3] * xt[2];
+      accum += wv[4] * xt[3];
+      accum += wv[5] * (xt[3] * 256.0f);
+      accum += wv[6] * xt[4];
+      accum += wv[7] * (xt[4] * 256.0f);
+      accum += wv[8] * xt[5];
+      accum += wv[9] * xt[6];
+      accum += wv[10] * (xt[6] * 256.0f);
+      accum += wv[11] * xt[7];
+    }
+  } else if (BITS == 6) {
+    for (int i = 0; i < (VPT / 4); i++) {
+      const thread float* xt = x_thread + 4 * i;
+      const thread float* wv = wq + 6 * i;
+      accum += wv[0] * xt[0];
+      accum += wv[1] * xt[1];
+      accum += wv[2] * (xt[1] * 256.0f);
+      accum += wv[3] * xt[2];
+      accum += wv[4] * (xt[2] * 256.0f);
+      accum += wv[5] * xt[3];
+    }
+  } else if (BITS == 8) {
+    for (int i = 0; i < VPT; i++) {
+      accum += x_thread[i] * wq[i];
+    }
+  }
+  return accum;
+}
+
+template <typename T, int BITS, int FAST, int ROWS_BATCH>
 inline void row_exact_tile_run(
     const device T* x,
     const device uint32_t* w,
     const device T* scales,
     const device T* biases,
     device T* y,
+    int M,
     int K,
     int N_OUT,
     int GS,
     int tile,
-    int row,
+    int row0,
     uint simd_gid,
     uint simd_lid) {
   constexpr int RPS = 4;
@@ -971,6 +1116,7 @@ inline void row_exact_tile_run(
   constexpr int BP = re_bytes_per_pack<BITS>();
   constexpr int PPT = (FAST && BITS > 2) ? 2 : 1;
   constexpr int VPT = PF * PPT;
+  constexpr int W_TERMS = re_w_terms<VPT, BITS>();
   constexpr int BLOCK_SIZE = VPT * 32;
 
   const int scale_step = GS / VPT;
@@ -981,28 +1127,45 @@ inline void row_exact_tile_run(
     return;
   }
   const int valid = min(RPS, N_OUT - out_row);
+  const int active_rows = min(ROWS_BATCH, M - row0);
 
   const device uint8_t* ws = reinterpret_cast<const device uint8_t*>(w) +
       size_t(out_row) * in_vec_size_w + size_t(simd_lid) * size_t(PPT * BP);
   const device T* sc = scales + size_t(out_row) * in_vec_size_g + size_t(int(simd_lid) / scale_step);
   const device T* bs = biases + size_t(out_row) * in_vec_size_g + size_t(int(simd_lid) / scale_step);
-  const device T* xp = x + size_t(row) * size_t(K) + size_t(simd_lid) * size_t(VPT);
+  const device T* xp = x + size_t(row0) * size_t(K) + size_t(simd_lid) * size_t(VPT);
 
-  float result[RPS];
-  for (int r = 0; r < RPS; ++r) {
-    result[r] = 0.0f;
+  float result[ROWS_BATCH][RPS];
+#pragma clang loop unroll(full)
+  for (int i = 0; i < ROWS_BATCH; ++i) {
+#pragma clang loop unroll(full)
+    for (int r = 0; r < RPS; ++r) {
+      result[i][r] = 0.0f;
+    }
   }
 
   int k = 0;
   const int full_limit = FAST ? K : (K - BLOCK_SIZE);
   for (; k < full_limit; k += BLOCK_SIZE) {
-    float x_thread[VPT];
-    float sum = re_load_vector<T, VPT, BITS>(xp, x_thread);
+    float xs[ROWS_BATCH][VPT];
+    float sums[ROWS_BATCH];
+#pragma clang loop unroll(full)
+    for (int i = 0; i < ROWS_BATCH; ++i) {
+      if (i < active_rows) {
+        sums[i] = re_load_vector<T, VPT, BITS>(xp + size_t(i) * size_t(K), xs[i]);
+      }
+    }
     for (int r = 0; r < valid; ++r) {
-      const device uint8_t* wl = ws + size_t(r) * in_vec_size_w;
-      float s = float(sc[size_t(r) * in_vec_size_g]);
-      float b = float(bs[size_t(r) * in_vec_size_g]);
-      result[r] += re_qdot_n<VPT, BITS>(wl, x_thread, s, b, sum, VPT);
+      float wq[W_TERMS];
+      re_decode_w<VPT, BITS>(ws + size_t(r) * in_vec_size_w, wq);
+      const float s = float(sc[size_t(r) * in_vec_size_g]);
+      const float b = float(bs[size_t(r) * in_vec_size_g]);
+#pragma clang loop unroll(full)
+      for (int i = 0; i < ROWS_BATCH; ++i) {
+        if (i < active_rows) {
+          result[i][r] += s * re_wdot<VPT, BITS>(wq, xs[i]) + sums[i] * b;
+        }
+      }
     }
     ws += size_t(BLOCK_SIZE * BP / PF);
     sc += size_t(BLOCK_SIZE / GS);
@@ -1013,21 +1176,29 @@ inline void row_exact_tile_run(
   if (!FAST) {
     const int remaining = clamp(int(K - k - int(simd_lid) * VPT), 0, VPT);
     if (remaining > 0) {
-      float x_thread[VPT];
-      float sum = re_load_vector_safe<T, VPT, BITS>(xp, x_thread, remaining);
-      for (int r = 0; r < valid; ++r) {
-        const device uint8_t* wl = ws + size_t(r) * in_vec_size_w;
-        float s = float(sc[size_t(r) * in_vec_size_g]);
-        float b = float(bs[size_t(r) * in_vec_size_g]);
-        result[r] += re_qdot_n<VPT, BITS>(wl, x_thread, s, b, sum, remaining);
+      for (int i = 0; i < active_rows; ++i) {
+        float x_thread[VPT];
+        const float sum = re_load_vector_safe<T, VPT, BITS>(
+            xp + size_t(i) * size_t(K), x_thread, remaining);
+        for (int r = 0; r < valid; ++r) {
+          const device uint8_t* wl = ws + size_t(r) * in_vec_size_w;
+          const float s = float(sc[size_t(r) * in_vec_size_g]);
+          const float b = float(bs[size_t(r) * in_vec_size_g]);
+          result[i][r] += re_qdot_n<VPT, BITS>(wl, x_thread, s, b, sum, remaining);
+        }
       }
     }
   }
 
-  for (int r = 0; r < valid; ++r) {
-    float v = simd_sum(result[r]);
-    if (simd_lid == 0) {
-      y[size_t(row) * size_t(N_OUT) + size_t(out_row + r)] = static_cast<T>(v);
+#pragma clang loop unroll(full)
+  for (int i = 0; i < ROWS_BATCH; ++i) {
+    if (i < active_rows) {
+      for (int r = 0; r < valid; ++r) {
+        const float v = simd_sum(result[i][r]);
+        if (simd_lid == 0) {
+          y[size_t(row0 + i) * size_t(N_OUT) + size_t(out_row + r)] = static_cast<T>(v);
+        }
+      }
     }
   }
 }
@@ -1041,7 +1212,7 @@ struct RowExactParams {
   int n_out[4];
 };
 
-template <typename T, int BITS, int FAST>
+template <typename T, int BITS, int FAST, int ROWS_BATCH>
 kernel void rumlx_row_exact_qmv_4_impl(
     const device T* x [[buffer(0)]],
     const device uint32_t* w0 [[buffer(1)]],
@@ -1064,48 +1235,59 @@ kernel void rumlx_row_exact_qmv_4_impl(
     uint3 tgid [[threadgroup_position_in_grid]],
     uint simd_gid [[simdgroup_index_in_threadgroup]],
     uint simd_lid [[thread_index_in_simdgroup]]) {
-  const int row = int(tgid.y);
+  const int row0 = int(tgid.y) * ROWS_BATCH;
   const int tile = int(tgid.z);
-  if (row >= p.M) {
+  if (row0 >= p.M) {
     return;
   }
 
   if (tile < p.tile_end[0]) {
-    row_exact_tile_run<T, BITS, FAST>(
-        x, w0, s0, b0, y0, p.K, p.n_out[0], p.GS, tile, row, simd_gid, simd_lid);
+    row_exact_tile_run<T, BITS, FAST, ROWS_BATCH>(
+        x, w0, s0, b0, y0, p.M, p.K, p.n_out[0], p.GS, tile, row0, simd_gid, simd_lid);
   } else if (p.count >= 2 && tile < p.tile_end[1]) {
-    row_exact_tile_run<T, BITS, FAST>(
-        x, w1, s1, b1, y1, p.K, p.n_out[1], p.GS, tile - p.tile_end[0], row, simd_gid, simd_lid);
+    row_exact_tile_run<T, BITS, FAST, ROWS_BATCH>(
+        x, w1, s1, b1, y1, p.M, p.K, p.n_out[1], p.GS, tile - p.tile_end[0], row0, simd_gid, simd_lid);
   } else if (p.count >= 3 && tile < p.tile_end[2]) {
-    row_exact_tile_run<T, BITS, FAST>(
-        x, w2, s2, b2, y2, p.K, p.n_out[2], p.GS, tile - p.tile_end[1], row, simd_gid, simd_lid);
+    row_exact_tile_run<T, BITS, FAST, ROWS_BATCH>(
+        x, w2, s2, b2, y2, p.M, p.K, p.n_out[2], p.GS, tile - p.tile_end[1], row0, simd_gid, simd_lid);
   } else if (p.count >= 4 && tile < p.tile_end[3]) {
-    row_exact_tile_run<T, BITS, FAST>(
-        x, w3, s3, b3, y3, p.K, p.n_out[3], p.GS, tile - p.tile_end[2], row, simd_gid, simd_lid);
+    row_exact_tile_run<T, BITS, FAST, ROWS_BATCH>(
+        x, w3, s3, b3, y3, p.M, p.K, p.n_out[3], p.GS, tile - p.tile_end[2], row0, simd_gid, simd_lid);
   }
 }
 
-#define INSTANTIATE_ROW_EXACT(TNAME, T, BITS, FAST)                             \
-  template [[host_name("rumlx_row_exact_qmv_" #TNAME "_q" #BITS "_f" #FAST)]]   \
-  kernel void rumlx_row_exact_qmv_4_impl<T, BITS, FAST>(                        \
-      const device T*, const device uint32_t*, const device T*, const device T*,\
-      const device uint32_t*, const device T*, const device T*,                 \
-      const device uint32_t*, const device T*, const device T*,                 \
-      const device uint32_t*, const device T*, const device T*,                 \
-      device T*, device T*, device T*, device T*,                               \
+#define INSTANTIATE_ROW_EXACT(TNAME, T, BITS, FAST, RB)                                    \
+  template [[host_name("rumlx_row_exact_qmv_" #TNAME "_q" #BITS "_f" #FAST "_r" #RB)]]     \
+  kernel void rumlx_row_exact_qmv_4_impl<T, BITS, FAST, RB>(                               \
+      const device T*, const device uint32_t*, const device T*, const device T*,           \
+      const device uint32_t*, const device T*, const device T*,                            \
+      const device uint32_t*, const device T*, const device T*,                            \
+      const device uint32_t*, const device T*, const device T*,                            \
+      device T*, device T*, device T*, device T*,                                          \
       constant RowExactParams&, uint3, uint, uint)
 
-#define INSTANTIATE_ROW_EXACT_BITS(TNAME, T, BITS) \
-  INSTANTIATE_ROW_EXACT(TNAME, T, BITS, 0);        \
-  INSTANTIATE_ROW_EXACT(TNAME, T, BITS, 1)
+#define INSTANTIATE_ROW_EXACT_R12(TNAME, T, BITS, FAST) \
+  INSTANTIATE_ROW_EXACT(TNAME, T, BITS, FAST, 1);       \
+  INSTANTIATE_ROW_EXACT(TNAME, T, BITS, FAST, 2)
 
-#define INSTANTIATE_ROW_EXACT_TYPE(TNAME, T) \
-  INSTANTIATE_ROW_EXACT_BITS(TNAME, T, 2);   \
-  INSTANTIATE_ROW_EXACT_BITS(TNAME, T, 3);   \
-  INSTANTIATE_ROW_EXACT_BITS(TNAME, T, 4);   \
-  INSTANTIATE_ROW_EXACT_BITS(TNAME, T, 5);   \
-  INSTANTIATE_ROW_EXACT_BITS(TNAME, T, 6);   \
-  INSTANTIATE_ROW_EXACT_BITS(TNAME, T, 8)
+#define INSTANTIATE_ROW_EXACT_R124(TNAME, T, BITS, FAST) \
+  INSTANTIATE_ROW_EXACT(TNAME, T, BITS, FAST, 1);        \
+  INSTANTIATE_ROW_EXACT(TNAME, T, BITS, FAST, 2);        \
+  INSTANTIATE_ROW_EXACT(TNAME, T, BITS, FAST, 4)
+
+#define INSTANTIATE_ROW_EXACT_TYPE(TNAME, T)  \
+  INSTANTIATE_ROW_EXACT_R12(TNAME, T, 2, 0);  \
+  INSTANTIATE_ROW_EXACT_R12(TNAME, T, 2, 1);  \
+  INSTANTIATE_ROW_EXACT_R124(TNAME, T, 3, 0); \
+  INSTANTIATE_ROW_EXACT_R12(TNAME, T, 3, 1);  \
+  INSTANTIATE_ROW_EXACT_R124(TNAME, T, 4, 0); \
+  INSTANTIATE_ROW_EXACT_R12(TNAME, T, 4, 1);  \
+  INSTANTIATE_ROW_EXACT_R124(TNAME, T, 5, 0); \
+  INSTANTIATE_ROW_EXACT_R12(TNAME, T, 5, 1);  \
+  INSTANTIATE_ROW_EXACT_R124(TNAME, T, 6, 0); \
+  INSTANTIATE_ROW_EXACT_R124(TNAME, T, 6, 1); \
+  INSTANTIATE_ROW_EXACT_R124(TNAME, T, 8, 0); \
+  INSTANTIATE_ROW_EXACT_R124(TNAME, T, 8, 1)
 
 INSTANTIATE_ROW_EXACT_TYPE(bf16, bfloat);
 INSTANTIATE_ROW_EXACT_TYPE(fp16, half);

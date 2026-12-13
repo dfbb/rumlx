@@ -122,15 +122,15 @@ kernel void rumlx_gdn_step_fused_impl(
     const device float* state_in [[buffer(9)]],
     const device int* tree_parent [[buffer(10)]],
     const device uint* tree_ancestors [[buffer(11)]],
-    const device T* prev_k [[buffer(12)]],
-    const device T* prev_v [[buffer(13)]],
+    const device float* prev_k [[buffer(12)]],
+    const device float* prev_v [[buffer(13)]],
     const device float* prev_decay [[buffer(14)]],
     const device float* prev_beta [[buffer(15)]],
     device T* gated_out [[buffer(16)]],
     device float* state_out [[buffer(17)]],
     device T* conv_state_out [[buffer(18)]],
-    device T* step_k [[buffer(19)]],
-    device T* step_v [[buffer(20)]],
+    device float* step_k [[buffer(19)]],
+    device float* step_v [[buffer(20)]],
     device float* step_decay [[buffer(21)]],
     device float* step_beta [[buffer(22)]],
     constant GdnFusedParams& params [[buffer(23)]],
@@ -261,7 +261,7 @@ kernel void rumlx_gdn_step_fused_impl(
       sm.u.qk.k[t * Dk + d] = static_cast<StoreT>(kn);
       if (deferred && shared_writer) {
         step_k[(((size_t(b_idx) * size_t(L) + size_t(t)) * size_t(Hk) + size_t(hk)) * size_t(Dk)) + size_t(d)] =
-            static_cast<T>(kn);
+            kn;
       }
     }
 
@@ -271,7 +271,7 @@ kernel void rumlx_gdn_step_fused_impl(
       sm.v[t * Dv + d] = static_cast<StoreT>(vv);
       if (deferred) {
         step_v[(((size_t(b_idx) * size_t(L) + size_t(t)) * size_t(Hv) + size_t(hv)) * size_t(Dv)) + size_t(d)] =
-            static_cast<T>(vv);
+            vv;
       }
     }
 
@@ -361,19 +361,19 @@ kernel void rumlx_gdn_step_fused_impl(
       const size_t pg_idx = (size_t(b_idx) * size_t(prev_P) + size_t(pt)) * size_t(Hv) + size_t(hv);
       const float gt = prev_decay[pg_idx];
       const float bt = prev_beta[pg_idx];
-      const device T* kp =
+      const device float* kp =
           prev_k + (((size_t(b_idx) * size_t(prev_P) + size_t(pt)) * size_t(Hk) + size_t(hk)) * size_t(Dk))
           + size_t(lane) * size_t(nk);
       float kv_mem = 0.0f;
       float kv_reg[4];
       for (int i = 0; i < nk; ++i) {
-        kv_reg[i] = float(kp[i]);
+        kv_reg[i] = kp[i];
         st[i] *= gt;
         kv_mem += st[i] * kv_reg[i];
       }
       kv_mem = simd_sum(kv_mem);
-      const float vv = float(
-          prev_v[(((size_t(b_idx) * size_t(prev_P) + size_t(pt)) * size_t(Hv) + size_t(hv)) * size_t(Dv)) + size_t(dv)]);
+      const float vv =
+          prev_v[(((size_t(b_idx) * size_t(prev_P) + size_t(pt)) * size_t(Hv) + size_t(hv)) * size_t(Dv)) + size_t(dv)];
       const float delta = (vv - kv_mem) * bt;
       for (int i = 0; i < nk; ++i) {
         st[i] += kv_reg[i] * delta;
@@ -473,8 +473,8 @@ kernel void rumlx_gdn_step_fused_impl(
       const device T*, const device T*, const device T*, const device T*,                    \
       const device float*, const device T*, const device float*, const device float*,        \
       const device float*, const device float*, const device int*, const device uint*,       \
-      const device T*, const device T*, const device float*, const device float*,            \
-      device T*, device float*, device T*, device T*, device T*, device float*,              \
+      const device float*, const device float*, const device float*, const device float*,    \
+      device T*, device float*, device T*, device float*, device float*, device float*,      \
       device float*, constant GdnFusedParams&, uint2, uint2)
 
 INSTANTIATE_GDN_FUSED("rumlx_gdn_step_fused_l8_bf16", bfloat, float, 8);
@@ -482,6 +482,334 @@ INSTANTIATE_GDN_FUSED("rumlx_gdn_step_fused_l8_fp16", half, float, 8);
 INSTANTIATE_GDN_FUSED("rumlx_gdn_step_fused_l8_f32", float, float, 8);
 INSTANTIATE_GDN_FUSED("rumlx_gdn_step_fused_l16_bf16", bfloat, bfloat, 16);
 INSTANTIATE_GDN_FUSED("rumlx_gdn_step_fused_l16_fp16", half, half, 16);
+
+// ============================================================================
+// 1b. High-Occupancy Linear GDN 3-Stage Pipeline (FP32 step_k/step_v + 1024-TG Recurrence)
+//     Dispatched inside RumlxGdnStepFusedPrimitive::eval_gpu when `!is_tree`:
+//       Pass 1 (`rumlx_gdn_lin_prep_*`)      : grid (Hv, L, B), tg (32, 1, 1)
+//       Pass 2 (`rumlx_gdn_lin_rec_f32`)     : grid (1, Dv/4, B*Hv), tg (32, 4, 1) -> 4096 simdgroups!
+//       Pass 3 (`rumlx_gdn_lin_norm_gate_*`) : grid (Hv, L, B), tg (32, 1, 1)
+//     Zero threadgroup memory, zero divergent barriers, exact FP32 Q/K/V/decay/beta,
+//     and 0-ULP bit-for-bit identical recurrence between M=1 and M=4 deferred+replay!
+// ============================================================================
+
+template <typename T>
+kernel void rumlx_gdn_lin_prep_impl(
+    const device T* qkv [[buffer(0)]],
+    const device T* a [[buffer(1)]],
+    const device T* b [[buffer(2)]],
+    const device float* conv_w [[buffer(3)]],
+    const device T* conv_state_in [[buffer(4)]],
+    const device float* a_scale [[buffer(5)]],
+    const device float* dt_bias [[buffer(6)]],
+    device T* conv_state_out [[buffer(7)]],
+    device float* q_out [[buffer(8)]],
+    device float* k_out [[buffer(9)]],
+    device float* v_out [[buffer(10)]],
+    device float* decay_out [[buffer(11)]],
+    device float* beta_out [[buffer(12)]],
+    constant GdnFusedParams& params [[buffer(13)]],
+    uint3 tg_pos [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  const int hv = int(tg_pos.x);
+  const int t = int(tg_pos.y);
+  const int b_idx = int(tg_pos.z);
+
+  const int L = params.L;
+  const int Hk = params.Hk;
+  const int Hv = params.Hv;
+  const int Dk = params.Dk;
+  const int Dv = params.Dv;
+  const int conv_dim = params.conv_dim;
+  const int ratio = Hv / Hk;
+  const int hk = hv / ratio;
+  const bool shared_writer = (hv % ratio) == 0;
+  const int nk = Dk / 32;
+  const int nv = Dv / 32;
+
+  const int key_dim = Hk * Dk;
+  const int q_ch_off = hk * Dk;
+  const int k_ch_off = key_dim + hk * Dk;
+  const int v_ch_off = 2 * key_dim + hv * Dv;
+
+  const device T* qkv_b = qkv + size_t(b_idx) * size_t(L) * size_t(conv_dim);
+  const device T* c_in_b = conv_state_in + size_t(b_idx) * 3u * size_t(conv_dim);
+  device T* c_out_b = conv_state_out + size_t(b_idx) * 3u * size_t(conv_dim);
+
+  // Write updated conv_state_out [B, 3, conv_dim] once per (hv, b_idx) on t == 0.
+  if (t == 0) {
+    for (int s = 0; s < 3; ++s) {
+      const int combined_idx = L + s;
+      const device T* src_row = (combined_idx < 3)
+          ? (c_in_b + size_t(combined_idx) * size_t(conv_dim))
+          : (qkv_b + size_t(combined_idx - 3) * size_t(conv_dim));
+      device T* dst_row = c_out_b + size_t(s) * size_t(conv_dim);
+      for (int i = 0; i < nv; ++i) {
+        const int ch = v_ch_off + int(lane) * nv + i;
+        dst_row[ch] = src_row[ch];
+      }
+      if (shared_writer) {
+        for (int i = 0; i < nk; ++i) {
+          const int d = int(lane) * nk + i;
+          dst_row[q_ch_off + d] = src_row[q_ch_off + d];
+          dst_row[k_ch_off + d] = src_row[k_ch_off + d];
+        }
+      }
+    }
+  }
+
+  // Linear causal 4-tap pointers for step t
+  const device T* tap0 = (t < 3) ? (c_in_b + size_t(t) * size_t(conv_dim))
+                                 : (qkv_b + size_t(t - 3) * size_t(conv_dim));
+  const device T* tap1 = (t < 2) ? (c_in_b + size_t(t + 1) * size_t(conv_dim))
+                                 : (qkv_b + size_t(t - 2) * size_t(conv_dim));
+  const device T* tap2 = (t < 1) ? (c_in_b + size_t(2) * size_t(conv_dim))
+                                 : (qkv_b + size_t(t - 1) * size_t(conv_dim));
+  const device T* tap3 = qkv_b + size_t(t) * size_t(conv_dim);
+
+  if (shared_writer) {
+    const float q_extra_scale = metal::precise::rsqrt(float(Dk));
+    float q_raw[4];
+    float k_raw[4];
+    float q_ss = 0.0f;
+    float k_ss = 0.0f;
+    for (int i = 0; i < nk; ++i) {
+      const int d = int(lane) * nk + i;
+      const float qv = gdn_conv4_silu(tap0, tap1, tap2, tap3, conv_w, q_ch_off + d);
+      const float kv = gdn_conv4_silu(tap0, tap1, tap2, tap3, conv_w, k_ch_off + d);
+      q_raw[i] = qv;
+      k_raw[i] = kv;
+      q_ss += qv * qv;
+      k_ss += kv * kv;
+    }
+    q_ss = simd_sum(q_ss);
+    k_ss = simd_sum(k_ss);
+    const float q_inv = metal::precise::rsqrt(q_ss + 1e-6f) * q_extra_scale;
+    const float k_inv = metal::precise::rsqrt(k_ss + 1e-6f);
+
+    const size_t qk_base =
+        (((size_t(b_idx) * size_t(L) + size_t(t)) * size_t(Hk) + size_t(hk)) * size_t(Dk))
+        + size_t(lane) * size_t(nk);
+    for (int i = 0; i < nk; ++i) {
+      q_out[qk_base + size_t(i)] = q_raw[i] * q_inv;
+      k_out[qk_base + size_t(i)] = k_raw[i] * k_inv;
+    }
+  }
+
+  const size_t v_base =
+      (((size_t(b_idx) * size_t(L) + size_t(t)) * size_t(Hv) + size_t(hv)) * size_t(Dv))
+      + size_t(lane) * size_t(nv);
+  for (int i = 0; i < nv; ++i) {
+    const int d = int(lane) * nv + i;
+    v_out[v_base + size_t(i)] = gdn_conv4_silu(tap0, tap1, tap2, tap3, conv_w, v_ch_off + d);
+  }
+
+  if (lane == 0u) {
+    const size_t g_idx = (size_t(b_idx) * size_t(L) + size_t(t)) * size_t(Hv) + size_t(hv);
+    decay_out[g_idx] = gdn_decay_f32(float(a[g_idx]), dt_bias[hv], a_scale[hv]);
+    beta_out[g_idx] = gdn_sigmoid_f32(float(b[g_idx]));
+  }
+}
+
+template [[host_name("rumlx_gdn_lin_prep_bf16")]]
+kernel void rumlx_gdn_lin_prep_impl<bfloat>(
+    const device bfloat*, const device bfloat*, const device bfloat*,
+    const device float*, const device bfloat*, const device float*, const device float*,
+    device bfloat*, device float*, device float*, device float*, device float*, device float*,
+    constant GdnFusedParams&, uint3, uint);
+
+template [[host_name("rumlx_gdn_lin_prep_fp16")]]
+kernel void rumlx_gdn_lin_prep_impl<half>(
+    const device half*, const device half*, const device half*,
+    const device float*, const device half*, const device float*, const device float*,
+    device half*, device float*, device float*, device float*, device float*, device float*,
+    constant GdnFusedParams&, uint3, uint);
+
+template [[host_name("rumlx_gdn_lin_prep_f32")]]
+kernel void rumlx_gdn_lin_prep_impl<float>(
+    const device float*, const device float*, const device float*,
+    const device float*, const device float*, const device float*, const device float*,
+    device float*, device float*, device float*, device float*, device float*, device float*,
+    constant GdnFusedParams&, uint3, uint);
+
+kernel void rumlx_gdn_lin_rec_f32(
+    const device float* state_in [[buffer(0)]],
+    const device float* prev_k [[buffer(1)]],
+    const device float* prev_v [[buffer(2)]],
+    const device float* prev_decay [[buffer(3)]],
+    const device float* prev_beta [[buffer(4)]],
+    const device float* q_in [[buffer(5)]],
+    const device float* k_in [[buffer(6)]],
+    const device float* v_in [[buffer(7)]],
+    const device float* decay_in [[buffer(8)]],
+    const device float* beta_in [[buffer(9)]],
+    device float* state_out [[buffer(10)]],
+    device float* y_out [[buffer(11)]],
+    constant GdnFusedParams& params [[buffer(12)]],
+    uint3 gid [[thread_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  const int dv = int(gid.y);
+  const int n = int(gid.z);
+  const int Hv = params.Hv;
+  const int Dv = params.Dv;
+  if (dv >= Dv) {
+    return;
+  }
+  const int b_idx = n / Hv;
+  const int hv = n % Hv;
+  const int Hk = params.Hk;
+  const int hk = hv / (Hv / Hk);
+  const int Dk = params.Dk;
+  const int L = params.L;
+  const int nk = Dk / 32;
+  const int keep = params.keep_steps;
+  const int prev_P = params.prev_P;
+  const bool deferred = (params.flags & GDN_FLAG_DEFERRED) != 0u;
+
+  const size_t row_off =
+      ((size_t(n) * size_t(Dv) + size_t(dv)) * size_t(Dk)) + size_t(lane) * size_t(nk);
+  const device float* s_in = state_in + row_off;
+  device float* s_out = state_out + row_off;
+
+  float st[4];
+  for (int i = 0; i < nk; ++i) {
+    st[i] = s_in[i];
+  }
+
+  // 1. Fold pending accepted tokens in registers in exact FP32
+  for (int pt = 0; pt < keep; ++pt) {
+    const size_t pg_idx = (size_t(b_idx) * size_t(prev_P) + size_t(pt)) * size_t(Hv) + size_t(hv);
+    const float gt = prev_decay[pg_idx];
+    const float bt = prev_beta[pg_idx];
+    const device float* kp =
+        prev_k + (((size_t(b_idx) * size_t(prev_P) + size_t(pt)) * size_t(Hk) + size_t(hk)) * size_t(Dk))
+        + size_t(lane) * size_t(nk);
+    float kv_mem = 0.0f;
+    float kv_reg[4];
+    for (int i = 0; i < nk; ++i) {
+      kv_reg[i] = kp[i];
+      st[i] *= gt;
+      kv_mem += st[i] * kv_reg[i];
+    }
+    kv_mem = simd_sum(kv_mem);
+    const float vv =
+        prev_v[(((size_t(b_idx) * size_t(prev_P) + size_t(pt)) * size_t(Hv) + size_t(hv)) * size_t(Dv)) + size_t(dv)];
+    const float delta = (vv - kv_mem) * bt;
+    for (int i = 0; i < nk; ++i) {
+      st[i] += kv_reg[i] * delta;
+    }
+  }
+
+  if (deferred) {
+    for (int i = 0; i < nk; ++i) {
+      s_out[i] = st[i];
+    }
+  }
+
+  // 2. Run current linear step / verify window in exact FP32
+  for (int t = 0; t < L; ++t) {
+    const size_t g_idx = (size_t(b_idx) * size_t(L) + size_t(t)) * size_t(Hv) + size_t(hv);
+    const float gt = decay_in[g_idx];
+    const float bt = beta_in[g_idx];
+    const size_t qk_off =
+        (((size_t(b_idx) * size_t(L) + size_t(t)) * size_t(Hk) + size_t(hk)) * size_t(Dk))
+        + size_t(lane) * size_t(nk);
+    const device float* kp = k_in + qk_off;
+    const device float* qp = q_in + qk_off;
+    float kv_mem = 0.0f;
+    float kv_reg[4];
+    for (int i = 0; i < nk; ++i) {
+      kv_reg[i] = kp[i];
+      st[i] *= gt;
+      kv_mem += st[i] * kv_reg[i];
+    }
+    kv_mem = simd_sum(kv_mem);
+    const size_t vy_idx =
+        (((size_t(b_idx) * size_t(L) + size_t(t)) * size_t(Hv) + size_t(hv)) * size_t(Dv)) + size_t(dv);
+    const float delta = (v_in[vy_idx] - kv_mem) * bt;
+    float acc = 0.0f;
+    for (int i = 0; i < nk; ++i) {
+      st[i] += kv_reg[i] * delta;
+      acc += st[i] * qp[i];
+    }
+    acc = simd_sum(acc);
+    if (lane == 0u) {
+      y_out[vy_idx] = acc;
+    }
+  }
+
+  if (!deferred) {
+    for (int i = 0; i < nk; ++i) {
+      s_out[i] = st[i];
+    }
+  }
+}
+
+template <typename T>
+kernel void rumlx_gdn_lin_norm_gate_impl(
+    const device float* y_in [[buffer(0)]],
+    const device T* z [[buffer(1)]],
+    const device float* norm_w [[buffer(2)]],
+    device T* gated_out [[buffer(3)]],
+    constant GdnFusedParams& params [[buffer(4)]],
+    uint3 tg_pos [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  const int hv = int(tg_pos.x);
+  const int t = int(tg_pos.y);
+  const int b_idx = int(tg_pos.z);
+
+  const int L = params.L;
+  const int Hk = params.Hk;
+  const int Hv = params.Hv;
+  const int Dv = params.Dv;
+  const int nv = Dv / 32;
+  const int ratio = Hv / Hk;
+  const bool sigmoid_gate = (params.flags & GDN_FLAG_SIGMOID_GATE) != 0u;
+  const bool tiled_v_heads = (params.flags & GDN_FLAG_TILED_V_HEADS) != 0u;
+  const int out_hv = tiled_v_heads ? ((hv % ratio) * Hk + (hv / ratio)) : hv;
+
+  const size_t in_off =
+      ((size_t(b_idx) * size_t(L) + size_t(t)) * size_t(Hv) + size_t(hv)) * size_t(Dv)
+      + size_t(lane) * size_t(nv);
+  const device float* yp = y_in + in_off;
+  const device T* zp = z + in_off;
+  device T* out_ptr =
+      gated_out + ((size_t(b_idx) * size_t(L) + size_t(t)) * size_t(Hv) + size_t(out_hv)) * size_t(Dv)
+      + size_t(lane) * size_t(nv);
+
+  float y_reg[4];
+  float ss = 0.0f;
+  for (int i = 0; i < nv; ++i) {
+    const float yv = yp[i];
+    y_reg[i] = yv;
+    ss += yv * yv;
+  }
+  ss = simd_sum(ss);
+  const float inv_rms = metal::precise::rsqrt(ss / float(Dv) + params.rms_norm_eps);
+
+  for (int i = 0; i < nv; ++i) {
+    const int d = int(lane) * nv + i;
+    const float normed = (y_reg[i] * inv_rms) * norm_w[d];
+    const float zv = float(zp[i]);
+    const float gate = sigmoid_gate ? gdn_sigmoid_f32(zv) : gdn_silu_f32(zv);
+    out_ptr[i] = static_cast<T>(normed * gate);
+  }
+}
+
+template [[host_name("rumlx_gdn_lin_norm_gate_bf16")]]
+kernel void rumlx_gdn_lin_norm_gate_impl<bfloat>(
+    const device float*, const device bfloat*, const device float*, device bfloat*,
+    constant GdnFusedParams&, uint3, uint);
+
+template [[host_name("rumlx_gdn_lin_norm_gate_fp16")]]
+kernel void rumlx_gdn_lin_norm_gate_impl<half>(
+    const device float*, const device half*, const device float*, device half*,
+    constant GdnFusedParams&, uint3, uint);
+
+template [[host_name("rumlx_gdn_lin_norm_gate_f32")]]
+kernel void rumlx_gdn_lin_norm_gate_impl<float>(
+    const device float*, const device float*, const device float*, device float*,
+    constant GdnFusedParams&, uint3, uint);
 
 // ============================================================================
 // 2. QSA Fused Q/K RMSNorm + Gate Split + Partial RoPE / 3D M-RoPE + Transpose

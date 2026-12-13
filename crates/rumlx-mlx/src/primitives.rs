@@ -16,6 +16,17 @@ use crate::runtime::has_metal4_nax;
 thread_local! {
     static DFLASH_SELECT_FUSED_COUNT: Cell<u64> = const { Cell::new(0) };
     static DFLASH_BLOCK_ATTN_COUNT: Cell<u64> = const { Cell::new(0) };
+    static TOPK_INDICES_COUNT: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Resets the thread-local dispatch counter for [`topk_indices_prim`].
+pub fn reset_topk_indices_dispatch_count() {
+    TOPK_INDICES_COUNT.with(|c| c.set(0));
+}
+
+/// Returns how many times the Metal 3.2 `rumlx_topk_indices` primitive fired.
+pub fn topk_indices_dispatch_count() -> u64 {
+    TOPK_INDICES_COUNT.with(Cell::get)
 }
 
 /// Resets the thread-local dispatch counter for [`dflash2_select_prim`].
@@ -898,4 +909,40 @@ pub fn dflash_block_attention_prim(
     }
     DFLASH_BLOCK_ATTN_COUNT.with(|c| c.set(c.get() + 1));
     Ok(unsafe { MlxArray::from_raw(out) })
+}
+
+/// Metal 3.2 exact Top-K (`1 <= k <= min(64, V)`) over the last axis of
+/// BF16/FP16/F32 tensors (`rumlx_mlx_base.metallib`), replacing slow
+/// `ops::argpartition_axis` for `CoarseDraftHead` (248K top-64) and
+/// `CandidateSelector` (148K/248K top-16/32).
+///
+/// Returns sorted descending `(indices [..., k] Int32, values [..., k] Float32)`.
+pub fn topk_indices_prim(x: &MlxArray, k: i32) -> Result<(MlxArray, MlxArray), MlxError> {
+    let _ = ensure_all_metallibs_loaded()?;
+    let mut out_indices = MlxArray::new_empty_raw();
+    let mut out_values = MlxArray::new_empty_raw();
+    clear_last_error();
+    let rc = unsafe {
+        mlx_sys::rumlx_prim_topk_indices(
+            &mut out_indices,
+            &mut out_values,
+            x.raw(),
+            k as c_int,
+            default_gpu_stream(),
+        )
+    };
+    if let Err(e) = check_status(rc, "rumlx_prim_topk_indices") {
+        unsafe {
+            mlx_sys::mlx_array_free(out_indices);
+            mlx_sys::mlx_array_free(out_values);
+        }
+        return Err(e);
+    }
+    TOPK_INDICES_COUNT.with(|c| c.set(c.get() + 1));
+    Ok(unsafe {
+        (
+            MlxArray::from_raw(out_indices),
+            MlxArray::from_raw(out_values),
+        )
+    })
 }

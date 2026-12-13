@@ -4188,24 +4188,22 @@ fn step_dflash_round(
     }
 
     // 1. Obtain DFlash2 Turbo draft block (either adopted from previous round's async `predraft`
-    //    or freshly drafted through in-place ring + fused `block_attention` + fused `CandidateSelector`).
+    //    or freshly drafted through dynamic 128-slot ring + fused `CandidateSelector`), then
+    //    dynamically truncate the target verify window via GPU `conf_2d` expected throughput!
     let sampling_cfg = req.sampling.to_gpu_config();
     let has_penalties = req.sampling.has_penalties();
-    let active_draft = match &mut req.mode {
+    let max_verify_k = max_draft_by_ctx.min(remaining_budget.max(1)).max(1);
+    let (active_draft, used_confs) = match &mut req.mode {
         DecodeMode::DFlash {
             turbo,
             pending_target_hiddens,
             pending_draft,
             sizer,
         } => {
-            if let Some(pd) = pending_draft.take()
-                && pd.draft_k <= max_draft_by_ctx
-            {
+            let mut draft = if let Some(pd) = pending_draft.take() {
                 pd
             } else {
-                let draft_k = sizer
-                    .current_draft_len(max_draft_by_ctx.min(remaining_budget.max(1)))
-                    .max(1);
+                let draft_k = sizer.draft_block_len(max_verify_k);
                 let ctx_h = match pending_target_hiddens.take() {
                     Some(h) => h,
                     None => MlxArray::zeros(
@@ -4229,7 +4227,26 @@ fn step_dflash_round(
                     &sampling_cfg,
                     None,
                 )?
-            }
+            };
+
+            let cap_k = draft.draft_k.min(max_verify_k).max(1);
+            let used_confs = if let Some(ref conf_arr) = draft.confidences
+                && cap_k > 2
+            {
+                let conf_vec = conf_arr.reshape(&[-1])?.to_vec_f32()?;
+                let verify_k = sizer.select_verify_len(&conf_vec, cap_k);
+                if verify_k < draft.draft_k {
+                    draft.truncate_to(verify_k)?;
+                }
+                let take = verify_k.min(conf_vec.len());
+                Some(conf_vec[..take].to_vec())
+            } else {
+                if cap_k < draft.draft_k {
+                    draft.truncate_to(cap_k)?;
+                }
+                None
+            };
+            (draft, used_confs)
         }
         _ => unreachable!(),
     };
@@ -4297,14 +4314,12 @@ fn step_dflash_round(
         && let Some(ref df_h) = verify_out.dflash_target_hiddens
         && let DecodeMode::DFlash { turbo, sizer, .. } = &mut req.mode
     {
-        let next_k_est = sizer
-            .current_draft_len(
-                max_draft_by_ctx
-                    .saturating_sub(draft_k)
-                    .min(remaining_budget.saturating_sub(1))
-                    .max(1),
-            )
-            .max(1);
+        let next_k_est = sizer.draft_block_len(
+            max_draft_by_ctx
+                .saturating_sub(draft_k)
+                .min(remaining_budget.saturating_sub(1))
+                .max(1),
+        );
         if remaining_budget > draft_k + 1 && max_draft_by_ctx > draft_k + 1 {
             let lazy_count = summary_arr
                 .slice_axis(0, 0, 1)?
@@ -4380,7 +4395,7 @@ fn step_dflash_round(
         sizer,
     } = &mut req.mode
     {
-        sizer.observe(draft_k, accepted);
+        sizer.observe_with_confs(used_confs.as_deref(), draft_k, accepted);
         if can_continue && req.pending_context_copy.is_none() && turbo.has_predraft() {
             match turbo.adopt_predraft(accepted + 1) {
                 Ok(adopted) => {

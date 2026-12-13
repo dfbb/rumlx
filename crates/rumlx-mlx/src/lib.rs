@@ -70,6 +70,7 @@ pub use primitives::{
     dflash_block_attention_dispatch_count, dflash_block_attention_prim,
     dflash_select_fused_dispatch_count, dflash2_select_prim,
     reset_dflash_block_attention_dispatch_count, reset_dflash_select_fused_dispatch_count,
+    reset_topk_indices_dispatch_count, topk_indices_dispatch_count, topk_indices_prim,
 };
 pub use quant::{LinearWeightKind, QuantConfig, QuantMode, SafetensorsLoader, TensorMeta};
 pub use runtime::{

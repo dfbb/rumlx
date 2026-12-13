@@ -20,9 +20,12 @@ use rumlx_mlx::{
 
 use crate::qwen4::dflash::DFlash2DraftModel;
 
-/// Default causal DFlash2 block size (1 anchor + 3 drafted tokens = 4 rows),
-/// aligned with `3rd/omlx/omlx/speculative/dflash/__init__.py:_CAUSAL_DFLASH2_BLOCK`.
-pub const DEFAULT_CAUSAL_DFLASH2_BLOCK: usize = 4;
+/// Default causal DFlash2 block size (1 anchor + 7 drafted tokens = 8 rows),
+/// paired with GPU `conf_2d` dynamic verify-window truncation so drafting stays
+/// parallel while verification stays lean (`avg_M ~ 4.5-5.5`).
+pub const DEFAULT_CAUSAL_DFLASH2_BLOCK: usize = 8;
+/// Initial dynamic ring allocation step (128 slots, aligned with `3rd/omlx` `drafter.py:915`).
+const RING_GROWTH_STEP: usize = 128;
 /// Number of recent tokens scanned by [`DraftVocabulary::select`].
 pub const DRAFT_VOCAB_RECENT_TOKENS: usize = 64;
 /// Default Qwen4 248,320 vocabulary leading range (59.7%, 64-row tile aligned).
@@ -274,8 +277,10 @@ pub struct DFlashRingCache {
     pub pos: MlxArray,
     /// Total committed context tokens written into the ring so far.
     pub fed: usize,
-    /// Physical ring slot capacity (`>= window_slots + RING_PREDRAFT_HEADROOM`).
+    /// Current physical ring slot capacity (grows dynamically in 128-slot steps up to `max_capacity`).
     pub capacity: usize,
+    /// Maximum physical ring slot capacity (`>= window_slots + RING_PREDRAFT_HEADROOM`).
+    pub max_capacity: usize,
     /// Sliding window size (`W`, attending positions `>= q_pos - (W - 1)`).
     pub sliding_window: Option<usize>,
     pub dtype: Dtype,
@@ -295,11 +300,14 @@ pub struct DFlashRingUpdate {
 }
 
 impl DFlashRingCache {
-    /// Allocates an empty fixed-capacity ring cache sized for `model`.
+    /// Allocates an empty dynamically-growing ring cache sized for `model`,
+    /// starting at `min(128, max_capacity)` slots so short/medium contexts never
+    /// scan all 2064 ring slots.
     pub fn new(model: &DFlash2DraftModel, dtype: Dtype) -> Result<Self, MlxError> {
         let sw = model.config.effective_sliding_window();
         let window_base = sw.unwrap_or_else(|| model.config.sliding_window.max(2048));
-        let capacity = (window_base + RING_PREDRAFT_HEADROOM).max(32);
+        let max_capacity = (window_base + RING_PREDRAFT_HEADROOM).max(32);
+        let capacity = RING_GROWTH_STEP.min(max_capacity);
         let n_layers = model.num_layers();
         let n_kv = model.config.num_key_value_heads;
         let head_dim = model.config.head_dim;
@@ -317,12 +325,51 @@ impl DFlashRingCache {
             pos,
             fed: 0,
             capacity,
+            max_capacity,
             sliding_window: sw,
             dtype,
         })
     }
 
+    /// Grows an unwrapped ring buffer in 128-slot steps up to `max_capacity` BEFORE
+    /// `needed = base_fed + ctx_len` exceeds `capacity`, appending empty `-1` slots
+    /// without disturbing any committed slot `[0..fed)`.
+    pub fn ensure_capacity(&mut self, needed: usize) -> Result<(), MlxError> {
+        if self.capacity >= self.max_capacity || needed <= self.capacity {
+            return Ok(());
+        }
+        let target = needed
+            .div_ceil(RING_GROWTH_STEP)
+            .saturating_mul(RING_GROWTH_STEP)
+            .min(self.max_capacity);
+        if target <= self.capacity {
+            return Ok(());
+        }
+        let extra = (target - self.capacity) as i32;
+        let b = self.pos.dim(0);
+        if !self.keys.is_empty() {
+            let n_kv = self.keys[0].dim(1);
+            let head_dim = self.keys[0].dim(3);
+            let kv_pad = MlxArray::zeros(&[b, n_kv, extra, head_dim], self.dtype)?;
+            for (k, v) in self.keys.iter_mut().zip(self.values.iter_mut()) {
+                *k = ops::concatenate(&[&*k, &kv_pad], 2)?;
+                *v = ops::concatenate(&[&*v, &kv_pad], 2)?;
+            }
+        }
+        let pos_pad = ops::broadcast_to(&MlxArray::from_i32(-1), &[b, extra])?;
+        self.pos = ops::concatenate(&[&self.pos, &pos_pad], 1)?;
+        self.capacity = target;
+        Ok(())
+    }
+
+    /// Returns `true` once the ring has reached `max_capacity` and wrapped circularly.
+    #[inline]
+    pub const fn is_wrapped_for(&self, end_pos: usize) -> bool {
+        self.capacity >= self.max_capacity && end_pos > self.capacity
+    }
+
     pub fn apply_update(&mut self, update: DFlashRingUpdate, committed_len: usize) {
+        self.capacity = update.pos.dim(1) as usize;
         self.keys = update.keys;
         self.values = update.values;
         self.pos = update.pos;
@@ -330,7 +377,18 @@ impl DFlashRingCache {
     }
 
     pub fn reset(&mut self) -> Result<(), MlxError> {
-        self.pos = ops::broadcast_to(&MlxArray::from_i32(-1), &[1, self.capacity as i32])?;
+        let init_cap = RING_GROWTH_STEP.min(self.max_capacity);
+        let b = self.pos.dim(0);
+        if !self.keys.is_empty() {
+            let n_kv = self.keys[0].dim(1);
+            let head_dim = self.keys[0].dim(3);
+            for (k, v) in self.keys.iter_mut().zip(self.values.iter_mut()) {
+                *k = MlxArray::zeros(&[b, n_kv, init_cap as i32, head_dim], self.dtype)?;
+                *v = MlxArray::zeros(&[b, n_kv, init_cap as i32, head_dim], self.dtype)?;
+            }
+        }
+        self.capacity = init_cap;
+        self.pos = ops::broadcast_to(&MlxArray::from_i32(-1), &[b, init_cap as i32])?;
         self.fed = 0;
         Ok(())
     }
@@ -401,6 +459,26 @@ pub struct DFlashTurboDraft {
     /// Per-position selector confidence `[1, draft_k]` (`Float32`) when fused selector ran.
     pub confidences: Option<MlxArray>,
     pub draft_k: usize,
+}
+
+impl DFlashTurboDraft {
+    /// Truncates this parallel draft block to its leading `new_k` (`1 <= new_k <= draft_k`)
+    /// high-confidence tokens before target verification.
+    pub fn truncate_to(&mut self, new_k: usize) -> Result<(), MlxError> {
+        let k = new_k.clamp(1, self.draft_k.max(1));
+        if k >= self.draft_k {
+            return Ok(());
+        }
+        self.tokens_cat = self.tokens_cat.slice_axis(0, 0, k as i32)?;
+        self.draft_tok_arrs.truncate(k);
+        self.candidate_ids.truncate(k);
+        self.candidate_log_densities.truncate(k);
+        if let Some(ref conf) = self.confidences {
+            self.confidences = Some(conf.slice_axis(1, 0, k as i32)?);
+        }
+        self.draft_k = k;
+        Ok(())
+    }
 }
 
 /// Pending asynchronous speculative DFlash2 draft awaiting host acceptance readback.
@@ -508,27 +586,37 @@ impl DFlashTurboSession {
             None
         };
 
-        let (ring_update, mask_h, raw_logits) =
-            with_qmm_dispatch_mode(QmmDispatchMode::VerifyFast, || {
-                let (h_out, ring_update) = model.forward_block_ring(
-                    target_hiddens,
-                    &noise_embeds,
-                    &mut self.ring,
-                    commit,
-                    lazy_totals,
-                )?;
-                let mask_h = h_out.slice_axis(1, 1, (draft_k + 1) as i32)?;
-                let raw_logits = if let (Some(vocab), Some(sel), Some(head)) =
-                    (&self.vocabulary, &vocab_sel, lm_head)
-                {
-                    vocab.score_logits(&mask_h, head, sel)?
-                } else if let Some(head) = lm_head {
-                    head.forward(&mask_h)?
-                } else {
-                    embed_tokens.as_linear(&mask_h)?
-                };
-                Ok::<_, MlxError>((ring_update, mask_h, raw_logits))
-            })?;
+        // Run the 5-layer 4-bit DFlash2 backbone in Normal mode (NEVER route 4-bit layers
+        // into Metal 3.2 `sg8`, which suffers 240x BF16 cancellation and is 1.36-1.75x slower
+        // than MLX v0.32.5 NAX stock QMM).
+        let (h_out, ring_update) = with_qmm_dispatch_mode(QmmDispatchMode::Normal, || {
+            model.forward_block_ring(
+                target_hiddens,
+                &noise_embeds,
+                &mut self.ring,
+                commit,
+                lazy_totals,
+            )
+        })?;
+        let mask_h = h_out.slice_axis(1, 1, (draft_k + 1) as i32)?;
+        // Arm `VerifyFast` ONLY around `lm_head` / `DraftVocabulary::score_logits` when
+        // `draft_k in 2..=4` so large-vocab scoring hits the 8-simdgroup `msg` kernel.
+        let score_head = || -> Result<MlxArray, MlxError> {
+            if let (Some(vocab), Some(sel), Some(head)) =
+                (&self.vocabulary, &vocab_sel, lm_head)
+            {
+                vocab.score_logits(&mask_h, head, sel)
+            } else if let Some(head) = lm_head {
+                head.forward(&mask_h)
+            } else {
+                embed_tokens.as_linear(&mask_h)
+            }
+        };
+        let raw_logits = if (2..=4).contains(&draft_k) {
+            with_qmm_dispatch_mode(QmmDispatchMode::VerifyFast, score_head)?
+        } else {
+            with_qmm_dispatch_mode(QmmDispatchMode::Normal, score_head)?
+        };
         let draft_logits = model.scale_logits(&raw_logits)?;
 
         let draft = if let Some(selector) = model.candidate_selector.as_ref() {
@@ -708,7 +796,7 @@ impl DFlashTurboSession {
         uniforms: Option<&MlxArray>,
     ) -> Result<bool, MlxError> {
         let w = verify_target_hiddens.dim(1) as usize;
-        if w == 0 || w > self.ring.capacity {
+        if w == 0 || w > self.ring.max_capacity {
             return Ok(false);
         }
         let base_arr = MlxArray::from_slice_i32(&[self.ring.fed as i32], &[1])?;
