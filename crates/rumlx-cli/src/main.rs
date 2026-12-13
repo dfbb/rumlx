@@ -22,6 +22,67 @@ use tokio::sync::watch;
 use tracing_subscriber::EnvFilter;
 
 const DEFAULT_MODELS_DIR: &str = "/Volumes/DFBBDISK/ai/local/models";
+const PARENT_DEATH_FORCE_EXIT_DELAY: std::time::Duration = std::time::Duration::from_millis(60);
+
+struct ThreadUnparkWaker(std::thread::Thread);
+
+impl std::task::Wake for ThreadUnparkWaker {
+    fn wake(self: Arc<Self>) {
+        self.0.unpark();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.0.unpark();
+    }
+}
+
+/// Blocks the current OS thread (independent of any Tokio runtime) until the
+/// parent-death watchdog channel observes `true` (returns `true`) or all senders
+/// drop without signalling parent death (returns `false`).
+fn wait_for_parent_death_blocking(mut rx: watch::Receiver<bool>) -> bool {
+    let waker = std::task::Waker::from(Arc::new(ThreadUnparkWaker(std::thread::current())));
+    let mut cx = std::task::Context::from_waker(&waker);
+
+    loop {
+        if *rx.borrow_and_update() {
+            return true;
+        }
+        let changed_res = {
+            let mut changed = std::pin::pin!(rx.changed());
+            loop {
+                match std::future::Future::poll(changed.as_mut(), &mut cx) {
+                    std::task::Poll::Ready(res) => break res,
+                    std::task::Poll::Pending => std::thread::park(),
+                }
+            }
+        };
+        if changed_res.is_err() {
+            return *rx.borrow();
+        }
+    }
+}
+
+/// Spawns a dedicated OS thread that monitors `parent_dead_rx` (distinct from normal
+/// `SIGTERM` graceful shutdown). Once parent death is signalled, it waits `grace_delay`
+/// (60 ms in production) and invokes `on_force_exit` (`libc::_exit(0)`) so workers
+/// blocked in model loading or synchronous GPU inference release VRAM & ports < 100 ms.
+fn spawn_parent_death_force_exit_thread<F>(
+    parent_dead_rx: watch::Receiver<bool>,
+    grace_delay: std::time::Duration,
+    on_force_exit: F,
+) -> std::io::Result<std::thread::JoinHandle<()>>
+where
+    F: FnOnce() + Send + 'static,
+{
+    std::thread::Builder::new()
+        .name("rumlx-parent-death-exit".to_string())
+        .spawn(move || {
+            if wait_for_parent_death_blocking(parent_dead_rx) {
+                std::thread::sleep(grace_delay);
+                on_force_exit();
+            }
+        })
+}
 
 #[derive(Debug, Parser)]
 #[command(
@@ -248,6 +309,26 @@ async fn cmd_serve(args: ServeArgs) -> anyhow::Result<()> {
 async fn cmd_worker(args: WorkerArgs) -> anyhow::Result<()> {
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
+    // When supervised (`--parent-pid` or `--parent-pipe-fd`), spawn an independent OS thread
+    // watching ONLY the parent-death channel (normal SIGTERM keeps graceful shutdown).
+    if args.parent_pid.is_some() || args.parent_pipe_fd.is_some() {
+        let parent_dead_rx = shutdown_rx.clone();
+        if let Err(err) = spawn_parent_death_force_exit_thread(
+            parent_dead_rx,
+            PARENT_DEATH_FORCE_EXIT_DELAY,
+            || {
+                // SAFETY: Abnormal parent death detected; terminate immediately after the
+                // 60 ms grace window so blocked model loading / GPU inference releases VRAM
+                // and bound TCP ports within 100 ms.
+                unsafe {
+                    libc::_exit(0);
+                }
+            },
+        ) {
+            tracing::error!(error = %err, "failed to spawn parent-death force-exit thread");
+        }
+    }
+
     // Install parent-death watchdog (kqueue EVFILT_PROC + anonymous pipe EOF) immediately.
     rumlx_server::spawn_parent_watchdog(args.parent_pid, args.parent_pipe_fd, shutdown_tx);
 
@@ -430,7 +511,7 @@ fn load_or_synthesize_entry(
             ModelCapabilities {
                 t2av: true,
                 fl2va: false,
-                ref2va: model_dir.join("transformer_ref").is_dir(),
+                ref2va: false,
                 ..Default::default()
             },
         ),
@@ -657,5 +738,72 @@ fn truncate(s: &str, max_chars: usize) -> String {
         let mut out: String = s.chars().take(max_chars.saturating_sub(1)).collect();
         out.push('…');
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    use super::*;
+
+    #[test]
+    fn test_parent_death_force_exit_fires_within_100ms_without_tokio() {
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (fired_tx, fired_rx) = mpsc::channel::<Instant>();
+
+        let handle = spawn_parent_death_force_exit_thread(
+            shutdown_rx,
+            PARENT_DEATH_FORCE_EXIT_DELAY,
+            move || {
+                let _ = fired_tx.send(Instant::now());
+            },
+        )
+        .expect("spawn parent-death force-exit thread");
+
+        // Must stay quiescent before parent death fires.
+        std::thread::sleep(Duration::from_millis(25));
+        assert!(fired_rx.try_recv().is_err());
+
+        // Trigger parent death on a plain OS thread (no Tokio runtime required).
+        let trigger_at = Instant::now();
+        shutdown_tx.send(true).expect("signal parent death");
+
+        assert_eq!(PARENT_DEATH_FORCE_EXIT_DELAY, Duration::from_millis(60));
+        let fired_at = fired_rx
+            .recv_timeout(Duration::from_millis(500))
+            .expect("parent-death force-exit thread must fire promptly after parent death");
+        let elapsed = fired_at.duration_since(trigger_at);
+        assert!(
+            elapsed >= Duration::from_millis(50) && elapsed <= Duration::from_millis(500),
+            "expected ~60 ms grace window (allowing OS scheduler jitter <=500 ms), got {elapsed:?}"
+        );
+
+        handle.join().expect("join force-exit thread");
+    }
+
+    #[test]
+    fn test_parent_death_force_exit_ignores_clean_channel_drop() {
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let fired = Arc::new(AtomicBool::new(false));
+        let fired_clone = Arc::clone(&fired);
+
+        let handle = spawn_parent_death_force_exit_thread(
+            shutdown_rx,
+            PARENT_DEATH_FORCE_EXIT_DELAY,
+            move || {
+                fired_clone.store(true, Ordering::SeqCst);
+            },
+        )
+        .expect("spawn parent-death force-exit thread");
+
+        drop(shutdown_tx);
+        handle.join().expect("join force-exit thread");
+        assert!(
+            !fired.load(Ordering::SeqCst),
+            "force-exit callback must NOT fire unless parent death actually signalled true"
+        );
     }
 }

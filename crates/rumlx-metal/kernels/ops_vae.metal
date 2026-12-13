@@ -417,6 +417,106 @@ kernel void rope_f32(device const float *input [[buffer(0)]],
     }
 }
 
+// Per-head RoPE (+ optional per-head RMSNorm) on [M, H, D] FP16 (FP32 internal math).
+kernel void rope_f16(device const half *input [[buffer(0)]],
+                     device const float *norm_w [[buffer(1)]],
+                     device const float *cos_tab [[buffer(2)]],
+                     device const float *sin_tab [[buffer(3)]],
+                     device half *output [[buffer(4)]],
+                     constant RumlxRopeParams &p [[buffer(5)]],
+                     uint2 tg [[threadgroup_position_in_grid]],
+                     ushort lane [[thread_index_in_simdgroup]]) {
+    const uint m = tg.x;
+    const uint h = tg.y;
+    if (m >= p.M || h >= p.H) return;
+
+    const device half *src = input + size_t(m) * size_t(p.in_stride) + size_t(h) * size_t(p.D);
+    device half *dst = output + size_t(m) * size_t(p.out_stride) + size_t(h) * size_t(p.D);
+
+    float inv = 1.0f;
+    if (p.qk_norm) {
+        float ss = 0.0f;
+        for (uint d = lane; d < p.D; d += 32u) {
+            const float x = float(src[d]);
+            ss = fma(x, x, ss);
+        }
+        inv = rsqrt(simd_sum(ss) / float(p.D) + p.eps);
+    }
+
+    const uint half_rot = p.rot_dim / 2u;
+    const device float *cs = cos_tab + size_t(m) * size_t(half_rot);
+    const device float *sn = sin_tab + size_t(m) * size_t(half_rot);
+
+    for (uint d = lane; d < p.D; d += 32u) {
+        float v = float(src[d]);
+        if (p.qk_norm) v = v * inv * norm_w[d];
+        float out_v;
+        if (d < half_rot) {
+            float partner = float(src[d + half_rot]);
+            if (p.qk_norm) partner = partner * inv * norm_w[d + half_rot];
+            out_v = v * cs[d] - partner * sn[d];
+        } else if (d < p.rot_dim) {
+            const uint k = d - half_rot;
+            float partner = float(src[k]);
+            if (p.qk_norm) partner = partner * inv * norm_w[k];
+            out_v = v * cs[k] + partner * sn[k];
+        } else {
+            out_v = v;
+        }
+        dst[d] = half(clamp(out_v, -65504.0f, 65504.0f));
+    }
+}
+
+// Per-head RoPE (+ optional per-head RMSNorm) on [M, H, D] BF16 (FP32 internal math).
+kernel void rope_bf16(device const ushort *input [[buffer(0)]],
+                      device const float *norm_w [[buffer(1)]],
+                      device const float *cos_tab [[buffer(2)]],
+                      device const float *sin_tab [[buffer(3)]],
+                      device ushort *output [[buffer(4)]],
+                      constant RumlxRopeParams &p [[buffer(5)]],
+                      uint2 tg [[threadgroup_position_in_grid]],
+                      ushort lane [[thread_index_in_simdgroup]]) {
+    const uint m = tg.x;
+    const uint h = tg.y;
+    if (m >= p.M || h >= p.H) return;
+
+    const device ushort *src = input + size_t(m) * size_t(p.in_stride) + size_t(h) * size_t(p.D);
+    device ushort *dst = output + size_t(m) * size_t(p.out_stride) + size_t(h) * size_t(p.D);
+
+    float inv = 1.0f;
+    if (p.qk_norm) {
+        float ss = 0.0f;
+        for (uint d = lane; d < p.D; d += 32u) {
+            const float x = bf16_to_f32(src[d]);
+            ss = fma(x, x, ss);
+        }
+        inv = rsqrt(simd_sum(ss) / float(p.D) + p.eps);
+    }
+
+    const uint half_rot = p.rot_dim / 2u;
+    const device float *cs = cos_tab + size_t(m) * size_t(half_rot);
+    const device float *sn = sin_tab + size_t(m) * size_t(half_rot);
+
+    for (uint d = lane; d < p.D; d += 32u) {
+        float v = bf16_to_f32(src[d]);
+        if (p.qk_norm) v = v * inv * norm_w[d];
+        float out_v;
+        if (d < half_rot) {
+            float partner = bf16_to_f32(src[d + half_rot]);
+            if (p.qk_norm) partner = partner * inv * norm_w[d + half_rot];
+            out_v = v * cs[d] - partner * sn[d];
+        } else if (d < p.rot_dim) {
+            const uint k = d - half_rot;
+            float partner = bf16_to_f32(src[k]);
+            if (p.qk_norm) partner = partner * inv * norm_w[k];
+            out_v = v * cs[k] + partner * sn[k];
+        } else {
+            out_v = v;
+        }
+        dst[d] = f32_to_bf16(out_v);
+    }
+}
+
 kernel void swiglu_f32(device const float *input [[buffer(0)]],
                        device float *output [[buffer(1)]],
                        constant RumlxElemParams &p [[buffer(2)]],
@@ -489,6 +589,20 @@ kernel void cast_f16_to_f32(device const half *src [[buffer(0)]],
                             constant RumlxElemParams &p [[buffer(2)]],
                             uint gid [[thread_position_in_grid]]) {
     if (gid < p.count) dst[gid] = float(src[gid]);
+}
+
+kernel void cast_f16_to_bf16(device const half *src [[buffer(0)]],
+                             device ushort *dst [[buffer(1)]],
+                             constant RumlxElemParams &p [[buffer(2)]],
+                             uint gid [[thread_position_in_grid]]) {
+    if (gid < p.count) dst[gid] = f32_to_bf16(float(src[gid]));
+}
+
+kernel void cast_bf16_to_f16(device const ushort *src [[buffer(0)]],
+                             device half *dst [[buffer(1)]],
+                             constant RumlxElemParams &p [[buffer(2)]],
+                             uint gid [[thread_position_in_grid]]) {
+    if (gid < p.count) dst[gid] = half(clamp(bf16_to_f32(src[gid]), -65504.0f, 65504.0f));
 }
 
 // ============================================================================

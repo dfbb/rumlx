@@ -19,7 +19,7 @@ use rumlx_core::TraceRegistry;
 use rumlx_metal::{
     GemmEpilogue, MetalBuffer, MetalCommandStream, MetalContext, MetalError, SafetensorsIndex,
     SsdBlockStreamer, cast_f16_to_f32, cast_f32_to_bf16, cast_f32_to_f16, gemm_fp16_mps,
-    rms_norm_f32, rope_f32,
+    rms_norm_f32, rope_f32, set_fd_nocache,
 };
 use tokenizers::Tokenizer;
 
@@ -166,11 +166,10 @@ impl Qwen3VlTextEncoder {
                     "cancelled during TextEncoder streaming".to_string(),
                 ));
             }
+            let guard = streamer.acquire(layer)?;
             if layer + 1 < self.num_layers {
                 streamer.prefetch(layer + 1)?;
             }
-
-            let guard = streamer.acquire(layer)?;
             trace.inc_node(nodes.text_layer(layer));
 
             let prefix = format!("model.language_model.layers.{layer}.");
@@ -536,6 +535,7 @@ fn read_sparse_embeddings(
     }
     let shard_path = &index.shard_paths()[entry.shard_idx];
     let file = File::open(shard_path)?;
+    set_fd_nocache(&file);
     let row_bytes = width * 2; // BF16
     let mut row_raw = vec![0u8; row_bytes];
     let mut out = vec![0.0f32; token_ids.len() * width];
@@ -626,9 +626,13 @@ fn run_streamed_linear(
         let out_scratch = mps_out_f16.expect("mps_out_f16 scratch");
         let raw = &slot_buf.as_bytes()?[view.byte_offset..view.byte_offset + view.byte_len];
         let f16_data = bytes_to_f16(raw, view.dtype, weight_name)?;
+        // Synchronize before CPU overwrites the shared FP16 weight staging buffer so no prior
+        // uncommitted MPS GEMM can observe overwritten weights (Astra-Sys #6).
+        stream.sync()?;
         w_scratch.copy_from_slice(&f16_data)?;
         gemm_fp16_mps(stream, a_lowp, w_scratch, out_scratch, m, n, k, None)?;
-        cast_f16_to_f32(stream, out_scratch, out_f32, m * n)
+        cast_f16_to_f32(stream, out_scratch, out_f32, m * n)?;
+        stream.commit()
     }
 }
 

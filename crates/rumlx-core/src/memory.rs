@@ -242,6 +242,7 @@ mod platform {
 
     const HOST_VM_INFO64: i32 = 4;
     const KERN_SUCCESS: i32 = 0;
+    const MACH_PORT_NULL: u32 = 0;
     const RUSAGE_INFO_V4: libc::c_int = 4;
 
     /// Exact ABI layout of XNU `struct vm_statistics64` through REV1 (`HOST_VM_INFO64_REV1_COUNT`).
@@ -317,7 +318,9 @@ mod platform {
     }
 
     unsafe extern "C" {
+        static mach_task_self_: u32;
         fn mach_host_self() -> u32;
+        fn mach_port_deallocate(task: u32, name: u32) -> i32;
         fn host_page_size(host: u32, out_page_size: *mut usize) -> i32;
         fn host_statistics64(
             host_priv: u32,
@@ -330,6 +333,34 @@ mod platform {
             flavor: libc::c_int,
             buffer: *mut c_void,
         ) -> libc::c_int;
+    }
+
+    /// RAII guard that releases an owned Mach port send right via `mach_port_deallocate`
+    /// across normal returns and all early error paths.
+    struct OwnedMachPort(u32);
+
+    impl OwnedMachPort {
+        fn host_self() -> Self {
+            // SAFETY: `mach_host_self()` returns a send right for the host name port
+            // in the current task's IPC space (or `MACH_PORT_NULL` on failure).
+            Self(unsafe { mach_host_self() })
+        }
+
+        fn raw(&self) -> u32 {
+            self.0
+        }
+    }
+
+    impl Drop for OwnedMachPort {
+        fn drop(&mut self) {
+            if self.0 != MACH_PORT_NULL {
+                // SAFETY: `self.0` is an owned send right in `mach_task_self_` acquired
+                // from `mach_host_self()`; deallocating it releases exactly one send right.
+                unsafe {
+                    let _ = mach_port_deallocate(mach_task_self_, self.0);
+                }
+            }
+        }
     }
 
     /// Reads total physical unified RAM via `sysctlbyname("hw.memsize")`.
@@ -380,10 +411,15 @@ mod platform {
 
     /// Reads raw XNU `HOST_VM_INFO64` statistics and Mach VM page size.
     pub fn read_mach_vm_stats() -> Result<MachVmStats, CoreError> {
-        let host = unsafe { mach_host_self() };
+        let host = OwnedMachPort::host_self();
+        if host.raw() == MACH_PORT_NULL {
+            return Err(CoreError::System(
+                "mach_host_self returned MACH_PORT_NULL".to_string(),
+            ));
+        }
 
         let mut page_size: usize = 0;
-        let ps_rc = unsafe { host_page_size(host, &mut page_size) };
+        let ps_rc = unsafe { host_page_size(host.raw(), &mut page_size) };
         if ps_rc != KERN_SUCCESS || page_size == 0 {
             return Err(CoreError::System(format!(
                 "host_page_size failed with kern_return_t={ps_rc}"
@@ -394,7 +430,7 @@ mod platform {
         let mut count = (size_of::<VmStatistics64Rev1>() / size_of::<i32>()) as u32;
         let rc = unsafe {
             host_statistics64(
-                host,
+                host.raw(),
                 HOST_VM_INFO64,
                 (&mut raw as *mut VmStatistics64Rev1).cast::<i32>(),
                 &mut count,
@@ -494,3 +530,58 @@ pub use platform::{
     read_chip_name, read_mach_vm_stats, read_memory_snapshot, read_process_rss_bytes,
     read_total_ram_bytes,
 };
+
+#[cfg(all(test, target_os = "macos"))]
+mod macos_mach_port_tests {
+    use super::platform::read_mach_vm_stats;
+
+    const MACH_PORT_RIGHT_SEND: u32 = 0;
+    const KERN_SUCCESS: i32 = 0;
+
+    unsafe extern "C" {
+        static mach_task_self_: u32;
+        fn mach_host_self() -> u32;
+        fn mach_port_deallocate(task: u32, name: u32) -> i32;
+        fn mach_port_get_refs(task: u32, name: u32, right: u32, refs: *mut u32) -> i32;
+    }
+
+    struct TestHostPort(u32);
+
+    impl Drop for TestHostPort {
+        fn drop(&mut self) {
+            if self.0 != 0 {
+                unsafe {
+                    let _ = mach_port_deallocate(mach_task_self_, self.0);
+                }
+            }
+        }
+    }
+
+    fn host_send_refs(host: u32) -> u32 {
+        let mut refs: u32 = 0;
+        let rc = unsafe { mach_port_get_refs(mach_task_self_, host, MACH_PORT_RIGHT_SEND, &mut refs) };
+        assert_eq!(rc, KERN_SUCCESS, "mach_port_get_refs failed with rc={rc}");
+        refs
+    }
+
+    #[test]
+    fn test_read_mach_vm_stats_releases_host_port_send_right() {
+        let host = TestHostPort(unsafe { mach_host_self() });
+        assert_ne!(host.0, 0);
+
+        // Warm up once, then verify repeated calls do not monotonically leak send rights.
+        let _ = read_mach_vm_stats().expect("warmup read_mach_vm_stats");
+        let refs_before = host_send_refs(host.0);
+
+        for _ in 0..256 {
+            let stats = read_mach_vm_stats().expect("read_mach_vm_stats");
+            assert!(stats.page_size > 0);
+        }
+
+        let refs_after = host_send_refs(host.0);
+        assert_eq!(
+            refs_after, refs_before,
+            "mach_host_self() send right leaked across 256 calls (before={refs_before}, after={refs_after})"
+        );
+    }
+}

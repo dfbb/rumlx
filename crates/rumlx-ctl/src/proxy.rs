@@ -8,8 +8,10 @@ use axum::response::{IntoResponse, Response};
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD as BASE64_STD, URL_SAFE as BASE64_URL};
 use bytes::Bytes;
+use futures_util::{Stream, StreamExt};
 use rumlx_core::ModelKind;
 use serde_json::{Value, json};
+use tokio::sync::watch;
 
 use crate::MAX_BODY_LIMIT_BYTES;
 use crate::api::error_response;
@@ -73,7 +75,7 @@ async fn proxy_dispatch(
         return handle_tts_speech_proxy(sup, &target_url, req).await;
     }
 
-    forward_streaming(sup.http_client(), &target_url, req).await
+    forward_streaming(sup.http_client(), &target_url, req, sup.subscribe_shutdown()).await
 }
 
 async fn handle_tts_speech_proxy(
@@ -93,7 +95,7 @@ async fn handle_tts_speech_proxy(
     } else if content_type.starts_with("application/json") || content_type.is_empty() {
         handle_tts_json_proxy(sup, target_url, req).await
     } else {
-        forward_streaming(sup.http_client(), target_url, req).await
+        forward_streaming(sup.http_client(), target_url, req, sup.subscribe_shutdown()).await
     }
 }
 
@@ -117,7 +119,7 @@ async fn handle_tts_json_proxy(
         Err(_) => {
             // Forward malformed JSON as-is so worker produces its standard validation response.
             let rebuilt = Request::from_parts(parts, Body::from(raw_bytes));
-            return forward_streaming(sup.http_client(), target_url, rebuilt).await;
+            return forward_streaming(sup.http_client(), target_url, rebuilt, sup.subscribe_shutdown()).await;
         }
     };
 
@@ -160,12 +162,14 @@ async fn handle_tts_json_proxy(
                 }
             };
 
+            let mut shutdown_rx = sup.subscribe_shutdown();
             let transcribed = match transcribe_via_asr(
                 sup.http_client(),
                 &asr_base,
                 audio_bytes,
                 "ref_audio.wav",
                 "audio/wav",
+                &mut shutdown_rx,
             )
             .await
             {
@@ -193,12 +197,13 @@ async fn handle_tts_json_proxy(
         .header(header::CONTENT_TYPE, "application/json")
         .copy_safe_headers(&parts.headers, true);
 
-    let upstream = match req_builder.body(serialized).send().await {
+    let mut shutdown_rx = sup.subscribe_shutdown();
+    let upstream = match send_with_shutdown(req_builder.body(serialized), &mut shutdown_rx).await {
         Ok(resp) => resp,
-        Err(err) => return error_response(CtlError::Upstream(err.to_string())),
+        Err(err) => return error_response(err),
     };
 
-    upstream_to_axum_response(upstream, auto_filled_ref_text.as_deref())
+    upstream_to_axum_response(upstream, auto_filled_ref_text.as_deref(), shutdown_rx)
 }
 
 struct BufferedMultipartField {
@@ -291,12 +296,14 @@ async fn handle_tts_multipart_proxy(
             .as_deref()
             .unwrap_or("audio/wav");
 
+        let mut shutdown_rx = sup.subscribe_shutdown();
         let transcribed = match transcribe_via_asr(
             sup.http_client(),
             &asr_base,
             audio_bytes,
             file_name,
             mime,
+            &mut shutdown_rx,
         )
         .await
         {
@@ -334,12 +341,13 @@ async fn handle_tts_multipart_proxy(
         .multipart(form)
         .copy_safe_headers(&orig_headers, true);
 
-    let upstream = match req_builder.send().await {
+    let mut shutdown_rx = sup.subscribe_shutdown();
+    let upstream = match send_with_shutdown(req_builder, &mut shutdown_rx).await {
         Ok(resp) => resp,
-        Err(err) => return error_response(CtlError::Upstream(err.to_string())),
+        Err(err) => return error_response(err),
     };
 
-    upstream_to_axum_response(upstream, auto_filled_ref_text.as_deref())
+    upstream_to_axum_response(upstream, auto_filled_ref_text.as_deref(), shutdown_rx)
 }
 
 async fn transcribe_via_asr(
@@ -348,6 +356,7 @@ async fn transcribe_via_asr(
     audio_bytes: Vec<u8>,
     file_name: &str,
     mime: &str,
+    shutdown_rx: &mut watch::Receiver<bool>,
 ) -> Result<String, Response> {
     let asr_url = format!("{asr_base}/v1/audio/transcriptions");
     let file_part = build_multipart_part(Bytes::from(audio_bytes), Some(file_name), Some(mime));
@@ -357,11 +366,13 @@ async fn transcribe_via_asr(
         .text("language", "auto")
         .text("transcript_mode", "clean");
 
-    let resp = client.post(&asr_url).multipart(form).send().await.map_err(|e| {
-        error_response(CtlError::Upstream(format!(
-            "failed to invoke ASR worker at {asr_url} to auto-fill ref_text: {e}"
-        )))
-    })?;
+    let resp = send_with_shutdown(client.post(&asr_url).multipart(form), shutdown_rx)
+        .await
+        .map_err(|e| {
+            error_response(CtlError::Upstream(format!(
+                "failed to invoke ASR worker at {asr_url} to auto-fill ref_text: {e}"
+            )))
+        })?;
 
     let status = resp.status();
     let body_text = resp.text().await.unwrap_or_default();
@@ -437,6 +448,7 @@ async fn forward_streaming(
     client: &reqwest::Client,
     target_url: &str,
     req: Request,
+    mut shutdown_rx: watch::Receiver<bool>,
 ) -> Response {
     let (parts, body) = req.into_parts();
     let method = match reqwest::Method::from_bytes(parts.method.as_str().as_bytes()) {
@@ -456,7 +468,7 @@ async fn forward_streaming(
         req_builder = req_builder.body(reqwest::Body::wrap_stream(body.into_data_stream()));
     }
 
-    let upstream = match req_builder.send().await {
+    let upstream = match send_with_shutdown(req_builder, &mut shutdown_rx).await {
         Ok(resp) => resp,
         Err(err) => {
             return error_response(CtlError::Upstream(format!(
@@ -465,12 +477,56 @@ async fn forward_streaming(
         }
     };
 
-    upstream_to_axum_response(upstream, None)
+    upstream_to_axum_response(upstream, None, shutdown_rx)
+}
+
+async fn send_with_shutdown(
+    req_builder: reqwest::RequestBuilder,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> Result<reqwest::Response, CtlError> {
+    if *shutdown_rx.borrow_and_update() {
+        return Err(CtlError::Upstream(
+            "control plane is shutting down".to_string(),
+        ));
+    }
+
+    let send_fut = req_builder.send();
+    tokio::pin!(send_fut);
+
+    loop {
+        tokio::select! {
+            biased;
+            res = shutdown_rx.changed() => {
+                match res {
+                    Ok(()) if *shutdown_rx.borrow() => {
+                        return Err(CtlError::Upstream(
+                            "control plane is shutting down".to_string(),
+                        ));
+                    }
+                    Err(_) if *shutdown_rx.borrow() => {
+                        return Err(CtlError::Upstream(
+                            "control plane is shutting down".to_string(),
+                        ));
+                    }
+                    Ok(()) => continue,
+                    Err(_) => {
+                        return send_fut
+                            .await
+                            .map_err(|e| CtlError::Upstream(e.to_string()));
+                    }
+                }
+            }
+            resp = &mut send_fut => {
+                return resp.map_err(|e| CtlError::Upstream(e.to_string()));
+            }
+        }
+    }
 }
 
 fn upstream_to_axum_response(
     upstream: reqwest::Response,
     auto_ref_text: Option<&str>,
+    shutdown_rx: watch::Receiver<bool>,
 ) -> Response {
     let status = StatusCode::from_u16(upstream.status().as_u16())
         .unwrap_or(StatusCode::BAD_GATEWAY);
@@ -495,11 +551,74 @@ fn upstream_to_axum_response(
         }
     }
 
-    let stream = upstream.bytes_stream();
+    let stream = cancelable_upstream_stream(upstream, shutdown_rx);
     let mut response = Response::new(Body::from_stream(stream));
     *response.status_mut() = status;
     *response.headers_mut() = resp_headers;
     response
+}
+
+fn cancelable_upstream_stream(
+    upstream: reqwest::Response,
+    shutdown_rx: watch::Receiver<bool>,
+) -> impl Stream<Item = Result<Bytes, reqwest::Error>> {
+    let inner = Box::pin(upstream.bytes_stream());
+    futures_util::stream::unfold(
+        (inner, Some(shutdown_rx)),
+        |(mut inner, mut shutdown_rx)| async move {
+            loop {
+                let Some(rx) = shutdown_rx.as_mut() else {
+                    let item = inner.next().await?;
+                    return Some((item, (inner, None)));
+                };
+
+                if *rx.borrow_and_update() {
+                    return None;
+                }
+
+                enum Step {
+                    Shutdown,
+                    SenderClosed,
+                    ChangedFalse,
+                    Chunk(Option<Result<Bytes, reqwest::Error>>),
+                }
+
+                let step = tokio::select! {
+                    biased;
+                    res = rx.changed() => {
+                        match res {
+                            Ok(()) => {
+                                if *rx.borrow() {
+                                    Step::Shutdown
+                                } else {
+                                    Step::ChangedFalse
+                                }
+                            }
+                            Err(_) => {
+                                if *rx.borrow() {
+                                    Step::Shutdown
+                                } else {
+                                    Step::SenderClosed
+                                }
+                            }
+                        }
+                    }
+                    item = inner.next() => Step::Chunk(item),
+                };
+
+                match step {
+                    Step::Shutdown => return None,
+                    Step::ChangedFalse => continue,
+                    Step::SenderClosed => {
+                        shutdown_rx = None;
+                        continue;
+                    }
+                    Step::Chunk(Some(item)) => return Some((item, (inner, shutdown_rx))),
+                    Step::Chunk(None) => return None,
+                }
+            }
+        },
+    )
 }
 
 // Helper taking ownership of `reqwest::RequestBuilder` cleanly.

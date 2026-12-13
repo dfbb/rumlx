@@ -20,12 +20,14 @@ pub use chunking::{CHUNK_BYTES, CHUNK_SPEAKERS, flatten_lines, reference_transcr
 pub use codec::{FISH_S1_DAC_FRAME_LENGTH, FISH_S1_DAC_HOP_LENGTH, FISH_S1_DAC_SAMPLE_RATE, FishS1Dac};
 pub use config::{
     BackboneConfig, CODEBOOK_TOP_K, DECODE_FRAMES, DEFAULT_MAX_FRAMES, DEFAULT_TEMPERATURE,
-    DEFAULT_TOP_K, DEFAULT_TOP_P, FISH_DRAMA3_MIN_RAM_BYTES, FishDrama3Config, PREFILL_CHUNK,
-    RAS_WINDOW, TOWER_LAYER_COUNT, TowerConfig, TtsError, TtsRuntimeParams, VOICE_CACHE_SIZE,
+    DEFAULT_TOP_K, DEFAULT_TOP_P, DEFAULT_TTS_MAX_IN_FLIGHT, FISH_DRAMA3_MIN_RAM_BYTES,
+    FishDrama3Config, MAX_REF_AUDIO_SAMPLES, MAX_REF_AUDIO_SECS, PREFILL_CHUNK, RAS_WINDOW,
+    TOWER_LAYER_COUNT, TowerConfig, TtsError, TtsRuntimeParams, VOICE_CACHE_SIZE,
 };
 pub use model::{
     FishDrama3Model, PromptTokenizer, ReferenceAudioInput, SynthesisOptions, SynthesisStats,
-    TtsGraphLayout, build_fish_drama3_graph,
+    TtsGraphLayout, build_fish_drama3_graph, decode_reference_audio_bounded,
+    validate_reference_audio_limits,
 };
 pub use sampling::{sample_main_token_ras, sample_top_k_top_p};
 pub use server::{

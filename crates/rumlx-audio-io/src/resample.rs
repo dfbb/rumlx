@@ -8,6 +8,41 @@ use crate::AudioIoError;
 
 const CHUNK_SIZE: usize = 1024;
 
+/// Compute the exact output sample length produced by [`resample_mono`] for a given
+/// input length and sample-rate pair.
+pub fn expected_resampled_len(input_len: usize, from_hz: u32, to_hz: u32) -> usize {
+    if input_len == 0 || from_hz == 0 || to_hz == 0 {
+        return 0;
+    }
+    if from_hz == to_hz {
+        return input_len;
+    }
+    let expected = ((input_len as u128) * u128::from(to_hz) + (u128::from(from_hz) / 2))
+        / u128::from(from_hz);
+    (expected.min(usize::MAX as u128) as usize).max(1)
+}
+
+/// Resample an owned mono `f32` waveform from `from_hz` to `to_hz`.
+///
+/// When `from_hz == to_hz` (or `samples` is empty), returns the input `Vec<f32>` directly
+/// without allocating or copying.
+pub fn into_resampled_mono(
+    samples: Vec<f32>,
+    from_hz: u32,
+    to_hz: u32,
+) -> Result<Vec<f32>, AudioIoError> {
+    if from_hz == 0 {
+        return Err(AudioIoError::InvalidSampleRate(from_hz));
+    }
+    if to_hz == 0 {
+        return Err(AudioIoError::InvalidSampleRate(to_hz));
+    }
+    if samples.is_empty() || from_hz == to_hz {
+        return Ok(samples);
+    }
+    resample_mono(&samples, from_hz, to_hz)
+}
+
 /// Resample a mono `f32` waveform from `from_hz` to `to_hz` using a high-quality
 /// Blackman-Harris windowed sinc resampler with exact filter-delay compensation.
 ///
@@ -33,9 +68,7 @@ pub fn resample_mono(
     }
 
     let ratio = f64::from(to_hz) / f64::from(from_hz);
-    let expected_len = ((samples.len() as u128) * u128::from(to_hz) + (u128::from(from_hz) / 2))
-        / u128::from(from_hz);
-    let expected_len = (expected_len as usize).max(1);
+    let expected_len = expected_resampled_len(samples.len(), from_hz, to_hz);
 
     let params = SincInterpolationParameters {
         sinc_len: 256,
@@ -88,9 +121,10 @@ pub fn resample_mono(
     }
 
     let end = (delay + expected_len).min(out.len());
-    let mut result = out[delay..end].to_vec();
-    if result.len() < expected_len {
-        result.resize(expected_len, 0.0_f32);
+    out.copy_within(delay..end, 0);
+    out.truncate(end - delay);
+    if out.len() < expected_len {
+        out.resize(expected_len, 0.0_f32);
     }
-    Ok(result)
+    Ok(out)
 }

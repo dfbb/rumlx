@@ -24,9 +24,10 @@ use rumlx_metal::{
     DEFAULT_HADAMARD_SEED, GemmEpilogue, GemmOutputDtype, HadamardInputDtype, HadamardQuantMode,
     LoraTensorPatch, MetalBuffer, MetalCommandStream, MetalContext, MetalError, QuantizedWeightI8,
     SafetensorsIndex, SsdBlockStreamer, StreamBlockSpec, VsaScratch, VsaTilePlan, cast_bf16_to_f32,
-    cast_f16_to_f32, cast_f32_to_bf16, cast_f32_to_f16, gemm_bf16_nax, gemm_f32_mps,
-    gemm_fp16_mps, gemm_w8a8_nax, hadamard_rotate_quant_i8, hadamard_rotate_weights_bf16_i8,
-    hadamard_rotate_weights_i8, rms_norm_f32, rope_f32, swiglu_f32, vsa_attention_forward,
+    cast_f16_to_bf16, cast_f16_to_f32, cast_f32_to_bf16, cast_f32_to_f16,
+    flash_attention_dense_f16, gemm_bf16_nax, gemm_bf16_nax_typed, gemm_f32_mps, gemm_fp16_mps,
+    gemm_w8a8_nax, hadamard_rotate_quant_i8, hadamard_rotate_weights_bf16_i8,
+    hadamard_rotate_weights_i8, rms_norm_f32, rope_f16, swiglu_f32, vsa_attention_forward_f16,
 };
 
 use crate::config::{
@@ -34,7 +35,7 @@ use crate::config::{
 };
 use crate::modulation::{
     BlockStepModGpu, FastH3SigmaSchedule, Modality, PrecomputedModulation, bytes_to_f16,
-    bytes_to_f32, gemm_bf16_nax_with_weight_offset, read_tensor_as_bf16, read_tensor_as_f16,
+    bytes_to_f32, gemm_bf16_nax_with_weight_offset_typed, read_tensor_as_bf16, read_tensor_as_f16,
     read_tensor_as_f32, view_map,
 };
 use crate::text_encoder::TextEmbedding;
@@ -613,8 +614,113 @@ struct DitIoWeights {
     audio_out_b: MetalBuffer, // [32] F32
 }
 
+/// GPU-resident Token Refiner block weights (~808 MiB BF16 on NAX or FP16 on MPS).
+struct RefinerBlockGpu {
+    norm1_w: MetalBuffer,
+    norm2_w: MetalBuffer,
+    qn_w: MetalBuffer,
+    kn_w: MetalBuffer,
+    w_q: MetalBuffer,
+    w_k: MetalBuffer,
+    w_v: MetalBuffer,
+    w_out: MetalBuffer,
+    w_fc1: MetalBuffer,
+    w_fc2: MetalBuffer,
+}
+
+/// Complete hot-resident Token Refiner (~1.6 GiB) kept resident on `DitResidencyPolicy::Resident`
+/// so warm runs never re-read 1.6 GiB from disk.
+struct ResidentTokenRefiner {
+    use_nax: bool,
+    cond_w: MetalBuffer,
+    cond_b: MetalBuffer,
+    blocks: Vec<RefinerBlockGpu>,
+    final_norm_w: MetalBuffer,
+}
+
+impl ResidentTokenRefiner {
+    fn load(
+        ctx: &MetalContext,
+        index: &SafetensorsIndex,
+        cfg: &DitModelConfig,
+        lora: Option<&FastH3Lora>,
+    ) -> Result<Self, MetalError> {
+        let use_nax = ctx.has_metal4_nax() && ctx.has_nax_library();
+        let hidden = cfg.hidden_size;
+
+        let mut cond_w = read_tensor_as_f32(index, "context_embedder.weight")?;
+        if let Some(l) = lora {
+            l.fuse_into_f32("context_embedder.weight", &mut cond_w, hidden, cfg.text_dim);
+        }
+        let cond_w = ctx.buffer_from_slice(&cond_w)?;
+        let cond_b = ctx.buffer_from_slice(&read_tensor_as_f32(index, "context_embedder.bias")?)?;
+
+        let load_w = |name: &str| -> Result<MetalBuffer, MetalError> {
+            if use_nax {
+                ctx.buffer_from_slice(&read_tensor_as_bf16(index, name)?)
+            } else {
+                ctx.buffer_from_slice(&read_tensor_as_f16(index, name)?)
+            }
+        };
+
+        let mut blocks = Vec::with_capacity(cfg.num_refiner_layers);
+        for blk in 0..cfg.num_refiner_layers {
+            let pfx = format!("token_refiner.refiner_blocks.{blk}.");
+            blocks.push(RefinerBlockGpu {
+                norm1_w: ctx.buffer_from_slice(&read_tensor_as_f32(
+                    index,
+                    &format!("{pfx}norm1.weight"),
+                )?)?,
+                norm2_w: ctx.buffer_from_slice(&read_tensor_as_f32(
+                    index,
+                    &format!("{pfx}norm2.weight"),
+                )?)?,
+                qn_w: ctx.buffer_from_slice(&read_tensor_as_f32(
+                    index,
+                    &format!("{pfx}attn.norm_q.weight"),
+                )?)?,
+                kn_w: ctx.buffer_from_slice(&read_tensor_as_f32(
+                    index,
+                    &format!("{pfx}attn.norm_k.weight"),
+                )?)?,
+                w_q: load_w(&format!("{pfx}attn.to_q.weight"))?,
+                w_k: load_w(&format!("{pfx}attn.to_k.weight"))?,
+                w_v: load_w(&format!("{pfx}attn.to_v.weight"))?,
+                w_out: load_w(&format!("{pfx}attn.to_out.0.weight"))?,
+                w_fc1: load_w(&format!("{pfx}ff.net.0.proj.weight"))?,
+                w_fc2: load_w(&format!("{pfx}ff.net.2.weight"))?,
+            });
+        }
+
+        let final_norm_w = ctx.buffer_from_slice(&read_tensor_as_f32(
+            index,
+            "token_refiner.final_norm.weight",
+        )?)?;
+
+        tracing::info!(
+            layers = blocks.len(),
+            use_nax,
+            "loaded hot-resident Token Refiner weights"
+        );
+
+        Ok(Self {
+            use_nax,
+            cond_w,
+            cond_b,
+            blocks,
+            final_norm_w,
+        })
+    }
+}
+
 enum DitCoreStorage {
     NaxInt8Resident(Vec<NaxInt8DitBlock>),
+    NaxInt8Hybrid {
+        resident: Vec<NaxInt8DitBlock>,
+        stream_start_layer: usize,
+        index: Arc<SafetensorsIndex>,
+        lora: Option<Arc<FastH3Lora>>,
+    },
     MpsFp16Hybrid {
         resident: Vec<MpsFp16DitBlock>,
         stream_start_layer: usize,
@@ -629,7 +735,7 @@ enum DitCoreStorage {
 }
 
 /// Complete FastH3 DiT engine supporting Resident NAX INT8, Staged NAX INT8,
-/// AdaptiveBlockStream M1–M4 FP16, and TwoBlockStream low-RAM modes.
+/// AdaptiveBlockStream NAX INT8 / M1–M4 FP16, and TwoBlockStream low-RAM modes.
 pub struct FastH3Dit {
     ctx: MetalContext,
     transformer_dir: PathBuf,
@@ -638,6 +744,7 @@ pub struct FastH3Dit {
     residency: DitResidencyPolicy,
     modulation: PrecomputedModulation,
     io: DitIoWeights,
+    refiner: Option<ResidentTokenRefiner>,
     storage: DitCoreStorage,
     lora: Option<Arc<FastH3Lora>>,
 }
@@ -678,6 +785,13 @@ impl FastH3Dit {
         // 2. Load tiny I/O projection weights (with optional LoRA fusion).
         let io = load_io_weights(ctx, &index, &cfg, lora.as_deref())?;
 
+        // 2b. On `Resident` tier, keep Token Refiner (~1.6 GiB) hot-resident to avoid disk IO on warm runs!
+        let refiner = if residency == DitResidencyPolicy::Resident {
+            Some(ResidentTokenRefiner::load(ctx, &index, &cfg, lora.as_deref())?)
+        } else {
+            None
+        };
+
         // 3. Load core blocks according to decoupled (precision, residency).
         let use_nax = ctx.has_metal4_nax()
             && ctx.has_nax_library()
@@ -685,7 +799,13 @@ impl FastH3Dit {
 
         let storage = match (use_nax, residency) {
             (true, DitResidencyPolicy::Resident | DitResidencyPolicy::Staged) => {
-                let blocks = load_all_nax_int8_blocks(ctx, &index, &cfg, lora.as_deref())?;
+                let blocks = load_nax_int8_blocks_range(
+                    ctx,
+                    &index,
+                    &cfg,
+                    0..cfg.num_layers,
+                    lora.as_deref(),
+                )?;
                 DitCoreStorage::NaxInt8Resident(blocks)
             }
             (true, DitResidencyPolicy::TwoBlockStream) => DitCoreStorage::TwoBlockStream {
@@ -693,10 +813,13 @@ impl FastH3Dit {
                 index: Arc::clone(&index),
                 lora: lora.clone(),
             },
-            (true, DitResidencyPolicy::AdaptiveBlockStream { .. }) => {
-                // On NAX hardware, stream via BF16 NAX or resident INT8.
-                DitCoreStorage::TwoBlockStream {
-                    use_nax_bf16: true,
+            (true, DitResidencyPolicy::AdaptiveBlockStream { resident_blocks }) => {
+                let n_res = resident_blocks.min(cfg.num_layers);
+                let resident =
+                    load_nax_int8_blocks_range(ctx, &index, &cfg, 0..n_res, lora.as_deref())?;
+                DitCoreStorage::NaxInt8Hybrid {
+                    resident,
+                    stream_start_layer: n_res,
                     index: Arc::clone(&index),
                     lora: lora.clone(),
                 }
@@ -742,6 +865,7 @@ impl FastH3Dit {
             residency,
             modulation,
             io,
+            refiner,
             storage,
             lora,
         })
@@ -765,13 +889,15 @@ impl FastH3Dit {
 
     /// Runs `context_embedder` + 2 Token Refiner blocks + `token_refiner.final_norm` on
     /// `[text_tokens, 5120]` BF16 text embeddings, producing `[text_tokens, 5376]` F32.
+    ///
+    /// Uses hot-resident GPU weights on `Resident` tier (ZERO disk IO) and independent dense
+    /// FlashAttention (`flash_attention_dense_f16`, completely skipping VSA tile pooling/selection).
     pub fn refine_text(
         &self,
         text: &TextEmbedding,
         trace: &TraceRegistry,
         nodes: &VideoGraphNodes,
     ) -> Result<Vec<f32>, MetalError> {
-        let index = SafetensorsIndex::open_dir(&self.transformer_dir)?;
         let mut stream = self.ctx.new_stream()?;
         let rows = text.tokens;
         let hidden = self.cfg.hidden_size;
@@ -779,19 +905,220 @@ impl FastH3Dit {
         let ffn = self.cfg.ffn_dim;
         let heads = self.cfg.num_attention_heads;
         let head_dim = self.cfg.attention_head_dim;
+        let scale = 1.0f32 / (head_dim as f32).sqrt();
         let use_nax = self.ctx.has_metal4_nax() && self.ctx.has_nax_library();
 
-        // 1. context_embedder: [rows, 5120] -> [rows, 5376]
+        // Reusable refiner activation buffers (tiny: rows ~ 8..128; FP16 attention!)
+        let text_f32: Vec<f32> = text.values.iter().map(|v| v.to_f32()).collect();
+        let text_buf = self.ctx.buffer_from_slice(&text_f32)?;
+        let mut hidden_buf = self.ctx.alloc_shared(rows * hidden * 4)?;
+        let norm_buf = self.ctx.alloc_shared(rows * hidden * 4)?;
+        let norm_lowp = self.ctx.alloc_shared(rows * hidden * 2)?;
+        let q_buf = self.ctx.alloc_shared(rows * inner * 2)?;
+        let k_buf = self.ctx.alloc_shared(rows * inner * 2)?;
+        let v_buf = self.ctx.alloc_shared(rows * inner * 2)?;
+        let q_normed = self.ctx.alloc_shared(rows * inner * 2)?;
+        let k_normed = self.ctx.alloc_shared(rows * inner * 2)?;
+        let attn_out = self.ctx.alloc_shared(rows * inner * 2)?;
+        let attn_lowp = self.ctx.alloc_shared(rows * inner * 2)?;
+        let ff1_buf = self.ctx.alloc_shared(rows * ffn * 2 * 4)?;
+        let act_buf = self.ctx.alloc_shared(rows * ffn * 4)?;
+        let act_lowp = self.ctx.alloc_shared(rows * ffn * 2)?;
+        let branch_buf = self.ctx.alloc_shared(rows * hidden * 4)?;
+        let mps_out_f16 = if !use_nax {
+            Some(self.ctx.alloc_shared(rows * ffn * 2 * 2)?)
+        } else {
+            None
+        };
+        let dummy_cos = self.ctx.buffer_from_slice(&vec![1.0f32; rows])?;
+        let dummy_sin = self.ctx.buffer_from_slice(&vec![0.0f32; rows])?;
+
+        if let Some(refiner) = &self.refiner {
+            // Fast hot-resident path: ZERO disk IO!
+            gemm_f32_mps(
+                &mut stream,
+                &text_buf,
+                &refiner.cond_w,
+                &hidden_buf,
+                rows,
+                hidden,
+                self.cfg.text_dim,
+                Some(&refiner.cond_b),
+            )?;
+
+            for (blk_idx, blk) in refiner.blocks.iter().enumerate() {
+                trace.inc_node(nodes.refiner_block(blk_idx));
+
+                rms_norm_f32(
+                    &mut stream,
+                    &hidden_buf,
+                    Some(&blk.norm1_w),
+                    None,
+                    &norm_buf,
+                    rows,
+                    hidden,
+                    self.cfg.norm_eps,
+                )?;
+
+                if refiner.use_nax {
+                    cast_f32_to_bf16(&mut stream, &norm_buf, &norm_lowp, rows * hidden)?;
+                    for (w, dst) in [(&blk.w_q, &q_buf), (&blk.w_k, &k_buf), (&blk.w_v, &v_buf)] {
+                        gemm_bf16_nax_typed(
+                            &mut stream,
+                            &norm_lowp,
+                            w,
+                            dst,
+                            GemmOutputDtype::F16,
+                            rows,
+                            inner,
+                            hidden,
+                            &GemmEpilogue::default(),
+                        )?;
+                    }
+                } else {
+                    cast_f32_to_f16(&mut stream, &norm_buf, &norm_lowp, rows * hidden)?;
+                    for (w, dst) in [(&blk.w_q, &q_buf), (&blk.w_k, &k_buf), (&blk.w_v, &v_buf)] {
+                        gemm_fp16_mps(&mut stream, &norm_lowp, w, dst, rows, inner, hidden, None)?;
+                    }
+                }
+
+                // Per-head QK RMSNorm (rot_dim = 0 -> no RoPE in refiner) + Dense FlashAttention
+                rope_f16(
+                    &mut stream,
+                    &q_buf,
+                    Some(&blk.qn_w),
+                    &dummy_cos,
+                    &dummy_sin,
+                    &q_normed,
+                    rows,
+                    heads,
+                    head_dim,
+                    0,
+                    self.cfg.qk_norm_eps,
+                )?;
+                rope_f16(
+                    &mut stream,
+                    &k_buf,
+                    Some(&blk.kn_w),
+                    &dummy_cos,
+                    &dummy_sin,
+                    &k_normed,
+                    rows,
+                    heads,
+                    head_dim,
+                    0,
+                    self.cfg.qk_norm_eps,
+                )?;
+                flash_attention_dense_f16(
+                    &mut stream,
+                    &q_normed,
+                    &k_normed,
+                    &v_buf,
+                    &attn_out,
+                    rows,
+                    heads,
+                    head_dim,
+                    scale,
+                )?;
+
+                if refiner.use_nax {
+                    cast_f16_to_bf16(&mut stream, &attn_out, &attn_lowp, rows * inner)?;
+                    gemm_bf16_nax(
+                        &mut stream,
+                        &attn_lowp,
+                        &blk.w_out,
+                        &hidden_buf,
+                        rows,
+                        hidden,
+                        inner,
+                        &GemmEpilogue {
+                            residual_add: true,
+                            ..Default::default()
+                        },
+                    )?;
+                } else {
+                    let out16 = mps_out_f16.as_ref().expect("mps_out_f16");
+                    gemm_fp16_mps(&mut stream, &attn_out, &blk.w_out, out16, rows, hidden, inner, None)?;
+                    cast_f16_to_f32(&mut stream, out16, &branch_buf, rows * hidden)?;
+                    stream.sync()?;
+                    add_f32_buffers(&mut hidden_buf, &branch_buf)?;
+                }
+
+                // MLP norm -> fc1 -> SwiGLU -> fc2 + residual
+                rms_norm_f32(
+                    &mut stream,
+                    &hidden_buf,
+                    Some(&blk.norm2_w),
+                    None,
+                    &norm_buf,
+                    rows,
+                    hidden,
+                    self.cfg.norm_eps,
+                )?;
+                if refiner.use_nax {
+                    cast_f32_to_bf16(&mut stream, &norm_buf, &norm_lowp, rows * hidden)?;
+                    gemm_bf16_nax(
+                        &mut stream,
+                        &norm_lowp,
+                        &blk.w_fc1,
+                        &ff1_buf,
+                        rows,
+                        ffn * 2,
+                        hidden,
+                        &GemmEpilogue::default(),
+                    )?;
+                    swiglu_f32(&mut stream, &ff1_buf, &act_buf, rows, ffn)?;
+                    cast_f32_to_bf16(&mut stream, &act_buf, &act_lowp, rows * ffn)?;
+                    gemm_bf16_nax(
+                        &mut stream,
+                        &act_lowp,
+                        &blk.w_fc2,
+                        &hidden_buf,
+                        rows,
+                        hidden,
+                        ffn,
+                        &GemmEpilogue {
+                            residual_add: true,
+                            ..Default::default()
+                        },
+                    )?;
+                } else {
+                    let out16 = mps_out_f16.as_ref().expect("mps_out_f16");
+                    cast_f32_to_f16(&mut stream, &norm_buf, &norm_lowp, rows * hidden)?;
+                    gemm_fp16_mps(&mut stream, &norm_lowp, &blk.w_fc1, out16, rows, ffn * 2, hidden, None)?;
+                    cast_f16_to_f32(&mut stream, out16, &ff1_buf, rows * ffn * 2)?;
+                    swiglu_f32(&mut stream, &ff1_buf, &act_buf, rows, ffn)?;
+                    cast_f32_to_f16(&mut stream, &act_buf, &act_lowp, rows * ffn)?;
+                    gemm_fp16_mps(&mut stream, &act_lowp, &blk.w_fc2, out16, rows, hidden, ffn, None)?;
+                    cast_f16_to_f32(&mut stream, out16, &branch_buf, rows * hidden)?;
+                    stream.sync()?;
+                    add_f32_buffers(&mut hidden_buf, &branch_buf)?;
+                }
+            }
+
+            rms_norm_f32(
+                &mut stream,
+                &hidden_buf,
+                Some(&refiner.final_norm_w),
+                None,
+                &norm_buf,
+                rows,
+                hidden,
+                self.cfg.norm_eps,
+            )?;
+            stream.sync()?;
+            return Ok(norm_buf.as_slice::<f32>()?.to_vec());
+        }
+
+        // Non-resident fallback (Staged / AdaptiveBlockStream / TwoBlockStream): stream from F_NOCACHE index
+        let index = SafetensorsIndex::open_dir(&self.transformer_dir)?;
         let mut cond_w = read_tensor_as_f32(&index, "context_embedder.weight")?;
         if let Some(lora) = &self.lora {
             lora.fuse_into_f32("context_embedder.weight", &mut cond_w, hidden, self.cfg.text_dim);
         }
         let cond_b = read_tensor_as_f32(&index, "context_embedder.bias")?;
-        let text_f32: Vec<f32> = text.values.iter().map(|v| v.to_f32()).collect();
-        let text_buf = self.ctx.buffer_from_slice(&text_f32)?;
         let cond_w_buf = self.ctx.buffer_from_slice(&cond_w)?;
         let cond_b_buf = self.ctx.buffer_from_slice(&cond_b)?;
-        let mut hidden_buf = self.ctx.alloc_shared(rows * hidden * 4)?;
         gemm_f32_mps(
             &mut stream,
             &text_buf,
@@ -803,31 +1130,6 @@ impl FastH3Dit {
             Some(&cond_b_buf),
         )?;
         stream.sync()?;
-
-        // Reusable refiner activation buffers (tiny: rows ~ 8..128)
-        let norm_buf = self.ctx.alloc_shared(rows * hidden * 4)?;
-        let norm_lowp = self.ctx.alloc_shared(rows * hidden * 2)?;
-        let q_buf = self.ctx.alloc_shared(rows * inner * 4)?;
-        let k_buf = self.ctx.alloc_shared(rows * inner * 4)?;
-        let v_buf = self.ctx.alloc_shared(rows * inner * 4)?;
-        let q_normed = self.ctx.alloc_shared(rows * inner * 4)?;
-        let k_normed = self.ctx.alloc_shared(rows * inner * 4)?;
-        let attn_out = self.ctx.alloc_shared(rows * inner * 4)?;
-        let attn_lowp = self.ctx.alloc_shared(rows * inner * 2)?;
-        let ff1_buf = self.ctx.alloc_shared(rows * ffn * 2 * 4)?;
-        let act_buf = self.ctx.alloc_shared(rows * ffn * 4)?;
-        let act_lowp = self.ctx.alloc_shared(rows * ffn * 2)?;
-        let branch_buf = self.ctx.alloc_shared(rows * hidden * 4)?;
-
-        // Dense attention plan for text refiner (all prefix tiles -> full attention, no RoPE).
-        let tile_lens: Vec<usize> = (0..rows)
-            .step_by(64)
-            .map(|s| (rows - s).min(64))
-            .collect();
-        let dense_plan = VsaTilePlan::from_tile_lengths(tile_lens.len(), &tile_lens)?;
-        let dense_scratch = VsaScratch::new(&self.ctx, &dense_plan, heads, head_dim)?;
-        let dummy_cos = self.ctx.buffer_from_slice(&vec![1.0f32; rows])?;
-        let dummy_sin = self.ctx.buffer_from_slice(&vec![0.0f32; rows])?;
 
         for blk in 0..self.cfg.num_refiner_layers {
             trace.inc_node(nodes.refiner_block(blk));
@@ -847,7 +1149,6 @@ impl FastH3Dit {
                 &format!("{pfx}attn.norm_k.weight"),
             )?)?;
 
-            // Attention norm
             rms_norm_f32(
                 &mut stream,
                 &hidden_buf,
@@ -859,52 +1160,29 @@ impl FastH3Dit {
                 self.cfg.norm_eps,
             )?;
 
-            // Q, K, V
-            linear_from_index(
-                &self.ctx,
-                &mut stream,
-                use_nax,
-                &index,
-                &format!("{pfx}attn.to_q.weight"),
-                &norm_buf,
-                &norm_lowp,
-                &q_buf,
-                rows,
-                inner,
-                hidden,
-                false,
-            )?;
-            linear_from_index(
-                &self.ctx,
-                &mut stream,
-                use_nax,
-                &index,
-                &format!("{pfx}attn.to_k.weight"),
-                &norm_buf,
-                &norm_lowp,
-                &k_buf,
-                rows,
-                inner,
-                hidden,
-                false,
-            )?;
-            linear_from_index(
-                &self.ctx,
-                &mut stream,
-                use_nax,
-                &index,
-                &format!("{pfx}attn.to_v.weight"),
-                &norm_buf,
-                &norm_lowp,
-                &v_buf,
-                rows,
-                inner,
-                hidden,
-                false,
-            )?;
+            for (suffix, dst) in [
+                ("attn.to_q.weight", &q_buf),
+                ("attn.to_k.weight", &k_buf),
+                ("attn.to_v.weight", &v_buf),
+            ] {
+                linear_from_index(
+                    &self.ctx,
+                    &mut stream,
+                    use_nax,
+                    &index,
+                    &format!("{pfx}{suffix}"),
+                    &norm_buf,
+                    &norm_lowp,
+                    dst,
+                    true,
+                    rows,
+                    inner,
+                    hidden,
+                    false,
+                )?;
+            }
 
-            // Per-head QK RMSNorm (rot_dim = 0 -> no RoPE in refiner!)
-            rope_f32(
+            rope_f16(
                 &mut stream,
                 &q_buf,
                 Some(&qn_w),
@@ -917,7 +1195,7 @@ impl FastH3Dit {
                 0,
                 self.cfg.qk_norm_eps,
             )?;
-            rope_f32(
+            rope_f16(
                 &mut stream,
                 &k_buf,
                 Some(&kn_w),
@@ -931,39 +1209,48 @@ impl FastH3Dit {
                 self.cfg.qk_norm_eps,
             )?;
 
-            // Dense self-attention
-            vsa_attention_forward(
+            flash_attention_dense_f16(
                 &mut stream,
                 &q_normed,
                 &k_normed,
                 &v_buf,
-                None,
                 &attn_out,
-                &dense_plan,
+                rows,
                 heads,
                 head_dim,
-                1.0 / (head_dim as f32).sqrt(),
-                0.0,
-                Some(&dense_scratch),
+                scale,
             )?;
 
-            // Output proj + residual
-            linear_from_index(
-                &self.ctx,
-                &mut stream,
-                use_nax,
-                &index,
-                &format!("{pfx}attn.to_out.0.weight"),
-                &attn_out,
-                &attn_lowp,
-                &branch_buf,
-                rows,
-                hidden,
-                inner,
-                false,
-            )?;
-            stream.sync()?;
-            add_f32_buffers(&mut hidden_buf, &branch_buf)?;
+            // Output proj + residual (cast attn_out FP16 -> attn_lowp BF16/F16)
+            if use_nax {
+                cast_f16_to_bf16(&mut stream, &attn_out, &attn_lowp, rows * inner)?;
+                let w_bf16 = self
+                    .ctx
+                    .buffer_from_slice(&read_tensor_as_bf16(&index, &format!("{pfx}attn.to_out.0.weight"))?)?;
+                gemm_bf16_nax(
+                    &mut stream,
+                    &attn_lowp,
+                    &w_bf16,
+                    &hidden_buf,
+                    rows,
+                    hidden,
+                    inner,
+                    &GemmEpilogue {
+                        residual_add: true,
+                        ..Default::default()
+                    },
+                )?;
+                stream.sync()?;
+            } else {
+                let out16 = mps_out_f16.as_ref().expect("mps_out_f16");
+                let w_f16 = self
+                    .ctx
+                    .buffer_from_slice(&read_tensor_as_f16(&index, &format!("{pfx}attn.to_out.0.weight"))?)?;
+                gemm_fp16_mps(&mut stream, &attn_out, &w_f16, out16, rows, hidden, inner, None)?;
+                cast_f16_to_f32(&mut stream, out16, &branch_buf, rows * hidden)?;
+                stream.sync()?;
+                add_f32_buffers(&mut hidden_buf, &branch_buf)?;
+            }
 
             // MLP norm -> fc1 -> SwiGLU -> fc2 + residual
             rms_norm_f32(
@@ -985,6 +1272,7 @@ impl FastH3Dit {
                 &norm_buf,
                 &norm_lowp,
                 &ff1_buf,
+                false,
                 rows,
                 ffn * 2,
                 hidden,
@@ -1000,6 +1288,7 @@ impl FastH3Dit {
                 &act_buf,
                 &act_lowp,
                 &branch_buf,
+                false,
                 rows,
                 hidden,
                 ffn,
@@ -1009,7 +1298,6 @@ impl FastH3Dit {
             add_f32_buffers(&mut hidden_buf, &branch_buf)?;
         }
 
-        // Final refiner RMSNorm
         let final_norm_w = self.ctx.buffer_from_slice(&read_tensor_as_f32(
             &index,
             "token_refiner.final_norm.weight",
@@ -1063,50 +1351,55 @@ impl FastH3Dit {
         let vsa_scratch = VsaScratch::new(&self.ctx, &layout.vsa_plan, heads, head_dim)?;
 
         // Reusable GPU activations across all 50 blocks x 4 steps!
+        // Attention Q/K/V/Gate/AttnOut stay in FP16 to halve bandwidth & memory vs FP32!
         let mut hidden_buf = self.ctx.alloc_shared(seq_len * hidden * 4)?;
-        let q_raw = self.ctx.alloc_private(seq_len * inner * 4)?;
-        let k_raw = self.ctx.alloc_private(seq_len * inner * 4)?;
-        let v_buf = self.ctx.alloc_private(seq_len * inner * 4)?;
-        let gate_buf = self.ctx.alloc_private(seq_len * inner * 4)?;
-        let q_rot = self.ctx.alloc_private(seq_len * inner * 4)?;
-        let k_rot = self.ctx.alloc_private(seq_len * inner * 4)?;
-        let attn_out = self.ctx.alloc_private(seq_len * inner * 4)?;
+        let q_raw = self.ctx.alloc_private(seq_len * inner * 2)?;
+        let k_raw = self.ctx.alloc_private(seq_len * inner * 2)?;
+        let v_buf = self.ctx.alloc_private(seq_len * inner * 2)?;
+        let gate_buf = self.ctx.alloc_private(seq_len * inner * 2)?;
+        let q_rot = self.ctx.alloc_private(seq_len * inner * 2)?;
+        let k_rot = self.ctx.alloc_private(seq_len * inner * 2)?;
+        let attn_out = self.ctx.alloc_private(seq_len * inner * 2)?;
 
         // Precision-specific scratch buffers
-        let is_nax_int8 = matches!(self.storage, DitCoreStorage::NaxInt8Resident(_));
-        let act_i8_buf = if is_nax_int8 {
+        let has_nax_int8 = matches!(
+            self.storage,
+            DitCoreStorage::NaxInt8Resident(_) | DitCoreStorage::NaxInt8Hybrid { .. }
+        );
+        let has_non_int8 = !matches!(self.storage, DitCoreStorage::NaxInt8Resident(_));
+        let act_i8_buf = if has_nax_int8 {
             Some(self.ctx.alloc_private(seq_len * ffn)?) // covers K = 5376, 7168, 14336
         } else {
             None
         };
-        let act_scales_buf = if is_nax_int8 {
+        let act_scales_buf = if has_nax_int8 {
             Some(self.ctx.alloc_private(seq_len * 4)?)
         } else {
             None
         };
-        let ff1_bf16_buf = if is_nax_int8 {
+        let ff1_bf16_buf = if has_nax_int8 {
             Some(self.ctx.alloc_private(seq_len * ffn * 2 * 2)?)
         } else {
             None
         };
 
-        // Fallback scratch for non-NAX-INT8 modes (M1–M4 MPS FP16 or TwoBlockStream BF16/FP16)
-        let norm_f32_buf = if !is_nax_int8 {
+        // Fallback scratch for non-pure-NAX-INT8 modes (NaxInt8Hybrid tail, M1–M4 MPS FP16, TwoBlockStream)
+        let norm_f32_buf = if has_non_int8 {
             Some(self.ctx.alloc_shared(seq_len * hidden * 4)?)
         } else {
             None
         };
-        let mut act_lowp_buf = if !is_nax_int8 {
+        let mut act_lowp_buf = if has_non_int8 {
             Some(self.ctx.alloc_shared(seq_len * ffn * 2)?)
         } else {
             None
         };
-        let ff1_f32_buf = if !is_nax_int8 {
+        let ff1_f32_buf = if has_non_int8 {
             Some(self.ctx.alloc_shared(seq_len * ffn * 2 * 4)?)
         } else {
             None
         };
-        let branch_f32_buf = if !is_nax_int8 {
+        let branch_f32_buf = if has_non_int8 {
             Some(self.ctx.alloc_shared(seq_len * hidden * 4)?)
         } else {
             None
@@ -1152,7 +1445,13 @@ impl FastH3Dit {
 
         // Prepare optional SSD streamer for streaming / hybrid modes (core tensors ONLY, no adaln_proj!).
         let streamer = match &self.storage {
-            DitCoreStorage::MpsFp16Hybrid {
+            DitCoreStorage::NaxInt8Hybrid {
+                stream_start_layer,
+                index,
+                lora,
+                ..
+            }
+            | DitCoreStorage::MpsFp16Hybrid {
                 stream_start_layer,
                 index,
                 lora,
@@ -1298,6 +1597,97 @@ impl FastH3Dit {
                             stream.commit()?;
                         }
                     }
+                    DitCoreStorage::NaxInt8Hybrid {
+                        resident,
+                        stream_start_layer,
+                        lora,
+                        ..
+                    } => {
+                        if blk < *stream_start_layer {
+                            run_nax_int8_dit_block(
+                                &mut stream,
+                                &resident[blk],
+                                blk_mod,
+                                &hidden_buf,
+                                &rtype_buf,
+                                &rope_cos_buf,
+                                &rope_sin_buf,
+                                act_i8_buf.as_ref().expect("act_i8"),
+                                act_scales_buf.as_ref().expect("act_scales"),
+                                &q_raw,
+                                &k_raw,
+                                &v_buf,
+                                &gate_buf,
+                                &q_rot,
+                                &k_rot,
+                                &attn_out,
+                                ff1_bf16_buf.as_ref().expect("ff1_bf16"),
+                                &layout.vsa_plan,
+                                &vsa_scratch,
+                                seq_len,
+                                hidden,
+                                inner,
+                                ffn,
+                                heads,
+                                head_dim,
+                                rot_dim,
+                                attn_scale,
+                                vsa_sparsity,
+                                self.cfg.norm_eps,
+                                self.cfg.qk_norm_eps,
+                            )?;
+                            if (blk + 1) % 5 == 0 {
+                                stream.commit()?;
+                            }
+                        } else {
+                            let (base, s) = streamer.as_ref().expect("nax hybrid streamer");
+                            let s_idx = blk - base;
+                            let guard = s.acquire(s_idx)?;
+                            if s_idx + 1 < s.num_blocks() {
+                                s.prefetch(s_idx + 1)?;
+                            }
+                            run_streamed_dit_block(
+                                &self.ctx,
+                                &mut stream,
+                                true,
+                                blk,
+                                &guard,
+                                blk_mod,
+                                lora.as_deref(),
+                                &mut hidden_buf,
+                                &rtype_buf,
+                                &rope_cos_buf,
+                                &rope_sin_buf,
+                                norm_f32_buf.as_ref().expect("norm_f32"),
+                                act_lowp_buf.as_mut().expect("act_lowp"),
+                                &q_raw,
+                                &k_raw,
+                                &v_buf,
+                                &gate_buf,
+                                &q_rot,
+                                &k_rot,
+                                &attn_out,
+                                ff1_f32_buf.as_ref().expect("ff1_f32"),
+                                branch_f32_buf.as_ref().expect("branch_f32"),
+                                None,
+                                None,
+                                &layout.vsa_plan,
+                                &vsa_scratch,
+                                seq_len,
+                                hidden,
+                                inner,
+                                ffn,
+                                heads,
+                                head_dim,
+                                rot_dim,
+                                attn_scale,
+                                vsa_sparsity,
+                                self.cfg.norm_eps,
+                                self.cfg.qk_norm_eps,
+                            )?;
+                            drop(guard);
+                        }
+                    }
                     DitCoreStorage::MpsFp16Hybrid {
                         resident,
                         stream_start_layer,
@@ -1342,10 +1732,10 @@ impl FastH3Dit {
                         } else {
                             let (base, s) = streamer.as_ref().expect("hybrid streamer");
                             let s_idx = blk - base;
+                            let guard = s.acquire(s_idx)?;
                             if s_idx + 1 < s.num_blocks() {
                                 s.prefetch(s_idx + 1)?;
                             }
-                            let guard = s.acquire(s_idx)?;
                             run_streamed_dit_block(
                                 &self.ctx,
                                 &mut stream,
@@ -1394,10 +1784,10 @@ impl FastH3Dit {
                         ..
                     } => {
                         let (_, s) = streamer.as_ref().expect("two-block streamer");
+                        let guard = s.acquire(blk)?;
                         if blk + 1 < s.num_blocks() {
                             s.prefetch(blk + 1)?;
                         }
-                        let guard = s.acquire(blk)?;
                         run_streamed_dit_block(
                             &self.ctx,
                             &mut stream,
@@ -1621,21 +2011,22 @@ fn load_quantize_one_matrix(
     hadamard_rotate_weights_bf16_i8(&w_bf16, out_dim, in_dim, DEFAULT_HADAMARD_SEED)
 }
 
-fn load_all_nax_int8_blocks(
+fn load_nax_int8_blocks_range(
     ctx: &MetalContext,
     index: &SafetensorsIndex,
     cfg: &DitModelConfig,
+    range: std::ops::Range<usize>,
     lora: Option<&FastH3Lora>,
 ) -> Result<Vec<NaxInt8DitBlock>, MetalError> {
     let hidden = cfg.hidden_size;
     let inner = cfg.inner_dim();
     let ffn = cfg.ffn_dim;
     let t0 = Instant::now();
-    let mut blocks = Vec::with_capacity(cfg.num_layers);
+    let mut blocks = Vec::with_capacity(range.len());
 
     // Load block by block so peak transient BF16 RAM stays bounded to 1 block (~800 MiB),
     // while quantizing the 7 matrices of each block in parallel across CPU cores!
-    for blk in 0..cfg.num_layers {
+    for blk in range {
         let p = format!("transformer_blocks.{blk}.");
         let n_q = format!("{p}attn.to_q.weight");
         let n_k = format!("{p}attn.to_k.weight");
@@ -1810,7 +2201,7 @@ fn run_nax_int8_dit_block(
         },
     )?;
 
-    // 2. Q, K, V, and VSA coarse gate projections sharing `act_i8`
+    // 2. Q, K, V, and VSA coarse gate projections sharing `act_i8` -> FP16 directly!
     gemm_w8a8_nax(
         stream,
         act_i8,
@@ -1818,7 +2209,7 @@ fn run_nax_int8_dit_block(
         &w.w_q,
         &w.sw_q,
         q_raw,
-        GemmOutputDtype::F32,
+        GemmOutputDtype::F16,
         seq_len,
         inner,
         hidden,
@@ -1831,7 +2222,7 @@ fn run_nax_int8_dit_block(
         &w.w_k,
         &w.sw_k,
         k_raw,
-        GemmOutputDtype::F32,
+        GemmOutputDtype::F16,
         seq_len,
         inner,
         hidden,
@@ -1844,7 +2235,7 @@ fn run_nax_int8_dit_block(
         &w.w_v,
         &w.sw_v,
         v_buf,
-        GemmOutputDtype::F32,
+        GemmOutputDtype::F16,
         seq_len,
         inner,
         hidden,
@@ -1857,15 +2248,15 @@ fn run_nax_int8_dit_block(
         &w.w_gate,
         &w.sw_gate,
         gate_buf,
-        GemmOutputDtype::F32,
+        GemmOutputDtype::F16,
         seq_len,
         inner,
         hidden,
         &plain_epi,
     )?;
 
-    // 3. Per-head QK-RMSNorm + 3D RoPE (`rot_dim = 96`)
-    rope_f32(
+    // 3. Per-head QK-RMSNorm + 3D RoPE (`rot_dim = 96`) in FP16
+    rope_f16(
         stream,
         q_raw,
         Some(&w.norm_q),
@@ -1878,7 +2269,7 @@ fn run_nax_int8_dit_block(
         rot_dim,
         qk_norm_eps,
     )?;
-    rope_f32(
+    rope_f16(
         stream,
         k_raw,
         Some(&w.norm_k),
@@ -1892,8 +2283,8 @@ fn run_nax_int8_dit_block(
         qk_norm_eps,
     )?;
 
-    // 4. Full VSA sparse fine + pooled-QKV broadcast coarse gated attention
-    vsa_attention_forward(
+    // 4. Full VSA sparse fine (tiled simdgroup_matrix FP16 MMA + FP32 acc) + coarse gated attention
+    vsa_attention_forward_f16(
         stream,
         q_rot,
         k_rot,
@@ -1908,11 +2299,11 @@ fn run_nax_int8_dit_block(
         Some(vsa_scratch),
     )?;
 
-    // 5. Hadamard-256 + INT8 quant on attention output -> O-proj + gated residual add
+    // 5. Hadamard-256 + INT8 quant directly from FP16 attention output -> O-proj + gated residual add
     hadamard_rotate_quant_i8(
         stream,
         attn_out,
-        HadamardInputDtype::F32,
+        HadamardInputDtype::F16,
         act_i8,
         act_scales,
         seq_len,
@@ -2048,11 +2439,10 @@ fn run_mps_fp16_dit_block(
     cast_f32_to_f16(stream, norm_f32, act_f16, seq_len * hidden)?;
 
     for (weight, dst) in [(&w.w_q, q_raw), (&w.w_k, k_raw), (&w.w_v, v_buf), (&w.w_gate, gate_buf)] {
-        gemm_fp16_mps(stream, act_f16, weight, mps_out_f16, seq_len, inner, hidden, None)?;
-        cast_f16_to_f32(stream, mps_out_f16, dst, seq_len * inner)?;
+        gemm_fp16_mps(stream, act_f16, weight, dst, seq_len, inner, hidden, None)?;
     }
 
-    rope_f32(
+    rope_f16(
         stream,
         q_raw,
         Some(&w.norm_q),
@@ -2065,7 +2455,7 @@ fn run_mps_fp16_dit_block(
         rot_dim,
         qk_norm_eps,
     )?;
-    rope_f32(
+    rope_f16(
         stream,
         k_raw,
         Some(&w.norm_k),
@@ -2079,7 +2469,7 @@ fn run_mps_fp16_dit_block(
         qk_norm_eps,
     )?;
 
-    vsa_attention_forward(
+    vsa_attention_forward_f16(
         stream,
         q_rot,
         k_rot,
@@ -2094,8 +2484,7 @@ fn run_mps_fp16_dit_block(
         Some(vsa_scratch),
     )?;
 
-    cast_f32_to_f16(stream, attn_out, act_f16, seq_len * inner)?;
-    gemm_fp16_mps(stream, act_f16, &w.w_out, mps_out_f16, seq_len, hidden, inner, None)?;
+    gemm_fp16_mps(stream, attn_out, &w.w_out, mps_out_f16, seq_len, hidden, inner, None)?;
     cast_f16_to_f32(stream, mps_out_f16, branch_f32, seq_len * hidden)?;
     stream.sync()?;
     gated_residual_add_cpu(hidden_buf, branch_f32, rtype_buf, &m.attn_gate, seq_len, hidden)?;
@@ -2234,6 +2623,7 @@ fn run_streamed_dit_block(
                 &vmap,
                 name,
                 dst,
+                true,
                 seq_len,
                 inner,
                 hidden,
@@ -2246,8 +2636,8 @@ fn run_streamed_dit_block(
         Ok(())
     })?;
 
-    // 3. QK-Norm + 3D RoPE + VSA Attention
-    rope_f32(
+    // 3. QK-Norm + 3D RoPE + VSA Attention (FP16 tiled simdgroup_matrix MMA + FP32 acc)
+    rope_f16(
         stream,
         q_raw,
         Some(&norm_q),
@@ -2260,7 +2650,7 @@ fn run_streamed_dit_block(
         rot_dim,
         qk_norm_eps,
     )?;
-    rope_f32(
+    rope_f16(
         stream,
         k_raw,
         Some(&norm_k),
@@ -2273,7 +2663,7 @@ fn run_streamed_dit_block(
         rot_dim,
         qk_norm_eps,
     )?;
-    vsa_attention_forward(
+    vsa_attention_forward_f16(
         stream,
         q_rot,
         k_rot,
@@ -2290,7 +2680,10 @@ fn run_streamed_dit_block(
 
     // 4. Attention output proj + gated residual
     if use_nax_bf16 {
-        cast_f32_to_bf16(stream, attn_out, act_lowp, seq_len * inner)?;
+        cast_f16_to_bf16(stream, attn_out, act_lowp, seq_len * inner)?;
+        if lora.is_some_and(|l| l.has_target(&o_name)) {
+            cast_f16_to_f32(stream, attn_out, ff1_f32, seq_len * inner)?;
+        }
         guard.with_slot(|slot_buf, views, _| -> Result<(), MetalError> {
             let vmap = view_map(views);
             streamed_dit_linear(
@@ -2298,11 +2691,12 @@ fn run_streamed_dit_block(
                 stream,
                 true,
                 act_lowp,
-                attn_out,
+                ff1_f32,
                 slot_buf,
                 &vmap,
                 &o_name,
                 hidden_buf,
+                false,
                 seq_len,
                 hidden,
                 inner,
@@ -2313,19 +2707,19 @@ fn run_streamed_dit_block(
             )
         })?;
     } else {
-        cast_f32_to_f16(stream, attn_out, act_lowp, seq_len * inner)?;
         guard.with_slot(|slot_buf, views, _| -> Result<(), MetalError> {
             let vmap = view_map(views);
             streamed_dit_linear(
                 ctx,
                 stream,
                 false,
-                act_lowp,
                 attn_out,
+                ff1_f32,
                 slot_buf,
                 &vmap,
                 &o_name,
                 branch_f32,
+                false,
                 seq_len,
                 hidden,
                 inner,
@@ -2368,6 +2762,7 @@ fn run_streamed_dit_block(
             &vmap,
             &f1_name,
             ff1_f32,
+            false,
             seq_len,
             ffn * 2,
             hidden,
@@ -2422,6 +2817,7 @@ fn run_streamed_dit_block(
                 &vmap,
                 &f2_name,
                 hidden_buf,
+                false,
                 seq_len,
                 hidden,
                 ffn,
@@ -2445,6 +2841,7 @@ fn run_streamed_dit_block(
                 &vmap,
                 &f2_name,
                 branch_f32,
+                false,
                 seq_len,
                 hidden,
                 ffn,
@@ -2469,7 +2866,8 @@ fn streamed_dit_linear(
     slot_buf: &MetalBuffer,
     vmap: &HashMap<&str, &rumlx_metal::StreamedTensorView>,
     weight_name: &str,
-    out_f32: &MetalBuffer,
+    out_buf: &MetalBuffer,
+    out_is_f16: bool,
     m: usize,
     n: usize,
     k: usize,
@@ -2507,12 +2905,18 @@ fn streamed_dit_linear(
                 .map(|(t, b, r, sc)| (t, b, *r, *sc)),
             ..Default::default()
         };
-        gemm_bf16_nax_with_weight_offset(
+        let out_dtype = if out_is_f16 {
+            GemmOutputDtype::F16
+        } else {
+            GemmOutputDtype::F32
+        };
+        gemm_bf16_nax_with_weight_offset_typed(
             stream,
             a_lowp,
             slot_buf,
             view.byte_offset,
-            out_f32,
+            out_buf,
+            out_dtype,
             m,
             n,
             k,
@@ -2520,21 +2924,27 @@ fn streamed_dit_linear(
         )
     } else {
         let w_scratch = mps_w_f16.expect("mps_w_f16");
-        let out_scratch = mps_out_f16.expect("mps_out_f16");
         let raw = &slot_buf.as_bytes()?[view.byte_offset..view.byte_offset + view.byte_len];
-        if let Some(l) = lora
+        let f16s: Vec<f16> = if let Some(l) = lora
             && l.has_target(weight_name)
         {
             let mut w_f32 = bytes_to_f32(raw, view.dtype, weight_name)?;
             l.fuse_into_f32(weight_name, &mut w_f32, n, k);
-            let f16s: Vec<f16> = w_f32.iter().map(|&v| f16::from_f32(v)).collect();
-            w_scratch.copy_from_slice(&f16s)?;
+            w_f32.iter().map(|&v| f16::from_f32(v)).collect()
         } else {
-            let f16s = bytes_to_f16(raw, view.dtype, weight_name)?;
-            w_scratch.copy_from_slice(&f16s)?;
+            bytes_to_f16(raw, view.dtype, weight_name)?
+        };
+        // Wait for any prior GPU GEMM referencing `w_scratch` before CPU overwrites it (Astra-Sys #6).
+        stream.sync()?;
+        w_scratch.copy_from_slice(&f16s)?;
+        if out_is_f16 {
+            gemm_fp16_mps(stream, a_lowp, w_scratch, out_buf, m, n, k, None)?;
+        } else {
+            let out_scratch = mps_out_f16.expect("mps_out_f16");
+            gemm_fp16_mps(stream, a_lowp, w_scratch, out_scratch, m, n, k, None)?;
+            cast_f16_to_f32(stream, out_scratch, out_buf, m * n)?;
         }
-        gemm_fp16_mps(stream, a_lowp, w_scratch, out_scratch, m, n, k, None)?;
-        cast_f16_to_f32(stream, out_scratch, out_f32, m * n)
+        stream.commit()
     }
 }
 
@@ -2547,7 +2957,8 @@ fn linear_from_index(
     weight_name: &str,
     a_f32: &MetalBuffer,
     a_lowp: &MetalBuffer,
-    out_f32: &MetalBuffer,
+    out_buf: &MetalBuffer,
+    out_is_f16: bool,
     m: usize,
     n: usize,
     k: usize,
@@ -2556,11 +2967,17 @@ fn linear_from_index(
     if use_nax {
         cast_f32_to_bf16(stream, a_f32, a_lowp, m * k)?;
         let w_bf16 = ctx.buffer_from_slice(&read_tensor_as_bf16(index, weight_name)?)?;
-        gemm_bf16_nax(
+        let out_dtype = if out_is_f16 {
+            GemmOutputDtype::F16
+        } else {
+            GemmOutputDtype::F32
+        };
+        gemm_bf16_nax_typed(
             stream,
             a_lowp,
             &w_bf16,
-            out_f32,
+            out_buf,
+            out_dtype,
             m,
             n,
             k,
@@ -2573,9 +2990,13 @@ fn linear_from_index(
     } else {
         cast_f32_to_f16(stream, a_f32, a_lowp, m * k)?;
         let w_f16 = ctx.buffer_from_slice(&read_tensor_as_f16(index, weight_name)?)?;
-        let out_f16 = ctx.alloc_shared(m * n * 2)?;
-        gemm_fp16_mps(stream, a_lowp, &w_f16, &out_f16, m, n, k, None)?;
-        cast_f16_to_f32(stream, &out_f16, out_f32, m * n)?;
+        if out_is_f16 {
+            gemm_fp16_mps(stream, a_lowp, &w_f16, out_buf, m, n, k, None)?;
+        } else {
+            let out_f16 = ctx.alloc_shared(m * n * 2)?;
+            gemm_fp16_mps(stream, a_lowp, &w_f16, &out_f16, m, n, k, None)?;
+            cast_f16_to_f32(stream, &out_f16, out_buf, m * n)?;
+        }
         stream.sync()?;
     }
     Ok(())

@@ -10,22 +10,22 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use http_body_util::BodyExt;
 use rumlx_core::{
-    ArchitectureId, GIB, HardwareProfile, MemorySnapshot, ModelCapabilities, ModelEntry,
+    ArchitectureId, GIB, HardwareProfile, MIB, MemorySnapshot, ModelCapabilities, ModelEntry,
     ModelFactory, ModelKind, ProgressSnapshot, TraceRegistry, check_admission,
 };
 use rumlx_image::{
     FlowMatchEulerDiscreteScheduler, GRAPH_NODE_TEXT_ENCODER, GRAPH_NODE_TRANSFORMER_FIRST,
-    GenerateImageParams, GeneratedImageResult, ImageBackend, ImageError, ImageFactory,
-    ImageGenerationDefaults, ImageRuntimeOptions, PromptEmbeddingCache, QuantizeOption, Qwen21Rope,
-    Qwen21TextEncoder, QwenImage21Config, QwenImage21Pipeline, TextEncoderPolicy,
-    apply_qwen21_rope, build_image_graph_spec, build_image_router,
-    decode_image_bytes_to_rgb_tensor, encode_rgb_tensor_to_png, format_qwen21_prompt,
-    select_text_encoder_policy_for_ram,
+    GenerateImageParams, GeneratedImageResult, ImageAdmissionLimits, ImageBackend, ImageError,
+    ImageFactory, ImageGenerationDefaults, ImageRuntimeOptions, PromptEmbeddingCache,
+    QuantizeOption, Qwen21Rope, Qwen21TextEncoder, QwenImage21Config, QwenImage21Pipeline,
+    TextEncoderPolicy, apply_qwen21_rope, build_image_graph_spec, build_image_router,
+    build_image_router_with_limits, decode_image_bytes_to_rgb_tensor, encode_rgb_tensor_to_png,
+    estimate_image_workspace_bytes, format_qwen21_prompt, select_text_encoder_policy_for_ram,
 };
 use rumlx_mlx::{Dtype, MlxArray, SafetensorsLoader, init_embedded_mlx_runtime};
 use rumlx_server::WorkerServerState;
 use serde_json::{Value, json};
-use tokio::sync::Notify;
+use tokio::sync::{Notify, OwnedSemaphorePermit};
 use tower::ServiceExt;
 
 const MODEL_DIR: &str = "/Volumes/DFBBDISK/ai/local/models/Qwen-Image-2.1-Turbo";
@@ -109,6 +109,10 @@ fn test_image_budget_selects_text_enc_policy_by_ram() {
     assert_eq!(plan_128.text_encoder_policy, TextEncoderPolicy::Resident);
     assert!(plan_128.text_encoder_skip_quantization);
     assert_eq!(plan_128.quantize, QuantizeOption::Q4);
+    assert_eq!(
+        plan_128.budget.resident_weights_bytes,
+        plan_128.dit_bytes + plan_128.vae_bytes + plan_128.text_encoder_resident_bytes
+    );
     assert!(
         plan_128.budget.resident_weights_bytes < entry.disk_bytes,
         "runtime Q4 resident weights ({}) must be strictly smaller than 31 GiB disk size",
@@ -131,23 +135,78 @@ fn test_image_budget_selects_text_enc_policy_by_ram() {
     assert!(plan_128.budget.resident_weights_bytes < budget_q8.resident_weights_bytes);
     assert!(budget_q8.resident_weights_bytes < budget_bf16.resident_weights_bytes);
 
-    // 2. 32 GB Mac -> UnloadAfterEncode (TextEnc freed before DiT runs)
+    // 2. 32 GB Mac -> UnloadAfterEncode (resident DiT+VAE + streamed BF16 TextEnc working set;
+    //    strictly additive, never `.max()`).
     let hw_32 = hw_profile(32, 24 * 1024);
     let plan_32 = factory
         .plan_budget(&entry, &params_q4, &hw_32)
-        .expect("32 GB plan");
+        .expect("32 GB Q4 plan");
+    let plan_32_q8 = factory
+        .plan_budget(&entry, &params_q8, &hw_32)
+        .expect("32 GB Q8 plan");
+    let plan_32_bf16 = factory
+        .plan_budget(&entry, &params_bf16, &hw_32)
+        .expect("32 GB BF16 plan");
     assert_eq!(
         plan_32.text_encoder_policy,
         TextEncoderPolicy::UnloadAfterEncode
     );
     assert!(plan_32.text_encoder_skip_quantization);
+    // Verify strict additive peak simultaneous weights (`dit + vae + text_enc_transient`)
+    for plan in [&plan_32, &plan_32_q8, &plan_32_bf16] {
+        assert!(plan.text_encoder_resident_bytes > 0);
+        assert_eq!(
+            plan.budget.resident_weights_bytes,
+            plan.dit_bytes + plan.vae_bytes + plan.text_encoder_resident_bytes,
+            "UnloadAfterEncode must sum resident DiT+VAE + transient TextEnc working set (never .max())"
+        );
+    }
+    assert!(plan_32.budget.resident_weights_bytes < plan_32_q8.budget.resident_weights_bytes);
+    assert!(plan_32_q8.budget.resident_weights_bytes < plan_32_bf16.budget.resident_weights_bytes);
+    assert!(
+        plan_32_bf16.budget.resident_weights_bytes > 14_300 * MIB,
+        "BF16 DiT+VAE (~14.3 GiB) + streamed TextEnc must honestly exceed 14.3 GiB"
+    );
     assert!(plan_32.budget.hard_ram_cap_bytes < plan_128.budget.hard_ram_cap_bytes);
+
     let snap_32 = MemorySnapshot {
         total_ram_bytes: hw_32.total_ram_bytes,
         effective_available_bytes: 26 * GIB,
         metal_wired_limit_bytes: hw_32.metal_wired_limit_bytes,
     };
     check_admission(&plan_32.budget, &[], &snap_32).expect("32 GB Q4 admission passes");
+    check_admission(&plan_32_q8.budget, &[], &snap_32).expect("32 GB Q8 admission passes");
+    check_admission(&plan_32_bf16.budget, &[], &snap_32)
+        .expect("32 GB BF16 DiT + streamed TextEnc fits within 21.6 GiB wired cap");
+
+    // Forcing full resident 15.8 GiB BF16 TextEnc on 32 GB (stacking with resident DiT+VAE)
+    // must strictly fail admission (both BF16 DiT and Q4 DiT exceed 21.6 GiB wired cap).
+    let params_32_forced_resident_bf16 = json!({
+        "quantize": "none",
+        "text_encoder_policy": "resident",
+        "width": 1024,
+        "height": 1024
+    });
+    let plan_32_forced_resident_bf16 = factory
+        .plan_budget(&entry, &params_32_forced_resident_bf16, &hw_32)
+        .expect("32 GB forced resident BF16 plan");
+    assert!(
+        check_admission(&plan_32_forced_resident_bf16.budget, &[], &snap_32).is_err(),
+        "32 GB Mac must reject full BF16 DiT + full resident BF16 TextEnc stacking"
+    );
+    let params_32_forced_resident_q4 = json!({
+        "quantize": 4,
+        "text_encoder_policy": "resident",
+        "width": 1024,
+        "height": 1024
+    });
+    let plan_32_forced_resident_q4 = factory
+        .plan_budget(&entry, &params_32_forced_resident_q4, &hw_32)
+        .expect("32 GB forced resident Q4 plan");
+    assert!(
+        check_admission(&plan_32_forced_resident_q4.budget, &[], &snap_32).is_err(),
+        "32 GB Mac must reject Q4 DiT + full resident BF16 TextEnc stacking"
+    );
 
     // 3. 16 GB Mac -> SsdLayerStream (1-layer TextEnc streaming + Q4 DiT fits within ~11.5 GiB wired limit)
     let hw_16 = hw_profile(16, 11_776); // 11.5 GiB Metal wired limit
@@ -159,6 +218,16 @@ fn test_image_budget_selects_text_enc_policy_by_ram() {
         TextEncoderPolicy::SsdLayerStream
     );
     assert!(plan_16.text_encoder_skip_quantization);
+    assert_eq!(
+        plan_16.budget.resident_weights_bytes,
+        plan_16.dit_bytes + plan_16.vae_bytes + plan_16.text_encoder_resident_bytes
+    );
+    assert_eq!(plan_16.admitted_max_pixels, 1024 * 1024);
+    assert_eq!(plan_16.admitted_workspace_bytes, 1_280 * MIB);
+    assert!(
+        estimate_image_workspace_bytes(TextEncoderPolicy::SsdLayerStream, 4096, 4096) > 1_536 * MIB,
+        "4096x4096 workspace must significantly exceed low-memory 1,280 MiB / 1,536 MiB budget"
+    );
     assert!(plan_16.budget.metal_wired_bytes < plan_32.budget.metal_wired_bytes);
     let snap_16 = MemorySnapshot {
         total_ram_bytes: hw_16.total_ram_bytes,
@@ -167,7 +236,14 @@ fn test_image_budget_selects_text_enc_policy_by_ram() {
     };
     check_admission(&plan_16.budget, &[], &snap_16).expect("16 GB Q4 + SsdLayerStream passes");
 
-    // Unquantized BF16 DiT on 16 GB must honestly fail admission (wired limit exceeded)
+    // Q8 and unquantized BF16 DiT on 16 GB must honestly fail admission (wired limit exceeded)
+    let budget_16_q8 = factory
+        .estimate_budget(&entry, &params_q8, &hw_16)
+        .expect("16 GB q8 budget");
+    assert!(
+        check_admission(&budget_16_q8, &[], &snap_16).is_err(),
+        "16 GB Mac must reject Q8 DiT exceeding 90% wired cap"
+    );
     let budget_16_bf16 = factory
         .estimate_budget(&entry, &params_bf16, &hw_16)
         .expect("16 GB bf16 budget");
@@ -305,12 +381,26 @@ fn test_png_codec_roundtrip_and_img2img_strength() {
         .fold(0.0f32, f32::max);
     assert!(max_err < 0.02, "PNG quantization roundtrip error too high: {max_err}");
 
-    // Verify img2img init_time_step & linear noise interpolation
+    // Verify img2img init_time_step repaint strength semantics (aligned with qwen_image_21_edit.py):
+    // strength = 1.0 -> 100% full repaint (init_step = 0),
+    // strength = 0.25 (4 steps) -> light edit skipping first 3 steps (init_step = 3).
     let sched = FlowMatchEulerDiscreteScheduler::qwen21_turbo(4);
     assert_eq!(sched.init_time_step(None), 0);
-    assert_eq!(sched.init_time_step(Some(0.0)), 0);
+    assert_eq!(sched.init_time_step(Some(1.0)), 0);
+    assert_eq!(sched.init_time_step(Some(0.75)), 1);
+    assert_eq!(sched.init_time_step(Some(0.65)), 1);
     assert_eq!(sched.init_time_step(Some(0.5)), 2);
-    assert_eq!(sched.init_time_step(Some(1.0)), 3); // always leaves >= 1 step
+    assert_eq!(sched.init_time_step(Some(0.25)), 3);
+    assert_eq!(sched.init_time_step(Some(0.05)), 3);
+    assert_eq!(sched.init_time_step(Some(0.0)), 3); // always leaves >= 1 step
+
+    let sched_8 = FlowMatchEulerDiscreteScheduler::qwen21_turbo(8);
+    assert_eq!(sched_8.init_time_step(Some(1.0)), 0);
+    assert_eq!(sched_8.init_time_step(Some(0.5)), 4);
+    assert_eq!(sched_8.init_time_step(Some(0.25)), 6);
+
+    let sched_1 = FlowMatchEulerDiscreteScheduler::qwen21_turbo(1);
+    assert_eq!(sched_1.init_time_step(Some(0.25)), 0);
 }
 
 struct MockStepBackend {
@@ -334,16 +424,23 @@ impl ImageBackend for MockStepBackend {
         &self,
         params: GenerateImageParams,
         state: Arc<WorkerServerState>,
-    ) -> Result<GeneratedImageResult, ImageError> {
+        permit: OwnedSemaphorePermit,
+    ) -> (
+        Result<GeneratedImageResult, ImageError>,
+        Option<OwnedSemaphorePermit>,
+    ) {
         let start = Instant::now();
         state.trace.inc_node(GRAPH_NODE_TEXT_ENCODER);
 
         for step in 0..params.steps {
             if state.is_cancelled() {
-                return Err(ImageError::Cancelled {
-                    step,
-                    total_steps: params.steps,
-                });
+                return (
+                    Err(ImageError::Cancelled {
+                        step,
+                        total_steps: params.steps,
+                    }),
+                    Some(permit),
+                );
             }
             state.set_progress(ProgressSnapshot::in_progress(
                 "denoising",
@@ -364,10 +461,13 @@ impl ImageBackend for MockStepBackend {
         }
 
         if state.is_cancelled() {
-            return Err(ImageError::Cancelled {
-                step: params.steps,
-                total_steps: params.steps,
-            });
+            return (
+                Err(ImageError::Cancelled {
+                    step: params.steps,
+                    total_steps: params.steps,
+                }),
+                Some(permit),
+            );
         }
 
         state.trace.inc_node(GRAPH_NODE_TRANSFORMER_FIRST + 32);
@@ -381,16 +481,19 @@ impl ImageBackend for MockStepBackend {
         img.write_to(&mut buf, image::ImageFormat::Png).unwrap();
 
         let elapsed = start.elapsed().as_secs_f64().max(1e-6);
-        Ok(GeneratedImageResult {
-            png_bytes: buf.into_inner(),
-            width: params.width,
-            height: params.height,
-            seed: params.seed,
-            steps_executed: params.steps,
-            elapsed_secs: elapsed,
-            steps_per_sec: params.steps as f64 / elapsed,
-            prompt_cache_hit: false,
-        })
+        (
+            Ok(GeneratedImageResult {
+                png_bytes: buf.into_inner(),
+                width: params.width,
+                height: params.height,
+                seed: params.seed,
+                steps_executed: params.steps,
+                elapsed_secs: elapsed,
+                steps_per_sec: params.steps as f64 / elapsed,
+                prompt_cache_hit: false,
+            }),
+            Some(permit),
+        )
     }
 }
 
@@ -520,6 +623,292 @@ async fn test_image_router_generation_trace_and_inter_step_cancel() {
         "inter-step cancellation must stop before all 8 steps finish (executed={executed})"
     );
     assert!(!server_state.progress_snapshot().active);
+}
+
+#[tokio::test]
+async fn test_image_router_rejects_resolution_and_workspace_over_admitted_limits() {
+    let entry = sample_image_entry();
+    let factory = ImageFactory::new();
+    let hw_16 = hw_profile(16, 11_776);
+    let frozen_params = json!({"quantize": 4, "width": 1024, "height": 1024});
+    let plan = factory
+        .plan_budget(&entry, &frozen_params, &hw_16)
+        .expect("16 GB plan");
+    assert_eq!(plan.admitted_max_pixels, 1024 * 1024);
+    assert_eq!(plan.admitted_workspace_bytes, 1_280 * MIB);
+
+    let limits = ImageAdmissionLimits::from_budget_plan(&plan, plan.budget.metal_wired_bytes, 1);
+    let spec = build_image_graph_spec(&entry.id, 32);
+    let trace = Arc::new(TraceRegistry::new(spec));
+    let server_state = Arc::new(WorkerServerState::new(entry, trace));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let backend: Arc<dyn ImageBackend> = Arc::new(MockStepBackend {
+        step_delay: Duration::ZERO,
+        steps_executed: Arc::clone(&calls),
+        step_entered_notify: None,
+    });
+    let app = build_image_router_with_limits(Arc::clone(&server_state), backend, limits);
+
+    // 1. Within admitted 1024x1024 (1,280 MiB workspace) -> 200 OK
+    let ok_req = Request::builder()
+        .method("POST")
+        .uri("/v1/images/generations")
+        .header("content-type", "application/json")
+        .body(Body::from(
+            json!({
+                "prompt": "admitted size",
+                "width": 1024,
+                "height": 1024,
+                "steps": 1
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let ok_resp = app.clone().oneshot(ok_req).await.unwrap();
+    assert_eq!(ok_resp.status(), StatusCode::OK);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    // 2. 4096x4096 requires >> 1,280 MiB workspace -> 400 Bad Request without calling backend
+    let huge_req = Request::builder()
+        .method("POST")
+        .uri("/v1/images/generations")
+        .header("content-type", "application/json")
+        .body(Body::from(
+            json!({
+                "prompt": "oversized 4096",
+                "width": 4096,
+                "height": 4096,
+                "steps": 1
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let huge_resp = app.clone().oneshot(huge_req).await.unwrap();
+    assert_eq!(huge_resp.status(), StatusCode::BAD_REQUEST);
+    let huge_body: Value = serde_json::from_slice(
+        &huge_resp.into_body().collect().await.unwrap().to_bytes(),
+    )
+    .unwrap();
+    assert!(
+        huge_body["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("workspace"),
+        "error message should mention workspace limit: {huge_body}"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    // 3. 1536x1024 exceeds admitted 1024x1024 pixel/workspace cap -> 400 Bad Request
+    let over_pixels_req = Request::builder()
+        .method("POST")
+        .uri("/v1/images/generations")
+        .header("content-type", "application/json")
+        .body(Body::from(
+            json!({
+                "prompt": "slightly over cap",
+                "size": "1536x1024",
+                "steps": 1
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let over_pixels_resp = app.clone().oneshot(over_pixels_req).await.unwrap();
+    assert_eq!(over_pixels_resp.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    // 4. Even with relaxed pixel limit, tight admitted_workspace_bytes still blocks 4096x4096
+    let workspace_only_limits = ImageAdmissionLimits {
+        text_encoder_policy: TextEncoderPolicy::SsdLayerStream,
+        admitted_max_pixels: 4096 * 4096,
+        admitted_workspace_bytes: 1_280 * MIB,
+        max_in_flight: 1,
+    };
+    let ws_backend: Arc<dyn ImageBackend> = Arc::new(MockStepBackend {
+        step_delay: Duration::ZERO,
+        steps_executed: Arc::clone(&calls),
+        step_entered_notify: None,
+    });
+    let ws_app = build_image_router_with_limits(server_state, ws_backend, workspace_only_limits);
+    let ws_req = Request::builder()
+        .method("POST")
+        .uri("/v1/images/generations")
+        .header("content-type", "application/json")
+        .body(Body::from(
+            json!({
+                "prompt": "workspace cap check",
+                "width": 4096,
+                "height": 4096,
+                "steps": 1
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let ws_resp = ws_app.oneshot(ws_req).await.unwrap();
+    assert_eq!(ws_resp.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+struct BlockingPermitBackend {
+    blocking_started: Arc<Notify>,
+    blocking_finished: Arc<Notify>,
+    release_rx: Arc<parking_lot::Mutex<Option<std::sync::mpsc::Receiver<()>>>>,
+    hold_first_call: Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[async_trait]
+impl ImageBackend for BlockingPermitBackend {
+    fn defaults(&self) -> ImageGenerationDefaults {
+        ImageGenerationDefaults {
+            width: 512,
+            height: 512,
+            steps: 1,
+            guidance: 1.0,
+        }
+    }
+
+    async fn generate(
+        &self,
+        params: GenerateImageParams,
+        _state: Arc<WorkerServerState>,
+        permit: OwnedSemaphorePermit,
+    ) -> (
+        Result<GeneratedImageResult, ImageError>,
+        Option<OwnedSemaphorePermit>,
+    ) {
+        let should_block = self.hold_first_call.swap(false, Ordering::SeqCst);
+        if !should_block {
+            let mut img = image::RgbImage::new(16, 16);
+            for px in img.pixels_mut() {
+                *px = image::Rgb([64, 128, 192]);
+            }
+            let mut buf = std::io::Cursor::new(Vec::new());
+            img.write_to(&mut buf, image::ImageFormat::Png).unwrap();
+            return (
+                Ok(GeneratedImageResult {
+                    png_bytes: buf.into_inner(),
+                    width: params.width,
+                    height: params.height,
+                    seed: params.seed,
+                    steps_executed: params.steps,
+                    elapsed_secs: 0.001,
+                    steps_per_sec: 1000.0,
+                    prompt_cache_hit: false,
+                }),
+                Some(permit),
+            );
+        }
+
+        let started = Arc::clone(&self.blocking_started);
+        let finished = Arc::clone(&self.blocking_finished);
+        let rx = self
+            .release_rx
+            .lock()
+            .take()
+            .expect("release receiver available for first call");
+
+        let handle = tokio::task::spawn_blocking(move || {
+            started.notify_one();
+            let _ = rx.recv();
+            let mut img = image::RgbImage::new(16, 16);
+            for px in img.pixels_mut() {
+                *px = image::Rgb([12, 34, 56]);
+            }
+            let mut buf = std::io::Cursor::new(Vec::new());
+            img.write_to(&mut buf, image::ImageFormat::Png).unwrap();
+            let out = GeneratedImageResult {
+                png_bytes: buf.into_inner(),
+                width: params.width,
+                height: params.height,
+                seed: params.seed,
+                steps_executed: params.steps,
+                elapsed_secs: 0.01,
+                steps_per_sec: 100.0,
+                prompt_cache_hit: false,
+            };
+            // Drop permit inside blocking task only after GPU work finishes.
+            drop(permit);
+            finished.notify_one();
+            Ok(out)
+        });
+
+        match handle.await {
+            Ok(res) => (res, None),
+            Err(e) => (Err(ImageError::Other(e.to_string())), None),
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_image_router_enforces_bounded_concurrency_429_and_holds_permit_on_disconnect() {
+    let entry = sample_image_entry();
+    let spec = build_image_graph_spec(&entry.id, 32);
+    let trace = Arc::new(TraceRegistry::new(spec));
+    let server_state = Arc::new(WorkerServerState::new(entry, trace));
+
+    let started = Arc::new(Notify::new());
+    let finished = Arc::new(Notify::new());
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+
+    let backend: Arc<dyn ImageBackend> = Arc::new(BlockingPermitBackend {
+        blocking_started: Arc::clone(&started),
+        blocking_finished: Arc::clone(&finished),
+        release_rx: Arc::new(parking_lot::Mutex::new(Some(release_rx))),
+        hold_first_call: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+    });
+    let limits = ImageAdmissionLimits::for_dimensions(
+        TextEncoderPolicy::SsdLayerStream,
+        512,
+        512,
+        1,
+    );
+    let app = build_image_router_with_limits(server_state, backend, limits);
+
+    let make_req = |prompt: &str| {
+        Request::builder()
+            .method("POST")
+            .uri("/v1/images/generations")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "prompt": prompt,
+                    "width": 512,
+                    "height": 512,
+                    "steps": 1
+                })
+                .to_string(),
+            ))
+            .unwrap()
+    };
+
+    // 1. Start request 1 and wait until blocking GPU task owns the semaphore permit.
+    let app_for_req1 = app.clone();
+    let req1_task = tokio::spawn(async move { app_for_req1.oneshot(make_req("first")).await });
+    started.notified().await;
+
+    // 2. Concurrent request 2 while request 1 is active -> immediate 429 Too Many Requests.
+    let resp2 = app.clone().oneshot(make_req("second")).await.unwrap();
+    assert_eq!(resp2.status(), StatusCode::TOO_MANY_REQUESTS);
+
+    // 3. Simulate client disconnect by aborting request 1's HTTP future; permit must stay
+    //    held inside spawn_blocking until GPU work actually finishes.
+    req1_task.abort();
+    let _ = req1_task.await;
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    let resp3 = app.clone().oneshot(make_req("third-after-disconnect")).await.unwrap();
+    assert_eq!(
+        resp3.status(),
+        StatusCode::TOO_MANY_REQUESTS,
+        "client disconnect must not release semaphore permit while blocking GPU task is running"
+    );
+
+    // 4. Release the blocking GPU task; once it drops the permit, a new request succeeds.
+    release_tx.send(()).expect("release blocking GPU task");
+    finished.notified().await;
+    tokio::time::sleep(Duration::from_millis(10)).await;
+
+    let resp4 = app.oneshot(make_req("fourth-after-completion")).await.unwrap();
+    assert_eq!(resp4.status(), StatusCode::OK);
 }
 
 #[test]

@@ -57,6 +57,28 @@ impl QsaKvStorage {
         }
     }
 
+    pub fn max_capacity(&self) -> Option<usize> {
+        match self {
+            Self::Full(c) => c.max_capacity,
+            Self::Quantized(c) => c.max_capacity,
+        }
+    }
+
+    pub fn set_max_capacity(&mut self, max_capacity: Option<usize>) {
+        match self {
+            Self::Full(c) => c.set_max_capacity(max_capacity),
+            Self::Quantized(c) => c.set_max_capacity(max_capacity),
+        }
+    }
+
+    /// Appends all backing MLX arrays for this layer's KV cache into `out` for batched `eval()`.
+    pub fn collect_eval_arrays<'a>(&'a self, out: &mut Vec<&'a MlxArray>) {
+        match self {
+            Self::Full(c) => c.collect_eval_arrays(out),
+            Self::Quantized(c) => c.collect_eval_arrays(out),
+        }
+    }
+
     pub fn update_and_fetch(
         &mut self,
         new_keys: &MlxArray,
@@ -140,6 +162,9 @@ pub struct QsaIndexerCache {
     pub step: i32,
     /// Incomplete trailing raw keys `[B, tail_len (< compress_ratio), indexer_head_dim]`.
     pub tail: Option<MlxArray>,
+    /// Optional trailing 3D M-RoPE `(cos, sin)` (`[B, tail_len, rotary_dim]`) aligned with
+    /// `tail` during chunked multimodal prefill when a chunk ends mid-block.
+    pub tail_mrope: Option<(MlxArray, MlxArray)>,
     pub total_len: i32,
     pub speculative_snapshot: Option<QsaIndexerSpeculativeSnapshot>,
 }
@@ -161,8 +186,22 @@ impl QsaIndexerCache {
             block_count: 0,
             step: step.max(1),
             tail: None,
+            tail_mrope: None,
             total_len: 0,
             speculative_snapshot: None,
+        }
+    }
+
+    pub fn collect_eval_arrays<'a>(&'a self, out: &mut Vec<&'a MlxArray>) {
+        if let Some(b) = &self.block_keys_buf {
+            out.push(b);
+        }
+        if let Some(t) = &self.tail {
+            out.push(t);
+        }
+        if let Some((c, s)) = &self.tail_mrope {
+            out.push(c);
+            out.push(s);
         }
     }
 
@@ -178,6 +217,7 @@ impl QsaIndexerCache {
     ) {
         self.block_count = prev_block_count.min(self.block_count);
         self.tail = prev_tail;
+        self.tail_mrope = None;
         self.total_len = prev_total_len;
     }
 
@@ -251,11 +291,16 @@ impl QsaIndexerCache {
             Some(t) => Some(t.deep_copy()?),
             None => None,
         };
+        let tail_mrope = match &self.tail_mrope {
+            Some((c, s)) => Some((c.deep_copy()?, s.deep_copy()?)),
+            None => None,
+        };
         Ok(Self {
             block_keys_buf,
             block_count: self.block_count,
             step: self.step,
             tail,
+            tail_mrope,
             total_len: self.total_len,
             speculative_snapshot: None,
         })
@@ -265,6 +310,7 @@ impl QsaIndexerCache {
         self.block_keys_buf = None;
         self.block_count = 0;
         self.tail = None;
+        self.tail_mrope = None;
         self.total_len = 0;
         self.speculative_snapshot = None;
     }
@@ -300,6 +346,11 @@ impl QsaCache {
 
     pub fn offset(&self) -> usize {
         self.kv.offset()
+    }
+
+    pub fn collect_eval_arrays<'a>(&'a self, out: &mut Vec<&'a MlxArray>) {
+        self.kv.collect_eval_arrays(out);
+        self.indexer.collect_eval_arrays(out);
     }
 
     pub fn reset(&mut self) {
@@ -450,6 +501,15 @@ impl QsaIndexer {
             Some(prev_tail) => ops::concatenate(&[&prev_tail, raw_k], 1)?,
             None => raw_k.clone(),
         };
+        let prev_tail_mrope = cache.tail_mrope.take();
+        let combined_mrope = match (prev_tail_mrope, mrope_cos_sin) {
+            (Some((tc, ts)), Some((c, s))) => Some((
+                ops::concatenate(&[&tc, c], 1)?,
+                ops::concatenate(&[&ts, s], 1)?,
+            )),
+            (None, Some((c, s))) if prev_tail_len == 0 => Some((c.clone(), s.clone())),
+            _ => None,
+        };
         let combined_len = combined.dim(1);
         let num_new_blocks = combined_len / r;
         let rem = combined_len % r;
@@ -466,10 +526,10 @@ impl QsaIndexer {
             let normed = self.k_layernorm.forward(&pooled)?; // [B, num_new_blocks, D]
             let normed_4d = normed.reshape(&[B, 1, num_new_blocks, self.head_dim])?;
 
-            let roped = if let (Some((cos, sin)), 0) = (mrope_cos_sin, prev_tail_len) {
+            let roped = if let Some((ref comb_cos, ref comb_sin)) = combined_mrope {
                 let starts = MlxArray::arange(0.0, (num_new_blocks * r) as f64, r as f64, Dtype::Int32)?;
-                let b_cos = ops::take_axis(cos, &starts, 1)?;
-                let b_sin = ops::take_axis(sin, &starts, 1)?;
+                let b_cos = ops::take_axis(comb_cos, &starts, 1)?;
+                let b_sin = ops::take_axis(comb_sin, &starts, 1)?;
                 let (rot, _) = apply_partial_mrope(&normed_4d, None, &b_cos, &b_sin)?;
                 rot.reshape(&[B, num_new_blocks, self.head_dim])?
             } else if rope_pos_delta == 0 {
@@ -520,7 +580,14 @@ impl QsaIndexer {
         }
 
         if rem > 0 {
-            cache.tail = Some(combined.slice_axis(1, num_new_blocks * r, combined_len)?);
+            let tail_start = num_new_blocks * r;
+            cache.tail = Some(combined.slice_axis(1, tail_start, combined_len)?);
+            if let Some((comb_cos, comb_sin)) = combined_mrope {
+                cache.tail_mrope = Some((
+                    comb_cos.slice_axis(1, tail_start, combined_len)?,
+                    comb_sin.slice_axis(1, tail_start, combined_len)?,
+                ));
+            }
         }
         cache.total_len += S;
         Ok(())

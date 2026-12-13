@@ -1,6 +1,9 @@
 use crate::array::{Dtype, MlxArray};
 use crate::error::MlxError;
-use crate::kernels::{fused_gated_delta_step, gated_delta_recurrence_ops};
+use crate::kernels::{
+    fused_gated_delta_step, fused_gated_delta_step_with_trace, gated_delta_recurrence_ops,
+};
+use crate::metallib::metal_is_available;
 use crate::nn::cache::{DeltaNetCache, DeltaNetSpeculativeSnapshot};
 use crate::nn::linear::{Linear, MaybeQuantizedLinear};
 use crate::nn::norm::{OutputGateAct, RmsNormGated};
@@ -223,17 +226,35 @@ impl GatedDeltaNetLayer {
             None => MlxArray::zeros(&[B, Hv, Dv, Dk], Dtype::Float32)?,
         };
 
-        // 7. Delta-rule recurrence (fused Metal kernel when !capture_snapshot & Dk % 32 == 0)
+        // 7. Delta-rule recurrence:
+        // - `!capture_snapshot`: fused Metal kernel (no trace allocation)
+        // - `capture_snapshot && L <= 8` (default MTP verify windows): fused Metal trace kernel
+        //   emitting `[B, T, Hv, Dv, Dk]` in a single dispatch instead of ~1,200 unfused ops
+        // - `capture_snapshot && L > 8` or non-Metal / tiny test `Dk < 32`: op-by-op fallback
         let (out_f32, final_state) = if capture_snapshot {
-            let (y, st, step_states) =
-                gated_delta_recurrence_ops(&q, &k, &v_f32, &decay, &beta, &init_state, true)?;
-            cache.speculative_snapshot = Some(DeltaNetSpeculativeSnapshot {
-                conv_combined,
-                conv_state_len: self.config.conv_kernel_size - 1,
-                step_states,
-                prev_step,
-            });
-            (y, st)
+            if L <= 8 && Dk >= 32 && Dk % 32 == 0 && metal_is_available() {
+                let (y, st, trace) =
+                    fused_gated_delta_step_with_trace(&q, &k, &v_f32, &decay, &beta, &init_state)?;
+                cache.speculative_snapshot = Some(DeltaNetSpeculativeSnapshot {
+                    conv_combined,
+                    conv_state_len: self.config.conv_kernel_size - 1,
+                    step_states: Vec::new(),
+                    state_trace: Some(trace),
+                    prev_step,
+                });
+                (y, st)
+            } else {
+                let (y, st, step_states) =
+                    gated_delta_recurrence_ops(&q, &k, &v_f32, &decay, &beta, &init_state, true)?;
+                cache.speculative_snapshot = Some(DeltaNetSpeculativeSnapshot {
+                    conv_combined,
+                    conv_state_len: self.config.conv_kernel_size - 1,
+                    step_states,
+                    state_trace: None,
+                    prev_step,
+                });
+                (y, st)
+            }
         } else {
             fused_gated_delta_step(&q, &k, &v_f32, &decay, &beta, &init_state)?
         };

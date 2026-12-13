@@ -8,8 +8,8 @@ use rumlx_mlx::{
     QuantMode, QuantizedKvCache, RmsNorm, RmsNormConfig, RmsNormGated, SafetensorsLoader,
     SwitchGlu, SwitchLinear, clear_cache, current_metallib_path,
     device_recommended_max_working_set_size, embedded_metallib_sha256, eval, fast,
-    fused_gated_delta_step, gated_delta_recurrence_ops, init_embedded_mlx_runtime,
-    is_nax_available, metal_is_available, ops,
+    fused_gated_delta_step, fused_gated_delta_step_with_trace, gated_delta_recurrence_ops,
+    init_embedded_mlx_runtime, is_nax_available, metal_is_available, ops,
 };
 
 static MLX_TEST_LOCK: Mutex<()> = Mutex::new(());
@@ -506,4 +506,186 @@ fn test_core_ops_caches_moe_trace_and_gpu_executor() {
     MoeLayer::record_post_eval_experts(&trace, 0, &moe_out.topk_indices).unwrap();
     let snap_on = trace.snapshot();
     assert_eq!(snap_on.expert_counts[&0].iter().sum::<u64>(), 80);
+}
+
+#[test]
+fn test_fused_deltanet_trace_kernel_and_layer_rollback_precision() {
+    let _guard = init_test_mlx();
+    ops::random_seed(2027).unwrap();
+
+    // 1. Direct kernel accuracy check vs op-by-op reference for both single-batch Dk=64
+    //    and multi-batch Qwen4 head dims (B=2, Dk=128, Dv=128, T=6 <= 8).
+    for &(b, t, hk, hv, dk, dv) in &[(1, 4, 2, 4, 64, 64), (2, 6, 2, 4, 128, 128)] {
+        let q = ops::random_normal(&[b, t, hk, dk], Dtype::Float32, 0.0, 0.2, None).unwrap();
+        let k = ops::random_normal(&[b, t, hk, dk], Dtype::Float32, 0.0, 0.2, None).unwrap();
+        let v = ops::random_normal(&[b, t, hv, dv], Dtype::Float32, 0.0, 0.5, None).unwrap();
+        let decay = ops::sigmoid(
+            &ops::random_normal(&[b, t, hv], Dtype::Float32, 1.5, 0.3, None).unwrap(),
+        )
+        .unwrap();
+        let beta = ops::sigmoid(
+            &ops::random_normal(&[b, t, hv], Dtype::Float32, 0.0, 0.5, None).unwrap(),
+        )
+        .unwrap();
+        let state = ops::random_normal(&[b, hv, dv, dk], Dtype::Float32, 0.0, 0.1, None).unwrap();
+
+        let (y_k, st_k, trace_k) =
+            fused_gated_delta_step_with_trace(&q, &k, &v, &decay, &beta, &state).unwrap();
+        let (y_ops, st_ops, steps_ops) =
+            gated_delta_recurrence_ops(&q, &k, &v, &decay, &beta, &state, true).unwrap();
+
+        assert_eq!(trace_k.shape(), vec![b, t, hv, dv, dk]);
+        let y_diff = max_abs_diff(&y_k, &y_ops);
+        let st_diff = max_abs_diff(&st_k, &st_ops);
+        assert!(y_diff < 1e-4, "trace kernel y diff = {y_diff} for shape ({b},{t},{dk})");
+        assert!(st_diff < 1e-4, "trace kernel final state diff = {st_diff} for shape ({b},{t},{dk})");
+
+        for (step_idx, ref_st) in steps_ops.iter().enumerate() {
+            let got_st = trace_k
+                .slice_axis(1, step_idx as i32, (step_idx + 1) as i32)
+                .unwrap()
+                .squeeze_axis(1)
+                .unwrap();
+            let diff = max_abs_diff(&got_st, ref_st);
+            assert!(
+                diff < 1e-4,
+                "trace kernel state_trace[{step_idx}] diff = {diff} for shape ({b},{t},{dk})"
+            );
+        }
+    }
+
+    // 2. Full GatedDeltaNetLayer with Dk=64 (multiple of 32) and verify window L=4 (<= 8)
+    //    MUST take the fused Metal `state_trace` path and roll back cleanly for ALL accepted in 0..4!
+    let cfg = GatedDeltaNetConfig {
+        hidden_size: 64,
+        num_k_heads: 1,
+        num_v_heads: 2,
+        key_head_dim: 64,
+        value_head_dim: 64,
+        conv_kernel_size: 4,
+        rms_norm_eps: 1e-6,
+        gate_act: OutputGateAct::Sigmoid,
+    };
+    let layer = GatedDeltaNetLayer::new(cfg).unwrap();
+    let x = ops::random_normal(&[1, 8, 64], Dtype::Float32, 0.0, 0.5, None).unwrap();
+
+    for accepted in 0usize..4 {
+        let retain_total = 3 + (accepted + 1); // prefix=3 + retained=(accepted+1)
+        let mut clean_cache = DeltaNetCache::new();
+        let _ = layer
+            .forward(&x.slice_axis(1, 0, retain_total as i32).unwrap(), &mut clean_cache)
+            .unwrap();
+
+        let mut spec_cache = DeltaNetCache::new();
+        let _ = layer
+            .forward(&x.slice_axis(1, 0, 3).unwrap(), &mut spec_cache)
+            .unwrap();
+        let _ = layer
+            .forward_with_snapshot(&x.slice_axis(1, 3, 7).unwrap(), &mut spec_cache, true)
+            .unwrap();
+
+        assert!(
+            spec_cache
+                .speculative_snapshot
+                .as_ref()
+                .and_then(|s| s.state_trace.as_ref())
+                .is_some(),
+            "capture_snapshot with L=4 <= 8 and Dk=64 must use fused Metal state_trace kernel"
+        );
+
+        spec_cache.rollback(accepted).unwrap();
+        assert_eq!(spec_cache.step, retain_total as i32);
+
+        let st_diff = max_abs_diff(
+            clean_cache.state.as_ref().unwrap(),
+            spec_cache.state.as_ref().unwrap(),
+        );
+        let cv_diff = max_abs_diff(
+            clean_cache.conv_state.as_ref().unwrap(),
+            spec_cache.conv_state.as_ref().unwrap(),
+        );
+        assert!(
+            st_diff < 1e-4,
+            "fused trace rollback (accepted={accepted}) state diff = {st_diff}"
+        );
+        assert!(
+            cv_diff < 1e-4,
+            "fused trace rollback (accepted={accepted}) conv diff = {cv_diff}"
+        );
+
+        let next_tok = x.slice_axis(1, retain_total as i32, (retain_total + 1) as i32).unwrap();
+        let y_clean = layer.forward(&next_tok, &mut clean_cache).unwrap();
+        let y_spec = layer.forward(&next_tok, &mut spec_cache).unwrap();
+        let out_diff = max_abs_diff(&y_clean, &y_spec);
+        assert!(
+            out_diff < 1e-4,
+            "fused trace post-rollback (accepted={accepted}) output diff = {out_diff}"
+        );
+    }
+}
+
+#[test]
+fn test_kv_cache_collect_eval_arrays_and_physical_max_capacity() {
+    let _guard = init_test_mlx();
+
+    // 1. KvCache collect_eval_arrays & hard physical capacity enforcement
+    let mut kv = KvCache::with_step(16).with_max_capacity(12);
+    {
+        let mut arrs = Vec::new();
+        kv.collect_eval_arrays(&mut arrs);
+        assert!(arrs.is_empty());
+    }
+
+    let k8 = MlxArray::ones(&[1, 2, 8, 64], Dtype::Float32).unwrap();
+    let v8 = MlxArray::ones(&[1, 2, 8, 64], Dtype::Float32).unwrap();
+    let _ = kv.update_and_fetch(&k8, &v8).unwrap();
+    assert_eq!(kv.offset, 8);
+    assert_eq!(kv.capacity(), 12, "allocated buffer must be clamped to max_capacity=12");
+
+    {
+        let mut arrs = Vec::new();
+        kv.collect_eval_arrays(&mut arrs);
+        assert_eq!(arrs.len(), 2);
+        eval(&arrs).unwrap();
+    }
+
+    // Writing 4 more tokens reaches exact limit 12 -> OK
+    let k4 = MlxArray::ones(&[1, 2, 4, 64], Dtype::Float32).unwrap();
+    let v4 = MlxArray::ones(&[1, 2, 4, 64], Dtype::Float32).unwrap();
+    let _ = kv.update_and_fetch(&k4, &v4).unwrap();
+    assert_eq!(kv.offset, 12);
+
+    // Writing 1 more token exceeds max_capacity=12 -> MUST fail before mutating cache
+    let k1 = MlxArray::ones(&[1, 2, 1, 64], Dtype::Float32).unwrap();
+    let v1 = MlxArray::ones(&[1, 2, 1, 64], Dtype::Float32).unwrap();
+    assert!(kv.update_and_fetch(&k1, &v1).is_err());
+    assert_eq!(kv.offset, 12);
+    assert_eq!(kv.capacity(), 12);
+
+    // 2. QuantizedKvCache collect_eval_arrays & hard physical capacity enforcement
+    let mut qkv = QuantizedKvCache::new(64, 4).with_max_capacity(10);
+    {
+        let mut q_arrs = Vec::new();
+        qkv.collect_eval_arrays(&mut q_arrs);
+        assert!(q_arrs.is_empty());
+    }
+
+    let _ = qkv.update_and_fetch_quantized(&k8, &v8).unwrap();
+    assert_eq!(qkv.offset, 8);
+    assert_eq!(qkv.capacity(), 10);
+    {
+        let mut q_arrs = Vec::new();
+        qkv.collect_eval_arrays(&mut q_arrs);
+        assert_eq!(
+            q_arrs.len(),
+            6,
+            "affine QuantizedKvCache has K/V weight+scales+biases (6 arrays)"
+        );
+        eval(&q_arrs).unwrap();
+    }
+
+    // Writing 4 more tokens (8 + 4 = 12 > 10) -> MUST fail cleanly before writing
+    assert!(qkv.update_and_fetch_quantized(&k4, &v4).is_err());
+    assert_eq!(qkv.offset, 8);
+    assert_eq!(qkv.capacity(), 10);
 }

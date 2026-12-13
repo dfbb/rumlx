@@ -7,17 +7,18 @@ use std::sync::mpsc::{self, Sender};
 use std::thread::{self, JoinHandle};
 
 use async_trait::async_trait;
-use axum::extract::{Multipart, State};
+use axum::extract::{Multipart, Request, State};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::{Json, Router};
+use rumlx_audio_io::AudioIoError;
 use rumlx_core::{ModelGraphSpec, ProgressSnapshot};
 use rumlx_server::{WorkerServerState, build_base_router};
 use serde_json::{Value, json};
-use tokio::sync::oneshot;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 
-use crate::config::AsrError;
+use crate::config::{AsrError, DEFAULT_ASR_MAX_IN_FLIGHT, DEFAULT_MAX_AUDIO_MONO_SAMPLES};
 use crate::model::{
     CohereAsrModel, TranscribeOptions, TranscriptionOutput, validate_language,
     validate_transcript_mode,
@@ -30,6 +31,8 @@ pub struct AsrServerDefaults {
     pub transcript_mode: String,
     pub word_timestamps: bool,
     pub max_tokens: usize,
+    pub max_audio_samples: usize,
+    pub max_in_flight: usize,
 }
 
 impl Default for AsrServerDefaults {
@@ -39,6 +42,8 @@ impl Default for AsrServerDefaults {
             transcript_mode: "clean".to_string(),
             word_timestamps: false,
             max_tokens: 1024,
+            max_audio_samples: DEFAULT_MAX_AUDIO_MONO_SAMPLES,
+            max_in_flight: DEFAULT_ASR_MAX_IN_FLIGHT,
         }
     }
 }
@@ -64,6 +69,22 @@ impl AsrServerDefaults {
         {
             d.max_tokens = mt as usize;
         }
+        if let Some(max_secs) = params.get("max_audio_secs").and_then(Value::as_u64)
+            && max_secs > 0
+        {
+            let samples = (max_secs as usize).saturating_mul(16_000);
+            d.max_audio_samples = samples.clamp(16_000, DEFAULT_MAX_AUDIO_MONO_SAMPLES);
+        }
+        if let Some(max_samples) = params.get("max_audio_samples").and_then(Value::as_u64)
+            && max_samples > 0
+        {
+            d.max_audio_samples = (max_samples as usize).clamp(1, DEFAULT_MAX_AUDIO_MONO_SAMPLES);
+        }
+        if let Some(mif) = params.get("max_in_flight").and_then(Value::as_u64)
+            && mif > 0
+        {
+            d.max_in_flight = (mif as usize).clamp(1, 16);
+        }
         d
     }
 }
@@ -80,6 +101,20 @@ pub trait AsrBackend: Send + Sync {
         base_state: Arc<WorkerServerState>,
     ) -> Result<TranscriptionOutput, AsrError>;
 
+    /// Dispatches transcription while taking ownership of the concurrency `permit`,
+    /// holding it until the underlying GPU execution finishes (even if the caller drops).
+    async fn transcribe_with_permit(
+        &self,
+        audio_bytes: Vec<u8>,
+        hint_ext: Option<String>,
+        opts: TranscribeOptions,
+        base_state: Arc<WorkerServerState>,
+        permit: OwnedSemaphorePermit,
+    ) -> Result<TranscriptionOutput, AsrError> {
+        let _permit = permit;
+        self.transcribe(audio_bytes, hint_ext, opts, base_state).await
+    }
+
     fn supports_word_timestamps(&self) -> bool;
 
     fn defaults(&self) -> &AsrServerDefaults;
@@ -91,6 +126,7 @@ struct TranscribeJob {
     opts: TranscribeOptions,
     base_state: Arc<WorkerServerState>,
     reply_tx: oneshot::Sender<Result<TranscriptionOutput, AsrError>>,
+    _permit: Option<OwnedSemaphorePermit>,
 }
 
 /// Dedicated single-OS-thread MLX GPU actor owning [`CohereAsrModel`].
@@ -116,11 +152,13 @@ impl CohereAsrBackend {
         let (tx, rx) = mpsc::channel::<TranscribeJob>();
         let (init_tx, init_rx) = mpsc::sync_channel::<Result<(ModelGraphSpec, bool), AsrError>>(1);
 
+        let max_audio_samples = defaults.max_audio_samples.max(1);
         let handle = thread::Builder::new()
             .name("rumlx-asr-gpu".to_string())
             .spawn(move || {
                 let model = match CohereAsrModel::load(&model_dir, &model_id) {
                     Ok(m) => {
+                        let m = m.with_max_audio_samples(max_audio_samples);
                         let meta = (m.graph_spec.clone(), m.supports_word_timestamps());
                         let _ = init_tx.send(Ok(meta));
                         m
@@ -132,7 +170,14 @@ impl CohereAsrBackend {
                 };
 
                 while let Ok(job) = rx.recv() {
-                    let base = job.base_state;
+                    let TranscribeJob {
+                        audio_bytes,
+                        hint_ext,
+                        opts,
+                        base_state: base,
+                        reply_tx,
+                        _permit,
+                    } = job;
                     base.reset_cancel();
                     let progress_state = Arc::clone(&base);
                     let progress_cb = move |done: usize, total: usize| {
@@ -144,16 +189,17 @@ impl CohereAsrBackend {
                         ));
                     };
 
-                    let res = model.transcribe_bytes(
-                        &job.audio_bytes,
-                        job.hint_ext.as_deref(),
-                        &job.opts,
+                    let res = model.transcribe_owned_bytes(
+                        audio_bytes,
+                        hint_ext.as_deref(),
+                        &opts,
                         Some(base.trace.as_ref()),
                         Some(base.cancel_flag.as_ref()),
                         Some(&progress_cb),
                     );
                     base.set_progress(ProgressSnapshot::idle());
-                    let _ = job.reply_tx.send(res);
+                    let _ = reply_tx.send(res);
+                    drop(_permit);
                 }
             })
             .map_err(|e| AsrError::Config(format!("failed to spawn ASR GPU thread: {e}")))?;
@@ -185,14 +231,14 @@ impl Drop for CohereAsrBackend {
     }
 }
 
-#[async_trait]
-impl AsrBackend for CohereAsrBackend {
-    async fn transcribe(
+impl CohereAsrBackend {
+    async fn enqueue_job(
         &self,
         audio_bytes: Vec<u8>,
         hint_ext: Option<String>,
         opts: TranscribeOptions,
         base_state: Arc<WorkerServerState>,
+        permit: Option<OwnedSemaphorePermit>,
     ) -> Result<TranscriptionOutput, AsrError> {
         let tx = self
             .tx
@@ -205,12 +251,39 @@ impl AsrBackend for CohereAsrBackend {
             opts,
             base_state,
             reply_tx,
+            _permit: permit,
         })
         .map_err(|_| AsrError::Config("ASR GPU thread closed".into()))?;
 
         reply_rx
             .await
             .map_err(|_| AsrError::Config("ASR GPU thread dropped response channel".into()))?
+    }
+}
+
+#[async_trait]
+impl AsrBackend for CohereAsrBackend {
+    async fn transcribe(
+        &self,
+        audio_bytes: Vec<u8>,
+        hint_ext: Option<String>,
+        opts: TranscribeOptions,
+        base_state: Arc<WorkerServerState>,
+    ) -> Result<TranscriptionOutput, AsrError> {
+        self.enqueue_job(audio_bytes, hint_ext, opts, base_state, None)
+            .await
+    }
+
+    async fn transcribe_with_permit(
+        &self,
+        audio_bytes: Vec<u8>,
+        hint_ext: Option<String>,
+        opts: TranscribeOptions,
+        base_state: Arc<WorkerServerState>,
+        permit: OwnedSemaphorePermit,
+    ) -> Result<TranscriptionOutput, AsrError> {
+        self.enqueue_job(audio_bytes, hint_ext, opts, base_state, Some(permit))
+            .await
     }
 
     fn supports_word_timestamps(&self) -> bool {
@@ -226,6 +299,8 @@ impl AsrBackend for CohereAsrBackend {
 pub struct AsrRouterState {
     pub backend: Arc<dyn AsrBackend>,
     pub base: Arc<WorkerServerState>,
+    pub in_flight_limiter: Arc<Semaphore>,
+    pub max_in_flight: usize,
 }
 
 /// Builds the complete ASR worker HTTP [`Router`]:
@@ -238,9 +313,12 @@ pub fn build_asr_router(
     backend: Arc<dyn AsrBackend>,
     base_state: Arc<WorkerServerState>,
 ) -> Router {
+    let max_in_flight = backend.defaults().max_in_flight.max(1);
     let asr_state = Arc::new(AsrRouterState {
         backend,
         base: Arc::clone(&base_state),
+        in_flight_limiter: Arc::new(Semaphore::new(max_in_flight)),
+        max_in_flight,
     });
 
     let asr_routes = Router::new()
@@ -342,8 +420,34 @@ fn parse_bool_field(raw: &str) -> Option<bool> {
 
 async fn transcriptions_handler(
     State(state): State<Arc<AsrRouterState>>,
-    mut multipart: Multipart,
+    req: Request,
 ) -> Response {
+    let permit = match Arc::clone(&state.in_flight_limiter).try_acquire_owned() {
+        Ok(permit) => permit,
+        Err(_) => {
+            return api_error(
+                StatusCode::TOO_MANY_REQUESTS,
+                "server_busy",
+                format!(
+                    "ASR worker is at maximum in-flight capacity ({}); retry later",
+                    state.max_in_flight
+                ),
+            );
+        }
+    };
+
+    let mut multipart =
+        match <Multipart as axum::extract::FromRequest<_>>::from_request(req, &state).await {
+            Ok(m) => m,
+            Err(err) => {
+                return api_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request_error",
+                    format!("invalid multipart request: {err}"),
+                );
+            }
+        };
+
     let defaults = state.backend.defaults().clone();
 
     let mut file_bytes: Option<Vec<u8>> = None;
@@ -490,7 +594,7 @@ async fn transcriptions_handler(
 
     let output = match state
         .backend
-        .transcribe(audio_bytes, hint_ext, opts, Arc::clone(&state.base))
+        .transcribe_with_permit(audio_bytes, hint_ext, opts, Arc::clone(&state.base), permit)
         .await
     {
         Ok(out) => out,
@@ -499,6 +603,13 @@ async fn transcriptions_handler(
         }
         Err(AsrError::UnsupportedCapability(msg)) => {
             return api_error(StatusCode::BAD_REQUEST, "unsupported_capability", msg);
+        }
+        Err(AsrError::AudioIo(err @ AudioIoError::DurationLimitExceeded { .. })) => {
+            return api_error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "audio_duration_exceeded",
+                err.to_string(),
+            );
         }
         Err(AsrError::AudioIo(err)) => {
             return api_error(

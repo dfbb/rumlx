@@ -2,8 +2,11 @@ use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::io::Read;
 use std::os::unix::fs::FileExt;
+#[cfg(target_os = "macos")]
+use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread::{self, JoinHandle};
 
 use parking_lot::{Condvar, Mutex};
@@ -12,6 +15,24 @@ use serde::Deserialize;
 use crate::MetalError;
 use crate::buffer::MetalBuffer;
 use crate::device::MetalContext;
+
+/// Advisory hint on macOS disabling XNU Unified Buffer Cache (UBC) page retention for `file`.
+///
+/// Prevents streaming multi-gigabyte `.safetensors` shards from polluting the OS page cache
+/// and evicting resident GPU/Metal weights during repeated inference runs.
+pub fn set_fd_nocache(file: &File) {
+    #[cfg(target_os = "macos")]
+    {
+        // SAFETY: `file.as_raw_fd()` is a valid open file descriptor and `F_NOCACHE` takes an int flag.
+        unsafe {
+            let _ = libc::fcntl(file.as_raw_fd(), libc::F_NOCACHE, 1);
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = file;
+    }
+}
 
 const TENSOR_ALIGN: usize = 256;
 
@@ -132,6 +153,7 @@ impl SafetensorsIndex {
 
         for (shard_idx, path) in files.iter().enumerate() {
             let mut f = File::open(path)?;
+            set_fd_nocache(&f);
             let mut len_buf = [0u8; 8];
             f.read_exact(&mut len_buf)?;
             let header_len = u64::from_le_bytes(len_buf);
@@ -327,6 +349,10 @@ struct SlotBuffer {
     lora_entries: Vec<LoraTensorPatch>,
     in_use: bool,
     loading: bool,
+    /// `false` once a block is queued/loaded into this slot until a consumer acquires and drops
+    /// its [`StreamedBlockGuard`]; `true` once empty or already consumed. Background IO MUST NOT
+    /// evict a slot where `loaded_block.is_some() && !consumed`.
+    consumed: bool,
     load_error: Option<String>,
 }
 
@@ -340,6 +366,7 @@ struct StreamerShared {
 /// directly from disk into reusable `MetalBuffer`s.
 pub struct SsdBlockStreamer {
     shared: Arc<(Mutex<StreamerShared>, Condvar)>,
+    blocks_loaded_total: Arc<AtomicU64>,
     worker: Option<JoinHandle<()>>,
     num_blocks: usize,
     slot_capacity_bytes: usize,
@@ -400,6 +427,7 @@ impl SsdBlockStreamer {
                 lora_entries: Vec::new(),
                 in_use: false,
                 loading: false,
+                consumed: true,
                 load_error: None,
             });
         }
@@ -413,17 +441,20 @@ impl SsdBlockStreamer {
             }),
             Condvar::new(),
         ));
+        let blocks_loaded_total = Arc::new(AtomicU64::new(0));
 
         let shared_bg = Arc::clone(&shared);
+        let loaded_bg = Arc::clone(&blocks_loaded_total);
         let worker = thread::Builder::new()
             .name("rumlx-ssd-streamer".to_string())
             .spawn(move || {
-                Self::io_loop(shared_bg, index, blocks, block_loras);
+                Self::io_loop(shared_bg, loaded_bg, index, blocks, block_loras);
             })
             .map_err(|e| MetalError::Streaming(format!("failed to spawn IO thread: {e}")))?;
 
         Ok(Self {
             shared,
+            blocks_loaded_total,
             worker: Some(worker),
             num_blocks,
             slot_capacity_bytes: max_slot_bytes,
@@ -438,6 +469,11 @@ impl SsdBlockStreamer {
         self.slot_capacity_bytes
     }
 
+    /// Total number of block loads performed from disk by the background IO thread.
+    pub fn blocks_loaded_count(&self) -> u64 {
+        self.blocks_loaded_total.load(Ordering::Acquire)
+    }
+
     /// Enqueues asynchronous background disk prefetch for `block_idx` into a free ring slot.
     pub fn prefetch(&self, block_idx: usize) -> Result<(), MetalError> {
         if block_idx >= self.num_blocks {
@@ -448,12 +484,17 @@ impl SsdBlockStreamer {
         }
         let (lock, cv) = &*self.shared;
         let mut st = lock.lock();
-        let already = st
+        if let Some(slot) = st
             .slots
-            .iter()
-            .any(|s| s.loaded_block == Some(block_idx))
-            || st.pending_queue.contains(&block_idx);
-        if !already {
+            .iter_mut()
+            .find(|s| s.loaded_block == Some(block_idx) && s.load_error.is_none())
+        {
+            // Pin already-resident slot as pending consumption so background IO does not evict it
+            // before `acquire(block_idx)` claims it (e.g. when starting a new denoising step).
+            slot.consumed = false;
+            return Ok(());
+        }
+        if !st.pending_queue.contains(&block_idx) {
             st.pending_queue.push_back(block_idx);
             cv.notify_all();
         }
@@ -461,9 +502,14 @@ impl SsdBlockStreamer {
     }
 
     /// Waits for `block_idx` to finish loading into a reusable `MetalBuffer` and returns an RAII
-    /// guard. Dropping the guard releases the slot back to the background prefetcher.
+    /// guard. Dropping the guard marks the slot consumed and releases it to the background prefetcher.
     pub fn acquire(&self, block_idx: usize) -> Result<StreamedBlockGuard, MetalError> {
-        self.prefetch(block_idx)?;
+        if block_idx >= self.num_blocks {
+            return Err(MetalError::Streaming(format!(
+                "block_idx {block_idx} out of range (num_blocks={})",
+                self.num_blocks
+            )));
+        }
         let (lock, cv) = &*self.shared;
         let mut st = lock.lock();
         loop {
@@ -474,6 +520,8 @@ impl SsdBlockStreamer {
             {
                 if let Some(err) = st.slots[slot_idx].load_error.take() {
                     st.slots[slot_idx].loaded_block = None;
+                    st.slots[slot_idx].consumed = true;
+                    cv.notify_all();
                     return Err(MetalError::Streaming(err));
                 }
                 st.slots[slot_idx].in_use = true;
@@ -488,12 +536,46 @@ impl SsdBlockStreamer {
                     "SsdBlockStreamer shut down while waiting for block".to_string(),
                 ));
             }
+
+            let in_slot_loading = st
+                .slots
+                .iter()
+                .any(|s| s.loaded_block == Some(block_idx) && s.loading);
+            if !in_slot_loading {
+                if let Some(pos) = st.pending_queue.iter().position(|&b| b == block_idx) {
+                    if pos > 0 {
+                        st.pending_queue.remove(pos);
+                        st.pending_queue.push_front(block_idx);
+                    }
+                } else {
+                    st.pending_queue.push_front(block_idx);
+                }
+
+                // Deadlock safeguard if a caller prefetched `ring_slots` other blocks, abandoned
+                // them without acquiring, and then requested a different `block_idx`: if no slot
+                // is free/consumed/loading/in_use, explicitly release the oldest unconsumed slot.
+                let any_available_or_active = st.slots.iter().any(|s| {
+                    s.in_use || s.loading || s.loaded_block.is_none() || s.consumed
+                });
+                if !any_available_or_active
+                    && let Some((evict_idx, _)) = st
+                        .slots
+                        .iter()
+                        .enumerate()
+                        .min_by_key(|(_, s)| s.loaded_block.unwrap_or(usize::MAX))
+                {
+                    st.slots[evict_idx].consumed = true;
+                }
+                cv.notify_all();
+            }
+
             cv.wait(&mut st);
         }
     }
 
     fn io_loop(
         shared: Arc<(Mutex<StreamerShared>, Condvar)>,
+        blocks_loaded_total: Arc<AtomicU64>,
         index: Arc<SafetensorsIndex>,
         blocks: Vec<StreamBlockSpec>,
         block_loras: HashMap<usize, Vec<LoraTensorPatch>>,
@@ -506,26 +588,37 @@ impl SsdBlockStreamer {
                     if st.shutdown {
                         return;
                     }
-                    // Look for a queued block and an idle slot.
+                    // Look for an empty slot first, otherwise evict ONLY an already-consumed slot
+                    // (never an unconsumed `loaded && !consumed` slot), preferring the consumed
+                    // slot with the smallest `loaded_block` index.
                     let free_slot = st
                         .slots
                         .iter()
                         .position(|s| !s.in_use && !s.loading && s.loaded_block.is_none())
                         .or_else(|| {
-                            // Evict an unused completed slot that is not currently needed.
                             st.slots
                                 .iter()
-                                .position(|s| !s.in_use && !s.loading)
+                                .enumerate()
+                                .filter(|(_, s)| !s.in_use && !s.loading && s.consumed)
+                                .min_by_key(|(_, s)| s.loaded_block.unwrap_or(0))
+                                .map(|(idx, _)| idx)
                         });
-                    if let (Some(slot_i), Some(blk_i)) = (free_slot, st.pending_queue.front().copied())
+                    if let (Some(slot_i), Some(blk_i)) =
+                        (free_slot, st.pending_queue.front().copied())
                     {
                         st.pending_queue.pop_front();
-                        // Skip if another slot already has this block.
-                        if st.slots.iter().any(|s| s.loaded_block == Some(blk_i)) {
+                        // Skip if another slot already has this block cleanly loaded/loading.
+                        if let Some(existing) = st
+                            .slots
+                            .iter_mut()
+                            .find(|s| s.loaded_block == Some(blk_i) && s.load_error.is_none())
+                        {
+                            existing.consumed = false;
                             continue;
                         }
                         st.slots[slot_i].loaded_block = Some(blk_i);
                         st.slots[slot_i].loading = true;
+                        st.slots[slot_i].consumed = false;
                         st.slots[slot_i].load_error = None;
                         st.slots[slot_i].tensors.clear();
                         st.slots[slot_i].tensor_map.clear();
@@ -591,12 +684,14 @@ impl SsdBlockStreamer {
             let _ = &mut buf;
 
             let loras = block_loras.get(&block_idx).cloned().unwrap_or_default();
+            blocks_loaded_total.fetch_add(1, Ordering::Release);
             let mut st = lock.lock();
             st.slots[slot_idx].tensors = tensors;
             st.slots[slot_idx].tensor_map = tensor_map;
             st.slots[slot_idx].lora_entries = loras;
             st.slots[slot_idx].load_error = load_err;
             st.slots[slot_idx].loading = false;
+            st.slots[slot_idx].consumed = false;
             cv.notify_all();
         }
     }
@@ -674,6 +769,7 @@ impl Drop for StreamedBlockGuard {
         let (lock, cv) = &*self.shared;
         let mut st = lock.lock();
         st.slots[self.slot_idx].in_use = false;
+        st.slots[self.slot_idx].consumed = true;
         cv.notify_all();
     }
 }

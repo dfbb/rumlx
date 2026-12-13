@@ -13,12 +13,16 @@ pub mod resample;
 
 use thiserror::Error;
 
-pub use decode::{decode_audio_bytes, decode_audio_file, to_mono};
+pub use decode::{
+    decode_audio_bytes, decode_audio_bytes_mono_bounded,
+    decode_audio_bytes_mono_bounded_for_target, decode_audio_file,
+    decode_audio_vec_mono_bounded_for_target, probe_audio_mono_sample_count_bounded, to_mono,
+};
 pub use encode::{
     WavStreamHeader, encode_pcm16_chunk, encode_wav_pcm16, encode_wav_pcm16_with_channels,
 };
 pub use mel::{MelConfig, compute_log_mel_spectrogram};
-pub use resample::resample_mono;
+pub use resample::{expected_resampled_len, into_resampled_mono, resample_mono};
 
 /// Errors produced by `rumlx-audio-io`.
 #[derive(Debug, Error)]
@@ -35,6 +39,14 @@ pub enum AudioIoError {
     InvalidSampleRate(u32),
     #[error("invalid channel count: {0}")]
     InvalidChannels(u16),
+    #[error(
+        "audio duration/sample limit exceeded: {actual_samples} mono samples exceeds max {max_samples} (at {sample_rate} Hz)"
+    )]
+    DurationLimitExceeded {
+        actual_samples: usize,
+        max_samples: usize,
+        sample_rate: u32,
+    },
     #[error("resampling failed: {0}")]
     Resample(String),
     #[error("i/o error: {0}")]
@@ -77,13 +89,36 @@ impl AudioBuffer {
     }
 }
 
-/// Convenience helper: decode audio bytes, mix to mono, and resample to `target_hz`.
+/// Convenience helper: decode audio bytes directly to mono and resample to `target_hz`
+/// (zero extra copy when the source rate already equals `target_hz`).
 pub fn decode_to_mono_resampled(
     bytes: &[u8],
     hint_ext: Option<&str>,
     target_hz: u32,
 ) -> Result<Vec<f32>, AudioIoError> {
-    let decoded = decode_audio_bytes(bytes, hint_ext)?;
-    let mono = to_mono(&decoded);
-    resample_mono(&mono, decoded.sample_rate, target_hz)
+    let (mono, sample_rate) = decode_audio_bytes_mono_bounded(bytes, hint_ext, usize::MAX)?;
+    into_resampled_mono(mono, sample_rate, target_hz)
+}
+
+/// Decode audio bytes directly to mono while enforcing strict sample-count limits at decode time,
+/// then resample to `target_hz` (zero extra copy when source rate equals `target_hz`).
+///
+/// Aborts decoding immediately with [`AudioIoError::DurationLimitExceeded`] if either:
+/// - the decoded mono sample count exceeds `max_raw_samples`, or
+/// - the projected resampled length at `target_hz` exceeds `max_target_samples`.
+pub fn decode_to_mono_resampled_bounded(
+    bytes: &[u8],
+    hint_ext: Option<&str>,
+    target_hz: u32,
+    max_target_samples: usize,
+    max_raw_samples: usize,
+) -> Result<Vec<f32>, AudioIoError> {
+    let (mono, sample_rate) = decode_audio_bytes_mono_bounded_for_target(
+        bytes,
+        hint_ext,
+        target_hz,
+        max_target_samples,
+        max_raw_samples,
+    )?;
+    into_resampled_mono(mono, sample_rate, target_hz)
 }

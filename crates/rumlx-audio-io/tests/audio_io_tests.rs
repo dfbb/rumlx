@@ -3,7 +3,9 @@ use std::path::Path;
 
 use rumlx_audio_io::{
     AudioIoError, MelConfig, WavStreamHeader, compute_log_mel_spectrogram, decode_audio_bytes,
-    encode_pcm16_chunk, encode_wav_pcm16, encode_wav_pcm16_with_channels, resample_mono, to_mono,
+    decode_audio_bytes_mono_bounded, decode_to_mono_resampled_bounded, encode_pcm16_chunk,
+    encode_wav_pcm16, encode_wav_pcm16_with_channels, into_resampled_mono,
+    probe_audio_mono_sample_count_bounded, resample_mono, to_mono,
 };
 
 fn generate_sine(freq_hz: f32, sample_rate: u32, duration_secs: f32, amp: f32) -> Vec<f32> {
@@ -449,4 +451,140 @@ fn test_decode_error_handling() {
         decode_audio_bytes(b"not an audio file at all", Some("wav")),
         Err(AudioIoError::UnsupportedFormat(_))
     ));
+}
+
+#[test]
+fn test_decode_audio_bytes_mono_bounded_in_place_and_enforces_limit() {
+    // 1. Mono WAV: bounded decode matches unbounded bit-for-bit at exact limit
+    let mono_src = generate_sine(440.0, 16_000, 0.5, 0.7);
+    assert_eq!(mono_src.len(), 8_000);
+    let mono_wav = encode_wav_pcm16(&mono_src, 16_000);
+
+    let unbounded_mono = to_mono(&decode_audio_bytes(&mono_wav, Some("wav")).unwrap());
+    let (bounded_mono, sr) =
+        decode_audio_bytes_mono_bounded(&mono_wav, Some("wav"), 8_000).expect("exact limit passes");
+    assert_eq!(sr, 16_000);
+    assert_eq!(bounded_mono, unbounded_mono);
+
+    let err = decode_audio_bytes_mono_bounded(&mono_wav, Some("wav"), 7_999)
+        .expect_err("must reject when mono samples exceed max_mono_samples");
+    assert!(
+        matches!(
+            err,
+            AudioIoError::DurationLimitExceeded {
+                actual_samples,
+                max_samples: 7_999,
+                sample_rate: 16_000,
+            } if actual_samples > 7_999
+        ),
+        "unexpected error: {err:?}"
+    );
+
+    // 2. Stereo WAV: in-place mono mixdown counts MONO frames (8_000), not interleaved (16_000)
+    let left = generate_sine(440.0, 16_000, 0.5, 0.6);
+    let right = generate_sine(880.0, 16_000, 0.5, 0.2);
+    let mut interleaved = Vec::with_capacity(left.len() * 2);
+    for (&l, &r) in left.iter().zip(right.iter()) {
+        interleaved.push(l);
+        interleaved.push(r);
+    }
+    let stereo_wav = encode_wav_pcm16_with_channels(&interleaved, 16_000, 2);
+
+    let unbounded_stereo_mono = to_mono(&decode_audio_bytes(&stereo_wav, Some("wav")).unwrap());
+    let (bounded_stereo_mono, stereo_sr) =
+        decode_audio_bytes_mono_bounded(&stereo_wav, Some("wav"), 8_000)
+            .expect("stereo WAV with 8000 frames must pass 8000 mono-sample bound");
+    assert_eq!(stereo_sr, 16_000);
+    assert_eq!(bounded_stereo_mono, unbounded_stereo_mono);
+
+    let stereo_err = decode_audio_bytes_mono_bounded(&stereo_wav, Some("wav"), 4_000)
+        .expect_err("stereo WAV exceeding 4000 mono frames must abort immediately");
+    assert!(matches!(
+        stereo_err,
+        AudioIoError::DurationLimitExceeded {
+            max_samples: 4_000,
+            sample_rate: 16_000,
+            ..
+        }
+    ));
+
+    // 3. Streaming WAV (u32::MAX RIFF header length): packet-level check accepts actual <= limit
+    //    and rejects actual > limit without falsely trusting the header sentinel.
+    let tone = generate_sine(440.0, 24_000, 0.1, 0.5);
+    assert_eq!(tone.len(), 2_400);
+    let mut streamed = Vec::new();
+    streamed.extend_from_slice(&WavStreamHeader::new(24_000, 1));
+    streamed.extend_from_slice(&encode_pcm16_chunk(&tone));
+
+    let (stream_mono, stream_sr) = decode_audio_bytes_mono_bounded(&streamed, Some("wav"), 2_400)
+        .expect("streaming WAV within actual sample bound must succeed");
+    assert_eq!(stream_sr, 24_000);
+    assert_eq!(stream_mono.len(), 2_400);
+
+    assert!(matches!(
+        decode_audio_bytes_mono_bounded(&streamed, Some("wav"), 2_399),
+        Err(AudioIoError::DurationLimitExceeded {
+            max_samples: 2_399,
+            sample_rate: 24_000,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn test_into_resampled_mono_zero_copy_and_target_bounded_decode() {
+    // 1. Zero-copy proof when from_hz == to_hz (exact same allocation pointer & capacity)
+    let owned = generate_sine(440.0, 16_000, 0.25, 0.5);
+    let orig_ptr = owned.as_ptr();
+    let orig_cap = owned.capacity();
+    let orig_len = owned.len();
+
+    let same_rate = into_resampled_mono(owned, 16_000, 16_000).expect("identity resample");
+    assert_eq!(same_rate.as_ptr(), orig_ptr, "from_hz == to_hz must not reallocate or copy");
+    assert_eq!(same_rate.capacity(), orig_cap);
+    assert_eq!(same_rate.len(), orig_len);
+
+    // 2. Resampling path matches resample_mono bit-for-bit
+    let src_48k = generate_sine(440.0, 48_000, 0.25, 0.5);
+    let expected_16k = resample_mono(&src_48k, 48_000, 16_000).unwrap();
+    let owned_16k = into_resampled_mono(src_48k, 48_000, 16_000).unwrap();
+    assert_eq!(owned_16k, expected_16k);
+
+    // 3. Target-rate bounded decode catches upsampling duration overflow during decode
+    //    (2.0s @ 16 kHz = 32,000 raw samples < 44,100 raw, but 88,200 @ 44.1 kHz > 44,100 target!)
+    let two_sec_16k = generate_sine(440.0, 16_000, 2.0, 0.4);
+    let two_sec_16k_wav = encode_wav_pcm16(&two_sec_16k, 16_000);
+    let err = decode_to_mono_resampled_bounded(&two_sec_16k_wav, Some("wav"), 44_100, 44_100, 132_300)
+        .expect_err("2.0s @ 16 kHz must be rejected against 1.0s @ 44.1 kHz target cap");
+    assert!(matches!(
+        err,
+        AudioIoError::DurationLimitExceeded {
+            max_samples: 44_100,
+            sample_rate: 44_100,
+            ..
+        }
+    ));
+
+    // Zero-allocation probe enforces the exact same target duration bound
+    assert!(matches!(
+        probe_audio_mono_sample_count_bounded(&two_sec_16k_wav, Some("wav"), 44_100, 44_100, 132_300),
+        Err(AudioIoError::DurationLimitExceeded {
+            max_samples: 44_100,
+            sample_rate: 44_100,
+            ..
+        })
+    ));
+
+    // 1.0s @ 48 kHz downsampled to 44.1 kHz (48,000 raw -> 44,100 target) passes 1.0s target cap
+    let one_sec_48k = generate_sine(440.0, 48_000, 1.0, 0.4);
+    let one_sec_48k_wav = encode_wav_pcm16(&one_sec_48k, 48_000);
+    let (probed_len, probed_sr) =
+        probe_audio_mono_sample_count_bounded(&one_sec_48k_wav, Some("wav"), 44_100, 44_100, 132_300)
+            .expect("1.0s @ 48 kHz must pass 1.0s @ 44.1 kHz target cap");
+    assert_eq!((probed_len, probed_sr), (44_100, 48_000));
+
+    let resampled_44k =
+        decode_to_mono_resampled_bounded(&one_sec_48k_wav, Some("wav"), 44_100, 44_100, 132_300)
+            .expect("1.0s @ 48 kHz bounded decode+resample must succeed");
+    assert_eq!(resampled_44k.len(), 44_100);
 }

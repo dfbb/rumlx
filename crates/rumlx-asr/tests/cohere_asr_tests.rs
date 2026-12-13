@@ -8,13 +8,15 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
 use http_body_util::BodyExt;
 use rumlx_asr::{
-    AsrBackend, AsrError, AsrFactory, AsrServerDefaults, CohereAsrConfig, CohereAsrModel,
-    CohereDecoder, ConformerEncoder, DEFAULT_ENERGY_WINDOW_SAMPLES, DecoderConfig, EncoderConfig,
+    ASR_RUNTIME_WORKSPACE_BYTES, AsrBackend, AsrError, AsrFactory, AsrServerDefaults,
+    CohereAsrConfig, CohereAsrModel, CohereDecoder, ConformerEncoder,
+    DEFAULT_ENERGY_WINDOW_SAMPLES, DEFAULT_MAX_AUDIO_MONO_SAMPLES, DecoderConfig, EncoderConfig,
     TranscribeOptions, TranscriptSegment, TranscriptionOutput, WordAligner, WordTimestamp,
-    build_asr_graph_spec, build_asr_router, build_prompt_tokens, ctc_spans, format_prompt_string,
-    join_segment_texts, place_word_boundaries, plan_audio_chunks,
+    build_asr_graph_spec, build_asr_router, build_prompt_tokens, ctc_spans,
+    decode_and_resample_asr_audio, format_prompt_string, join_segment_texts,
+    max_mono_samples_for_workspace, place_word_boundaries, plan_audio_chunks,
 };
-use rumlx_audio_io::encode_wav_pcm16;
+use rumlx_audio_io::{AudioIoError, encode_wav_pcm16};
 use rumlx_core::{
     ArchitectureId, GIB, HardwareProfile, MemorySnapshot, ModelCapabilities, ModelEntry,
     ModelFactory, ModelKind, TraceRegistry, check_admission,
@@ -362,8 +364,13 @@ impl AsrBackend for MockAsrBackend {
         opts: TranscribeOptions,
         base_state: Arc<WorkerServerState>,
     ) -> Result<TranscriptionOutput, AsrError> {
-        let decoded = rumlx_audio_io::decode_audio_bytes(&audio_bytes, hint_ext.as_deref())?;
-        let duration_secs = decoded.duration_secs();
+        let mono_16k = decode_and_resample_asr_audio(
+            &audio_bytes,
+            hint_ext.as_deref(),
+            16_000,
+            self.defaults.max_audio_samples,
+        )?;
+        let duration_secs = mono_16k.len() as f64 / 16_000.0;
 
         // Simulate layer trace increments without GPU
         for node in &base_state.trace.spec().nodes {
@@ -625,6 +632,240 @@ async fn test_http_audio_transcriptions_router_and_validation() {
         .await
         .unwrap();
     assert_eq!(missing_resp.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn test_asr_bounded_audio_decode_rejects_oversized_with_413() {
+    // 1. Verify workspace-derived ceiling keeps decoded mono f32 well below 420 MiB workspace
+    let workspace_max = max_mono_samples_for_workspace(ASR_RUNTIME_WORKSPACE_BYTES);
+    assert_eq!(workspace_max, DEFAULT_MAX_AUDIO_MONO_SAMPLES);
+    assert_eq!(workspace_max, 30 * 60 * 16_000);
+    assert!(
+        (workspace_max as u64) * 4 < ASR_RUNTIME_WORKSPACE_BYTES / 3,
+        "decoded mono audio buffer ceiling must stay far below 420 MiB workspace"
+    );
+
+    // 2. Direct decode helper rejects oversized 16 kHz and 48 kHz WAVs during decode
+    let wav_1s_16k = encode_wav_pcm16(&vec![0.1_f32; 16_000], 16_000);
+    let wav_2s_16k = encode_wav_pcm16(&vec![0.1_f32; 32_000], 16_000);
+    let wav_1s_48k = encode_wav_pcm16(&vec![0.1_f32; 48_000], 48_000);
+
+    let ok_1s = decode_and_resample_asr_audio(&wav_1s_16k, Some("wav"), 16_000, 16_000)
+        .expect("1s @ 16 kHz within 16_000-sample bound must succeed");
+    assert_eq!(ok_1s.len(), 16_000);
+
+    assert!(matches!(
+        decode_and_resample_asr_audio(&wav_2s_16k, Some("wav"), 16_000, 16_000),
+        Err(AsrError::AudioIo(AudioIoError::DurationLimitExceeded { .. }))
+    ));
+    assert!(matches!(
+        decode_and_resample_asr_audio(&wav_1s_48k, Some("wav"), 16_000, 16_000),
+        Err(AsrError::AudioIo(AudioIoError::DurationLimitExceeded { .. }))
+    ));
+
+    // 3. HTTP endpoint rejects oversized audio with 413 Payload Too Large
+    let cfg = CohereAsrConfig::default();
+    let (graph_spec, _) = build_asr_graph_spec("cohere-transcribe-2-0-8bit", &cfg);
+    let trace = Arc::new(TraceRegistry::new(graph_spec));
+    let base_state = Arc::new(WorkerServerState::new(sample_model_entry(false), trace));
+    let defaults = AsrServerDefaults {
+        max_audio_samples: 16_000,
+        ..Default::default()
+    };
+    let backend: Arc<dyn AsrBackend> = Arc::new(MockAsrBackend {
+        supports_word_timestamps: false,
+        defaults,
+    });
+    let app = build_asr_router(backend, base_state);
+    let boundary = "rumlxAsrLimit";
+
+    let ok_body = build_multipart_body(boundary, Some(("ok.wav", &wav_1s_16k)), &[]);
+    let ok_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/audio/transcriptions")
+                .header(
+                    header::CONTENT_TYPE,
+                    format!("multipart/form-data; boundary={boundary}"),
+                )
+                .body(Body::from(ok_body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok_resp.status(), StatusCode::OK);
+
+    let big_body = build_multipart_body(boundary, Some(("too_long.wav", &wav_2s_16k)), &[]);
+    let big_resp = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/audio/transcriptions")
+                .header(
+                    header::CONTENT_TYPE,
+                    format!("multipart/form-data; boundary={boundary}"),
+                )
+                .body(Body::from(big_body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(big_resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    let err_json: Value =
+        serde_json::from_slice(&big_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(err_json["error"]["type"], "audio_duration_exceeded");
+}
+
+struct GateAsrBackend {
+    defaults: AsrServerDefaults,
+    entered_tx: tokio::sync::mpsc::UnboundedSender<()>,
+    release: Arc<tokio::sync::Notify>,
+}
+
+#[async_trait]
+impl AsrBackend for GateAsrBackend {
+    async fn transcribe(
+        &self,
+        _audio_bytes: Vec<u8>,
+        _hint_ext: Option<String>,
+        opts: TranscribeOptions,
+        _base_state: Arc<WorkerServerState>,
+    ) -> Result<TranscriptionOutput, AsrError> {
+        let _ = self.entered_tx.send(());
+        self.release.notified().await;
+        Ok(TranscriptionOutput {
+            text: "gated ok".to_string(),
+            language: opts.language,
+            transcript_mode: opts.transcript_mode,
+            duration_secs: 0.5,
+            elapsed_secs: 0.01,
+            rtf: 0.02,
+            audio_speedup: 50.0,
+            prompt_tokens: 6,
+            generation_tokens: 2,
+            segments: vec![],
+            words: vec![],
+        })
+    }
+
+    fn supports_word_timestamps(&self) -> bool {
+        false
+    }
+
+    fn defaults(&self) -> &AsrServerDefaults {
+        &self.defaults
+    }
+}
+
+#[tokio::test]
+async fn test_asr_bounded_concurrency_returns_429_before_reading_body() {
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio::sync::{Notify, mpsc, watch};
+
+    let cfg = CohereAsrConfig::default();
+    let (graph_spec, _) = build_asr_graph_spec("cohere-transcribe-2-0-8bit", &cfg);
+    let trace = Arc::new(TraceRegistry::new(graph_spec));
+    let base_state = Arc::new(WorkerServerState::new(sample_model_entry(false), trace));
+    let (entered_tx, mut entered_rx) = mpsc::unbounded_channel();
+    let release = Arc::new(Notify::new());
+    let defaults = AsrServerDefaults::default();
+    assert_eq!(defaults.max_in_flight, 2);
+
+    let backend: Arc<dyn AsrBackend> = Arc::new(GateAsrBackend {
+        defaults,
+        entered_tx,
+        release: Arc::clone(&release),
+    });
+    let app = build_asr_router(backend, base_state);
+
+    // Mount the same router (sharing the same Arc<Semaphore>) on an ephemeral TCP listener
+    // so we can prove 429 triggers BEFORE reading a single byte of an incomplete 1 MiB body.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let server_app = app.clone();
+    let server_task = tokio::spawn(async move {
+        let _ = rumlx_server::serve_worker_on_listener(listener, server_app, shutdown_rx).await;
+    });
+
+    let wav = encode_wav_pcm16(&vec![0.0_f32; 8_000], 16_000);
+    let boundary = "rumlxAsr429";
+    let make_req = || {
+        let body = build_multipart_body(boundary, Some(("a.wav", &wav)), &[]);
+        Request::builder()
+            .method("POST")
+            .uri("/v1/audio/transcriptions")
+            .header(
+                header::CONTENT_TYPE,
+                format!("multipart/form-data; boundary={boundary}"),
+            )
+            .body(Body::from(body))
+            .unwrap()
+    };
+
+    // Occupy both in-flight permits (1 running + 1 queued)
+    let app1 = app.clone();
+    let req1 = make_req();
+    let h1 = tokio::spawn(async move { app1.oneshot(req1).await.unwrap() });
+    let app2 = app.clone();
+    let req2 = make_req();
+    let h2 = tokio::spawn(async move { app2.oneshot(req2).await.unwrap() });
+
+    tokio::time::timeout(Duration::from_secs(2), entered_rx.recv())
+        .await
+        .expect("req 1 entered")
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), entered_rx.recv())
+        .await
+        .expect("req 2 entered")
+        .unwrap();
+
+    // 3a. Raw TCP request declaring a 1 MiB body without sending ANY body bytes must
+    //     immediately get HTTP 429 Too Many Requests before reading the multipart body!
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    let raw_headers = format!(
+        "POST /v1/audio/transcriptions HTTP/1.1\r\nHost: {addr}\r\nContent-Type: multipart/form-data; boundary={boundary}\r\nContent-Length: 1048576\r\nConnection: close\r\n\r\n"
+    );
+    stream.write_all(raw_headers.as_bytes()).await.unwrap();
+
+    let mut resp_buf = vec![0u8; 4096];
+    let n = tokio::time::timeout(Duration::from_secs(2), stream.read(&mut resp_buf))
+        .await
+        .expect("429 response must arrive immediately without waiting for body bytes")
+        .unwrap();
+    let resp_str = String::from_utf8_lossy(&resp_buf[..n]);
+    assert!(
+        resp_str.starts_with("HTTP/1.1 429"),
+        "expected HTTP/1.1 429 Too Many Requests, got: {resp_str}"
+    );
+    assert!(resp_str.contains("server_busy"), "unexpected 429 body: {resp_str}");
+
+    // 3b. Direct oneshot request also returns 429 immediately while saturated
+    let resp3 = app.clone().oneshot(make_req()).await.unwrap();
+    assert_eq!(resp3.status(), StatusCode::TOO_MANY_REQUESTS);
+
+    // Release in-flight tasks -> both finish 200 OK and release permits
+    release.notify_waiters();
+    assert_eq!(h1.await.unwrap().status(), StatusCode::OK);
+    assert_eq!(h2.await.unwrap().status(), StatusCode::OK);
+
+    // 4. Subsequent request succeeds once permits are released
+    let app4 = app.clone();
+    let req4 = make_req();
+    let h4 = tokio::spawn(async move { app4.oneshot(req4).await.unwrap() });
+    tokio::time::timeout(Duration::from_secs(2), entered_rx.recv())
+        .await
+        .expect("req 4 entered")
+        .unwrap();
+    release.notify_waiters();
+    assert_eq!(h4.await.unwrap().status(), StatusCode::OK);
+
+    let _ = shutdown_tx.send(true);
+    let _ = server_task.await;
 }
 
 /// Real-model end-to-end integration test (run serially in Wave 4 Task 12 via `--ignored`).

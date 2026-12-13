@@ -49,6 +49,13 @@ pub const FISH_DRAMA3_BASE_DAC_WORKSPACE_BYTES: u64 = 4 * GIB;
 pub const FISH_DRAMA3_CACHE_OVERHEAD_BYTES: u64 = 400 * MIB;
 /// Strict minimum Apple Silicon unified memory required to host `fish-audio-drama-3-4bit`.
 pub const FISH_DRAMA3_MIN_RAM_BYTES: u64 = 36 * GIB;
+/// Hard ceiling on total reference audio duration per request (30 s @ 44.1 kHz).
+/// Keeps the first 64-channel F32 Fish S1 DAC encoder conv output strictly <= 340 MiB (~323 MiB).
+pub const MAX_REF_AUDIO_SECS: usize = 30;
+/// Hard ceiling on total reference audio mono samples at 44.1 kHz (`30 * 44_100 = 1_323_000`).
+pub const MAX_REF_AUDIO_SAMPLES: usize = MAX_REF_AUDIO_SECS * 44_100;
+/// Default maximum in-flight HTTP synthesis requests (1 executing on GPU + 1 queued).
+pub const DEFAULT_TTS_MAX_IN_FLIGHT: usize = 2;
 
 /// Errors produced by `rumlx-tts`.
 #[derive(Debug, Error)]
@@ -424,6 +431,8 @@ pub struct TtsRuntimeParams {
     pub decode_frames: usize,
     pub voice_cache_size: usize,
     pub streaming_interval: f32,
+    pub max_in_flight: usize,
+    pub max_ref_audio_samples: usize,
 }
 
 impl Default for TtsRuntimeParams {
@@ -436,6 +445,8 @@ impl Default for TtsRuntimeParams {
             decode_frames: DECODE_FRAMES,
             voice_cache_size: VOICE_CACHE_SIZE,
             streaming_interval: 0.32,
+            max_in_flight: DEFAULT_TTS_MAX_IN_FLIGHT,
+            max_ref_audio_samples: MAX_REF_AUDIO_SAMPLES,
         }
     }
 }
@@ -473,6 +484,22 @@ impl TtsRuntimeParams {
         }
         if let Some(v) = obj.get("streaming_interval").and_then(Value::as_f64) {
             out.streaming_interval = (v as f32).max(0.05);
+        }
+        if let Some(v) = obj.get("max_in_flight").and_then(Value::as_u64)
+            && v > 0
+        {
+            out.max_in_flight = (v as usize).clamp(1, 16);
+        }
+        if let Some(v) = obj.get("max_ref_audio_secs").and_then(Value::as_u64)
+            && v > 0
+        {
+            let secs = (v as usize).clamp(1, MAX_REF_AUDIO_SECS);
+            out.max_ref_audio_samples = secs.saturating_mul(44_100);
+        }
+        if let Some(v) = obj.get("max_ref_audio_samples").and_then(Value::as_u64)
+            && v > 0
+        {
+            out.max_ref_audio_samples = (v as usize).clamp(1, MAX_REF_AUDIO_SAMPLES);
         }
         out
     }

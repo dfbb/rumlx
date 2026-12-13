@@ -130,20 +130,27 @@ impl FlowMatchEulerDiscreteScheduler {
         )
     }
 
-    /// Computes the starting denoising step index for img2img (`mflux` `Config::init_time_step`).
+    /// Computes the starting denoising step index for img2img (`strength` = repaint intensity).
     ///
-    /// `image_strength` controls how strongly the init image influences the output (`0.0` = no influence,
-    /// larger = start closer to the clean image). Always leaves at least 1 denoising step when `steps > 0`.
+    /// Aligns with `qwen_image_21_edit.py` and the Web UI "重绘强度" control:
+    /// - `None` or `Some(1.0)`: 100% full repaint from pure noise (`init_step = 0`, skip ratio `0.0`).
+    /// - Smaller `strength` (e.g. `0.25` at 4 steps): lighter edit, skipping the first
+    ///   `1.0 - strength` fraction of the schedule (`init_step = 3` at 4 steps).
+    /// - Clamped to `0..num_inference_steps` so at least 1 denoising step always executes.
     pub fn init_time_step(&self, image_strength: Option<f32>) -> usize {
         let Some(raw) = image_strength else {
             return 0;
         };
-        if raw <= 0.0 || self.num_inference_steps <= 1 {
+        if !raw.is_finite() || self.num_inference_steps <= 1 {
             return 0;
         }
         let strength = raw.clamp(0.0, 1.0);
-        let idx = (self.num_inference_steps as f32 * strength) as usize;
-        idx.clamp(1, self.num_inference_steps - 1)
+        if strength >= 1.0 {
+            return 0;
+        }
+        let skip_ratio = 1.0 - strength;
+        let idx = ((self.num_inference_steps as f32) * skip_ratio).round() as usize;
+        idx.min(self.num_inference_steps - 1)
     }
 
     /// Returns the sigma value at step index `t` (`0..=num_inference_steps`).

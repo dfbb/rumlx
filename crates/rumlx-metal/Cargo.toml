@@ -16,6 +16,7 @@ half = { workspace = true }
 parking_lot = { workspace = true }
 sha2 = { workspace = true }
 hex = { workspace = true }
+libc = { workspace = true }
 
 [build-dependencies]
 cc = { workspace = true }

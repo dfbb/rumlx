@@ -45,6 +45,57 @@ pub struct VideoGenerationParams {
     pub output_path: Option<PathBuf>,
 }
 
+/// Per-stage wall-clock timing telemetry for [`VideoPipeline::generate`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct VideoStageTimings {
+    pub text_encoder_secs: f64,
+    pub dit_load_secs: f64,
+    pub token_refiner_secs: f64,
+    pub dit_denoise_secs: f64,
+    pub video_vae_secs: f64,
+    pub audio_vae_secs: f64,
+    pub mp4_mux_secs: f64,
+}
+
+/// Canonical cache key for the currently resident [`FastH3Dit`] instance.
+///
+/// Tracks `(steps, loaded_lora_path, loaded_lora_scale)` so:
+/// - Switching from a LoRA request back to a non-LoRA (`None`) request ALWAYS reloads a clean DiT
+///   (preventing LoRA weight pollution into subsequent normal requests, Astra-Sys #7).
+/// - Repeating requests with identical `(steps, lora_path, lora_scale)` hot-reuse the loaded DiT
+///   without unnecessary disk reloads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DitReloadKey {
+    pub steps: usize,
+    pub lora_path: Option<PathBuf>,
+    pub lora_scale_bits: u32,
+}
+
+impl DitReloadKey {
+    pub fn new(steps: usize, lora_path: Option<PathBuf>, lora_scale: f32) -> Self {
+        let lora_scale_bits = if lora_path.is_some() {
+            let normalized = if lora_scale == 0.0 { 0.0f32 } else { lora_scale };
+            normalized.to_bits()
+        } else {
+            0u32
+        };
+        Self {
+            steps,
+            lora_path,
+            lora_scale_bits,
+        }
+    }
+
+    pub fn needs_reload(loaded: Option<&Self>, requested: &Self) -> bool {
+        loaded != Some(requested)
+    }
+}
+
+struct LoadedDitState {
+    key: DitReloadKey,
+    dit: FastH3Dit,
+}
+
 /// Output artifact & telemetry returned by [`VideoPipeline::generate`].
 #[derive(Debug, Clone)]
 pub struct VideoGenerationResult {
@@ -62,6 +113,7 @@ pub struct VideoGenerationResult {
     pub sec_per_dit_step: f64,
     pub effective_fps: f64,
     pub prompt_cache_hit: bool,
+    pub stage_timings: VideoStageTimings,
 }
 
 /// Stateful native Metal FastH3 T2AV pipeline.
@@ -75,7 +127,7 @@ pub struct VideoPipeline {
     data_dir: PathBuf,
     nodes: VideoGraphNodes,
     text_encoder: Qwen3VlTextEncoder,
-    dit: Mutex<Option<FastH3Dit>>,
+    dit: Mutex<Option<LoadedDitState>>,
     video_vae: FastH3VideoVae,
     audio_vae: FastH3AudioVae,
     default_lora: Option<Arc<FastH3Lora>>,
@@ -119,16 +171,22 @@ impl VideoPipeline {
         };
 
         let text_encoder = Qwen3VlTextEncoder::new(model_dir, effective.prompt_cache_size)?;
-        let audio_vae = FastH3AudioVae::new(&ctx, model_dir)?;
+        let resident_audio = plan.dit_residency == DitResidencyPolicy::Resident;
+        let audio_vae = FastH3AudioVae::new_with_residency(&ctx, model_dir, resident_audio)?;
         let video_vae =
             FastH3VideoVae::new(&ctx, model_dir, plan.vae_precision, plan.vae_resident)?;
 
         // For Resident / AdaptiveBlockStream / TwoBlockStream, prepare DiT at startup so warm
-        // requests skip loading/modulation completely. For `Staged` (32-36 GB M5 NAX), load DiT
-        // on demand and release before VAE so peak RSS stays ~24 GiB.
+        // requests skip loading/modulation completely. For `Staged` (36–48 GB M5 NAX), load DiT
+        // on demand and release before VAE so peak RSS stays bounded.
         let initial_dit = if plan.dit_residency != DitResidencyPolicy::Staged {
             let schedule = build_schedule(effective.steps, &inf_cfg);
-            Some(FastH3Dit::load(
+            let key = DitReloadKey::new(
+                schedule.steps,
+                default_lora.as_ref().and_then(|l| l.path.clone()),
+                default_lora.as_ref().map(|l| l.scale).unwrap_or(0.0),
+            );
+            let loaded = FastH3Dit::load(
                 &ctx,
                 model_dir,
                 dit_cfg.clone(),
@@ -136,7 +194,8 @@ impl VideoPipeline {
                 plan.dit_precision,
                 plan.dit_residency,
                 default_lora.clone(),
-            )?)
+            )?;
+            Some(LoadedDitState { key, dit: loaded })
         } else {
             None
         };
@@ -198,6 +257,8 @@ impl VideoPipeline {
         let audio_t = audio_latent_frames(aligned_frames);
 
         // 1. Streamed Qwen3-VL-32B TextEncoder (with LRU prompt embedding cache)
+        let mut stage_timings = VideoStageTimings::default();
+        let t_text = Instant::now();
         update_prog("text_encoder", 0, 50, Some("encoding prompt".to_string()));
         let (text_emb, prompt_cache_hit) = self.text_encoder.encode_prompt(
             &self.ctx,
@@ -209,18 +270,26 @@ impl VideoPipeline {
                 update_prog("text_encoder", done, total, None);
             },
         )?;
+        stage_timings.text_encoder_secs = t_text.elapsed().as_secs_f64();
 
         if cancel_flag.load(Ordering::Acquire) {
             return Err(MetalError::Kernel("cancelled after text encoding".to_string()));
         }
 
-        // 2. Acquire or stage FastH3 DiT (supporting custom step count or per-request LoRA)
+        // 2. Acquire or stage FastH3 DiT (keyed on `(steps, effective_lora_path, effective_lora_scale)`)
         let want_schedule = build_schedule(params.steps, &self.inf_cfg);
-        let req_lora = if let Some(ref lp) = params.lora_path {
-            Some(Arc::new(FastH3Lora::load(lp, params.lora_scale)?))
+        let (effective_lora_path, effective_lora_scale) = if let Some(ref lp) = params.lora_path {
+            (Some(lp.clone()), params.lora_scale)
+        } else if let Some(ref def_lora) = self.default_lora {
+            (def_lora.path.clone(), def_lora.scale)
         } else {
-            self.default_lora.clone()
+            (None, 0.0f32)
         };
+        let want_key = DitReloadKey::new(
+            want_schedule.steps,
+            effective_lora_path,
+            effective_lora_scale,
+        );
 
         let layout = PackedT2avLayout::build(
             text_emb.tokens,
@@ -230,22 +299,24 @@ impl VideoPipeline {
             audio_t,
         );
 
-        // Initialize deterministic joint video + audio Gaussian noise (matching h3.c:1739-1743).
+        // Initialize deterministic joint video + audio Gaussian noise from ONE shared RNG stream
+        // so video and audio latents are independent draws (never cloned from identical seed!).
         let video_elems = self.dit_cfg.in_channels * latent_t * latent_h * latent_w;
         let audio_elems = self.dit_cfg.audio_in_channels * 2 * audio_t;
-        let mut video_latent = sample_standard_normal(params.seed, video_elems);
-        let mut audio_latent = sample_standard_normal(params.seed, audio_elems);
+        let (mut video_latent, mut audio_latent) =
+            sample_joint_initial_latents(params.seed, video_elems, audio_elems);
 
         let denoise_metrics = {
             let mut dit_guard = self.dit.lock();
-            let need_reload = match dit_guard.as_ref() {
-                None => true,
-                Some(existing) => {
-                    existing.schedule().steps != want_schedule.steps
-                        || params.lora_path.is_some()
-                }
-            };
+            let need_reload =
+                DitReloadKey::needs_reload(dit_guard.as_ref().map(|s| &s.key), &want_key);
             if need_reload {
+                let t_load = Instant::now();
+                let req_lora = if let Some(ref lp) = params.lora_path {
+                    Some(Arc::new(FastH3Lora::load(lp, params.lora_scale)?))
+                } else {
+                    self.default_lora.clone()
+                };
                 // Drop previous DiT first so memory stays bounded.
                 *dit_guard = None;
                 update_prog("loading_dit", 0, 1, Some("loading FastH3 DiT".to_string()));
@@ -258,13 +329,19 @@ impl VideoPipeline {
                     self.plan.dit_residency,
                     req_lora,
                 )?;
-                *dit_guard = Some(loaded);
+                *dit_guard = Some(LoadedDitState {
+                    key: want_key,
+                    dit: loaded,
+                });
+                stage_timings.dit_load_secs = t_load.elapsed().as_secs_f64();
             }
-            let dit = dit_guard.as_ref().expect("DiT loaded");
+            let dit = &dit_guard.as_ref().expect("DiT loaded").dit;
 
+            let t_refiner = Instant::now();
             update_prog("token_refiner", 0, 2, Some("refining text tokens".to_string()));
             let refined_text = dit.refine_text(&text_emb, trace, &self.nodes)?;
             update_prog("token_refiner", 2, 2, None);
+            stage_timings.token_refiner_secs = t_refiner.elapsed().as_secs_f64();
 
             let metrics = dit.denoise_t2av(
                 &refined_text,
@@ -284,8 +361,9 @@ impl VideoPipeline {
                     );
                 },
             )?;
+            stage_timings.dit_denoise_secs = metrics.total_dit_secs;
 
-            // Staged tier (32–36 GiB NAX): release INT8 DiT BEFORE running Video VAE so peak stays ~24 GiB!
+            // Staged tier (36–48 GiB NAX): release INT8 DiT BEFORE running Video VAE so peak stays bounded!
             if self.plan.dit_residency == DitResidencyPolicy::Staged {
                 *dit_guard = None;
             }
@@ -297,6 +375,7 @@ impl VideoPipeline {
         }
 
         // 3. Video VAE decode (36L ViT, tiled)
+        let t_vvae = Instant::now();
         update_prog("video_vae", 0, 1, Some("decoding video frames".to_string()));
         let video_frames = self.video_vae.decode(
             &video_latent,
@@ -311,12 +390,14 @@ impl VideoPipeline {
                 update_prog("video_vae", done, total, None);
             },
         )?;
+        stage_timings.video_vae_secs = t_vvae.elapsed().as_secs_f64();
 
         if cancel_flag.load(Ordering::Acquire) {
             return Err(MetalError::Kernel("cancelled after Video VAE".to_string()));
         }
 
         // 4. Audio VAE decode (32 kHz stereo)
+        let t_avae = Instant::now();
         update_prog("audio_vae", 0, 1, Some("decoding stereo audio".to_string()));
         let audio_wave = self.audio_vae.decode(
             &audio_latent,
@@ -326,8 +407,10 @@ impl VideoPipeline {
             cancel_flag,
         )?;
         update_prog("audio_vae", 1, 1, None);
+        stage_timings.audio_vae_secs = t_avae.elapsed().as_secs_f64();
 
         // 5. Synchronize audio length to video duration and mux H.264 + AAC MP4 via AvMp4Writer!
+        let t_mux = Instant::now();
         update_prog("muxing", 0, 1, Some("writing H.264 + AAC MP4".to_string()));
         trace.inc_node(self.nodes.muxer);
 
@@ -390,6 +473,7 @@ impl VideoPipeline {
         writer.finish()?;
 
         let mp4_bytes = fs::read(&mp4_path)?;
+        stage_timings.mp4_mux_secs = t_mux.elapsed().as_secs_f64();
         let sec_per_clip = clip_start.elapsed().as_secs_f64();
         let effective_fps = if sec_per_clip > 0.0 {
             (out_frames as f64) / sec_per_clip
@@ -416,6 +500,7 @@ impl VideoPipeline {
             sec_per_dit_step: denoise_metrics.sec_per_dit_step,
             effective_fps,
             prompt_cache_hit,
+            stage_timings,
         })
     }
 }
@@ -434,8 +519,20 @@ fn build_schedule(steps: usize, inf_cfg: &FastH3InferenceConfig) -> FastH3SigmaS
     }
 }
 
-fn sample_standard_normal(seed: u64, count: usize) -> Vec<f32> {
+/// Sequentially samples independent standard-normal `video_latent` and `audio_latent` tensors
+/// from ONE shared `StdRng::seed_from_u64(seed)` stream (never resetting the seed to clone noise).
+pub fn sample_joint_initial_latents(
+    seed: u64,
+    video_elems: usize,
+    audio_elems: usize,
+) -> (Vec<f32>, Vec<f32>) {
     let mut rng = StdRng::seed_from_u64(seed);
+    let video = sample_standard_normal_with_rng(&mut rng, video_elems);
+    let audio = sample_standard_normal_with_rng(&mut rng, audio_elems);
+    (video, audio)
+}
+
+fn sample_standard_normal_with_rng(rng: &mut StdRng, count: usize) -> Vec<f32> {
     let mut out = Vec::with_capacity(count);
     let two_pi = 2.0f64 * std::f64::consts::PI;
     while out.len() < count {

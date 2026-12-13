@@ -17,9 +17,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use half::{bf16, f16};
 use rumlx_core::TraceRegistry;
 use rumlx_metal::{
-    GemmEpilogue, MetalBuffer, MetalContext, MetalError, SafetensorsIndex,
-    VsaScratch, VsaTilePlan, cast_f16_to_f32, cast_f32_to_bf16, cast_f32_to_f16, gemm_bf16_nax,
-    gemm_f32_mps, gemm_fp16_mps, rms_norm_f32, rope_f32, swiglu_f32, vsa_attention_forward,
+    GemmEpilogue, GemmOutputDtype, MetalBuffer, MetalContext, MetalError, SafetensorsIndex,
+    cast_f16_to_bf16, cast_f16_to_f32, cast_f32_to_bf16, cast_f32_to_f16,
+    flash_attention_dense_f16, gemm_bf16_nax, gemm_bf16_nax_typed, gemm_f32_mps, gemm_fp16_mps,
+    rms_norm_f32, rope_f16, swiglu_f32,
 };
 use serde::Deserialize;
 
@@ -303,33 +304,26 @@ impl FastH3VideoVae {
             .or(temp_blocks.as_ref())
             .expect("blocks loaded");
 
-        // Precompute tile 3D ViT RoPE tables + dense attention VsaTilePlan (all prefix tiles -> full attention).
+        // Precompute tile 3D ViT RoPE tables (dense FlashAttention bypasses VSA tile pooling/selection!).
         let (rope_cos, rope_sin) = build_video_vae_rope(tile_lh, tile_lw, sequence);
         let rope_cos_buf = self.ctx.buffer_from_slice(&rope_cos)?;
         let rope_sin_buf = self.ctx.buffer_from_slice(&rope_sin)?;
         let ones_head = self.ctx.buffer_from_slice(&vec![1.0f32; HEAD_DIM])?;
         let zero_rtype = self.ctx.buffer_from_slice(&vec![0u8; sequence])?;
 
-        let tile_lens: Vec<usize> = (0..sequence)
-            .step_by(64)
-            .map(|s| (sequence - s).min(64))
-            .collect();
-        let dense_plan = VsaTilePlan::from_tile_lengths(tile_lens.len(), &tile_lens)?;
-        let dense_scratch = VsaScratch::new(&self.ctx, &dense_plan, HEADS, HEAD_DIM)?;
-
-        // Reusable GPU tile scratch buffers
+        // Reusable GPU tile scratch buffers (FP16 Q/K/V/Attn eliminates 2x bandwidth vs FP32!)
         let mut latent_buf = self.ctx.alloc_shared(patches * LATENT_CHANNELS * 4)?;
         let post_buf = self.ctx.alloc_shared(patches * LATENT_CHANNELS * 4)?;
         let patch_hidden = self.ctx.alloc_shared(patches * HIDDEN * 4)?;
         let mut hidden_buf = self.ctx.alloc_shared(sequence * HIDDEN * 4)?;
         let norm_buf = self.ctx.alloc_shared(sequence * HIDDEN * 4)?;
         let act_lowp = self.ctx.alloc_shared(sequence * FFN * 2)?;
-        let q_raw = self.ctx.alloc_private(sequence * INNER * 4)?;
-        let k_raw = self.ctx.alloc_private(sequence * INNER * 4)?;
-        let v_buf = self.ctx.alloc_private(sequence * INNER * 4)?;
-        let q_rot = self.ctx.alloc_private(sequence * INNER * 4)?;
-        let k_rot = self.ctx.alloc_private(sequence * INNER * 4)?;
-        let heads_buf = self.ctx.alloc_private(sequence * INNER * 4)?;
+        let q_raw = self.ctx.alloc_private(sequence * INNER * 2)?;
+        let k_raw = self.ctx.alloc_private(sequence * INNER * 2)?;
+        let v_buf = self.ctx.alloc_private(sequence * INNER * 2)?;
+        let q_rot = self.ctx.alloc_private(sequence * INNER * 2)?;
+        let k_rot = self.ctx.alloc_private(sequence * INNER * 2)?;
+        let heads_buf = self.ctx.alloc_private(sequence * INNER * 2)?;
         let ff1_buf = self.ctx.alloc_private(sequence * FFN * 2 * 4)?;
         let act_f32 = self.ctx.alloc_private(sequence * FFN * 4)?;
         let mps_out_f16 = if !use_bf16_nax {
@@ -434,11 +428,12 @@ impl FastH3VideoVae {
                                 (&blk.k_w, &blk.k_b, &k_raw),
                                 (&blk.v_w, &blk.v_b, &v_buf),
                             ] {
-                                gemm_bf16_nax(
+                                gemm_bf16_nax_typed(
                                     &mut stream,
                                     &act_lowp,
                                     w,
                                     dst,
+                                    GemmOutputDtype::F16,
                                     sequence,
                                     INNER,
                                     HIDDEN,
@@ -449,7 +444,6 @@ impl FastH3VideoVae {
                                 )?;
                             }
                         } else {
-                            let out16 = mps_out_f16.as_ref().expect("mps_out_f16");
                             cast_f32_to_f16(&mut stream, &norm_buf, &act_lowp, sequence * HIDDEN)?;
                             for (w, b, dst) in [
                                 (&blk.q_w, &blk.q_b, &q_raw),
@@ -460,18 +454,17 @@ impl FastH3VideoVae {
                                     &mut stream,
                                     &act_lowp,
                                     w,
-                                    out16,
+                                    dst,
                                     sequence,
                                     INNER,
                                     HIDDEN,
                                     Some(b),
                                 )?;
-                                cast_f16_to_f32(&mut stream, out16, dst, sequence * INNER)?;
                             }
                         }
 
-                        // Per-head unweighted RMSNorm (`ones_head`) + 3D ViT RoPE (`rot_dim = 48`)
-                        rope_f32(
+                        // Per-head unweighted RMSNorm (`ones_head`) + 3D ViT RoPE (`rot_dim = 48`) in FP16
+                        rope_f16(
                             &mut stream,
                             &q_raw,
                             Some(&ones_head),
@@ -484,7 +477,7 @@ impl FastH3VideoVae {
                             ROPE_ROT_DIM,
                             NORM_EPS,
                         )?;
-                        rope_f32(
+                        rope_f16(
                             &mut stream,
                             &k_raw,
                             Some(&ones_head),
@@ -498,25 +491,22 @@ impl FastH3VideoVae {
                             NORM_EPS,
                         )?;
 
-                        // Dense self-attention via `vsa_attention_forward` (all prefix tiles!)
-                        vsa_attention_forward(
+                        // Independent tiled simdgroup_matrix dense FlashAttention (skips VSA pool/coarse!)
+                        flash_attention_dense_f16(
                             &mut stream,
                             &q_rot,
                             &k_rot,
                             &v_buf,
-                            None,
                             &heads_buf,
-                            &dense_plan,
+                            sequence,
                             HEADS,
                             HEAD_DIM,
                             scale,
-                            0.0,
-                            Some(&dense_scratch),
                         )?;
 
                         // Attention output projection + residual * scale1
                         if use_bf16_nax {
-                            cast_f32_to_bf16(&mut stream, &heads_buf, &act_lowp, sequence * INNER)?;
+                            cast_f16_to_bf16(&mut stream, &heads_buf, &act_lowp, sequence * INNER)?;
                             gemm_bf16_nax(
                                 &mut stream,
                                 &act_lowp,
@@ -535,10 +525,9 @@ impl FastH3VideoVae {
                         } else {
                             let out16 = mps_out_f16.as_ref().expect("mps_out_f16");
                             let branch = mps_branch_f32.as_ref().expect("mps_branch_f32");
-                            cast_f32_to_f16(&mut stream, &heads_buf, &act_lowp, sequence * INNER)?;
                             gemm_fp16_mps(
                                 &mut stream,
-                                &act_lowp,
+                                &heads_buf,
                                 &blk.out_w,
                                 out16,
                                 sequence,

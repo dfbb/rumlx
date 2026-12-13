@@ -96,6 +96,15 @@ struct RawVsaParams {
 
 #[repr(C)]
 #[derive(Clone, Copy, Default, Pod, Zeroable)]
+struct RawFlashAttnParams {
+    tokens: u32,
+    heads: u32,
+    head_dim: u32,
+    scale: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default, Pod, Zeroable)]
 struct RawGroupNormParams {
     n: u32,
     c: u32,
@@ -861,13 +870,15 @@ pub fn gemm_w4a8_nax(
     )
 }
 
-/// Dispatches M5/M6 Metal 4 NAX BF16 GEMM (`rumlx_nax.metallib`): `C[M, N] = A_bf16 * W_bf16^T`.
+/// Dispatches M5/M6 Metal 4 NAX BF16 GEMM (`rumlx_nax.metallib`) with configurable output dtype:
+/// `C[M, N] = A_bf16 * W_bf16^T`.
 #[allow(clippy::too_many_arguments)]
-pub fn gemm_bf16_nax(
+pub fn gemm_bf16_nax_typed(
     stream: &mut MetalCommandStream,
     a_bf16: &MetalBuffer,
     w_bf16: &MetalBuffer,
-    out_f32: &MetalBuffer,
+    out: &MetalBuffer,
+    out_dtype: GemmOutputDtype,
     m: usize,
     n: usize,
     k: usize,
@@ -884,15 +895,15 @@ pub fn gemm_bf16_nax(
 
     let (has_gate, rtype_buf, gate_buf, g_stride) = match epilogue.gate {
         Some((rt, g, gs)) => (1i32, rt, g, gs as i32),
-        None => (0i32, out_f32, out_f32, 0i32),
+        None => (0i32, out, out, 0i32),
     };
     let (has_lora, lora_t_buf, lora_b_buf, lora_rank, lora_scale) = match epilogue.lora {
         Some((lt, lb, r, sc)) => (1i32, lt, lb, r as i32, sc),
-        None => (0i32, out_f32, out_f32, 0i32, 1.0f32),
+        None => (0i32, out, out, 0i32, 1.0f32),
     };
     let (has_bias, bias_buf) = match epilogue.bias {
         Some(b) => (1i32, b),
-        None => (0i32, out_f32),
+        None => (0i32, out),
     };
 
     let params = RawGemmParams {
@@ -914,6 +925,12 @@ pub fn gemm_bf16_nax(
         lora_scale,
     };
 
+    let kernel_name = match out_dtype {
+        GemmOutputDtype::F32 => "gemm_bf16_nax_f32",
+        GemmOutputDtype::F16 => "gemm_bf16_nax_f16",
+        GemmOutputDtype::Bf16 => "gemm_bf16_nax_bf16",
+    };
+
     let bindings = [
         KernelBinding::Buffer {
             buffer: a_bf16,
@@ -926,7 +943,7 @@ pub fn gemm_bf16_nax(
             index: 1,
         },
         KernelBinding::Buffer {
-            buffer: out_f32,
+            buffer: out,
             offset: 0,
             index: 2,
         },
@@ -964,12 +981,37 @@ pub fn gemm_bf16_nax(
     let grid_x = (n as u32).div_ceil(128);
     let grid_y = (m as u32).div_ceil(64);
     stream.dispatch_threadgroups(
-        "gemm_bf16_nax_f32",
+        kernel_name,
         true,
         &bindings,
         None,
         (grid_x, grid_y, 1),
         (128, 1, 1),
+    )
+}
+
+/// Dispatches M5/M6 Metal 4 NAX BF16 GEMM (`rumlx_nax.metallib`): `C[M, N] = A_bf16 * W_bf16^T` (F32 output).
+#[allow(clippy::too_many_arguments)]
+pub fn gemm_bf16_nax(
+    stream: &mut MetalCommandStream,
+    a_bf16: &MetalBuffer,
+    w_bf16: &MetalBuffer,
+    out_f32: &MetalBuffer,
+    m: usize,
+    n: usize,
+    k: usize,
+    epilogue: &GemmEpilogue<'_>,
+) -> Result<(), MetalError> {
+    gemm_bf16_nax_typed(
+        stream,
+        a_bf16,
+        w_bf16,
+        out_f32,
+        GemmOutputDtype::F32,
+        m,
+        n,
+        k,
+        epilogue,
     )
 }
 
@@ -1128,10 +1170,11 @@ pub fn gemm_f32_mps(
 // Video Sparse Attention (VSA) — Full Pooled-QKV Coarse + Dynamic-K Fine + Gate
 // ============================================================================
 
-/// Precision of `Q, K, V, gate, output` tensors passed to VSA attention.
+/// Precision of `Q, K, V, gate, output` tensors passed to VSA / FlashAttention kernels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VsaAttentionDtype {
     F32,
+    F16,
     Bf16,
 }
 
@@ -1385,9 +1428,16 @@ fn vsa_attention_impl(
         scale,
     };
 
-    let (pool_kernel, fine_kernel) = match dtype {
-        VsaAttentionDtype::F32 => ("vsa_pool_qkv_f32", "vsa_fine_fuse_f32"),
-        VsaAttentionDtype::Bf16 => ("vsa_pool_qkv_bf16", "vsa_fine_fuse_bf16"),
+    let (pool_kernel, fine_kernel, bq, threads_per_tg): (&str, &str, u32, u32) = match (dtype, head_dim) {
+        (VsaAttentionDtype::F32, 1..=64) => ("vsa_pool_qkv_f32", "vsa_fine_fuse_f32_d64", 64, 256),
+        (VsaAttentionDtype::F32, 65..=128) => ("vsa_pool_qkv_f32", "vsa_fine_fuse_f32_d128", 64, 256),
+        (VsaAttentionDtype::F32, _) => ("vsa_pool_qkv_f32", "vsa_fine_fuse_f32_d256", 32, 128),
+        (VsaAttentionDtype::F16, 1..=64) => ("vsa_pool_qkv_f16", "vsa_fine_fuse_f16_d64", 64, 256),
+        (VsaAttentionDtype::F16, 65..=128) => ("vsa_pool_qkv_f16", "vsa_fine_fuse_f16_d128", 64, 256),
+        (VsaAttentionDtype::F16, _) => ("vsa_pool_qkv_f16", "vsa_fine_fuse_f16_d256", 32, 128),
+        (VsaAttentionDtype::Bf16, 1..=64) => ("vsa_pool_qkv_bf16", "vsa_fine_fuse_bf16_d64", 64, 256),
+        (VsaAttentionDtype::Bf16, 65..=128) => ("vsa_pool_qkv_bf16", "vsa_fine_fuse_bf16_d128", 64, 256),
+        (VsaAttentionDtype::Bf16, _) => ("vsa_pool_qkv_bf16", "vsa_fine_fuse_bf16_d256", 32, 128),
     };
 
     // Stage 1: Simultaneously mean-pool Q, K, V over each tile.
@@ -1528,14 +1578,14 @@ fn vsa_attention_impl(
         },
     ];
     let max_tile_len = plan.tile_lengths.iter().copied().max().unwrap_or(1);
-    let q_groups = max_tile_len.div_ceil(4);
+    let q_groups = max_tile_len.div_ceil(bq);
     stream.dispatch_threadgroups(
         fine_kernel,
         false,
         &fine_bindings,
         None,
         (q_groups, num_tiles as u32, heads as u32),
-        (128, 1, 1), // 4 SIMD-groups -> 4 query tokens per threadgroup
+        (threads_per_tg, 1, 1),
     )
 }
 
@@ -1576,6 +1626,39 @@ pub fn vsa_attention_forward(
     )
 }
 
+/// FP16 variant of [`vsa_attention_forward`] using tiled `simdgroup_matrix` MMA + FP32 accumulation.
+#[allow(clippy::too_many_arguments)]
+pub fn vsa_attention_forward_f16(
+    stream: &mut MetalCommandStream,
+    query: &MetalBuffer,
+    key: &MetalBuffer,
+    value: &MetalBuffer,
+    gate: Option<&MetalBuffer>,
+    output: &MetalBuffer,
+    plan: &VsaTilePlan,
+    heads: usize,
+    head_dim: usize,
+    scale: f32,
+    sparsity: f64,
+    scratch: Option<&VsaScratch>,
+) -> Result<(), MetalError> {
+    vsa_attention_impl(
+        stream,
+        query,
+        key,
+        value,
+        gate,
+        output,
+        plan,
+        heads,
+        head_dim,
+        scale,
+        sparsity,
+        VsaAttentionDtype::F16,
+        scratch,
+    )
+}
+
 /// BF16 variant of [`vsa_attention_forward`] for production FastH3 DiT execution.
 #[allow(clippy::too_many_arguments)]
 pub fn vsa_attention_forward_bf16(
@@ -1606,6 +1689,165 @@ pub fn vsa_attention_forward_bf16(
         sparsity,
         VsaAttentionDtype::Bf16,
         scratch,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn flash_attention_dense_impl(
+    stream: &mut MetalCommandStream,
+    query: &MetalBuffer,
+    key: &MetalBuffer,
+    value: &MetalBuffer,
+    output: &MetalBuffer,
+    tokens: usize,
+    heads: usize,
+    head_dim: usize,
+    scale: f32,
+    dtype: VsaAttentionDtype,
+) -> Result<(), MetalError> {
+    if tokens == 0 || heads == 0 || head_dim == 0 {
+        return Err(MetalError::InvalidShape(
+            "FlashAttention dimensions must be positive".to_string(),
+        ));
+    }
+    if head_dim > 256 {
+        return Err(MetalError::InvalidShape(format!(
+            "FlashAttention head_dim {head_dim} exceeds maximum supported 256"
+        )));
+    }
+    let (kernel_name, bq, threads_per_tg): (&str, u32, u32) = match (dtype, head_dim) {
+        (VsaAttentionDtype::F32, 1..=64) => ("flash_attn_dense_f32_d64", 64, 256),
+        (VsaAttentionDtype::F32, 65..=128) => ("flash_attn_dense_f32_d128", 64, 256),
+        (VsaAttentionDtype::F32, _) => ("flash_attn_dense_f32_d256", 32, 128),
+        (VsaAttentionDtype::F16, 1..=64) => ("flash_attn_dense_f16_d64", 64, 256),
+        (VsaAttentionDtype::F16, 65..=128) => ("flash_attn_dense_f16_d128", 64, 256),
+        (VsaAttentionDtype::F16, _) => ("flash_attn_dense_f16_d256", 32, 128),
+        (VsaAttentionDtype::Bf16, 1..=64) => ("flash_attn_dense_bf16_d64", 64, 256),
+        (VsaAttentionDtype::Bf16, 65..=128) => ("flash_attn_dense_bf16_d128", 64, 256),
+        (VsaAttentionDtype::Bf16, _) => ("flash_attn_dense_bf16_d256", 32, 128),
+    };
+    let params = RawFlashAttnParams {
+        tokens: tokens as u32,
+        heads: heads as u32,
+        head_dim: head_dim as u32,
+        scale,
+    };
+    let bindings = [
+        KernelBinding::Buffer {
+            buffer: query,
+            offset: 0,
+            index: 0,
+        },
+        KernelBinding::Buffer {
+            buffer: key,
+            offset: 0,
+            index: 1,
+        },
+        KernelBinding::Buffer {
+            buffer: value,
+            offset: 0,
+            index: 2,
+        },
+        KernelBinding::Buffer {
+            buffer: output,
+            offset: 0,
+            index: 3,
+        },
+        KernelBinding::Bytes {
+            data: bytemuck::bytes_of(&params),
+            index: 4,
+        },
+    ];
+    let q_groups = (tokens as u32).div_ceil(bq);
+    stream.dispatch_threadgroups(
+        kernel_name,
+        false,
+        &bindings,
+        None,
+        (q_groups, heads as u32, 1),
+        (threads_per_tg, 1, 1),
+    )
+}
+
+/// Independent tiled `simdgroup_matrix` Dense FlashAttention on FP16 tensors (`[tokens, heads, head_dim]`).
+/// Completely bypasses VSA tile pooling and coarse selection (ideal for VideoVAE & Token Refiner).
+#[allow(clippy::too_many_arguments)]
+pub fn flash_attention_dense_f16(
+    stream: &mut MetalCommandStream,
+    query: &MetalBuffer,
+    key: &MetalBuffer,
+    value: &MetalBuffer,
+    output: &MetalBuffer,
+    tokens: usize,
+    heads: usize,
+    head_dim: usize,
+    scale: f32,
+) -> Result<(), MetalError> {
+    flash_attention_dense_impl(
+        stream,
+        query,
+        key,
+        value,
+        output,
+        tokens,
+        heads,
+        head_dim,
+        scale,
+        VsaAttentionDtype::F16,
+    )
+}
+
+/// Independent tiled `simdgroup_matrix` Dense FlashAttention on BF16 tensors (`[tokens, heads, head_dim]`).
+#[allow(clippy::too_many_arguments)]
+pub fn flash_attention_dense_bf16(
+    stream: &mut MetalCommandStream,
+    query: &MetalBuffer,
+    key: &MetalBuffer,
+    value: &MetalBuffer,
+    output: &MetalBuffer,
+    tokens: usize,
+    heads: usize,
+    head_dim: usize,
+    scale: f32,
+) -> Result<(), MetalError> {
+    flash_attention_dense_impl(
+        stream,
+        query,
+        key,
+        value,
+        output,
+        tokens,
+        heads,
+        head_dim,
+        scale,
+        VsaAttentionDtype::Bf16,
+    )
+}
+
+/// Independent tiled `simdgroup_matrix` Dense FlashAttention on F32 tensors (`[tokens, heads, head_dim]`).
+#[allow(clippy::too_many_arguments)]
+pub fn flash_attention_dense_f32(
+    stream: &mut MetalCommandStream,
+    query: &MetalBuffer,
+    key: &MetalBuffer,
+    value: &MetalBuffer,
+    output: &MetalBuffer,
+    tokens: usize,
+    heads: usize,
+    head_dim: usize,
+    scale: f32,
+) -> Result<(), MetalError> {
+    flash_attention_dense_impl(
+        stream,
+        query,
+        key,
+        value,
+        output,
+        tokens,
+        heads,
+        head_dim,
+        scale,
+        VsaAttentionDtype::F32,
     )
 }
 
@@ -1732,8 +1974,9 @@ pub fn rms_norm_bf16(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn rope_f32(
+fn rope_dispatch(
     stream: &mut MetalCommandStream,
+    kernel_name: &str,
     input: &MetalBuffer,
     norm_w: Option<&MetalBuffer>,
     cos_tab: &MetalBuffer,
@@ -1787,12 +2030,72 @@ pub fn rope_f32(
         },
     ];
     stream.dispatch_threadgroups(
-        "rope_f32",
+        kernel_name,
         false,
         &bindings,
         None,
         (m as u32, heads as u32, 1),
         (32, 1, 1),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn rope_f32(
+    stream: &mut MetalCommandStream,
+    input: &MetalBuffer,
+    norm_w: Option<&MetalBuffer>,
+    cos_tab: &MetalBuffer,
+    sin_tab: &MetalBuffer,
+    output: &MetalBuffer,
+    m: usize,
+    heads: usize,
+    head_dim: usize,
+    rot_dim: usize,
+    eps: f32,
+) -> Result<(), MetalError> {
+    rope_dispatch(
+        stream, "rope_f32", input, norm_w, cos_tab, sin_tab, output, m, heads, head_dim, rot_dim,
+        eps,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn rope_f16(
+    stream: &mut MetalCommandStream,
+    input: &MetalBuffer,
+    norm_w: Option<&MetalBuffer>,
+    cos_tab: &MetalBuffer,
+    sin_tab: &MetalBuffer,
+    output: &MetalBuffer,
+    m: usize,
+    heads: usize,
+    head_dim: usize,
+    rot_dim: usize,
+    eps: f32,
+) -> Result<(), MetalError> {
+    rope_dispatch(
+        stream, "rope_f16", input, norm_w, cos_tab, sin_tab, output, m, heads, head_dim, rot_dim,
+        eps,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn rope_bf16(
+    stream: &mut MetalCommandStream,
+    input: &MetalBuffer,
+    norm_w: Option<&MetalBuffer>,
+    cos_tab: &MetalBuffer,
+    sin_tab: &MetalBuffer,
+    output: &MetalBuffer,
+    m: usize,
+    heads: usize,
+    head_dim: usize,
+    rot_dim: usize,
+    eps: f32,
+) -> Result<(), MetalError> {
+    rope_dispatch(
+        stream, "rope_bf16", input, norm_w, cos_tab, sin_tab, output, m, heads, head_dim, rot_dim,
+        eps,
     )
 }
 
@@ -1936,6 +2239,24 @@ pub fn cast_f16_to_f32(
     count: usize,
 ) -> Result<(), MetalError> {
     dispatch_cast(stream, "cast_f16_to_f32", src, dst, count)
+}
+
+pub fn cast_f16_to_bf16(
+    stream: &mut MetalCommandStream,
+    src: &MetalBuffer,
+    dst: &MetalBuffer,
+    count: usize,
+) -> Result<(), MetalError> {
+    dispatch_cast(stream, "cast_f16_to_bf16", src, dst, count)
+}
+
+pub fn cast_bf16_to_f16(
+    stream: &mut MetalCommandStream,
+    src: &MetalBuffer,
+    dst: &MetalBuffer,
+    count: usize,
+) -> Result<(), MetalError> {
+    dispatch_cast(stream, "cast_bf16_to_f16", src, dst, count)
 }
 
 // ============================================================================

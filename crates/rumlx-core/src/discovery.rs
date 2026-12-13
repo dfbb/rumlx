@@ -24,8 +24,8 @@ pub struct ModelEntry {
 /// Scans 1-level subdirectories of each directory in `dirs` for recognized models.
 ///
 /// Inspects `modular_model_index.json`, `model_index.json`, `config.json`,
-/// `fastvideo_inference.json`, and `transformer_ref/` to derive exact
-/// [`ModelKind`], [`ArchitectureId`], [`ModelCapabilities`], and defaults.
+/// and `fastvideo_inference.json` to derive exact [`ModelKind`],
+/// [`ArchitectureId`], [`ModelCapabilities`], and defaults.
 pub fn discover_models(dirs: &[PathBuf]) -> Result<Vec<ModelEntry>, CoreError> {
     let mut entries = Vec::new();
     let mut used_ids = HashSet::new();
@@ -182,13 +182,8 @@ fn classify_modular_or_diffusers(
         || blocks_class.contains("MiniMaxH3")
         || transformer_class.contains("MiniMaxH3")
     {
-        let has_transformer_ref = dir.join("transformer_ref").is_dir();
         let fastvideo = read_json_optional(&dir.join("fastvideo_inference.json"));
 
-        let task = fastvideo
-            .as_ref()
-            .and_then(|v| v.get("task"))
-            .and_then(Value::as_str);
         let vsa_tile_size = fastvideo
             .as_ref()
             .and_then(|v| v.get("vsa_tile_size"))
@@ -206,10 +201,12 @@ fn classify_modular_or_diffusers(
             .map(|a| a.len() as u64)
             .unwrap_or(4);
 
+        // Keep `fl2va` and `ref2va` strictly disabled until the reference-conditioning
+        // inference pipeline is implemented so inputs are never silently dropped.
         let capabilities = ModelCapabilities {
             t2av: true,
-            ref2va: has_transformer_ref,
-            fl2va: has_transformer_ref || task == Some("fl2va"),
+            ref2va: false,
+            fl2va: false,
             ..Default::default()
         };
 
@@ -218,7 +215,7 @@ fn classify_modular_or_diffusers(
             "height": 448,
             "num_frames": 49,
             "steps": steps,
-            "fps": 16,
+            "fps": 24,
             "vsa_tile_size": vsa_tile_size,
             "vsa_sparsity": vsa_sparsity,
             "stream_text_encoder": true,

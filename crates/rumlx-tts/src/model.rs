@@ -10,7 +10,9 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-use rumlx_audio_io::decode_to_mono_resampled;
+use rumlx_audio_io::{
+    AudioIoError, decode_to_mono_resampled_bounded, probe_audio_mono_sample_count_bounded,
+};
 use rumlx_core::{GraphEdge, GraphNode, ModelGraphSpec, TraceRegistry};
 use rumlx_mlx::nn::{KvCache, Linear, MaybeQuantizedLinear, MoeLayer};
 use rumlx_mlx::{Dtype, MlxArray, MlxError, SafetensorsLoader, async_eval, clear_cache, eval, ops};
@@ -24,8 +26,8 @@ use crate::chunking::{
 use crate::codec::{FISH_S1_DAC_FRAME_LENGTH, FISH_S1_DAC_SAMPLE_RATE, FishS1Dac};
 use crate::config::{
     CODEBOOK_TOP_K, DECODE_FRAMES, DEFAULT_MAX_FRAMES, DEFAULT_TEMPERATURE, DEFAULT_TOP_K,
-    DEFAULT_TOP_P, FishDrama3Config, PREFILL_CHUNK, RAS_WINDOW, TtsError, TtsRuntimeParams,
-    VOICE_CACHE_SIZE,
+    DEFAULT_TOP_P, FishDrama3Config, MAX_REF_AUDIO_SAMPLES, PREFILL_CHUNK, RAS_WINDOW, TtsError,
+    TtsRuntimeParams, VOICE_CACHE_SIZE,
 };
 use crate::sampling::{sample_main_token_ras, sample_top_k_top_p};
 use crate::tower::CodebookTower;
@@ -39,6 +41,114 @@ pub struct ReferenceAudioInput {
     pub audio_bytes: Vec<u8>,
     pub hint_ext: Option<String>,
     pub ref_text: String,
+}
+
+/// Validates that all reference audio clips decode cleanly and that their combined duration
+/// (projected to `target_sample_rate`) does not exceed `max_total_samples`, without allocating
+/// a full PCM sample buffer.
+pub fn validate_reference_audio_limits(
+    references: &[ReferenceAudioInput],
+    target_sample_rate: u32,
+    max_total_samples: usize,
+) -> Result<usize, AudioIoError> {
+    let max_total = max_total_samples.min(MAX_REF_AUDIO_SAMPLES);
+    let max_raw_cap = max_total.saturating_mul(3).max(max_total);
+    let mut total_samples = 0usize;
+    let mut remaining = max_total;
+
+    for r in references {
+        if remaining == 0 {
+            return Err(AudioIoError::DurationLimitExceeded {
+                actual_samples: total_samples.saturating_add(1),
+                max_samples: max_total,
+                sample_rate: target_sample_rate,
+            });
+        }
+        let (clip_samples, _) = probe_audio_mono_sample_count_bounded(
+            &r.audio_bytes,
+            r.hint_ext.as_deref(),
+            target_sample_rate,
+            remaining,
+            max_raw_cap,
+        )
+        .map_err(|err| match err {
+            AudioIoError::DurationLimitExceeded {
+                actual_samples,
+                sample_rate,
+                ..
+            } => AudioIoError::DurationLimitExceeded {
+                actual_samples: total_samples.saturating_add(actual_samples),
+                max_samples: max_total,
+                sample_rate,
+            },
+            other => other,
+        })?;
+        if clip_samples == 0 {
+            return Err(AudioIoError::EmptyInput);
+        }
+        total_samples = total_samples.saturating_add(clip_samples);
+        remaining = remaining.saturating_sub(clip_samples);
+    }
+
+    Ok(total_samples)
+}
+
+/// Decodes and resamples all reference audio clips to `target_sample_rate` mono while enforcing
+/// the hard combined sample ceiling `max_total_samples` (`<= MAX_REF_AUDIO_SAMPLES`) during decode.
+pub fn decode_reference_audio_bounded(
+    references: &[ReferenceAudioInput],
+    target_sample_rate: u32,
+    max_total_samples: usize,
+) -> Result<Vec<Vec<f32>>, AudioIoError> {
+    let max_total = max_total_samples.min(MAX_REF_AUDIO_SAMPLES);
+    let max_raw_cap = max_total.saturating_mul(3).max(max_total);
+    let mut out = Vec::with_capacity(references.len());
+    let mut total_samples = 0usize;
+    let mut remaining = max_total;
+
+    for r in references {
+        if remaining == 0 {
+            return Err(AudioIoError::DurationLimitExceeded {
+                actual_samples: total_samples.saturating_add(1),
+                max_samples: max_total,
+                sample_rate: target_sample_rate,
+            });
+        }
+        let mono = decode_to_mono_resampled_bounded(
+            &r.audio_bytes,
+            r.hint_ext.as_deref(),
+            target_sample_rate,
+            remaining,
+            max_raw_cap,
+        )
+        .map_err(|err| match err {
+            AudioIoError::DurationLimitExceeded {
+                actual_samples,
+                sample_rate,
+                ..
+            } => AudioIoError::DurationLimitExceeded {
+                actual_samples: total_samples.saturating_add(actual_samples),
+                max_samples: max_total,
+                sample_rate,
+            },
+            other => other,
+        })?;
+        if mono.is_empty() {
+            return Err(AudioIoError::EmptyInput);
+        }
+        if mono.len() > remaining {
+            return Err(AudioIoError::DurationLimitExceeded {
+                actual_samples: total_samples.saturating_add(mono.len()),
+                max_samples: max_total,
+                sample_rate: target_sample_rate,
+            });
+        }
+        total_samples = total_samples.saturating_add(mono.len());
+        remaining = remaining.saturating_sub(mono.len());
+        out.push(mono);
+    }
+
+    Ok(out)
 }
 
 /// Parameters controlling a single TTS synthesis call.
@@ -262,6 +372,9 @@ pub struct FishDrama3Model {
     pub codec: Option<FishS1Dac>,
     pub voice_cache: VoicePrefixCache,
     pub graph_layout: TtsGraphLayout,
+    pub admitted_decode_frames: usize,
+    pub admitted_max_frames: usize,
+    pub max_ref_audio_samples: usize,
 }
 
 impl FishDrama3Model {
@@ -326,6 +439,11 @@ impl FishDrama3Model {
             codec: Some(codec),
             voice_cache,
             graph_layout,
+            admitted_decode_frames: runtime_params.decode_frames.max(1),
+            admitted_max_frames: runtime_params.max_frames.max(1),
+            max_ref_audio_samples: runtime_params
+                .max_ref_audio_samples
+                .clamp(1, MAX_REF_AUDIO_SAMPLES),
         })
     }
 
@@ -361,7 +479,25 @@ impl FishDrama3Model {
             codec: None,
             voice_cache: VoicePrefixCache::new(VOICE_CACHE_SIZE),
             graph_layout,
+            admitted_decode_frames: DECODE_FRAMES,
+            admitted_max_frames: DEFAULT_MAX_FRAMES,
+            max_ref_audio_samples: MAX_REF_AUDIO_SAMPLES,
         })
+    }
+
+    pub fn with_admitted_limits(
+        mut self,
+        admitted_decode_frames: usize,
+        admitted_max_frames: usize,
+    ) -> Self {
+        self.admitted_decode_frames = admitted_decode_frames.max(1);
+        self.admitted_max_frames = admitted_max_frames.max(1);
+        self
+    }
+
+    pub fn with_max_ref_audio_samples(mut self, max_ref_audio_samples: usize) -> Self {
+        self.max_ref_audio_samples = max_ref_audio_samples.clamp(1, MAX_REF_AUDIO_SAMPLES);
+        self
     }
 
     fn build_candidate_ids(config: &FishDrama3Config) -> Result<MlxArray, MlxError> {
@@ -628,10 +764,10 @@ impl FishDrama3Model {
         }
 
         let target_sr = self.sample_rate();
+        let decoded_refs =
+            decode_reference_audio_bounded(references, target_sr, self.max_ref_audio_samples)?;
         let mut encoded_refs = Vec::with_capacity(references.len());
-        for r in references {
-            let mono =
-                decode_to_mono_resampled(&r.audio_bytes, r.hint_ext.as_deref(), target_sr)?;
+        for (r, mono) in references.iter().zip(decoded_refs) {
             let codec = self.codec.as_ref().ok_or_else(|| {
                 TtsError::InvalidConfig("Fish S1 DAC codec is not loaded".into())
             })?;
@@ -824,6 +960,18 @@ impl FishDrama3Model {
         P: FnMut(usize, usize, &str),
     {
         validate_text(&opts.text, "text")?;
+        if opts.decode_frames == 0 || opts.decode_frames > self.admitted_decode_frames {
+            return Err(TtsError::InvalidRequest(format!(
+                "requested decode_frames ({}) exceeds admitted limit ({})",
+                opts.decode_frames, self.admitted_decode_frames
+            )));
+        }
+        if opts.max_frames == 0 || opts.max_frames > self.admitted_max_frames {
+            return Err(TtsError::InvalidRequest(format!(
+                "requested max_frames ({}) exceeds admitted limit ({})",
+                opts.max_frames, self.admitted_max_frames
+            )));
+        }
         if self.codec.is_none() {
             return Err(TtsError::InvalidConfig(
                 "Fish S1 DAC codec is not loaded".into(),
@@ -839,7 +987,8 @@ impl FishDrama3Model {
         let frame_rate = sample_rate as f32 / frame_length as f32;
         let interval = (opts.streaming_interval * frame_rate).round().max(1.0) as usize;
         let first_interval = opts.first_chunk_frames.unwrap_or(interval).max(1);
-        let decode_chunk_size = opts.decode_frames.max(1);
+        let decode_chunk_size = opts.decode_frames.clamp(1, self.admitted_decode_frames);
+        let effective_max_frames = opts.max_frames.min(self.admitted_max_frames);
 
         if let Some(codec) = self.codec.as_mut() {
             codec.reset_streaming_state();
@@ -907,12 +1056,12 @@ impl FishDrama3Model {
 
                 on_progress(chunk_idx, total_chunks, "generate");
 
-                for step_idx in 0..opts.max_frames {
+                for step_idx in 0..effective_max_frames {
                     if cancel_flag.is_some_and(|f| f.load(Ordering::Acquire)) {
                         return Err(TtsError::Cancelled);
                     }
                     let current = pending;
-                    let next_pending = if step_idx + 1 < opts.max_frames {
+                    let next_pending = if step_idx + 1 < effective_max_frames {
                         let next = self.decode_step(
                             &current.hidden,
                             &current.frame,
@@ -1053,7 +1202,7 @@ impl FishDrama3Model {
             .codec
             .as_mut()
             .ok_or_else(|| TtsError::InvalidConfig("Fish S1 DAC codec is not loaded".into()))?;
-        let step = chunk_frames.max(1);
+        let step = chunk_frames.clamp(1, self.admitted_decode_frames);
         let mut out = Vec::with_capacity(codes.len() * codec.frame_length);
         for piece in codes.chunks(step) {
             if let Some(t) = trace {

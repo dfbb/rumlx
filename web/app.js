@@ -25,11 +25,185 @@ const state = {
   chatImageDataUrl: null,
   chatAbort: null,
   asrAudioFile: null,
-  asrRecorder: null,
-  asrChunks: [],
+  asrRecording: null,
+  ttsPlayUrl: null,
+  ttsDownloadUrl: null,
+  videoDefaultsKey: null,
   modalRefreshFn: null,
   openParamPanels: new Set(),
 };
+
+const TARGET_ASR_SAMPLE_RATE = 16000;
+
+const MIC_CAPTURE_WORKLET_CODE = `
+class RumlxPcmCaptureProcessor extends AudioWorkletProcessor {
+  process(inputs) {
+    const input = inputs[0];
+    if (input && input.length > 0 && input[0].length > 0) {
+      const frames = input[0].length;
+      const mono = new Float32Array(frames);
+      const chCount = input.length;
+      if (chCount === 1) {
+        mono.set(input[0]);
+      } else {
+        for (let c = 0; c < chCount; c++) {
+          const ch = input[c];
+          for (let i = 0; i < frames; i++) mono[i] += ch[i];
+        }
+        const inv = 1 / chCount;
+        for (let i = 0; i < frames; i++) mono[i] *= inv;
+      }
+      this.port.postMessage(mono, [mono.buffer]);
+    }
+    return true;
+  }
+}
+registerProcessor('rumlx-pcm-capture', RumlxPcmCaptureProcessor);
+`;
+
+function parseFiniteNumber(raw, fallback) {
+  if (raw === null || raw === undefined) return fallback;
+  const trimmed = String(raw).trim();
+  if (trimmed === '') return fallback;
+  const v = Number(trimmed);
+  return Number.isFinite(v) ? v : fallback;
+}
+
+function parsePositiveNumber(raw, fallback) {
+  const v = parseFiniteNumber(raw, fallback);
+  return Number.isFinite(v) && v > 0 ? v : fallback;
+}
+
+function isFishDrama3(model) {
+  const arch = typeof model?.arch === 'string' ? model.arch.toLowerCase() : '';
+  return arch === 'fish_drama3' || arch === 'fishdrama3';
+}
+
+function hasWavRiffHeader(bytes) {
+  return (
+    bytes.byteLength >= 12 &&
+    bytes[0] === 0x52 &&
+    bytes[1] === 0x49 &&
+    bytes[2] === 0x46 &&
+    bytes[3] === 0x46 &&
+    bytes[8] === 0x57 &&
+    bytes[9] === 0x41 &&
+    bytes[10] === 0x56 &&
+    bytes[11] === 0x45
+  );
+}
+
+function writeWavHeader(view, dataByteLength, sampleRate, numChannels = 1) {
+  const writeAscii = (offset, str) => {
+    for (let i = 0; i < str.length; i++) {
+      view.setUint8(offset + i, str.charCodeAt(i));
+    }
+  };
+  const bitsPerSample = 16;
+  const blockAlign = numChannels * (bitsPerSample / 8);
+  const byteRate = sampleRate * blockAlign;
+
+  writeAscii(0, 'RIFF');
+  view.setUint32(4, 36 + dataByteLength, true);
+  writeAscii(8, 'WAVE');
+  writeAscii(12, 'fmt ');
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true); // PCM
+  view.setUint16(22, numChannels, true);
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, byteRate, true);
+  view.setUint16(32, blockAlign, true);
+  view.setUint16(34, bitsPerSample, true);
+  writeAscii(36, 'data');
+  view.setUint32(40, dataByteLength, true);
+}
+
+function wrapPcm16AsWav(pcmBytes, sampleRate, numChannels = 1) {
+  const frameBytes = numChannels * 2;
+  const alignedLen = pcmBytes.byteLength - (pcmBytes.byteLength % frameBytes);
+  const wav = new Uint8Array(44 + alignedLen);
+  const view = new DataView(wav.buffer, wav.byteOffset, wav.byteLength);
+  writeWavHeader(view, alignedLen, sampleRate, numChannels);
+  wav.set(pcmBytes.subarray(0, alignedLen), 44);
+  return wav;
+}
+
+function concatFloat32Chunks(chunks) {
+  let total = 0;
+  for (const c of chunks) total += c.length;
+  const out = new Float32Array(total);
+  let offset = 0;
+  for (const c of chunks) {
+    out.set(c, offset);
+    offset += c.length;
+  }
+  return out;
+}
+
+function downsampleMonoFloat32(samples, inputRate, targetRate = TARGET_ASR_SAMPLE_RATE) {
+  if (!samples.length || !inputRate || inputRate === targetRate) {
+    return samples;
+  }
+  if (inputRate < targetRate) {
+    const ratio = inputRate / targetRate;
+    const outLen = Math.max(1, Math.round(samples.length / ratio));
+    const out = new Float32Array(outLen);
+    for (let i = 0; i < outLen; i++) {
+      const pos = i * ratio;
+      const idx = Math.floor(pos);
+      const frac = pos - idx;
+      const s0 = samples[Math.min(idx, samples.length - 1)];
+      const s1 = samples[Math.min(idx + 1, samples.length - 1)];
+      out[i] = s0 + (s1 - s0) * frac;
+    }
+    return out;
+  }
+  const ratio = inputRate / targetRate;
+  const outLen = Math.max(1, Math.floor(samples.length / ratio));
+  const out = new Float32Array(outLen);
+  let offset = 0;
+  for (let i = 0; i < outLen; i++) {
+    const nextOffset = Math.min(samples.length, Math.round((i + 1) * ratio));
+    let sum = 0;
+    let count = 0;
+    for (let j = offset; j < nextOffset; j++) {
+      sum += samples[j];
+      count++;
+    }
+    out[i] = count > 0 ? sum / count : samples[Math.min(offset, samples.length - 1)];
+    offset = nextOffset;
+  }
+  return out;
+}
+
+function encodeFloat32ToWav(samples, sampleRate = TARGET_ASR_SAMPLE_RATE) {
+  const dataByteLength = samples.length * 2;
+  const wav = new Uint8Array(44 + dataByteLength);
+  const view = new DataView(wav.buffer, wav.byteOffset, wav.byteLength);
+  writeWavHeader(view, dataByteLength, sampleRate, 1);
+  for (let i = 0; i < samples.length; i++) {
+    const clamped = Math.max(-1, Math.min(1, samples[i]));
+    const int16 = clamped < 0 ? Math.round(clamped * 0x8000) : Math.round(clamped * 0x7fff);
+    view.setInt16(44 + i * 2, Math.max(-32768, Math.min(32767, int16)), true);
+  }
+  return wav;
+}
+
+function applyVideoDefaultsFromModel(model) {
+  const eff = model?.effective_params || model?.default_params || {};
+  const setPositive = (id, val) => {
+    const el = document.getElementById(id);
+    const num = Number(val);
+    if (el && Number.isFinite(num) && num > 0) {
+      el.value = String(num);
+    }
+  };
+  if (eff.width !== undefined) setPositive('vid-width', eff.width);
+  if (eff.height !== undefined) setPositive('vid-height', eff.height);
+  if (eff.num_frames !== undefined) setPositive('vid-frames', eff.num_frames);
+  if (eff.steps !== undefined) setPositive('vid-steps', eff.steps);
+  if (eff.fps !== undefined) setPositive('vid-fps', eff.fps);
+}
 
 const visualizer = new ArchitectureVisualizer();
 
@@ -480,6 +654,11 @@ function switchTab(tab) {
     document.getElementById(`studio-${kind}`).classList.toggle('hidden', kind !== tab);
   }
 
+  if (tab === 'video') {
+    // Force re-alignment to the active worker's effective_params when opening/switching to Video.
+    state.videoDefaultsKey = null;
+  }
+
   syncWorkbenchHeaderAndCapabilities(tab);
   const running = activeModelForKind(tab);
   if (running) {
@@ -522,6 +701,18 @@ function syncWorkbenchHeaderAndCapabilities(kind) {
     hint.textContent = asrOnline
       ? 'ASR Worker 当前在线：上传参考音频且 ref_text 留空时，代理将自动调用 ASR 转写并回填。'
       : '提示：ASR Worker 未运行；上传参考音频时请手动填写 ref_text（或先在控制台启动 ASR）。';
+    const ttsTarget = running || state.models.find((m) => m.kind === 'tts') || null;
+    const speedInput = document.getElementById('tts-speed');
+    if (speedInput) {
+      if (isFishDrama3(ttsTarget)) {
+        speedInput.value = '1.0';
+        speedInput.disabled = true;
+        speedInput.title = 'Fish Audio Drama 3 不支持调速，已固定为 1.0';
+      } else {
+        speedInput.disabled = false;
+        speedInput.title = '';
+      }
+    }
   } else if (kind === 'asr') {
     const allowTs = Boolean(running?.capabilities?.word_timestamps ?? true);
     document.getElementById('asr-ts-wrap').classList.toggle('hidden', !allowTs);
@@ -532,11 +723,20 @@ function syncWorkbenchHeaderAndCapabilities(kind) {
     document.getElementById('vid-ref2va-group').classList.toggle('hidden', !ref2va);
     const notice = document.getElementById('vid-cap-notice');
     if (!running) {
-      notice.textContent = '启动视频模型后将按其真实权重 capabilities 开放首尾帧/参考条件。';
+      notice.textContent = '启动视频模型后将按其真实 capabilities 开放支持的能力。';
     } else if (!fl2va && !ref2va) {
-      notice.textContent = '当前权重仅支持 T2AV 文生音视频（未检测到 transformer_ref，FL2VA/Ref2VA 已自动门控关闭）。';
+      notice.textContent = '当前模型仅开放 T2AV 文生音视频（FL2VA 首尾帧 / Ref2VA 参考条件管线尚未启用，已门控关闭以防静默丢输入）。';
     } else {
       notice.textContent = `已解锁扩展能力：${[fl2va ? 'FL2VA 首尾帧' : '', ref2va ? 'Ref2VA 参考图/音' : ''].filter(Boolean).join(' · ')}`;
+    }
+
+    const videoSource = running || state.models.find((m) => m.kind === 'video') || null;
+    const videoKey = videoSource
+      ? `${running ? 'run' : 'idle'}:${videoSource.id}:${running?.status?.pid ?? ''}:${JSON.stringify(videoSource.effective_params || {})}`
+      : null;
+    if (videoSource && videoKey !== state.videoDefaultsKey) {
+      applyVideoDefaultsFromModel(videoSource);
+      state.videoDefaultsKey = videoKey;
     }
   }
 }
@@ -665,9 +865,9 @@ async function sendChatMessage() {
         model: active.id,
         stream: true,
         messages: messagesPayload,
-        temperature: Number(document.getElementById('chat-temp').value) || 0.7,
-        top_p: Number(document.getElementById('chat-top-p').value) || 0.9,
-        max_tokens: Number(document.getElementById('chat-max-tokens').value) || 1024,
+        temperature: parseFiniteNumber(document.getElementById('chat-temp').value, 0.7),
+        top_p: parseFiniteNumber(document.getElementById('chat-top-p').value, 0.9),
+        max_tokens: parsePositiveNumber(document.getElementById('chat-max-tokens').value, 1024),
       }),
     });
     if (!resp.ok) {
@@ -751,10 +951,10 @@ async function generateImage() {
     model: active.id,
     prompt,
     negative_prompt: document.getElementById('img-neg-prompt').value.trim() || undefined,
-    width: Number(document.getElementById('img-width').value) || 1024,
-    height: Number(document.getElementById('img-height').value) || 1024,
-    steps: Number(document.getElementById('img-steps').value) || 4,
-    guidance: Number(document.getElementById('img-guidance').value) || 1.0,
+    width: parsePositiveNumber(document.getElementById('img-width').value, 1024),
+    height: parsePositiveNumber(document.getElementById('img-height').value, 1024),
+    steps: parsePositiveNumber(document.getElementById('img-steps').value, 4),
+    guidance: parseFiniteNumber(document.getElementById('img-guidance').value, 1.0),
   };
   const seedVal = document.getElementById('img-seed').value.trim();
   if (seedVal !== '') body.seed = Number(seedVal);
@@ -762,7 +962,7 @@ async function generateImage() {
   const refFile = document.getElementById('img-ref-file').files?.[0];
   if (refFile) {
     body.image_b64 = stripDataUrlPrefix(await fileToDataUrl(refFile));
-    body.image_strength = Number(document.getElementById('img-strength').value) || 0.65;
+    body.image_strength = parseFiniteNumber(document.getElementById('img-strength').value, 0.65);
   }
 
   const genBtn = document.getElementById('img-generate-btn');
@@ -811,6 +1011,11 @@ async function generateTts() {
   const refFile = document.getElementById('tts-ref-audio').files?.[0];
   const refText = document.getElementById('tts-ref-text').value.trim();
   const format = document.getElementById('tts-format').value;
+  const isPcm = format === 'pcm';
+  const speedVal = isFishDrama3(active)
+    ? 1.0
+    : parsePositiveNumber(document.getElementById('tts-speed').value, 1.0);
+  const tempVal = parseFiniteNumber(document.getElementById('tts-temp').value, 0.7);
 
   const genBtn = document.getElementById('tts-generate-btn');
   const cancelBtn = document.getElementById('tts-cancel-btn');
@@ -824,23 +1029,26 @@ async function generateTts() {
       const form = new FormData();
       form.append('model', active.id);
       form.append('input', text);
-      form.append('speed', document.getElementById('tts-speed').value || '1.0');
-      form.append('temperature', document.getElementById('tts-temp').value || '0.7');
+      form.append('speed', String(speedVal));
+      form.append('temperature', String(tempVal));
       form.append('response_format', format);
+      if (isPcm) form.append('stream', 'true');
       form.append('ref_audio', refFile, refFile.name);
       if (refText) form.append('ref_text', refText);
       resp = await fetch('/proxy/tts/v1/audio/speech', { method: 'POST', body: form });
     } else {
+      const jsonPayload = {
+        model: active.id,
+        input: text,
+        speed: speedVal,
+        temperature: tempVal,
+        response_format: format,
+      };
+      if (isPcm) jsonPayload.stream = true;
       resp = await fetch('/proxy/tts/v1/audio/speech', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          model: active.id,
-          input: text,
-          speed: Number(document.getElementById('tts-speed').value) || 1.0,
-          temperature: Number(document.getElementById('tts-temp').value) || 0.7,
-          response_format: format,
-        }),
+        body: JSON.stringify(jsonPayload),
       });
     }
 
@@ -859,13 +1067,46 @@ async function generateTts() {
       autoBox.classList.remove('hidden');
     }
 
-    const blob = await resp.blob();
-    const url = URL.createObjectURL(blob);
+    const rawBytes = new Uint8Array(await resp.arrayBuffer());
+    const respContentType = (resp.headers.get('content-type') || '').toLowerCase();
+    const srHeader = Number(resp.headers.get('x-audio-sample-rate'));
+    const sampleRate = Number.isFinite(srHeader) && srHeader > 0 ? Math.round(srHeader) : 44100;
+    const isRawPcm = (isPcm || respContentType.includes('audio/pcm')) && !hasWavRiffHeader(rawBytes);
+
+    if (state.ttsPlayUrl) {
+      URL.revokeObjectURL(state.ttsPlayUrl);
+      state.ttsPlayUrl = null;
+    }
+    if (state.ttsDownloadUrl) {
+      URL.revokeObjectURL(state.ttsDownloadUrl);
+      state.ttsDownloadUrl = null;
+    }
+
     const player = document.getElementById('tts-audio-player');
-    player.src = url;
-    document.getElementById('tts-download-link').href = url;
+    const dlLink = document.getElementById('tts-download-link');
+
+    if (isRawPcm) {
+      const wavBytes = wrapPcm16AsWav(rawBytes, sampleRate, 1);
+      const playBlob = new Blob([wavBytes], { type: 'audio/wav' });
+      const pcmBlob = new Blob([rawBytes], { type: 'audio/pcm' });
+      state.ttsPlayUrl = URL.createObjectURL(playBlob);
+      state.ttsDownloadUrl = URL.createObjectURL(pcmBlob);
+      player.src = state.ttsPlayUrl;
+      dlLink.href = state.ttsDownloadUrl;
+      dlLink.download = 'rumlx-speech.pcm';
+      dlLink.textContent = '下载 PCM';
+    } else {
+      const wavBlob = new Blob([rawBytes], { type: 'audio/wav' });
+      state.ttsPlayUrl = URL.createObjectURL(wavBlob);
+      player.src = state.ttsPlayUrl;
+      dlLink.href = state.ttsPlayUrl;
+      dlLink.download = 'rumlx-speech.wav';
+      dlLink.textContent = '下载 WAV';
+    }
+
+    const formatTag = isRawPcm ? `PCM16 ${sampleRate} Hz · ` : '';
     document.getElementById('tts-result-meta').textContent =
-      `${(blob.size / 1024).toFixed(1)} KiB · ${((performance.now() - t0) / 1000).toFixed(2)}s`;
+      `${formatTag}${(rawBytes.byteLength / 1024).toFixed(1)} KiB · ${((performance.now() - t0) / 1000).toFixed(2)}s`;
     document.getElementById('tts-result-box').classList.remove('hidden');
     player.play().catch(() => {});
   } catch (err) {
@@ -892,7 +1133,7 @@ async function runAsr() {
 
   try {
     const form = new FormData();
-    form.append('file', state.asrAudioFile, state.asrAudioFile.name || 'recording.webm');
+    form.append('file', state.asrAudioFile, state.asrAudioFile.name || 'mic-recording.wav');
     form.append('model', active.id);
     form.append('language', document.getElementById('asr-language').value);
     form.append('transcript_mode', document.getElementById('asr-mode').value);
@@ -926,28 +1167,133 @@ async function runAsr() {
 
 async function toggleMicRecording() {
   const btn = document.getElementById('asr-record-btn');
-  if (state.asrRecorder && state.asrRecorder.state === 'recording') {
-    state.asrRecorder.stop();
+  if (state.asrRecording) {
+    const rec = state.asrRecording;
+    state.asrRecording = null;
     btn.textContent = '开始录音';
+    try {
+      rec.source.disconnect();
+      rec.processor.disconnect();
+      rec.muteGain.disconnect();
+    } catch {
+      // ignore disconnect errors
+    }
+    rec.stream.getTracks().forEach((t) => t.stop());
+    if (rec.workletUrl) {
+      URL.revokeObjectURL(rec.workletUrl);
+    }
+    try {
+      await rec.audioCtx.close();
+    } catch {
+      // ignore close errors
+    }
+
+    const monoRaw = concatFloat32Chunks(rec.chunks);
+    const pcm16k = downsampleMonoFloat32(monoRaw, rec.sampleRate, TARGET_ASR_SAMPLE_RATE);
+    if (!pcm16k.length) {
+      toast('未采集到有效音频，请重试', 'err');
+      document.getElementById('asr-file-name').textContent = '未选择音频';
+      return;
+    }
+
+    const wavBytes = encodeFloat32ToWav(pcm16k, TARGET_ASR_SAMPLE_RATE);
+    const blob = new Blob([wavBytes], { type: 'audio/wav' });
+    state.asrAudioFile = new File([blob], 'mic-recording.wav', { type: 'audio/wav' });
+    const durationSecs = pcm16k.length / TARGET_ASR_SAMPLE_RATE;
+    document.getElementById('asr-file-name').textContent =
+      `mic-recording.wav (${durationSecs.toFixed(1)}s · 16 kHz · ${(blob.size / 1024).toFixed(1)} KiB)`;
     return;
   }
+
+  let stream = null;
+  let audioCtx = null;
+  let workletUrl = null;
   try {
-    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-    state.asrChunks = [];
-    const rec = new MediaRecorder(stream);
-    rec.ondataavailable = (e) => {
-      if (e.data.size > 0) state.asrChunks.push(e.data);
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtx || !navigator.mediaDevices?.getUserMedia) {
+      throw new Error('当前浏览器不支持 AudioContext 麦克风录音');
+    }
+    stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    audioCtx = new AudioCtx();
+    if (audioCtx.state === 'suspended') {
+      await audioCtx.resume();
+    }
+
+    const source = audioCtx.createMediaStreamSource(stream);
+    const muteGain = audioCtx.createGain();
+    muteGain.gain.value = 0;
+    const chunks = [];
+
+    let processor = null;
+    if (audioCtx.audioWorklet && typeof AudioWorkletNode !== 'undefined') {
+      try {
+        const modBlob = new Blob([MIC_CAPTURE_WORKLET_CODE], { type: 'application/javascript' });
+        workletUrl = URL.createObjectURL(modBlob);
+        await audioCtx.audioWorklet.addModule(workletUrl);
+        processor = new AudioWorkletNode(audioCtx, 'rumlx-pcm-capture', {
+          numberOfInputs: 1,
+          numberOfOutputs: 1,
+          channelCount: 1,
+        });
+        processor.port.onmessage = (ev) => {
+          if (ev.data instanceof Float32Array && ev.data.length > 0) {
+            chunks.push(ev.data);
+          }
+        };
+      } catch {
+        if (workletUrl) {
+          URL.revokeObjectURL(workletUrl);
+          workletUrl = null;
+        }
+        processor = null;
+      }
+    }
+
+    if (!processor) {
+      // Cross-browser fallback (Chrome / Firefox / Safari) when AudioWorklet is unavailable.
+      const scriptNode = audioCtx.createScriptProcessor(4096, 1, 1);
+      scriptNode.onaudioprocess = (ev) => {
+        const inBuf = ev.inputBuffer;
+        const frames = inBuf.length;
+        const chCount = inBuf.numberOfChannels;
+        if (frames <= 0 || chCount <= 0) return;
+        const mono = new Float32Array(frames);
+        if (chCount === 1) {
+          mono.set(inBuf.getChannelData(0));
+        } else {
+          for (let c = 0; c < chCount; c++) {
+            const ch = inBuf.getChannelData(c);
+            for (let i = 0; i < frames; i++) mono[i] += ch[i];
+          }
+          const inv = 1 / chCount;
+          for (let i = 0; i < frames; i++) mono[i] *= inv;
+        }
+        chunks.push(mono);
+      };
+      processor = scriptNode;
+    }
+
+    source.connect(processor);
+    processor.connect(muteGain);
+    muteGain.connect(audioCtx.destination);
+
+    state.asrRecording = {
+      stream,
+      audioCtx,
+      source,
+      processor,
+      muteGain,
+      workletUrl,
+      chunks,
+      sampleRate: audioCtx.sampleRate,
     };
-    rec.onstop = () => {
-      stream.getTracks().forEach((t) => t.stop());
-      const blob = new Blob(state.asrChunks, { type: rec.mimeType || 'audio/webm' });
-      state.asrAudioFile = new File([blob], 'mic-recording.webm', { type: blob.type });
-      document.getElementById('asr-file-name').textContent = `录音完成 (${(blob.size / 1024).toFixed(1)} KiB)`;
-    };
-    state.asrRecorder = rec;
-    rec.start();
     btn.textContent = '停止录音';
+    document.getElementById('asr-file-name').textContent =
+      `录音中 (PCM ${audioCtx.sampleRate} Hz → 16 kHz RIFF WAV)...`;
   } catch (err) {
+    if (workletUrl) URL.revokeObjectURL(workletUrl);
+    if (stream) stream.getTracks().forEach((t) => t.stop());
+    if (audioCtx) audioCtx.close().catch(() => {});
     toast(`无法访问麦克风: ${err.message}`, 'err');
   }
 }
@@ -963,14 +1309,21 @@ async function generateVideo() {
   const errBox = document.getElementById('vid-error-box');
   errBox.classList.add('hidden');
 
+  const eff = active.effective_params || {};
+  const fallbackWidth = parsePositiveNumber(eff.width, 768);
+  const fallbackHeight = parsePositiveNumber(eff.height, 448);
+  const fallbackFrames = parsePositiveNumber(eff.num_frames, 49);
+  const fallbackSteps = parsePositiveNumber(eff.steps, 4);
+  const fallbackFps = parsePositiveNumber(eff.fps, 24);
+
   const payload = {
     model: active.id,
     prompt,
-    width: Number(document.getElementById('vid-width').value) || 768,
-    height: Number(document.getElementById('vid-height').value) || 448,
-    num_frames: Number(document.getElementById('vid-frames').value) || 49,
-    steps: Number(document.getElementById('vid-steps').value) || 4,
-    fps: Number(document.getElementById('vid-fps').value) || 16,
+    width: parsePositiveNumber(document.getElementById('vid-width').value, fallbackWidth),
+    height: parsePositiveNumber(document.getElementById('vid-height').value, fallbackHeight),
+    num_frames: parsePositiveNumber(document.getElementById('vid-frames').value, fallbackFrames),
+    steps: parsePositiveNumber(document.getElementById('vid-steps').value, fallbackSteps),
+    fps: parsePositiveNumber(document.getElementById('vid-fps').value, fallbackFps),
   };
   const seedVal = document.getElementById('vid-seed').value.trim();
   if (seedVal !== '') payload.seed = Number(seedVal);

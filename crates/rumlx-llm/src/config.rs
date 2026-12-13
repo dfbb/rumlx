@@ -447,8 +447,7 @@ impl LlmFactory {
 
         let metal_wired_bytes = resident_weights_bytes.saturating_add(kv_reserve);
         // Host RSS includes tokenizer tables (~256 MiB), MLX graph buffers, and mmap page cache slack.
-        let host_overhead_bytes = 512 * MIB;
-        let hard_ram_cap_bytes = metal_wired_bytes.saturating_add(host_overhead_bytes);
+        let hard_ram_cap_bytes = metal_wired_bytes.saturating_add(HOST_OVERHEAD_BYTES);
 
         let budget = MemoryBudget {
             resident_weights_bytes,
@@ -458,6 +457,94 @@ impl LlmFactory {
         };
 
         Ok((resolved_mode, budget))
+    }
+}
+
+/// Fixed DeltaNet recurrent + conv state memory reserved per concurrent request slot.
+pub const DELTANET_STATE_PER_SLOT_BYTES: u64 = 64 * MIB;
+/// Base activation / Metal scratchpad workspace reserved for active inference.
+pub const BASE_ACTIVATION_SCRATCH_BYTES: u64 = 1536 * MIB;
+/// Host RSS overhead (tokenizer tables, MLX graph buffers, mmap slack).
+pub const HOST_OVERHEAD_BYTES: u64 = 512 * MIB;
+/// QSA Lightning Indexer block-key cache bytes per token across all full-attention layers.
+pub const INDEXER_BYTES_PER_TOKEN: u64 = 640;
+
+/// Per-token KV cache bytes across all 11 full-attention layers (10 QSA + 1 MTP) for Qwen4-35B.
+pub const fn kv_bytes_per_token(kv_bits: Option<i32>) -> u64 {
+    match kv_bits {
+        Some(4) => 6_656,
+        Some(8) => 12_288,
+        _ => 22_528,
+    }
+}
+
+/// Combined per-token KV + QSA Lightning Indexer bytes for one active request slot.
+pub const fn per_token_kv_indexer_bytes(kv_bits: Option<i32>) -> u64 {
+    kv_bytes_per_token(kv_bits) + INDEXER_BYTES_PER_TOKEN
+}
+
+/// Application-level memory budget split enforced inside `memory_cap_bytes`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RuntimeMemoryPlan {
+    /// Total active reserve: `resident_weights + workspace + concurrent * (deltanet + max_context * per_tok)`.
+    pub active_reserve_bytes: u64,
+    /// Hard byte cap granted to [`crate::PrefixCachePool`] from remaining headroom.
+    pub prefix_cache_max_bytes: u64,
+    /// Effective `max_context` after clamping to fit inside `memory_cap_bytes`.
+    pub effective_max_context: usize,
+}
+
+/// Enforces `memory_cap_bytes` at the application layer:
+/// 1. Explicitly accounts for `resident_weights_bytes`, host/activation workspace, DeltaNet
+///    recurrent states, and `max_concurrent_requests * max_context * per_token_kv_indexer_bytes`.
+/// 2. Clamps `eff.max_context` (aligned to block-16 when `>= 16`) so active slots fit within
+///    `memory_cap_bytes`.
+/// 3. Computes `prefix_cache_max_bytes` strictly from the remaining headroom so
+///    `active_reserve_bytes + prefix_cache_max_bytes <= memory_cap_bytes`.
+pub fn plan_runtime_memory_caps(
+    eff: &mut LlmEffectiveParams,
+    resident_weights_bytes: u64,
+    memory_cap_bytes: u64,
+) -> RuntimeMemoryPlan {
+    let per_tok = per_token_kv_indexer_bytes(eff.kv_bits);
+    let concurrent = eff.max_concurrent_requests.max(1) as u64;
+    let workspace_fixed = BASE_ACTIVATION_SCRATCH_BYTES
+        .saturating_add(HOST_OVERHEAD_BYTES)
+        .saturating_add(concurrent.saturating_mul(DELTANET_STATE_PER_SLOT_BYTES));
+    let fixed_base = resident_weights_bytes.saturating_add(workspace_fixed);
+
+    if memory_cap_bytes > 0 {
+        let remaining_for_kv = memory_cap_bytes.saturating_sub(fixed_base);
+        let per_ctx_tok_all = concurrent.saturating_mul(per_tok).max(1);
+        let max_fit_ctx = (remaining_for_kv / per_ctx_tok_all) as usize;
+        let clamped_fit = if max_fit_ctx >= 16 {
+            (max_fit_ctx / 16) * 16
+        } else {
+            max_fit_ctx.max(1)
+        };
+        if eff.max_context > clamped_fit {
+            eff.max_context = clamped_fit;
+        }
+    }
+
+    let active_kv_bytes = concurrent
+        .saturating_mul(eff.max_context as u64)
+        .saturating_mul(per_tok);
+    let active_reserve_bytes = fixed_base.saturating_add(active_kv_bytes);
+
+    let prefix_cache_max_bytes = if memory_cap_bytes > 0 {
+        let headroom = memory_cap_bytes.saturating_sub(active_reserve_bytes);
+        eff.prefix_cache_max_bytes
+            .unwrap_or(headroom / 2)
+            .min(headroom)
+    } else {
+        eff.prefix_cache_max_bytes.unwrap_or(0)
+    };
+
+    RuntimeMemoryPlan {
+        active_reserve_bytes,
+        prefix_cache_max_bytes,
+        effective_max_context: eff.max_context,
     }
 }
 
@@ -471,28 +558,21 @@ impl LlmFactory {
 /// - 30 DeltaNet states (F32 `[32, 128, 128]`): ~60 MiB/slot
 /// - Base activation scratch + prefix cache reserve: ~1.5 GiB (scaled up when memory allows)
 pub fn estimate_kv_and_runtime_workspace_bytes(eff: &LlmEffectiveParams) -> u64 {
-    let kv_bytes_per_token: u64 = match eff.kv_bits {
-        Some(4) => 6_656,
-        Some(8) => 12_288,
-        _ => 22_528,
-    };
-    let indexer_bytes_per_token: u64 = 640;
-    let deltanet_state_per_slot: u64 = 64 * MIB;
+    let per_tok = per_token_kv_indexer_bytes(eff.kv_bits);
     let per_slot_kv = (eff.max_context as u64)
-        .saturating_mul(kv_bytes_per_token + indexer_bytes_per_token)
-        .saturating_add(deltanet_state_per_slot);
+        .saturating_mul(per_tok)
+        .saturating_add(DELTANET_STATE_PER_SLOT_BYTES);
 
     let concurrent = eff.max_concurrent_requests.max(1) as u64;
     let active_kv_total = per_slot_kv.saturating_mul(concurrent);
 
     // Activation scratch + bounded prefix cache reserve (at least 1.5 GiB).
-    let base_scratch = 1536 * MIB;
     let prefix_reserve = eff
         .prefix_cache_max_bytes
         .unwrap_or_else(|| per_slot_kv.min(2 * GIB));
 
     active_kv_total
-        .saturating_add(base_scratch)
+        .saturating_add(BASE_ACTIVATION_SCRATCH_BYTES)
         .saturating_add(prefix_reserve)
 }
 

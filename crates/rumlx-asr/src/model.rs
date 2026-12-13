@@ -7,7 +7,10 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-use rumlx_audio_io::{compute_log_mel_spectrogram, decode_audio_bytes, resample_mono, to_mono};
+use rumlx_audio_io::{
+    AudioIoError, compute_log_mel_spectrogram, decode_audio_bytes_mono_bounded_for_target,
+    decode_audio_vec_mono_bounded_for_target, into_resampled_mono,
+};
 use rumlx_core::{ModelGraphSpec, TraceRegistry};
 use rumlx_mlx::{Dtype, MlxArray, SafetensorsLoader, eval, ops};
 use serde::{Deserialize, Serialize};
@@ -17,8 +20,8 @@ use crate::alignment::{
     AlignmentHeads, WordAligner, WordTimestamp, is_chinese_or_japanese_script,
 };
 use crate::config::{
-    AsrError, AsrGraphNodes, CohereAsrConfig, ProcessorSettings, SUPPORTED_LANGUAGES,
-    SUPPORTED_TRANSCRIPT_MODES, build_asr_graph_spec,
+    AsrError, AsrGraphNodes, CohereAsrConfig, DEFAULT_MAX_AUDIO_MONO_SAMPLES, ProcessorSettings,
+    SUPPORTED_LANGUAGES, SUPPORTED_TRANSCRIPT_MODES, build_asr_graph_spec,
 };
 use crate::conformer::ConformerEncoder;
 use crate::decoder::CohereDecoder;
@@ -219,6 +222,44 @@ pub fn join_segment_texts(segments: &[TranscriptSegment], language: &str) -> Str
     }
 }
 
+/// Decodes compressed/raw audio bytes directly to mono with a hard sample-count bound and
+/// resamples to `target_sample_rate` (zero extra copy when the source rate already matches).
+///
+/// Rejects oversized audio during `symphonia` packet decoding before allocating unbounded buffers.
+pub fn decode_and_resample_asr_audio(
+    audio_bytes: &[u8],
+    hint_ext: Option<&str>,
+    target_sample_rate: u32,
+    max_mono_samples: usize,
+) -> Result<Vec<f32>, AsrError> {
+    let (mono, source_sr) = decode_audio_bytes_mono_bounded_for_target(
+        audio_bytes,
+        hint_ext,
+        target_sample_rate,
+        max_mono_samples,
+        max_mono_samples,
+    )?;
+    Ok(into_resampled_mono(mono, source_sr, target_sample_rate)?)
+}
+
+/// Owned-buffer counterpart of [`decode_and_resample_asr_audio`] avoiding a duplicate copy of the
+/// encoded input payload and releasing it immediately once decoding finishes.
+pub fn decode_and_resample_asr_audio_owned(
+    audio_bytes: Vec<u8>,
+    hint_ext: Option<&str>,
+    target_sample_rate: u32,
+    max_mono_samples: usize,
+) -> Result<Vec<f32>, AsrError> {
+    let (mono, source_sr) = decode_audio_vec_mono_bounded_for_target(
+        audio_bytes,
+        hint_ext,
+        target_sample_rate,
+        max_mono_samples,
+        max_mono_samples,
+    )?;
+    Ok(into_resampled_mono(mono, source_sr, target_sample_rate)?)
+}
+
 /// Loaded Cohere Transcribe 2.0 (`cohere_asr_v2`) inference model.
 ///
 /// Owns all MLX weight arrays (`Send`, executed on a dedicated single GPU thread in production).
@@ -232,6 +273,7 @@ pub struct CohereAsrModel {
     pub aligner: Option<WordAligner>,
     pub graph_spec: ModelGraphSpec,
     pub graph_nodes: AsrGraphNodes,
+    pub max_audio_samples: usize,
 }
 
 impl CohereAsrModel {
@@ -277,7 +319,13 @@ impl CohereAsrModel {
             aligner,
             graph_spec,
             graph_nodes,
+            max_audio_samples: DEFAULT_MAX_AUDIO_MONO_SAMPLES,
         })
+    }
+
+    pub fn with_max_audio_samples(mut self, max_audio_samples: usize) -> Self {
+        self.max_audio_samples = max_audio_samples.max(1);
+        self
     }
 
     pub fn supports_word_timestamps(&self) -> bool {
@@ -297,8 +345,9 @@ impl CohereAsrModel {
         )
     }
 
-    /// Decodes compressed/raw audio bytes via pure-Rust `rumlx-audio-io`, resamples to 16 kHz mono,
-    /// and transcribes the full recording.
+    /// Decodes compressed/raw audio bytes via pure-Rust `rumlx-audio-io` with strict bounded
+    /// in-place mono decoding, resamples to 16 kHz mono (zero-copy when already 16 kHz),
+    /// and transcribes the recording.
     pub fn transcribe_bytes(
         &self,
         audio_bytes: &[u8],
@@ -308,9 +357,32 @@ impl CohereAsrModel {
         cancel: Option<&AtomicBool>,
         progress_cb: Option<&dyn Fn(usize, usize)>,
     ) -> Result<TranscriptionOutput, AsrError> {
-        let decoded = decode_audio_bytes(audio_bytes, hint_ext)?;
-        let mono = to_mono(&decoded);
-        let mono_16k = resample_mono(&mono, decoded.sample_rate, self.processor.sample_rate)?;
+        let mono_16k = decode_and_resample_asr_audio(
+            audio_bytes,
+            hint_ext,
+            self.processor.sample_rate,
+            self.max_audio_samples,
+        )?;
+        self.transcribe_mono_16k(&mono_16k, opts, trace, cancel, progress_cb)
+    }
+
+    /// Owned-buffer counterpart of [`Self::transcribe_bytes`] avoiding a duplicate copy of the
+    /// encoded input payload and releasing it before resampling and Conformer execution.
+    pub fn transcribe_owned_bytes(
+        &self,
+        audio_bytes: Vec<u8>,
+        hint_ext: Option<&str>,
+        opts: &TranscribeOptions,
+        trace: Option<&TraceRegistry>,
+        cancel: Option<&AtomicBool>,
+        progress_cb: Option<&dyn Fn(usize, usize)>,
+    ) -> Result<TranscriptionOutput, AsrError> {
+        let mono_16k = decode_and_resample_asr_audio_owned(
+            audio_bytes,
+            hint_ext,
+            self.processor.sample_rate,
+            self.max_audio_samples,
+        )?;
         self.transcribe_mono_16k(&mono_16k, opts, trace, cancel, progress_cb)
     }
 
@@ -323,6 +395,13 @@ impl CohereAsrModel {
         cancel: Option<&AtomicBool>,
         progress_cb: Option<&dyn Fn(usize, usize)>,
     ) -> Result<TranscriptionOutput, AsrError> {
+        if mono_16k.len() > self.max_audio_samples {
+            return Err(AsrError::AudioIo(AudioIoError::DurationLimitExceeded {
+                actual_samples: mono_16k.len(),
+                max_samples: self.max_audio_samples,
+                sample_rate: self.processor.sample_rate,
+            }));
+        }
         let language = validate_language(Some(&opts.language))?;
         let transcript_mode = validate_transcript_mode(Some(&opts.transcript_mode), "clean")?;
         if opts.max_tokens == 0 {

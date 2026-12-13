@@ -740,3 +740,153 @@ fn test_doctor_and_models_cli_subcommands() {
     let list: Value = serde_json::from_slice(&models_out.stdout).expect("valid models json");
     assert_eq!(list.as_array().unwrap().len(), 6);
 }
+
+#[tokio::test]
+async fn test_sigterm_control_plane_exits_within_2s_with_active_trace_sse() {
+    let mut h = ServeHarness::start().await;
+
+    // 1. Start mock LLM worker.
+    let llm_start: Value = h
+        .client
+        .post(format!("{}/api/models/Mock-Qwen4-Alpha/start", h.base_url))
+        .json(&json!({}))
+        .send()
+        .await
+        .expect("start LLM")
+        .json()
+        .await
+        .expect("parse LLM start");
+    assert_eq!(llm_start["status"]["state"], "running");
+    let llm_pid = llm_start["status"]["pid"].as_u64().unwrap() as u32;
+    assert!(process_alive(llm_pid));
+
+    // 2. Open long-lived `/proxy/llm/api/trace/stream` SSE connection and read the initial snapshot.
+    let sse_client = reqwest::Client::new();
+    let sse_resp = sse_client
+        .get(format!("{}/proxy/llm/api/trace/stream", h.base_url))
+        .send()
+        .await
+        .expect("connect /proxy/llm/api/trace/stream");
+    assert_eq!(sse_resp.status(), 200);
+    let mut sse_stream = sse_resp.bytes_stream();
+    let first_chunk = tokio::time::timeout(Duration::from_secs(2), sse_stream.next())
+        .await
+        .expect("timeout waiting for initial SSE frame")
+        .expect("SSE stream ended prematurely")
+        .expect("SSE chunk error");
+    let first_text = String::from_utf8_lossy(&first_chunk);
+    assert!(
+        first_text.contains("data:") && first_text.contains("snapshot"),
+        "expected initial SSE snapshot frame, got: {first_text:?}"
+    );
+
+    // 3. Keep `sse_stream` OPEN and send real `SIGTERM` to `rumlx serve`!
+    let mut serve_child = h.child.take().expect("serve child");
+    let serve_pid = serve_child.id();
+    let sigterm_at = Instant::now();
+    // SAFETY: sending SIGTERM to our test child `rumlx serve`.
+    unsafe {
+        libc::kill(serve_pid as libc::pid_t, libc::SIGTERM);
+    }
+
+    let deadline = sigterm_at + Duration::from_secs(2);
+    let mut serve_status = None;
+    while Instant::now() < deadline {
+        if let Ok(Some(st)) = serve_child.try_wait() {
+            serve_status = Some(st);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let elapsed = sigterm_at.elapsed();
+    if serve_status.is_none() {
+        let _ = serve_child.kill();
+    }
+    let _ = serve_child.wait();
+    if process_alive(llm_pid) {
+        unsafe { libc::kill(llm_pid as libc::pid_t, libc::SIGKILL) };
+    }
+    drop(sse_stream);
+
+    assert!(
+        serve_status.is_some(),
+        "control plane hung on SIGTERM while /proxy/llm/api/trace/stream was open (waited {elapsed:?})"
+    );
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "control plane SIGTERM with active SSE took {elapsed:?}, expected < 2s"
+    );
+    assert!(
+        !process_alive(llm_pid),
+        "LLM worker pid={llm_pid} must also be stopped when control plane exits on SIGTERM"
+    );
+}
+
+#[tokio::test]
+async fn test_mock_tts_pcm_stream_header_and_fish_drama3_speed_validation() {
+    let h = ServeHarness::start().await;
+
+    let tts_start: Value = h
+        .client
+        .post(format!("{}/api/models/Mock-Fish-Drama3/start", h.base_url))
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(tts_start["status"]["state"], "running");
+
+    // 1. Non-1.0 speed on FishDrama3 must return 400 unsupported_speed.
+    let bad_speed = h
+        .client
+        .post(format!("{}/proxy/tts/v1/audio/speech", h.base_url))
+        .json(&json!({
+            "model": "Mock-Fish-Drama3",
+            "input": "hello",
+            "speed": 1.25,
+            "response_format": "wav"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_speed.status(), 400);
+    let bad_json: Value = bad_speed.json().await.unwrap();
+    assert_eq!(bad_json["error"]["code"], "unsupported_speed");
+
+    // 2. PCM streaming request returns audio/pcm + x-audio-sample-rate + raw PCM16 (no RIFF header).
+    let pcm_resp = h
+        .client
+        .post(format!("{}/proxy/tts/v1/audio/speech", h.base_url))
+        .json(&json!({
+            "model": "Mock-Fish-Drama3",
+            "input": "hello pcm",
+            "speed": 1.0,
+            "response_format": "pcm",
+            "stream": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pcm_resp.status(), 200);
+    assert_eq!(
+        pcm_resp
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok()),
+        Some("audio/pcm")
+    );
+    assert_eq!(
+        pcm_resp
+            .headers()
+            .get("x-audio-sample-rate")
+            .and_then(|v| v.to_str().ok()),
+        Some("24000")
+    );
+    let pcm_bytes = pcm_resp.bytes().await.unwrap();
+    assert!(!pcm_bytes.is_empty());
+    assert_eq!(pcm_bytes.len() % 2, 0);
+    assert!(!pcm_bytes.starts_with(b"RIFF"));
+}

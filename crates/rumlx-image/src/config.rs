@@ -125,8 +125,8 @@ impl QuantizeOption {
 ///
 /// Aligns with `docs/superpowers/specs/2026-12-12-rumlx-architecture-design.md` §6.2:
 /// - `>= 48 GiB` RAM: [`TextEncoderPolicy::Resident`] (keep resident for maximum speed)
-/// - `32..48 GiB` RAM (32–36 GB Macs): [`TextEncoderPolicy::UnloadAfterEncode`] (free BF16 text encoder after prompt encoding)
-/// - `< 32 GiB` RAM (≤24 GB Macs): [`TextEncoderPolicy::SsdLayerStream`] (layer-by-layer streaming from safetensors, aligned with `mflux` `Streamer(cycle=False)`)
+/// - `32..48 GiB` RAM (32–36 GB Macs): [`TextEncoderPolicy::UnloadAfterEncode`] (stream BF16 text encoder layers on cache miss and clear MLX caches after prompt encoding while DiT + VAE remain resident)
+/// - `< 32 GiB` RAM (≤24 GB Macs): [`TextEncoderPolicy::SsdLayerStream`] (layer-by-layer streaming from safetensors with tighter workspace/cache caps, aligned with `mflux` `Streamer(cycle=False)`)
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TextEncoderPolicy {
@@ -544,6 +544,7 @@ pub struct ImageRuntimeOptions {
     pub default_guidance: f32,
     pub low_memory_vae: bool,
     pub prompt_cache_capacity: usize,
+    pub max_in_flight: usize,
 }
 
 impl ImageRuntimeOptions {
@@ -557,12 +558,12 @@ impl ImageRuntimeOptions {
         let default_width = params
             .get("width")
             .and_then(Value::as_u64)
-            .map(|v| (v as u32).max(64) / 16 * 16)
+            .map(|v| normalize_image_dimension(v.min(u32::MAX as u64) as u32))
             .unwrap_or(1024);
         let default_height = params
             .get("height")
             .and_then(Value::as_u64)
-            .map(|v| (v as u32).max(64) / 16 * 16)
+            .map(|v| normalize_image_dimension(v.min(u32::MAX as u64) as u32))
             .unwrap_or(1024);
         let default_steps = params
             .get("steps")
@@ -583,6 +584,11 @@ impl ImageRuntimeOptions {
             .and_then(Value::as_u64)
             .map(|v| (v as usize).max(1))
             .unwrap_or(16);
+        let max_in_flight = params
+            .get("max_in_flight")
+            .and_then(Value::as_u64)
+            .map(|v| (v as usize).clamp(1, 4))
+            .unwrap_or(1);
 
         Ok(Self {
             quantize,
@@ -593,6 +599,7 @@ impl ImageRuntimeOptions {
             default_guidance,
             low_memory_vae,
             prompt_cache_capacity,
+            max_in_flight,
         })
     }
 }
@@ -680,10 +687,69 @@ const DIT_BF16_BYTES: u64 = 13_600 * MIB;
 const VAE_RESIDENT_BYTES: u64 = 700 * MIB;
 /// Spec §6.2 unquantized Qwen3-VL-8B text encoder BF16 budget (~15.8 GiB, `skip_quantization = true`).
 const TEXT_ENC_BF16_RESIDENT_BYTES: u64 = 15_800 * MIB;
-/// Language-model-only BF16 footprint loaded transiently during `UnloadAfterEncode` (14.10 GiB LM + overhead).
-const TEXT_ENC_BF16_STAGED_BYTES: u64 = 14_500 * MIB;
 /// Single-layer SSD streaming footprint: `embed_tokens` (~1.16 GiB) + 1 active decoder layer (~0.36 GiB).
 const TEXT_ENC_STREAM_WORKING_BYTES: u64 = 1_550 * MIB;
+
+/// Normalizes a spatial dimension to `[64, 4096]` aligned down to a multiple of `16`.
+pub const fn normalize_image_dimension(raw: u32) -> u32 {
+    let clamped = if raw < 64 {
+        64
+    } else if raw > 4096 {
+        4096
+    } else {
+        raw
+    };
+    (clamped / 16) * 16
+}
+
+/// Estimates peak runtime workspace bytes (attention/MLP activations + strip-decoded VAE buffers)
+/// for a given [`TextEncoderPolicy`] and `(width, height)`.
+///
+/// Shared identically by startup admission ([`ImageFactory::plan_budget`]) and request-time
+/// validation (`POST /v1/images/generations`) so no request can exceed startup-admitted memory.
+pub const fn estimate_image_workspace_bytes(
+    policy: TextEncoderPolicy,
+    width: u32,
+    height: u32,
+) -> u64 {
+    let w = if width < 64 {
+        64
+    } else if width > 4096 {
+        4096
+    } else {
+        width
+    } as u64;
+    let h = if height < 64 {
+        64
+    } else if height > 4096 {
+        4096
+    } else {
+        height
+    } as u64;
+    let pixels = w.saturating_mul(h);
+    let tile_area = 512u64 * 512u64;
+    // Ceiling tile count across 64^2..=4096^2 (1..=64) so high resolutions such as
+    // 4096x4096 accurately report their multi-GiB activation & VAE workspace cost.
+    let raw_tiles = pixels.div_ceil(tile_area);
+    let tile_units = if raw_tiles < 1 {
+        1
+    } else if raw_tiles > 64 {
+        64
+    } else {
+        raw_tiles
+    };
+    let pixel_workspace_mib = tile_units.saturating_mul(256);
+
+    match policy {
+        TextEncoderPolicy::Resident => (1_280 + pixel_workspace_mib) * MIB,
+        TextEncoderPolicy::UnloadAfterEncode => (1_024 + pixel_workspace_mib) * MIB,
+        TextEncoderPolicy::SsdLayerStream => {
+            let half = pixel_workspace_mib / 2;
+            let scaled = if half < 128 { 128 } else { half };
+            (768 + scaled) * MIB
+        }
+    }
+}
 
 /// Detailed image memory budget breakdown including selected [`TextEncoderPolicy`] and [`QuantizeOption`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -694,6 +760,8 @@ pub struct ImageBudgetPlan {
     pub dit_bytes: u64,
     pub vae_bytes: u64,
     pub text_encoder_resident_bytes: u64,
+    pub admitted_max_pixels: u64,
+    pub admitted_workspace_bytes: u64,
     pub budget: MemoryBudget,
 }
 
@@ -728,40 +796,40 @@ impl ImageFactory {
         let width = params
             .get("width")
             .and_then(Value::as_u64)
-            .unwrap_or(1024)
-            .clamp(64, 4096);
+            .map(|v| normalize_image_dimension(v.min(u32::MAX as u64) as u32))
+            .unwrap_or(1024);
         let height = params
             .get("height")
             .and_then(Value::as_u64)
-            .unwrap_or(1024)
-            .clamp(64, 4096);
-        let pixels = width.saturating_mul(height);
-        // Strip-decoded VAE + attention activations scale gently with spatial pixels.
-        let pixel_workspace_mib = ((pixels / (512 * 512)).clamp(1, 16)) * 256;
+            .map(|v| normalize_image_dimension(v.min(u32::MAX as u64) as u32))
+            .unwrap_or(1024);
+        let admitted_max_pixels = (width as u64).saturating_mul(height as u64);
+        let runtime_workspace_bytes =
+            estimate_image_workspace_bytes(text_encoder_policy, width, height);
 
-        let (text_encoder_resident_bytes, resident_weights_bytes, runtime_workspace_bytes, headroom) =
+        let (text_encoder_resident_bytes, resident_weights_bytes, headroom) =
             match text_encoder_policy {
                 TextEncoderPolicy::Resident => {
-                    // TextEnc (15.8 GiB BF16, never quantized) + quantized DiT + VAE all resident.
+                    // TextEnc (15.8 GiB BF16, never quantized) + DiT + VAE all resident.
                     let te = TEXT_ENC_BF16_RESIDENT_BYTES;
-                    let resident = te + dit_bytes + vae_bytes;
-                    let workspace = (1_280 + pixel_workspace_mib) * MIB;
-                    (te, resident, workspace, 1_536 * MIB)
+                    let resident = te.saturating_add(dit_bytes).saturating_add(vae_bytes);
+                    (te, resident, 1_536 * MIB)
                 }
                 TextEncoderPolicy::UnloadAfterEncode => {
-                    // Phase 1: TextEnc BF16 runs and is freed before DiT denoising;
-                    // Phase 2: DiT + VAE run. Peak resident weights = max(phase 1, phase 2).
-                    let dit_vae = dit_bytes + vae_bytes;
-                    let peak_weights = TEXT_ENC_BF16_STAGED_BYTES.max(dit_vae);
-                    let workspace = (1_024 + pixel_workspace_mib) * MIB;
-                    (0, peak_weights, workspace, 1_280 * MIB)
+                    // 32–36 GB Macs: DiT + VAE stay permanently resident in `QwenImage21Pipeline`
+                    // while TextEnc streams layer-by-layer (`forward_ssd_stream`) on cache miss
+                    // and clears MLX caches afterward. Peak simultaneous weight residency is the
+                    // strict sum `dit + vae + TEXT_ENC_STREAM_WORKING_BYTES` (never `.max()`).
+                    let te = TEXT_ENC_STREAM_WORKING_BYTES;
+                    let resident = dit_bytes.saturating_add(vae_bytes).saturating_add(te);
+                    (te, resident, 1_280 * MIB)
                 }
                 TextEncoderPolicy::SsdLayerStream => {
                     // ≤24 GB Macs: TextEnc streams 1 layer at a time from safetensors (never loads 15.8 GiB).
                     // DiT is loaded shard-by-shard and quantized immediately in-place.
-                    let resident = dit_bytes + vae_bytes + TEXT_ENC_STREAM_WORKING_BYTES;
-                    let workspace = (768 + (pixel_workspace_mib / 2).max(128)) * MIB;
-                    (TEXT_ENC_STREAM_WORKING_BYTES, resident, workspace, 768 * MIB)
+                    let te = TEXT_ENC_STREAM_WORKING_BYTES;
+                    let resident = dit_bytes.saturating_add(vae_bytes).saturating_add(te);
+                    (te, resident, 768 * MIB)
                 }
             };
 
@@ -775,6 +843,8 @@ impl ImageFactory {
             dit_bytes,
             vae_bytes,
             text_encoder_resident_bytes,
+            admitted_max_pixels,
+            admitted_workspace_bytes: runtime_workspace_bytes,
             budget: MemoryBudget {
                 resident_weights_bytes,
                 runtime_workspace_bytes,

@@ -32,7 +32,10 @@ pub use modulation::{
     ADALN_SLOTS, BlockStepModGpu, FastH3SigmaSchedule, FinalStepModGpu, FoldedBlockStepHost,
     MODALITY_COUNT, Modality, PrecomputedModulation, fold_block_modulation_host, time_shift_sigma,
 };
-pub use pipeline::{VideoGenerationParams, VideoGenerationResult, VideoPipeline};
+pub use pipeline::{
+    DitReloadKey, VideoGenerationParams, VideoGenerationResult, VideoPipeline, VideoStageTimings,
+    sample_joint_initial_latents,
+};
 pub use server::{VideoGenerationRequest, VideoRouterState, build_video_router, run_worker};
 pub use text_encoder::{Qwen3VlTextEncoder, TextEmbedding};
 pub use video_vae::{DecodedVideoFrames, FastH3VideoVae};

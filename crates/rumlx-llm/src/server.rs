@@ -22,7 +22,7 @@ use serde_json::{Value, json};
 use tokio::sync::watch;
 use uuid::Uuid;
 
-use crate::config::{LlmEffectiveParams, LlmFactory};
+use crate::config::{LlmEffectiveParams, LlmFactory, plan_runtime_memory_caps};
 use crate::qwen4::model::Qwen4Model;
 use crate::scheduler::{ChatGenerationRequest, GenerationEvent, LlmEngine, SamplingParams};
 use crate::tokenizer::{
@@ -144,7 +144,10 @@ fn decode_image_url(url: &str) -> Result<Vec<u8>, String> {
     Err("only base64 data:image/...;base64,... or file:// image_url is supported offline".into())
 }
 
-fn parse_openai_request(req: ChatCompletionRequest) -> Result<ChatGenerationRequest, String> {
+fn parse_openai_request(
+    req: ChatCompletionRequest,
+    max_context: usize,
+) -> Result<ChatGenerationRequest, String> {
     if req.messages.is_empty() {
         return Err("messages must be non-empty".into());
     }
@@ -246,7 +249,7 @@ fn parse_openai_request(req: ChatCompletionRequest) -> Result<ChatGenerationRequ
         top_p: req.top_p.unwrap_or(0.95).clamp(0.0, 1.0),
         top_k: req.top_k.unwrap_or(20),
         repetition_penalty: req.repetition_penalty.unwrap_or(1.0).max(0.1),
-        max_tokens: req.max_tokens.unwrap_or(2048).min(65_536),
+        max_tokens: req.max_tokens.unwrap_or(2048).min(max_context),
         seed: req.seed,
         stop_token_ids: vec![248_046, 248_044],
         stop_sequences: req.stop.map(StopParam::into_vec).unwrap_or_default(),
@@ -294,7 +297,7 @@ async fn chat_completions_handler(
         .clone()
         .unwrap_or_else(|| engine.base_state.entry.id.clone());
 
-    let parsed = match parse_openai_request(req) {
+    let parsed = match parse_openai_request(req, engine.params.max_context) {
         Ok(p) => p,
         Err(msg) => return error_response(StatusCode::BAD_REQUEST, msg),
     };
@@ -536,9 +539,25 @@ pub async fn run_worker(
     }
 
     let hw = rumlx_mlx::probe_hardware_profile()?;
-    let eff = LlmEffectiveParams::from_value(&effective_params)?;
+    let mut eff = LlmEffectiveParams::from_value(&effective_params)?;
     let (resolved_ple_mode, budget) =
         LlmFactory::new().resolve_ple_mode_and_budget(&entry, &effective_params, &hw)?;
+
+    // Enforce application-level memory hard cap: explicitly account for active KV + QSA
+    // indexer (`max_concurrent_requests * max_context * per_token_kv_indexer_bytes`) +
+    // DeltaNet states + workspace, clamp `eff.max_context`, and cap PrefixCachePool strictly
+    // inside remaining `memory_cap_bytes`.
+    let requested_max_context = eff.max_context;
+    let mem_plan = plan_runtime_memory_caps(&mut eff, budget.resident_weights_bytes, memory_cap_bytes);
+    if eff.max_context < requested_max_context {
+        tracing::warn!(
+            requested_max_context,
+            clamped_max_context = eff.max_context,
+            memory_cap_bytes,
+            active_reserve_bytes = mem_plan.active_reserve_bytes,
+            "clamped max_context to stay within memory_cap_bytes"
+        );
+    }
 
     tracing::info!(
         model_id = %entry.id,
@@ -549,7 +568,10 @@ pub async fn run_worker(
         language_only = eff.language_only,
         mtp_enabled = eff.mtp_enabled,
         kv_bits = ?eff.kv_bits,
+        max_context = eff.max_context,
         resident_gib = format!("{:.2}", budget.resident_weights_bytes as f64 / (1024.0 * 1024.0 * 1024.0)),
+        active_reserve_gib = format!("{:.2}", mem_plan.active_reserve_bytes as f64 / (1024.0 * 1024.0 * 1024.0)),
+        prefix_cap_gib = format!("{:.2}", mem_plan.prefix_cache_max_bytes as f64 / (1024.0 * 1024.0 * 1024.0)),
         cap_gib = format!("{:.2}", memory_cap_bytes as f64 / (1024.0 * 1024.0 * 1024.0)),
         "starting rumlx-llm worker"
     );
@@ -578,20 +600,13 @@ pub async fn run_worker(
     let trace = Arc::new(TraceRegistry::new(model.graph_spec.clone()));
     let base_state = Arc::new(WorkerServerState::new(entry, trace));
 
-    // Strict application-level byte budget for PrefixCachePool within `memory_cap_bytes`.
-    let active_reserve = budget.resident_weights_bytes.saturating_add(1024 * 1024 * 1024);
-    let prefix_max = eff
-        .prefix_cache_max_bytes
-        .unwrap_or_else(|| memory_cap_bytes.saturating_sub(active_reserve) / 2)
-        .min(memory_cap_bytes.saturating_sub(active_reserve));
-
     let engine = Arc::new(LlmEngine::new(
         executor,
         model,
         tokenizer,
         eff,
         Arc::clone(&base_state),
-        prefix_max,
+        mem_plan.prefix_cache_max_bytes,
     ));
 
     let router = build_llm_router(engine, base_state);

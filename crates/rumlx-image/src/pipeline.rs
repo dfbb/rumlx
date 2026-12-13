@@ -85,6 +85,9 @@ impl QwenImage21Pipeline {
         let transformer =
             QwenImage21Transformer::load(dir, config.transformer.clone(), options.quantize)?;
         let vae = AutoencoderKLQwenImage21::load(dir, config.vae.clone(), options.low_memory_vae)?;
+        if options.text_encoder_policy != TextEncoderPolicy::Resident {
+            let _ = clear_cache();
+        }
 
         Ok(Self {
             config,
@@ -200,7 +203,7 @@ impl QwenImage21Pipeline {
             );
             let rgb_in = decode_image_bytes_to_rgb_tensor(img_bytes, width, height)?;
             let clean = self.vae.encode_to_packed(&rgb_in)?;
-            let strength = params.image_strength.or(Some(0.4));
+            let strength = params.image_strength.or(Some(0.65));
             let start_step = scheduler.init_time_step(strength);
             let blended = if start_step == 0 {
                 pure_noise

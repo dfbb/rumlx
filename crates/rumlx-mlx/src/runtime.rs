@@ -103,7 +103,9 @@ impl<R> GpuJob<R> {
 impl Drop for MlxGpuExecutor {
     fn drop(&mut self) {
         self.tx.take();
-        if let Some(handle) = self.handle.take() {
+        if let Some(handle) = self.handle.take()
+            && handle.thread().id() != thread::current().id()
+        {
             let _ = handle.join();
         }
     }

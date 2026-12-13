@@ -2,10 +2,11 @@ use std::path::PathBuf;
 use std::str::FromStr;
 
 use rumlx_core::{
-    ActiveAllocation, AdmissionError, ArchitectureId, GIB, GraphEdge, GraphNode, MachVmStats,
-    MemoryBudget, MemorySnapshot, ModelGraphSpec, ModelKind, PersistedState, StateStore,
-    TraceRegistry, check_admission, compute_effective_available_bytes, discover_models,
-    merge_params, metal_wired_cap_bytes, safety_margin_bytes,
+    ActiveAllocation, AdmissionError, ArchitectureId, GIB, GraphEdge, GraphNode, HardwareProfile,
+    MachVmStats, MemoryBudget, MemorySnapshot, ModelGraphSpec, ModelKind, PersistedState,
+    StateStore, TraceRegistry, check_admission, compute_effective_available_bytes, discover_models,
+    hardware_default_params, inspect_model_dir, merge_params, metal_wired_cap_bytes,
+    safety_margin_bytes,
 };
 
 #[test]
@@ -207,7 +208,76 @@ fn test_discovery_real_five_models() {
     assert!(video.capabilities.t2av);
     assert!(!video.capabilities.ref2va);
     assert!(!video.capabilities.fl2va);
+    assert_eq!(video.default_params["fps"], 24);
     assert!(video.disk_bytes > 0);
+}
+
+#[test]
+fn test_video_discovery_defaults_24fps_and_disables_unimplemented_ref_capabilities() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let model_dir = tmp.path().join("Synthetic-FastH3-WithRef");
+    std::fs::create_dir_all(model_dir.join("transformer_ref")).expect("mkdir transformer_ref");
+    std::fs::write(
+        model_dir.join("modular_model_index.json"),
+        serde_json::to_vec_pretty(&serde_json::json!({
+            "_class_name": "MiniMaxH3Pipeline",
+            "transformer": ["diffusers", "MiniMaxH3Transformer3DModel"]
+        }))
+        .unwrap(),
+    )
+    .expect("write modular_model_index.json");
+    std::fs::write(
+        model_dir.join("fastvideo_inference.json"),
+        serde_json::to_vec_pretty(&serde_json::json!({
+            "task": "fl2va",
+            "dmd_denoising_steps": [1000, 750, 500, 250],
+            "vsa_tile_size": 64,
+            "vsa_sparsity": 0.9
+        }))
+        .unwrap(),
+    )
+    .expect("write fastvideo_inference.json");
+
+    let entry = inspect_model_dir(&model_dir)
+        .expect("inspect_model_dir")
+        .expect("should recognize MiniMaxH3 video directory");
+    assert_eq!(entry.kind, ModelKind::Video);
+    assert_eq!(entry.arch, ArchitectureId::MiniMaxH3Fast);
+    assert!(entry.capabilities.t2av);
+    assert!(
+        !entry.capabilities.ref2va,
+        "ref2va must remain disabled until reference conditioning pipeline is implemented"
+    );
+    assert!(
+        !entry.capabilities.fl2va,
+        "fl2va must remain disabled until reference conditioning pipeline is implemented"
+    );
+    assert_eq!(entry.default_params["fps"], 24);
+
+    // Hardware-adaptive defaults must preserve 24 FPS and clamp low-RAM dimensions.
+    let low_ram_hw = HardwareProfile {
+        chip_name: "Apple M3".into(),
+        total_ram_bytes: 16 * GIB,
+        metal_wired_limit_bytes: 12 * GIB,
+        has_metal4_nax: false,
+    };
+    let low_params = hardware_default_params(&entry, &low_ram_hw);
+    assert_eq!(low_params["width"], 640);
+    assert_eq!(low_params["height"], 384);
+    assert_eq!(low_params["num_frames"], 33);
+    assert_eq!(low_params["fps"], 24);
+
+    let high_ram_hw = HardwareProfile {
+        chip_name: "Apple M5 Max".into(),
+        total_ram_bytes: 64 * GIB,
+        metal_wired_limit_bytes: 48 * GIB,
+        has_metal4_nax: true,
+    };
+    let high_params = hardware_default_params(&entry, &high_ram_hw);
+    assert_eq!(high_params["width"], 768);
+    assert_eq!(high_params["height"], 448);
+    assert_eq!(high_params["num_frames"], 49);
+    assert_eq!(high_params["fps"], 24);
 }
 
 #[test]

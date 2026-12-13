@@ -23,10 +23,12 @@ use rumlx_metal::{MetalContext, probe_metal_device};
 use rumlx_server::{WorkerServerState, build_base_router, serve_worker};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::sync::{Mutex as AsyncMutex, watch};
+use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard, watch};
 
 use crate::config::{
-    DitModelConfig, FASTH3_DEFAULT_VSA_SPARSITY, VideoEffectiveParams, build_fasth3_graph_spec,
+    DitComputePrecision, DitModelConfig, DitResidencyPolicy, FASTH3_DEFAULT_VSA_SPARSITY,
+    TextEncoderPolicy, VideoEffectiveParams, VideoExecutionPlan, VideoFactory, VideoVaePrecision,
+    align_frame_count, align_spatial_dim, build_fasth3_graph_spec,
 };
 use crate::pipeline::{VideoGenerationParams, VideoGenerationResult, VideoPipeline};
 
@@ -106,32 +108,132 @@ fn value_is_present(val: &Option<Value>) -> bool {
 pub struct VideoRouterState {
     pub base: Arc<WorkerServerState>,
     pub defaults: VideoEffectiveParams,
+    pub plan: VideoExecutionPlan,
+    pub memory_cap_bytes: u64,
+    pub metal_wired_cap_bytes: u64,
     pub pipeline: Option<Arc<VideoPipeline>>,
     /// Serializes GPU video generations to protect unified memory caps.
-    pub generation_lock: AsyncMutex<()>,
+    /// Held via `OwnedMutexGuard` moved into `spawn_blocking` so client disconnects never release
+    /// the lock before GPU inference finishes.
+    pub generation_lock: Arc<AsyncMutex<()>>,
 }
 
 impl VideoRouterState {
-    /// Creates router state backed by a loaded [`VideoPipeline`].
+    /// Creates router state backed by a loaded [`VideoPipeline`], using its startup-admitted budget
+    /// as default memory & Metal wired caps.
     pub fn new(base: Arc<WorkerServerState>, pipeline: Arc<VideoPipeline>) -> Self {
         let defaults = pipeline.effective_params().clone();
+        let plan = pipeline.plan();
+        let budget = VideoFactory::estimate_request_budget(
+            plan,
+            defaults.width,
+            defaults.height,
+            defaults.num_frames,
+            defaults.steps,
+        );
+        Self::new_with_caps(
+            base,
+            pipeline,
+            budget.hard_ram_cap_bytes,
+            budget.metal_wired_bytes,
+        )
+    }
+
+    /// Creates router state backed by a loaded [`VideoPipeline`] and explicit worker memory/wired caps.
+    pub fn new_with_caps(
+        base: Arc<WorkerServerState>,
+        pipeline: Arc<VideoPipeline>,
+        memory_cap_bytes: u64,
+        metal_wired_cap_bytes: u64,
+    ) -> Self {
+        let defaults = pipeline.effective_params().clone();
+        let plan = pipeline.plan();
+        let admitted = VideoFactory::estimate_request_budget(
+            plan,
+            defaults.width,
+            defaults.height,
+            defaults.num_frames,
+            defaults.steps,
+        );
         Self {
             base,
             defaults,
+            plan,
+            memory_cap_bytes: if memory_cap_bytes > 0 {
+                memory_cap_bytes
+            } else {
+                admitted.hard_ram_cap_bytes
+            },
+            metal_wired_cap_bytes: if metal_wired_cap_bytes > 0 {
+                metal_wired_cap_bytes
+            } else {
+                admitted.metal_wired_bytes
+            },
             pipeline: Some(pipeline),
-            generation_lock: AsyncMutex::new(()),
+            generation_lock: Arc::new(AsyncMutex::new(())),
         }
     }
 
     /// Creates a lightweight router state without loading 129 GiB model weights (for HTTP
-    /// capability-gating & observability unit tests).
+    /// capability-gating, request budget, concurrency, and observability unit tests).
     pub fn without_pipeline(base: Arc<WorkerServerState>, defaults: VideoEffectiveParams) -> Self {
+        let plan = VideoExecutionPlan {
+            text_encoder: TextEncoderPolicy::StreamedSingleLayer,
+            dit_precision: DitComputePrecision::Metal4NaxInt8,
+            dit_residency: DitResidencyPolicy::Resident,
+            vae_precision: VideoVaePrecision::Bf16,
+            vae_resident: true,
+            default_width: defaults.width,
+            default_height: defaults.height,
+            default_num_frames: defaults.num_frames,
+        };
+        let admitted = VideoFactory::estimate_request_budget(
+            plan,
+            defaults.width,
+            defaults.height,
+            defaults.num_frames,
+            defaults.steps,
+        );
         Self {
             base,
             defaults,
+            plan,
+            memory_cap_bytes: admitted.hard_ram_cap_bytes,
+            metal_wired_cap_bytes: admitted.metal_wired_bytes,
             pipeline: None,
-            generation_lock: AsyncMutex::new(()),
+            generation_lock: Arc::new(AsyncMutex::new(())),
         }
+    }
+
+    /// Overrides the execution plan and memory/wired caps (useful for unit tests covering specific tiers).
+    pub fn with_budget_caps(
+        mut self,
+        plan: VideoExecutionPlan,
+        memory_cap_bytes: u64,
+        metal_wired_cap_bytes: u64,
+    ) -> Self {
+        self.plan = plan;
+        self.memory_cap_bytes = memory_cap_bytes;
+        self.metal_wired_cap_bytes = metal_wired_cap_bytes;
+        self
+    }
+}
+
+/// RAII guard moved INTO the `spawn_blocking` closure so that:
+/// 1. Dropping/cancelling the HTTP handler future on client disconnect NEVER releases `generation_lock`
+///    while the GPU inference thread is still executing (Astra-Sys #3).
+/// 2. `requests_active` and progress state are always cleaned up on normal return, error, or panic.
+struct ActiveGenerationGuard {
+    _lock_guard: OwnedMutexGuard<()>,
+    base: Arc<WorkerServerState>,
+}
+
+impl Drop for ActiveGenerationGuard {
+    fn drop(&mut self) {
+        self.base.update_stats(|s| {
+            s.requests_active = s.requests_active.saturating_sub(1);
+        });
+        self.base.set_progress(ProgressSnapshot::idle());
     }
 }
 
@@ -165,19 +267,21 @@ async fn videos_generations_handler(
     State(state): State<Arc<VideoRouterState>>,
     Json(req): Json<VideoGenerationRequest>,
 ) -> Response {
-    // 1. Strict Capability Gating (Review Focus #5)
-    if req.has_ref2va_inputs() && !state.base.entry.capabilities.ref2va {
+    // 1. Strict Capability Gating (Review Focus #5 & Astra-Sys #9):
+    // Until reference/keyframe conditioning is wired into `VideoPipeline`, reject ALL ref2va/fl2va
+    // reference inputs unconditionally with HTTP 400 so inputs are never silently dropped.
+    if req.has_ref2va_inputs() {
         return error_response(
             StatusCode::BAD_REQUEST,
             "unsupported_for_current_checkpoint",
-            "Unsupported for current checkpoint: ref2va reference inputs require transformer_ref weights",
+            "Unsupported for current checkpoint: ref2va reference conditioning is not implemented in this video pipeline",
         );
     }
-    if req.has_fl2va_inputs() && !state.base.entry.capabilities.fl2va {
+    if req.has_fl2va_inputs() {
         return error_response(
             StatusCode::BAD_REQUEST,
             "unsupported_for_current_checkpoint",
-            "Unsupported for current checkpoint: fl2va first/last-frame conditioning is not supported by this checkpoint",
+            "Unsupported for current checkpoint: fl2va first/last-frame conditioning is not implemented in this video pipeline",
         );
     }
 
@@ -189,7 +293,58 @@ async fn videos_generations_handler(
         );
     }
 
+    // 2. Request-time RAM & Metal Wired budget validation (Astra-Sys #4)
+    let req_width = req.width.unwrap_or(state.defaults.width);
+    let req_height = req.height.unwrap_or(state.defaults.height);
+    let req_frames = req.num_frames.unwrap_or(state.defaults.num_frames);
+    let req_steps = req.steps.unwrap_or(state.defaults.steps);
+    if req_width == 0 || req_height == 0 || req_frames == 0 || req_steps == 0 {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_dimensions",
+            "width, height, num_frames, and steps must all be positive",
+        );
+    }
+    let req_budget = VideoFactory::estimate_request_budget(
+        state.plan,
+        req_width,
+        req_height,
+        req_frames,
+        req_steps,
+    );
+    if req_budget.hard_ram_cap_bytes > state.memory_cap_bytes
+        || req_budget.metal_wired_bytes > state.metal_wired_cap_bytes
+    {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "memory_budget_exceeded",
+            format!(
+                "requested video ({}x{}, {} frames aligned to {}, {} steps) requires {:.2} GiB RAM / {:.2} GiB Metal wired, exceeding worker caps {:.2} GiB RAM / {:.2} GiB Metal wired",
+                align_spatial_dim(req_width),
+                align_spatial_dim(req_height),
+                req_frames,
+                align_frame_count(req_frames.max(5)),
+                req_steps,
+                req_budget.hard_ram_cap_bytes as f64 / (rumlx_core::GIB as f64),
+                req_budget.metal_wired_bytes as f64 / (rumlx_core::GIB as f64),
+                state.memory_cap_bytes as f64 / (rumlx_core::GIB as f64),
+                state.metal_wired_cap_bytes as f64 / (rumlx_core::GIB as f64),
+            ),
+        );
+    }
+
+    // 3. Bounded non-blocking admission via `try_lock_owned()` (returns 429 when busy) and
+    // ownership transfer into `spawn_blocking` so client disconnect never drops the lock early!
+    let Ok(owned_guard) = Arc::clone(&state.generation_lock).try_lock_owned() else {
+        return error_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            "video_worker_busy",
+            "another video generation request is already in progress",
+        );
+    };
+
     let Some(pipeline) = state.pipeline.clone() else {
+        drop(owned_guard);
         return error_response(
             StatusCode::SERVICE_UNAVAILABLE,
             "engine_not_loaded",
@@ -197,11 +352,14 @@ async fn videos_generations_handler(
         );
     };
 
-    let _guard = state.generation_lock.lock().await;
     state.base.reset_cancel();
     state.base.update_stats(|s| {
         s.requests_active = s.requests_active.saturating_add(1);
     });
+    let active_guard = ActiveGenerationGuard {
+        _lock_guard: owned_guard,
+        base: Arc::clone(&state.base),
+    };
 
     let seed = req.seed.unwrap_or_else(|| {
         SystemTime::now()
@@ -211,10 +369,10 @@ async fn videos_generations_handler(
     });
     let gen_params = VideoGenerationParams {
         prompt: req.prompt.clone(),
-        width: req.width.unwrap_or(state.defaults.width),
-        height: req.height.unwrap_or(state.defaults.height),
-        num_frames: req.num_frames.unwrap_or(state.defaults.num_frames),
-        steps: req.steps.unwrap_or(state.defaults.steps).max(1),
+        width: req_width,
+        height: req_height,
+        num_frames: req_frames,
+        steps: req_steps,
         fps: req.fps.unwrap_or(state.defaults.fps).max(1),
         seed,
         vsa_sparsity: req
@@ -232,6 +390,9 @@ async fn videos_generations_handler(
 
     let base_for_task = Arc::clone(&state.base);
     let result = tokio::task::spawn_blocking(move || {
+        // Keep `active_guard` (holding `OwnedMutexGuard<()>`) alive inside the blocking GPU thread
+        // until `pipeline.generate` truly completes, even if the caller HTTP future is cancelled.
+        let _guard = active_guard;
         pipeline.generate(
             &gen_params,
             &base_for_task.trace,
@@ -240,11 +401,6 @@ async fn videos_generations_handler(
         )
     })
     .await;
-
-    state.base.update_stats(|s| {
-        s.requests_active = s.requests_active.saturating_sub(1);
-    });
-    state.base.set_progress(ProgressSnapshot::idle());
 
     match result {
         Ok(Ok(res)) => {
@@ -403,7 +559,12 @@ pub async fn run_worker(
         nodes,
     )?);
 
-    let router_state = Arc::new(VideoRouterState::new(base_state, pipeline));
+    let router_state = Arc::new(VideoRouterState::new_with_caps(
+        base_state,
+        pipeline,
+        memory_cap_bytes,
+        metal_wired_cap_bytes,
+    ));
     let router = build_video_router(router_state);
     serve_worker(&host, port, router, shutdown_rx).await?;
     Ok(())

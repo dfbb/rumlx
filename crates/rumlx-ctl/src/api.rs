@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::StatusCode;
@@ -8,7 +9,7 @@ use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
 use tower_http::cors::CorsLayer;
 
 use crate::MAX_BODY_LIMIT_BYTES;
@@ -73,15 +74,56 @@ pub async fn serve_control_plane_on_listener(
     let addr = listener.local_addr().ok();
     tracing::info!(?addr, "rumlx control plane listening");
 
+    let (graceful_tx, graceful_rx) = watch::channel(false);
+    let (workers_done_tx, workers_done_rx) = oneshot::channel::<()>();
+    let shutdown_triggered = Arc::new(AtomicBool::new(false));
+
+    let sup_for_shutdown = Arc::clone(&supervisor);
+    let triggered_for_task = Arc::clone(&shutdown_triggered);
+    let signal_task = tokio::spawn(async move {
+        shutdown_signal(shutdown_rx).await;
+        triggered_for_task.store(true, Ordering::SeqCst);
+        tracing::info!(
+            "control plane shutting down; cancelling active proxy streams and stopping all workers concurrently"
+        );
+        // 1. Immediately broadcast cancellation to all active reverse-proxy streams (e.g. SSE).
+        sup_for_shutdown.trigger_shutdown();
+        // 2. Wake Axum graceful shutdown immediately.
+        let _ = graceful_tx.send(true);
+        // 3. Concurrently stop all active workers without waiting for HTTP drain first.
+        sup_for_shutdown.shutdown_all().await;
+        let _ = workers_done_tx.send(());
+    });
+
     let app = build_ctl_router(Arc::clone(&supervisor));
     let result = axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal(shutdown_rx))
+        .with_graceful_shutdown(wait_for_watch_true(graceful_rx))
         .await
         .map_err(CtlError::Io);
 
-    tracing::info!("control plane shutting down; stopping all active workers");
-    supervisor.shutdown_all().await;
+    if shutdown_triggered.load(Ordering::SeqCst) {
+        let _ = workers_done_rx.await;
+    } else {
+        signal_task.abort();
+        supervisor.trigger_shutdown();
+        supervisor.shutdown_all().await;
+    }
+
     result
+}
+
+async fn wait_for_watch_true(mut rx: watch::Receiver<bool>) {
+    loop {
+        if *rx.borrow_and_update() {
+            return;
+        }
+        if rx.changed().await.is_err() {
+            if *rx.borrow() {
+                return;
+            }
+            std::future::pending::<()>().await;
+        }
+    }
 }
 
 async fn system_handler(State(sup): State<Arc<Supervisor>>) -> Json<crate::supervisor::SystemInfo> {

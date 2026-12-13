@@ -15,6 +15,8 @@ pub struct KvCache {
     values: Option<MlxArray>,
     pub offset: usize,
     pub step: usize,
+    /// Optional physical maximum token capacity enforced before any KV allocation or write.
+    pub max_capacity: Option<usize>,
 }
 
 impl Default for KvCache {
@@ -34,6 +36,30 @@ impl KvCache {
             values: None,
             offset: 0,
             step: step.max(1),
+            max_capacity: None,
+        }
+    }
+
+    pub fn with_max_capacity(mut self, max_capacity: usize) -> Self {
+        self.max_capacity = Some(max_capacity);
+        self
+    }
+
+    pub fn set_max_capacity(&mut self, max_capacity: Option<usize>) {
+        self.max_capacity = max_capacity;
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.keys.as_ref().map(|k| k.dim(2) as usize).unwrap_or(0)
+    }
+
+    /// Appends internal MLX arrays (`keys`, `values`) to `out` for batched materialization.
+    pub fn collect_eval_arrays<'a>(&'a self, out: &mut Vec<&'a MlxArray>) {
+        if let Some(k) = &self.keys {
+            out.push(k);
+        }
+        if let Some(v) = &self.values {
+            out.push(v);
         }
     }
 
@@ -60,6 +86,14 @@ impl KvCache {
         let prev = self.offset;
         let next = prev + seq_len;
 
+        if let Some(max_cap) = self.max_capacity
+            && next > max_cap
+        {
+            return Err(MlxError::InvalidArg(format!(
+                "KvCache physical capacity exceeded: write [{prev}..{next}] exceeds max_capacity {max_cap}"
+            )));
+        }
+
         let needs_alloc = match &self.keys {
             None => true,
             Some(buf) => next > buf.dim(2) as usize,
@@ -67,7 +101,11 @@ impl KvCache {
 
         if needs_alloc {
             let n_steps = next.div_ceil(self.step).max(1);
-            let new_cap = (n_steps * self.step) as i32;
+            let mut new_cap_usize = n_steps * self.step;
+            if let Some(max_cap) = self.max_capacity {
+                new_cap_usize = new_cap_usize.min(max_cap);
+            }
+            let new_cap = new_cap_usize as i32;
             let new_k_buf = MlxArray::zeros(&[batch, n_kv_heads, new_cap, k_dim], new_keys.dtype())?;
             let new_v_buf = MlxArray::zeros(&[batch, n_kv_heads, new_cap, v_dim], new_values.dtype())?;
 
@@ -137,7 +175,9 @@ impl KvCache {
     /// Creates an independent deep copy of the active KV prefix `[0..offset]`.
     pub fn deep_copy(&self) -> Result<Self, MlxError> {
         if self.offset == 0 {
-            return Ok(Self::with_step(self.step));
+            let mut empty = Self::with_step(self.step);
+            empty.max_capacity = self.max_capacity;
+            return Ok(empty);
         }
         let (k, v) = match (&self.keys, &self.values) {
             (Some(k), Some(v)) => (
@@ -151,6 +191,7 @@ impl KvCache {
             values: v,
             offset: self.offset,
             step: self.step,
+            max_capacity: self.max_capacity,
         })
     }
 
@@ -191,6 +232,14 @@ impl QuantizedTensor {
             },
         })
     }
+
+    pub fn collect_eval_arrays<'a>(&'a self, out: &mut Vec<&'a MlxArray>) {
+        out.push(&self.weight);
+        out.push(&self.scales);
+        if let Some(b) = &self.biases {
+            out.push(b);
+        }
+    }
 }
 
 /// Affine-quantized KV cache (4-bit or 8-bit) for long-context memory savings.
@@ -203,6 +252,8 @@ pub struct QuantizedKvCache {
     pub group_size: i32,
     pub bits: i32,
     pub mode: QuantMode,
+    /// Optional physical maximum token capacity enforced before any KV allocation or write.
+    pub max_capacity: Option<usize>,
 }
 
 impl QuantizedKvCache {
@@ -215,6 +266,34 @@ impl QuantizedKvCache {
             group_size,
             bits,
             mode: QuantMode::Affine,
+            max_capacity: None,
+        }
+    }
+
+    pub fn with_max_capacity(mut self, max_capacity: usize) -> Self {
+        self.max_capacity = Some(max_capacity);
+        self
+    }
+
+    pub fn set_max_capacity(&mut self, max_capacity: Option<usize>) {
+        self.max_capacity = max_capacity;
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.keys
+            .as_ref()
+            .map(|k| k.weight.dim(2) as usize)
+            .unwrap_or(0)
+    }
+
+    /// Appends internal quantized MLX arrays (`weight`, `scales`, optional `biases` for K & V)
+    /// to `out` for batched materialization.
+    pub fn collect_eval_arrays<'a>(&'a self, out: &mut Vec<&'a MlxArray>) {
+        if let Some(k) = &self.keys {
+            k.collect_eval_arrays(out);
+        }
+        if let Some(v) = &self.values {
+            v.collect_eval_arrays(out);
         }
     }
 
@@ -225,6 +304,18 @@ impl QuantizedKvCache {
         new_keys: &MlxArray,
         new_values: &MlxArray,
     ) -> Result<(QuantizedTensor, QuantizedTensor), MlxError> {
+        let seq_len = new_keys.dim(2) as usize;
+        let prev = self.offset;
+        let next = prev + seq_len;
+
+        if let Some(max_cap) = self.max_capacity
+            && next > max_cap
+        {
+            return Err(MlxError::InvalidArg(format!(
+                "QuantizedKvCache physical capacity exceeded: write [{prev}..{next}] exceeds max_capacity {max_cap}"
+            )));
+        }
+
         let (qk, sk, bk) = ops::quantize(
             new_keys,
             Some(self.group_size),
@@ -238,10 +329,7 @@ impl QuantizedKvCache {
             self.mode.as_str(),
         )?;
 
-        let seq_len = qk.dim(2) as usize;
-        let prev = self.offset;
-        let next = prev + seq_len;
-
+        let max_capacity = self.max_capacity;
         let update_buf = |slot: &mut Option<QuantizedTensor>,
                           w_in: &MlxArray,
                           s_in: &MlxArray,
@@ -253,7 +341,11 @@ impl QuantizedKvCache {
             };
             if needs_alloc {
                 let n_steps = next.div_ceil(self.step).max(1);
-                let cap = (n_steps * self.step) as i32;
+                let mut cap_usize = n_steps * self.step;
+                if let Some(max_cap) = max_capacity {
+                    cap_usize = cap_usize.min(max_cap);
+                }
+                let cap = cap_usize as i32;
                 let mut w_shape = w_in.shape();
                 w_shape[2] = cap;
                 let mut s_shape = s_in.shape();
@@ -340,7 +432,11 @@ impl QuantizedKvCache {
 
     pub fn deep_copy(&self) -> Result<Self, MlxError> {
         if self.offset == 0 {
-            return Ok(Self::new(self.group_size, self.bits));
+            let mut empty = Self::new(self.group_size, self.bits);
+            empty.step = self.step;
+            empty.mode = self.mode;
+            empty.max_capacity = self.max_capacity;
+            return Ok(empty);
         }
         let stop = self.offset as i32;
         Ok(Self {
@@ -357,6 +453,7 @@ impl QuantizedKvCache {
             group_size: self.group_size,
             bits: self.bits,
             mode: self.mode,
+            max_capacity: self.max_capacity,
         })
     }
 
@@ -433,8 +530,12 @@ pub struct DeltaNetSpeculativeSnapshot {
     pub conv_combined: MlxArray,
     /// Trailing causal conv state length (`conv_kernel_size - 1`).
     pub conv_state_len: i32,
-    /// Per-step recurrent state `[B, num_v_heads, Dv, Dk]` after each token `0..window`.
+    /// Per-step recurrent state `[B, num_v_heads, Dv, Dk]` after each token `0..window`
+    /// (populated by the op-by-op fallback path).
     pub step_states: Vec<MlxArray>,
+    /// Contiguous `[B, window, num_v_heads, Dv, Dk]` recurrent state trace produced in
+    /// one fused Metal kernel dispatch (used when `T <= 8` on GPU).
+    pub state_trace: Option<MlxArray>,
     /// `DeltaNetCache::step` immediately before the verify window.
     pub prev_step: i32,
 }
@@ -455,6 +556,15 @@ pub struct DeltaNetCache {
 impl DeltaNetCache {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn collect_eval_arrays<'a>(&'a self, out: &mut Vec<&'a MlxArray>) {
+        if let Some(s) = &self.state {
+            out.push(s);
+        }
+        if let Some(c) = &self.conv_state {
+            out.push(c);
+        }
     }
 
     pub fn reset(&mut self) {
@@ -489,14 +599,35 @@ impl DeltaNetCache {
                 "DeltaNetCache::rollback called without an active speculative snapshot".into(),
             )
         })?;
-        if accepted >= snap.step_states.len() {
-            return Err(MlxError::InvalidArg(format!(
-                "DeltaNetCache::rollback accepted ({accepted}) >= verify window ({})",
-                snap.step_states.len()
-            )));
-        }
+        let restored_state = if let Some(trace) = &snap.state_trace {
+            let window = trace.dim(1) as usize;
+            if accepted >= window {
+                return Err(MlxError::InvalidArg(format!(
+                    "DeltaNetCache::rollback accepted ({accepted}) >= verify window ({window})"
+                )));
+            }
+            if accepted + 1 == window
+                && let Some(cur) = self.state.take()
+            {
+                // All drafts accepted: `self.state` already holds standalone `state_out`,
+                // letting the T× larger `state_trace` buffer free immediately.
+                cur
+            } else {
+                trace
+                    .slice_axis(1, accepted as i32, (accepted + 1) as i32)?
+                    .squeeze_axis(1)?
+            }
+        } else {
+            if accepted >= snap.step_states.len() {
+                return Err(MlxError::InvalidArg(format!(
+                    "DeltaNetCache::rollback accepted ({accepted}) >= verify window ({})",
+                    snap.step_states.len()
+                )));
+            }
+            snap.step_states[accepted].clone()
+        };
         let retained = (accepted + 1) as i32;
-        self.state = Some(snap.step_states[accepted].clone());
+        self.state = Some(restored_state);
         self.conv_state = Some(snap.conv_combined.slice_axis(
             2,
             retained,

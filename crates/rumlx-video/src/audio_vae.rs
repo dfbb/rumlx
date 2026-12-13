@@ -14,7 +14,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use rumlx_core::TraceRegistry;
-use rumlx_metal::{MetalCommandStream, MetalContext, MetalError, SafetensorsIndex, gemm_f32_mps};
+use rumlx_metal::{
+    MetalBuffer, MetalCommandStream, MetalContext, MetalError, SafetensorsIndex, gemm_f32_mps,
+};
 use serde::Deserialize;
 
 use crate::config::{FASTH3_AUDIO_HOP_LENGTH, FASTH3_AUDIO_SAMPLE_RATE, VideoGraphNodes};
@@ -48,16 +50,159 @@ pub struct DecodedAudioWaveform {
     pub interleaved_pcm: Vec<f32>,
 }
 
-/// Audio VAE decoder loaded on demand from `audio_vae/` (~220 MiB decoder weights).
+/// Pre-folded & GEMM-transposed GPU Conv1d weight + optional GPU bias.
+struct FoldedConv1dGpu {
+    w_buf: MetalBuffer,
+    b_buf: Option<MetalBuffer>,
+}
+
+/// Pre-folded & GEMM-transposed GPU ConvTranspose1d weight + optional host bias.
+struct FoldedConvTranspose1dGpu {
+    w_buf: MetalBuffer,
+    bias: Option<Vec<f32>>,
+}
+
+struct AudioResPairWeights {
+    act0_alphas: Vec<f32>,
+    act0_inv_betas: Vec<f32>,
+    conv1: FoldedConv1dGpu,
+    act1_alphas: Vec<f32>,
+    act1_inv_betas: Vec<f32>,
+    conv2: FoldedConv1dGpu,
+}
+
+struct AudioResBlockWeights {
+    pairs: Vec<AudioResPairWeights>,
+}
+
+struct AudioStageWeights {
+    up: FoldedConvTranspose1dGpu,
+    resblocks: Vec<AudioResBlockWeights>,
+}
+
+/// Complete pre-folded & pre-uploaded Audio VAE decoder weights (~247 MiB F32 GPU).
+/// Kept resident on `Resident` tier so warm runs perform ZERO disk IO and ZERO CPU weight folding.
+struct PreFoldedAudioVaeWeights {
+    up_filter: [f32; 12],
+    down_filter: [f32; 12],
+    dec_in_proj: FoldedConv1dGpu,
+    conv_pre: FoldedConv1dGpu,
+    stages: Vec<AudioStageWeights>,
+    post_alphas: Vec<f32>,
+    post_inv_betas: Vec<f32>,
+    conv_post: FoldedConv1dGpu,
+}
+
+impl PreFoldedAudioVaeWeights {
+    fn load(ctx: &MetalContext, audio_dir: &Path) -> Result<Self, MetalError> {
+        let index = SafetensorsIndex::open_dir(audio_dir)?;
+
+        let up_filter_v = read_tensor_as_f32(&index, "decoder.activation_post.upsample.filter")?;
+        let down_filter_v =
+            read_tensor_as_f32(&index, "decoder.activation_post.downsample.lowpass.filter")?;
+        if up_filter_v.len() != 12 || down_filter_v.len() != 12 {
+            return Err(MetalError::InvalidShape(
+                "audio VAE anti-aliasing filter must have 12 taps".to_string(),
+            ));
+        }
+        let mut up_filter = [0.0f32; 12];
+        let mut down_filter = [0.0f32; 12];
+        up_filter.copy_from_slice(&up_filter_v);
+        down_filter.copy_from_slice(&down_filter_v);
+
+        let proj_w = read_tensor_as_f32(&index, "dec_in_proj.weight")?;
+        let proj_b = read_tensor_as_f32(&index, "dec_in_proj.bias")?;
+        let dec_in_proj = pack_conv1d_gpu(ctx, &proj_w, Some(&proj_b), LATENT_CHANNELS, LATENT_DIM, 1)?;
+
+        let (pre_w, pre_b) =
+            load_weight_norm_conv(&index, "decoder.conv_pre", DECODER_DIM, LATENT_DIM * 7, true)?;
+        let conv_pre = pack_conv1d_gpu(ctx, &pre_w, pre_b.as_deref(), LATENT_DIM, DECODER_DIM, 7)?;
+
+        let mut stages = Vec::with_capacity(STAGES);
+        for (stage, &k_up) in UPSAMPLE_KERNELS.iter().enumerate() {
+            let in_ch = DECODER_DIM >> stage;
+            let out_ch = DECODER_DIM >> (stage + 1);
+
+            let up_prefix = format!("decoder.ups.{stage}.0");
+            let (up_w, up_b) =
+                load_weight_norm_conv(&index, &up_prefix, in_ch, out_ch * k_up, true)?;
+            let up = pack_conv_transpose1d_gpu(ctx, &up_w, up_b, in_ch, out_ch, k_up)?;
+
+            let mut resblocks = Vec::with_capacity(RESBLOCKS);
+            for (rb, &rk) in RESIDUAL_KERNELS.iter().enumerate() {
+                let global_rb = stage * RESBLOCKS + rb;
+                let mut pairs = Vec::with_capacity(RESIDUAL_PAIRS);
+                for pair in 0..RESIDUAL_PAIRS {
+                    let act0_pfx =
+                        format!("decoder.resblocks.{global_rb}.activations.{}", pair * 2);
+                    let (act0_alphas, act0_inv_betas) = load_snake_params(&index, &act0_pfx)?;
+
+                    let c1_pfx = format!("decoder.resblocks.{global_rb}.convs1.{pair}");
+                    let (c1_w, c1_b) =
+                        load_weight_norm_conv(&index, &c1_pfx, out_ch, out_ch * rk, true)?;
+                    let conv1 = pack_conv1d_gpu(ctx, &c1_w, c1_b.as_deref(), out_ch, out_ch, rk)?;
+
+                    let act1_pfx =
+                        format!("decoder.resblocks.{global_rb}.activations.{}", pair * 2 + 1);
+                    let (act1_alphas, act1_inv_betas) = load_snake_params(&index, &act1_pfx)?;
+
+                    let c2_pfx = format!("decoder.resblocks.{global_rb}.convs2.{pair}");
+                    let (c2_w, c2_b) =
+                        load_weight_norm_conv(&index, &c2_pfx, out_ch, out_ch * rk, true)?;
+                    let conv2 = pack_conv1d_gpu(ctx, &c2_w, c2_b.as_deref(), out_ch, out_ch, rk)?;
+
+                    pairs.push(AudioResPairWeights {
+                        act0_alphas,
+                        act0_inv_betas,
+                        conv1,
+                        act1_alphas,
+                        act1_inv_betas,
+                        conv2,
+                    });
+                }
+                resblocks.push(AudioResBlockWeights { pairs });
+            }
+            stages.push(AudioStageWeights { up, resblocks });
+        }
+
+        let (post_alphas, post_inv_betas) = load_snake_params(&index, "decoder.activation_post")?;
+        let (post_w, _) = load_weight_norm_conv(&index, "decoder.conv_post", 1, 8 * 7, false)?;
+        let conv_post = pack_conv1d_gpu(ctx, &post_w, None, 8, 1, 7)?;
+
+        Ok(Self {
+            up_filter,
+            down_filter,
+            dec_in_proj,
+            conv_pre,
+            stages,
+            post_alphas,
+            post_inv_betas,
+            conv_post,
+        })
+    }
+}
+
+/// Audio VAE decoder supporting both pre-folded resident weights (`Resident` tier) and
+/// on-demand streaming loads (`Staged` / `AdaptiveBlockStream` / `TwoBlockStream`).
 pub struct FastH3AudioVae {
     ctx: MetalContext,
     audio_dir: PathBuf,
+    resident: bool,
     latent_mean: [f32; LATENT_CHANNELS],
     latent_std: [f32; LATENT_CHANNELS],
+    weights: Option<PreFoldedAudioVaeWeights>,
 }
 
 impl FastH3AudioVae {
     pub fn new(ctx: &MetalContext, model_dir: &Path) -> Result<Self, MetalError> {
+        Self::new_with_residency(ctx, model_dir, false)
+    }
+
+    pub fn new_with_residency(
+        ctx: &MetalContext,
+        model_dir: &Path,
+        resident: bool,
+    ) -> Result<Self, MetalError> {
         let audio_dir = model_dir.join("audio_vae");
         let cfg_raw = fs::read_to_string(audio_dir.join("config.json"))?;
         let cfg: AudioVaeConfigJson = serde_json::from_str(&cfg_raw)?;
@@ -70,12 +215,27 @@ impl FastH3AudioVae {
         let mut latent_std = [1.0f32; LATENT_CHANNELS];
         latent_mean.copy_from_slice(&cfg.latents_mean);
         latent_std.copy_from_slice(&cfg.latents_std);
+
+        let weights = if resident {
+            let loaded = PreFoldedAudioVaeWeights::load(ctx, &audio_dir)?;
+            tracing::info!("loaded pre-folded hot-resident Audio VAE decoder");
+            Some(loaded)
+        } else {
+            None
+        };
+
         Ok(Self {
             ctx: ctx.clone(),
             audio_dir,
+            resident,
             latent_mean,
             latent_std,
+            weights,
         })
+    }
+
+    pub fn is_resident(&self) -> bool {
+        self.resident
     }
 
     /// Decodes a normalized audio latent `[32, 2, latent_length]` into interleaved stereo 32 kHz PCM.
@@ -94,21 +254,18 @@ impl FastH3AudioVae {
         }
         trace.inc_node(nodes.audio_vae);
 
-        let index = SafetensorsIndex::open_dir(&self.audio_dir)?;
-        let mut stream = self.ctx.new_stream()?;
+        let temp_weights = if self.weights.is_none() {
+            Some(PreFoldedAudioVaeWeights::load(&self.ctx, &self.audio_dir)?)
+        } else {
+            None
+        };
+        let w = self
+            .weights
+            .as_ref()
+            .or(temp_weights.as_ref())
+            .expect("audio VAE weights loaded");
 
-        let up_filter_v = read_tensor_as_f32(&index, "decoder.activation_post.upsample.filter")?;
-        let down_filter_v =
-            read_tensor_as_f32(&index, "decoder.activation_post.downsample.lowpass.filter")?;
-        if up_filter_v.len() != 12 || down_filter_v.len() != 12 {
-            return Err(MetalError::InvalidShape(
-                "audio VAE anti-aliasing filter must have 12 taps".to_string(),
-            ));
-        }
-        let mut up_filter = [0.0f32; 12];
-        let mut down_filter = [0.0f32; 12];
-        up_filter.copy_from_slice(&up_filter_v);
-        down_filter.copy_from_slice(&down_filter_v);
+        let mut stream = self.ctx.new_stream()?;
 
         // 1. Denormalize & transpose `[32, 2, L]` -> `[2, L, 32]`
         let mut hidden = Vec::with_capacity(STEREO * latent_length * LATENT_CHANNELS);
@@ -122,14 +279,11 @@ impl FastH3AudioVae {
         }
 
         // 2. dec_in_proj (1x1 Conv1d 32 -> 2048) + decoder.conv_pre (k=7, pad=3, 2048 -> 1024)
-        let proj_w = read_tensor_as_f32(&index, "dec_in_proj.weight")?;
-        let proj_b = read_tensor_as_f32(&index, "dec_in_proj.bias")?;
         let projected = conv1d_gpu(
             &self.ctx,
             &mut stream,
             &hidden,
-            &proj_w,
-            Some(&proj_b),
+            &w.dec_in_proj,
             STEREO,
             latent_length,
             LATENT_CHANNELS,
@@ -139,14 +293,11 @@ impl FastH3AudioVae {
             1,
         )?;
 
-        let (pre_w, pre_b) =
-            load_weight_norm_conv(&index, "decoder.conv_pre", DECODER_DIM, LATENT_DIM * 7, true)?;
         let mut cur = conv1d_gpu(
             &self.ctx,
             &mut stream,
             &projected,
-            &pre_w,
-            pre_b.as_deref(),
+            &w.conv_pre,
             STEREO,
             latent_length,
             LATENT_DIM,
@@ -169,16 +320,13 @@ impl FastH3AudioVae {
             let rate = UPSAMPLE_RATES[stage];
             let k_up = UPSAMPLE_KERNELS[stage];
             let pad_up = (k_up - rate) / 2;
+            let st_w = &w.stages[stage];
 
-            let up_prefix = format!("decoder.ups.{stage}.0");
-            let (up_w, up_b) =
-                load_weight_norm_conv(&index, &up_prefix, in_ch, out_ch * k_up, true)?;
             let (upsampled, next_len) = conv_transpose1d_gpu(
                 &self.ctx,
                 &mut stream,
                 &cur,
-                &up_w,
-                up_b.as_deref(),
+                &st_w.up,
                 STEREO,
                 cur_len,
                 in_ch,
@@ -190,34 +338,27 @@ impl FastH3AudioVae {
 
             let mut sum = vec![0.0f32; STEREO * next_len * out_ch];
             for (rb, &rk) in RESIDUAL_KERNELS.iter().enumerate() {
-                let global_rb = stage * RESBLOCKS + rb;
+                let rb_w = &st_w.resblocks[rb];
                 let mut x = upsampled.clone();
                 for (pair, &dil) in RESIDUAL_DILATIONS.iter().enumerate() {
-                    let act0_pfx =
-                        format!("decoder.resblocks.{global_rb}.activations.{}", pair * 2);
-                    let alpha0 = read_tensor_as_f32(&index, &format!("{act0_pfx}.act.alpha"))?;
-                    let beta0 = read_tensor_as_f32(&index, &format!("{act0_pfx}.act.beta"))?;
+                    let pair_w = &rb_w.pairs[pair];
                     let act0 = alias_free_snake_cpu(
                         &x,
-                        &alpha0,
-                        &beta0,
-                        &up_filter,
-                        &down_filter,
+                        &pair_w.act0_alphas,
+                        &pair_w.act0_inv_betas,
+                        &w.up_filter,
+                        &w.down_filter,
                         STEREO,
                         next_len,
                         out_ch,
                     );
 
-                    let c1_pfx = format!("decoder.resblocks.{global_rb}.convs1.{pair}");
-                    let (c1_w, c1_b) =
-                        load_weight_norm_conv(&index, &c1_pfx, out_ch, out_ch * rk, true)?;
                     let pad1 = dil * (rk - 1) / 2;
                     let h1 = conv1d_gpu(
                         &self.ctx,
                         &mut stream,
                         &act0,
-                        &c1_w,
-                        c1_b.as_deref(),
+                        &pair_w.conv1,
                         STEREO,
                         next_len,
                         out_ch,
@@ -227,30 +368,22 @@ impl FastH3AudioVae {
                         dil,
                     )?;
 
-                    let act1_pfx =
-                        format!("decoder.resblocks.{global_rb}.activations.{}", pair * 2 + 1);
-                    let alpha1 = read_tensor_as_f32(&index, &format!("{act1_pfx}.act.alpha"))?;
-                    let beta1 = read_tensor_as_f32(&index, &format!("{act1_pfx}.act.beta"))?;
                     let act1 = alias_free_snake_cpu(
                         &h1,
-                        &alpha1,
-                        &beta1,
-                        &up_filter,
-                        &down_filter,
+                        &pair_w.act1_alphas,
+                        &pair_w.act1_inv_betas,
+                        &w.up_filter,
+                        &w.down_filter,
                         STEREO,
                         next_len,
                         out_ch,
                     );
 
-                    let c2_pfx = format!("decoder.resblocks.{global_rb}.convs2.{pair}");
-                    let (c2_w, c2_b) =
-                        load_weight_norm_conv(&index, &c2_pfx, out_ch, out_ch * rk, true)?;
                     let h2 = conv1d_gpu(
                         &self.ctx,
                         &mut stream,
                         &act1,
-                        &c2_w,
-                        c2_b.as_deref(),
+                        &pair_w.conv2,
                         STEREO,
                         next_len,
                         out_ch,
@@ -280,25 +413,21 @@ impl FastH3AudioVae {
         debug_assert_eq!(cur_len, latent_length * FASTH3_AUDIO_HOP_LENGTH);
 
         // 4. decoder.activation_post (8 ch) -> decoder.conv_post (8 -> 1, k=7, pad=3, no bias) -> clip
-        let post_alpha = read_tensor_as_f32(&index, "decoder.activation_post.act.alpha")?;
-        let post_beta = read_tensor_as_f32(&index, "decoder.activation_post.act.beta")?;
         let post_act = alias_free_snake_cpu(
             &cur,
-            &post_alpha,
-            &post_beta,
-            &up_filter,
-            &down_filter,
+            &w.post_alphas,
+            &w.post_inv_betas,
+            &w.up_filter,
+            &w.down_filter,
             STEREO,
             cur_len,
             8,
         );
-        let (post_w, _) = load_weight_norm_conv(&index, "decoder.conv_post", 1, 8 * 7, false)?;
         let planar = conv1d_gpu(
             &self.ctx,
             &mut stream,
             &post_act,
-            &post_w,
-            None,
+            &w.conv_post,
             STEREO,
             cur_len,
             8,
@@ -322,6 +451,64 @@ impl FastH3AudioVae {
             interleaved_pcm: interleaved,
         })
     }
+}
+
+fn load_snake_params(
+    index: &SafetensorsIndex,
+    prefix: &str,
+) -> Result<(Vec<f32>, Vec<f32>), MetalError> {
+    let alpha_log = read_tensor_as_f32(index, &format!("{prefix}.act.alpha"))?;
+    let beta_log = read_tensor_as_f32(index, &format!("{prefix}.act.beta"))?;
+    let alphas: Vec<f32> = alpha_log.iter().map(|&v| v.exp()).collect();
+    let inv_betas: Vec<f32> = beta_log.iter().map(|&v| 1.0 / (v.exp() + 1e-9)).collect();
+    Ok((alphas, inv_betas))
+}
+
+fn pack_conv1d_gpu(
+    ctx: &MetalContext,
+    weight: &[f32],
+    bias: Option<&[f32]>,
+    c_in: usize,
+    c_out: usize,
+    kernel: usize,
+) -> Result<FoldedConv1dGpu, MetalError> {
+    let k_dim = kernel * c_in;
+    let mut w_mat = vec![0.0f32; c_out * k_dim];
+    for co in 0..c_out {
+        for ki in 0..kernel {
+            for ci in 0..c_in {
+                w_mat[co * k_dim + ki * c_in + ci] = weight[(co * c_in + ci) * kernel + ki];
+            }
+        }
+    }
+    let w_buf = ctx.buffer_from_slice(&w_mat)?;
+    let b_buf = match bias {
+        Some(b) => Some(ctx.buffer_from_slice(b)?),
+        None => None,
+    };
+    Ok(FoldedConv1dGpu { w_buf, b_buf })
+}
+
+fn pack_conv_transpose1d_gpu(
+    ctx: &MetalContext,
+    weight: &[f32],
+    bias: Option<Vec<f32>>,
+    c_in: usize,
+    c_out: usize,
+    kernel: usize,
+) -> Result<FoldedConvTranspose1dGpu, MetalError> {
+    let n = kernel * c_out;
+    let mut w_mat = vec![0.0f32; n * c_in];
+    for ki in 0..kernel {
+        for co in 0..c_out {
+            let dst_row = (ki * c_out + co) * c_in;
+            for ci in 0..c_in {
+                w_mat[dst_row + ci] = weight[(ci * c_out + co) * kernel + ki];
+            }
+        }
+    }
+    let w_buf = ctx.buffer_from_slice(&w_mat)?;
+    Ok(FoldedConvTranspose1dGpu { w_buf, bias })
 }
 
 fn load_weight_norm_conv(
@@ -360,15 +547,14 @@ fn load_weight_norm_conv(
     Ok((v, bias))
 }
 
-/// GPU-accelerated 1D convolution via im2col + `gemm_f32_mps`.
-/// Input/output layout: `[batch, length, channels]`, weight layout: `[c_out, c_in, kernel]`.
+/// GPU-accelerated 1D convolution via im2col + `gemm_f32_mps` using pre-packed GPU weights.
+/// Input/output layout: `[batch, length, channels]`.
 #[allow(clippy::too_many_arguments)]
 fn conv1d_gpu(
     ctx: &MetalContext,
     stream: &mut MetalCommandStream,
     input: &[f32],
-    weight: &[f32],
-    bias: Option<&[f32]>,
+    layer: &FoldedConv1dGpu,
     batch: usize,
     length: usize,
     c_in: usize,
@@ -379,16 +565,6 @@ fn conv1d_gpu(
 ) -> Result<Vec<f32>, MetalError> {
     let m = batch * length;
     let k_dim = kernel * c_in;
-
-    // Reorder weight `[c_out, c_in, kernel]` -> `[c_out, kernel * c_in]`
-    let mut w_mat = vec![0.0f32; c_out * k_dim];
-    for co in 0..c_out {
-        for ki in 0..kernel {
-            for ci in 0..c_in {
-                w_mat[co * k_dim + ki * c_in + ci] = weight[(co * c_in + ci) * kernel + ki];
-            }
-        }
-    }
 
     // Build im2col `[batch * length, kernel * c_in]`
     let mut col = vec![0.0f32; m * k_dim];
@@ -407,26 +583,29 @@ fn conv1d_gpu(
     }
 
     let a_buf = ctx.buffer_from_slice(&col)?;
-    let w_buf = ctx.buffer_from_slice(&w_mat)?;
-    let b_buf = match bias {
-        Some(b) => Some(ctx.buffer_from_slice(b)?),
-        None => None,
-    };
     let out_buf = ctx.alloc_shared(m * c_out * 4)?;
-    gemm_f32_mps(stream, &a_buf, &w_buf, &out_buf, m, c_out, k_dim, b_buf.as_ref())?;
+    gemm_f32_mps(
+        stream,
+        &a_buf,
+        &layer.w_buf,
+        &out_buf,
+        m,
+        c_out,
+        k_dim,
+        layer.b_buf.as_ref(),
+    )?;
     stream.sync()?;
     Ok(out_buf.as_slice::<f32>()?.to_vec())
 }
 
-/// GPU-accelerated 1D transposed convolution via `gemm_f32_mps` + col2im scatter-add.
-/// Input layout: `[batch, length, c_in]`, weight layout: `[c_in, c_out, kernel]`.
+/// GPU-accelerated 1D transposed convolution via `gemm_f32_mps` + col2im scatter-add
+/// using pre-packed GPU weights.
 #[allow(clippy::too_many_arguments)]
 fn conv_transpose1d_gpu(
     ctx: &MetalContext,
     stream: &mut MetalCommandStream,
     input: &[f32],
-    weight: &[f32],
-    bias: Option<&[f32]>,
+    layer: &FoldedConvTranspose1dGpu,
     batch: usize,
     length: usize,
     c_in: usize,
@@ -439,26 +618,14 @@ fn conv_transpose1d_gpu(
     let m = batch * length;
     let n = kernel * c_out;
 
-    // Reorder weight `[c_in, c_out, kernel]` -> `[kernel * c_out, c_in]`
-    let mut w_mat = vec![0.0f32; n * c_in];
-    for ki in 0..kernel {
-        for co in 0..c_out {
-            let dst_row = (ki * c_out + co) * c_in;
-            for ci in 0..c_in {
-                w_mat[dst_row + ci] = weight[(ci * c_out + co) * kernel + ki];
-            }
-        }
-    }
-
     let a_buf = ctx.buffer_from_slice(input)?;
-    let w_buf = ctx.buffer_from_slice(&w_mat)?;
     let col_buf = ctx.alloc_shared(m * n * 4)?;
-    gemm_f32_mps(stream, &a_buf, &w_buf, &col_buf, m, n, c_in, None)?;
+    gemm_f32_mps(stream, &a_buf, &layer.w_buf, &col_buf, m, n, c_in, None)?;
     stream.sync()?;
 
     let col = col_buf.as_slice::<f32>()?;
     let mut out = vec![0.0f32; batch * out_len * c_out];
-    if let Some(b_vec) = bias {
+    if let Some(ref b_vec) = layer.bias {
         for b in 0..batch {
             for t in 0..out_len {
                 let off = (b * out_len + t) * c_out;
@@ -489,16 +656,14 @@ fn conv_transpose1d_gpu(
 #[allow(clippy::too_many_arguments)]
 fn alias_free_snake_cpu(
     input: &[f32],
-    alpha_log: &[f32],
-    beta_log: &[f32],
+    alphas: &[f32],
+    inv_betas: &[f32],
     up_filter: &[f32; 12],
     down_filter: &[f32; 12],
     batch: usize,
     length: usize,
     channels: usize,
 ) -> Vec<f32> {
-    let alphas: Vec<f32> = alpha_log.iter().map(|&v| v.exp()).collect();
-    let inv_betas: Vec<f32> = beta_log.iter().map(|&v| 1.0 / (v.exp() + 1e-9)).collect();
     let up2: [f32; 12] = std::array::from_fn(|k| 2.0 * up_filter[k]);
     let mut output = vec![0.0f32; batch * length * channels];
 
@@ -516,8 +681,8 @@ fn alias_free_snake_cpu(
         for (chunk_idx, out_chunk) in output.chunks_mut(chunk_rows * channels).enumerate() {
             let start_row = chunk_idx * chunk_rows;
             let num_rows = out_chunk.len() / channels;
-            let alphas_ref = &alphas;
-            let inv_betas_ref = &inv_betas;
+            let alphas_ref = alphas;
+            let inv_betas_ref = inv_betas;
             s.spawn(move || {
                 for local_r in 0..num_rows {
                     let global_r = start_row + local_r;

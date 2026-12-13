@@ -20,7 +20,10 @@ pub use array::{
 };
 pub use error::MlxError;
 pub use fast::{MetalKernel, TemplateArg};
-pub use kernels::{DELTANET_STEP_METAL_SOURCE, fused_gated_delta_step, gated_delta_recurrence_ops};
+pub use kernels::{
+    DELTANET_STEP_METAL_SOURCE, fused_gated_delta_step, fused_gated_delta_step_with_trace,
+    gated_delta_recurrence_ops,
+};
 pub use metallib::{
     current_metallib_path, default_metallib_cache_dir, embedded_metallib_sha256,
     extract_embedded_metallib_to, init_embedded_mlx_runtime, is_nax_available, metal_is_available,

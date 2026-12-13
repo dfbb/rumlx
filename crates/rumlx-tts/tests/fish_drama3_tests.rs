@@ -15,7 +15,7 @@ use axum::http::{Request, StatusCode, header};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use http_body_util::BodyExt;
-use rumlx_audio_io::encode_wav_pcm16;
+use rumlx_audio_io::{AudioIoError, encode_wav_pcm16};
 use rumlx_core::{
     ArchitectureId, GIB, HardwareProfile, MemorySnapshot, ModelCapabilities, ModelEntry,
     ModelFactory, ModelKind, TraceRegistry, check_admission,
@@ -24,11 +24,14 @@ use rumlx_mlx::nn::{OutputGateAct, RmsNorm, RmsNormConfig, RmsNormGated};
 use rumlx_mlx::{MlxArray, MlxGpuExecutor, init_embedded_mlx_runtime};
 use rumlx_server::{WorkerServerState, serve_worker_on_listener};
 use rumlx_tts::{
-    BackboneAttn, BackboneLayerCache, CachedVoice, FishDrama3Backend, FishDrama3Config,
-    FishDrama3Model, MockTtsBackend, TOWER_LAYER_COUNT, TtsBackend, TtsFactory, TtsRouterState,
-    TtsRuntimeParams, VOICE_CACHE_SIZE, VoicePrefixCache, VoicePrefixSnapshot,
-    build_fish_drama3_graph, build_tts_router, compute_voice_cache_key, sample_main_token_ras,
-    split_text, validate_text,
+    BackboneAttn, BackboneLayerCache, CachedVoice, DECODE_FRAMES, DEFAULT_MAX_FRAMES,
+    DEFAULT_TTS_MAX_IN_FLIGHT, FishDrama3Backend, FishDrama3Config, FishDrama3Model,
+    MAX_REF_AUDIO_SAMPLES, MAX_REF_AUDIO_SECS, MockTtsBackend, ReferenceAudioInput,
+    SynthesisOptions, SynthesisStats, TOWER_LAYER_COUNT, TtsBackend, TtsError, TtsFactory,
+    TtsRouterState, TtsRuntimeParams, VOICE_CACHE_SIZE, ValidatedSpeechRequest, VoicePrefixCache,
+    VoicePrefixSnapshot, build_fish_drama3_graph, build_tts_router, compute_voice_cache_key,
+    decode_reference_audio_bounded, sample_main_token_ras, split_text,
+    validate_reference_audio_limits, validate_text,
 };
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
@@ -678,6 +681,420 @@ fn test_real_checkpoint_config_json_parses_and_validates() {
     assert_eq!(layout.spec.nodes.len(), 55);
     assert_eq!(layout.backbone_nodes.len(), 40);
     assert_eq!(layout.tower_nodes.len(), 13);
+}
+
+#[tokio::test]
+async fn test_tts_request_rejects_decode_frames_and_max_frames_above_admitted() {
+    ensure_mlx_initialized();
+    let app = make_mock_router();
+
+    // 1. JSON decode_frames > admitted (64) must be rejected with 400 Bad Request
+    for bad_df in [0usize, 65, 128, 256, 1024] {
+        let req = Request::builder()
+            .method("POST")
+            .uri("/v1/audio/speech")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "input": "Hello world.",
+                    "decode_frames": bad_df,
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::BAD_REQUEST,
+            "decode_frames={bad_df} must return 400 when admitted=64"
+        );
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let err_json: Value = serde_json::from_slice(&body).unwrap();
+        let expected_code = if bad_df == 0 {
+            "invalid_decode_frames"
+        } else {
+            "decode_frames_exceeded"
+        };
+        assert_eq!(err_json["error"]["code"], expected_code);
+    }
+
+    // 2. JSON max_frames / max_tokens > admitted (1024) must be rejected with 400 Bad Request
+    for payload in [
+        json!({ "input": "Hello.", "max_frames": 1025 }),
+        json!({ "input": "Hello.", "max_tokens": 2048 }),
+        json!({ "input": "Hello.", "max_tokens": 0 }),
+    ] {
+        let req = Request::builder()
+            .method("POST")
+            .uri("/v1/audio/speech")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(payload.to_string()))
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    // 3. Multipart decode_frames=256 and max_frames=2048 must also return 400 Bad Request
+    let boundary = "----rumlxTtsLimitBoundary";
+    let build_mp = |fields: &[(&str, &str)]| {
+        let mut body = Vec::new();
+        for (k, v) in fields {
+            body.extend_from_slice(
+                format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{k}\"\r\n\r\n{v}\r\n")
+                    .as_bytes(),
+            );
+        }
+        body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+        body
+    };
+
+    for bad_fields in [
+        vec![("input", "Hello."), ("decode_frames", "256")],
+        vec![("input", "Hello."), ("max_frames", "2048")],
+    ] {
+        let req = Request::builder()
+            .method("POST")
+            .uri("/v1/audio/speech")
+            .header(
+                header::CONTENT_TYPE,
+                format!("multipart/form-data; boundary={boundary}"),
+            )
+            .body(Body::from(build_mp(&bad_fields)))
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    // 4. Requests within admitted limits (<= 64 decode_frames, <= 1024 max_frames) succeed
+    for ok_payload in [
+        json!({ "input": "Hello.", "decode_frames": 64, "max_frames": 1024 }),
+        json!({ "input": "Hello.", "decode_frames": 32, "max_tokens": 256 }),
+    ] {
+        let req = Request::builder()
+            .method("POST")
+            .uri("/v1/audio/speech")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(ok_payload.to_string()))
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    // 5. Direct FishDrama3Model::synthesize_streaming defense-in-depth enforcement
+    let cfg = FishDrama3Config::tiny_for_test();
+    let mut model = FishDrama3Model::new_synthetic("fish-drama3-limits", cfg).unwrap();
+    assert_eq!(model.admitted_decode_frames, DECODE_FRAMES);
+    assert_eq!(model.admitted_max_frames, DEFAULT_MAX_FRAMES);
+
+    let bad_df_opts = SynthesisOptions {
+        text: "Hello.".to_string(),
+        decode_frames: 256,
+        ..Default::default()
+    };
+    assert!(matches!(
+        model.synthesize_streaming(&bad_df_opts, None, None, |_, _, _| {}, |_| Ok(())),
+        Err(TtsError::InvalidRequest(_))
+    ));
+
+    let bad_mf_opts = SynthesisOptions {
+        text: "Hello.".to_string(),
+        max_frames: DEFAULT_MAX_FRAMES + 1,
+        ..Default::default()
+    };
+    assert!(matches!(
+        model.synthesize_streaming(&bad_mf_opts, None, None, |_, _, _| {}, |_| Ok(())),
+        Err(TtsError::InvalidRequest(_))
+    ));
+}
+
+#[tokio::test]
+async fn test_tts_reference_audio_duration_limit_rejects_oversized_with_400() {
+    // 1. Verify hard 30s @ 44.1 kHz ceiling keeps DAC conv1 (64ch F32) strictly <= 340 MiB
+    assert_eq!(MAX_REF_AUDIO_SECS, 30);
+    assert_eq!(MAX_REF_AUDIO_SAMPLES, 30 * 44_100);
+    let dac_conv1_bytes = (MAX_REF_AUDIO_SAMPLES as u64) * 64 * 4;
+    assert!(
+        dac_conv1_bytes <= 340 * 1024 * 1024,
+        "DAC conv1 activation must stay <= 340 MiB, got {dac_conv1_bytes}"
+    );
+
+    // Build router with a compact 1.0s (44_100 sample) ref-audio cap for fast deterministic tests
+    let cfg = FishDrama3Config::tiny_for_test();
+    let layout = build_fish_drama3_graph("fish-audio-drama-3-4bit", &cfg);
+    let trace = Arc::new(TraceRegistry::new(layout.spec));
+    let server_state = Arc::new(WorkerServerState::new(mock_tts_entry(), trace));
+    let backend: Arc<dyn TtsBackend> = Arc::new(MockTtsBackend::default());
+    let router_state = Arc::new(
+        TtsRouterState::new(server_state, backend, TtsRuntimeParams::default())
+            .with_max_ref_audio_samples(44_100),
+    );
+    let app = build_tts_router(router_state);
+
+    let wav_0_5s_44k = encode_wav_pcm16(&vec![0.1_f32; 22_050], 44_100);
+    let wav_0_6s_44k = encode_wav_pcm16(&vec![0.1_f32; 26_460], 44_100);
+    let wav_1_5s_44k = encode_wav_pcm16(&vec![0.1_f32; 66_150], 44_100);
+    let wav_1_5s_16k = encode_wav_pcm16(&vec![0.1_f32; 24_000], 16_000);
+
+    // 2. Direct validator & bounded decoder checks
+    let ok_ref = vec![ReferenceAudioInput {
+        audio_bytes: wav_0_5s_44k.clone(),
+        hint_ext: Some("wav".to_string()),
+        ref_text: "short ref".to_string(),
+    }];
+    assert_eq!(
+        validate_reference_audio_limits(&ok_ref, 44_100, 44_100).unwrap(),
+        22_050
+    );
+    assert_eq!(
+        decode_reference_audio_bounded(&ok_ref, 44_100, 44_100).unwrap()[0].len(),
+        22_050
+    );
+
+    let too_long_ref = vec![ReferenceAudioInput {
+        audio_bytes: wav_1_5s_16k.clone(),
+        hint_ext: Some("wav".to_string()),
+        ref_text: "long 16k ref".to_string(),
+    }];
+    assert!(matches!(
+        validate_reference_audio_limits(&too_long_ref, 44_100, 44_100),
+        Err(AudioIoError::DurationLimitExceeded { .. })
+    ));
+    assert!(matches!(
+        decode_reference_audio_bounded(&too_long_ref, 44_100, 44_100),
+        Err(AudioIoError::DurationLimitExceeded { .. })
+    ));
+
+    // 3. HTTP JSON non-streaming & streaming with 1.5s @ 44.1 kHz -> 400 Bad Request
+    for stream_flag in [false, true] {
+        let req = Request::builder()
+            .method("POST")
+            .uri("/v1/audio/speech")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "input": "Clone this.",
+                    "stream": stream_flag,
+                    "ref_audio": BASE64_STANDARD.encode(&wav_1_5s_44k),
+                    "ref_text": "Reference clip.",
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::BAD_REQUEST,
+            "oversized ref_audio (stream={stream_flag}) must return 400"
+        );
+        let err_json: Value =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(err_json["error"]["code"], "ref_audio_too_long");
+    }
+
+    // 4. HTTP JSON with 1.5s @ 16 kHz (fewer raw samples, but > 1.0s when resampled to 44.1 kHz) -> 400
+    let req_16k = Request::builder()
+        .method("POST")
+        .uri("/v1/audio/speech")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({
+                "input": "Clone this.",
+                "ref_audio": BASE64_STANDARD.encode(&wav_1_5s_16k),
+                "ref_text": "Reference clip.",
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let resp_16k = app.clone().oneshot(req_16k).await.unwrap();
+    assert_eq!(resp_16k.status(), StatusCode::BAD_REQUEST);
+
+    // 5. Combined multi-reference total exceeding 1.0s (0.6s + 0.6s = 1.2s) -> 400
+    let req_multi = Request::builder()
+        .method("POST")
+        .uri("/v1/audio/speech")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({
+                "input": "Clone this.",
+                "references": [
+                    { "ref_audio": BASE64_STANDARD.encode(&wav_0_6s_44k), "ref_text": "Part one." },
+                    { "ref_audio": BASE64_STANDARD.encode(&wav_0_6s_44k), "ref_text": "Part two." },
+                ],
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let resp_multi = app.clone().oneshot(req_multi).await.unwrap();
+    assert_eq!(resp_multi.status(), StatusCode::BAD_REQUEST);
+
+    // 6. Valid 0.5s reference clip -> 200 OK
+    let req_ok = Request::builder()
+        .method("POST")
+        .uri("/v1/audio/speech")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({
+                "input": "Clone this.",
+                "ref_audio": BASE64_STANDARD.encode(&wav_0_5s_44k),
+                "ref_text": "Short reference.",
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let resp_ok = app.oneshot(req_ok).await.unwrap();
+    assert_eq!(resp_ok.status(), StatusCode::OK);
+}
+
+struct GateTtsBackend {
+    entered_tx: tokio::sync::mpsc::UnboundedSender<()>,
+    release: Arc<tokio::sync::Notify>,
+}
+
+impl TtsBackend for GateTtsBackend {
+    fn sample_rate(&self) -> u32 {
+        44_100
+    }
+
+    fn synthesize(
+        &self,
+        _req: ValidatedSpeechRequest,
+        _server_state: Arc<WorkerServerState>,
+        chunk_tx: tokio::sync::mpsc::UnboundedSender<Result<Vec<f32>, TtsError>>,
+    ) -> tokio::task::JoinHandle<Result<SynthesisStats, TtsError>> {
+        let entered_tx = self.entered_tx.clone();
+        let release = Arc::clone(&self.release);
+        tokio::spawn(async move {
+            let _ = entered_tx.send(());
+            release.notified().await;
+            let _ = chunk_tx.send(Ok(vec![0.1_f32; 1024]));
+            Ok(SynthesisStats {
+                sample_rate: 44_100,
+                total_frames: 1,
+                total_samples: 1024,
+                audio_secs: 1024.0 / 44_100.0,
+                elapsed_secs: 0.01,
+                rtf: 0.1,
+                audio_speedup: 10.0,
+            })
+        })
+    }
+}
+
+#[tokio::test]
+async fn test_tts_bounded_concurrency_returns_429_and_holds_permit_until_gpu_done() {
+    use std::time::Duration;
+    use tokio::sync::{Notify, mpsc};
+
+    let cfg = FishDrama3Config::tiny_for_test();
+    let layout = build_fish_drama3_graph("fish-audio-drama-3-4bit", &cfg);
+    let trace = Arc::new(TraceRegistry::new(layout.spec));
+    let server_state = Arc::new(WorkerServerState::new(mock_tts_entry(), trace));
+    let (entered_tx, mut entered_rx) = mpsc::unbounded_channel();
+    let release = Arc::new(Notify::new());
+    let backend: Arc<dyn TtsBackend> = Arc::new(GateTtsBackend {
+        entered_tx,
+        release: Arc::clone(&release),
+    });
+
+    let router_state = Arc::new(TtsRouterState::new(
+        server_state,
+        backend,
+        TtsRuntimeParams::default(),
+    ));
+    assert_eq!(router_state.max_in_flight, DEFAULT_TTS_MAX_IN_FLIGHT);
+    assert_eq!(router_state.max_in_flight, 2);
+    let app = build_tts_router(Arc::clone(&router_state));
+
+    // 1. Streaming request returns 200 OK headers immediately while GPU task still holds permit #1
+    let req1 = Request::builder()
+        .method("POST")
+        .uri("/v1/audio/speech")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({ "input": "Streaming 1.", "stream": true }).to_string(),
+        ))
+        .unwrap();
+    let resp1 = app.clone().oneshot(req1).await.unwrap();
+    assert_eq!(resp1.status(), StatusCode::OK);
+    tokio::time::timeout(Duration::from_secs(2), entered_rx.recv())
+        .await
+        .expect("req 1 entered backend")
+        .unwrap();
+    assert_eq!(
+        router_state.in_flight_limiter.available_permits(),
+        1,
+        "streaming request must retain permit in GPU task after returning 200 OK headers"
+    );
+
+    // 2. Non-streaming request occupies permit #2 (queued behind #1)
+    let app2 = app.clone();
+    let h2 = tokio::spawn(async move {
+        let req2 = Request::builder()
+            .method("POST")
+            .uri("/v1/audio/speech")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({ "input": "Non-streaming 2.", "stream": false }).to_string(),
+            ))
+            .unwrap();
+        app2.oneshot(req2).await.unwrap()
+    });
+    tokio::time::timeout(Duration::from_secs(2), entered_rx.recv())
+        .await
+        .expect("req 2 entered backend")
+        .unwrap();
+    assert_eq!(router_state.in_flight_limiter.available_permits(), 0);
+
+    // 3. Third request with a never-ending body stream must IMMEDIATELY get 429 BEFORE reading body!
+    let pending_body = Body::from_stream(futures_util::stream::pending::<
+        Result<bytes::Bytes, std::io::Error>,
+    >());
+    let req3 = Request::builder()
+        .method("POST")
+        .uri("/v1/audio/speech")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(pending_body)
+        .unwrap();
+    let resp3 = tokio::time::timeout(Duration::from_secs(2), app.clone().oneshot(req3))
+        .await
+        .expect("429 must return immediately without reading request body")
+        .unwrap();
+    assert_eq!(resp3.status(), StatusCode::TOO_MANY_REQUESTS);
+    let err3: Value =
+        serde_json::from_slice(&resp3.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(err3["error"]["code"], "server_busy");
+
+    // 4. Release GPU tasks -> permits released once execution finishes -> 4th request succeeds
+    release.notify_waiters();
+    assert_eq!(h2.await.unwrap().status(), StatusCode::OK);
+    let stream_bytes = resp1.into_body().collect().await.unwrap().to_bytes();
+    assert!(stream_bytes.len() > 44);
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while router_state.in_flight_limiter.available_permits() < 2 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "permits were not released after GPU tasks finished"
+        );
+        tokio::task::yield_now().await;
+    }
+
+    let app4 = app.clone();
+    let h4 = tokio::spawn(async move {
+        let req4 = Request::builder()
+            .method("POST")
+            .uri("/v1/audio/speech")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(json!({ "input": "After release." }).to_string()))
+            .unwrap();
+        app4.oneshot(req4).await.unwrap()
+    });
+    tokio::time::timeout(Duration::from_secs(2), entered_rx.recv())
+        .await
+        .expect("req 4 entered backend")
+        .unwrap();
+    release.notify_waiters();
+    assert_eq!(h4.await.unwrap().status(), StatusCode::OK);
 }
 
 /// Real-model end-to-end synthesis test (run serially in Wave 4 via `--ignored`).

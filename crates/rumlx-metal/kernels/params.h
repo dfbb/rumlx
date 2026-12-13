@@ -75,6 +75,13 @@ struct RumlxVsaParams {
     float scale;
 };
 
+struct RumlxFlashAttnParams {
+    uint32_t tokens;
+    uint32_t heads;
+    uint32_t head_dim;
+    float scale;
+};
+
 struct RumlxGroupNormParams {
     uint32_t N;             // batch size
     uint32_t C;             // channels (multiple of groups)

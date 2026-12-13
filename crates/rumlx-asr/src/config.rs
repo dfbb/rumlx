@@ -17,6 +17,28 @@ pub const SUPPORTED_LANGUAGES: &[&str] = &[
 /// Supported transcript normalization modes.
 pub const SUPPORTED_TRANSCRIPT_MODES: &[&str] = &["verbatim", "clean"];
 
+/// Admitted runtime workspace budget for Cohere ASR v2 (covers 35s Mel + 48-layer Conformer +
+/// 8-layer Decoder KV + alignment heads + bounded decoded audio buffer).
+pub const ASR_RUNTIME_WORKSPACE_BYTES: u64 = 420 * MIB;
+
+/// Default maximum single-request audio duration in seconds (30 minutes @ 16 kHz ≈ 110 MiB).
+pub const DEFAULT_MAX_AUDIO_SECS: usize = 30 * 60;
+
+/// Default maximum single-request mono sample count (`30 min * 16_000 Hz = 28,800,000` samples,
+/// ≈ 109.9 MiB in `f32`, leaving >300 MiB of the 420 MiB workspace for Conformer/Decoder).
+pub const DEFAULT_MAX_AUDIO_MONO_SAMPLES: usize = DEFAULT_MAX_AUDIO_SECS * 16_000;
+
+/// Default maximum in-flight HTTP transcription requests (1 running on GPU + 1 queued).
+pub const DEFAULT_ASR_MAX_IN_FLIGHT: usize = 2;
+
+/// Computes the safe maximum mono sample count allowed per request for a given admitted ASR
+/// runtime workspace budget.
+pub fn max_mono_samples_for_workspace(workspace_bytes: u64) -> usize {
+    let max_audio_bytes = (workspace_bytes.saturating_mul(110) / 420)
+        .min((DEFAULT_MAX_AUDIO_MONO_SAMPLES as u64) * 4);
+    ((max_audio_bytes / 4) as usize).max(16_000)
+}
+
 /// Errors returned by `rumlx-asr`.
 #[derive(Debug, Error)]
 pub enum AsrError {
@@ -857,8 +879,8 @@ pub fn estimate_cohere_asr_budget(entry: &ModelEntry) -> MemoryBudget {
     };
 
     // Covers 35s Mel features, 48-layer Conformer activations, 8-layer Decoder self+cross KV
-    // caches, tokenizer buffers, and optional F32 alignment head tensors.
-    let runtime_workspace_bytes = 420 * MIB;
+    // caches, tokenizer buffers, bounded mono audio buffer, and optional F32 alignment head tensors.
+    let runtime_workspace_bytes = ASR_RUNTIME_WORKSPACE_BYTES;
     let metal_wired_bytes = resident_weights_bytes.saturating_add(320 * MIB);
     let hard_ram_cap_bytes = resident_weights_bytes.saturating_add(runtime_workspace_bytes);
 

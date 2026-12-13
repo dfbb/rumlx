@@ -432,15 +432,35 @@ impl MlxArray {
         crate::ops::copy(&contig)
     }
 
+    /// Returns `true` if the evaluated array's storage is row-contiguous in memory.
+    pub fn is_row_contiguous(&self) -> Result<bool, MlxError> {
+        let mut res = false;
+        clear_last_error();
+        let rc = unsafe { mlx_sys::_mlx_array_is_row_contiguous(&mut res, self.raw) };
+        check_status(rc, "_mlx_array_is_row_contiguous")?;
+        Ok(res)
+    }
+
     /// Evaluates and reads back all elements as `Vec<f32>` (converting dtype if needed).
+    ///
+    /// Fast path: when `self` is already `Float32`, evaluated, and row-contiguous,
+    /// avoids constructing a redundant `contiguous` op and second GPU sync.
     pub fn to_vec_f32(&self) -> Result<Vec<f32>, MlxError> {
         let arr = if self.dtype() == Dtype::Float32 {
-            crate::ops::contiguous(self, false)?
+            self.eval()?;
+            if self.is_row_contiguous().unwrap_or(false) {
+                self.clone()
+            } else {
+                let contig = crate::ops::contiguous(self, false)?;
+                contig.eval()?;
+                contig
+            }
         } else {
             let cast = crate::ops::astype(self, Dtype::Float32)?;
-            crate::ops::contiguous(&cast, false)?
+            let contig = crate::ops::contiguous(&cast, false)?;
+            contig.eval()?;
+            contig
         };
-        arr.eval()?;
         let len = arr.size();
         if len == 0 {
             return Ok(Vec::new());
@@ -455,12 +475,20 @@ impl MlxArray {
     /// Evaluates and reads back all elements as `Vec<i32>` (converting dtype if needed).
     pub fn to_vec_i32(&self) -> Result<Vec<i32>, MlxError> {
         let arr = if self.dtype() == Dtype::Int32 {
-            crate::ops::contiguous(self, false)?
+            self.eval()?;
+            if self.is_row_contiguous().unwrap_or(false) {
+                self.clone()
+            } else {
+                let contig = crate::ops::contiguous(self, false)?;
+                contig.eval()?;
+                contig
+            }
         } else {
             let cast = crate::ops::astype(self, Dtype::Int32)?;
-            crate::ops::contiguous(&cast, false)?
+            let contig = crate::ops::contiguous(&cast, false)?;
+            contig.eval()?;
+            contig
         };
-        arr.eval()?;
         let len = arr.size();
         if len == 0 {
             return Ok(Vec::new());
@@ -475,12 +503,20 @@ impl MlxArray {
     /// Evaluates and reads back all elements as `Vec<u32>` (converting dtype if needed).
     pub fn to_vec_u32(&self) -> Result<Vec<u32>, MlxError> {
         let arr = if self.dtype() == Dtype::UInt32 {
-            crate::ops::contiguous(self, false)?
+            self.eval()?;
+            if self.is_row_contiguous().unwrap_or(false) {
+                self.clone()
+            } else {
+                let contig = crate::ops::contiguous(self, false)?;
+                contig.eval()?;
+                contig
+            }
         } else {
             let cast = crate::ops::astype(self, Dtype::UInt32)?;
-            crate::ops::contiguous(&cast, false)?
+            let contig = crate::ops::contiguous(&cast, false)?;
+            contig.eval()?;
+            contig
         };
-        arr.eval()?;
         let len = arr.size();
         if len == 0 {
             return Ok(Vec::new());
@@ -495,12 +531,20 @@ impl MlxArray {
     /// Evaluates and reads back all elements as `Vec<u8>` (converting dtype if needed).
     pub fn to_vec_u8(&self) -> Result<Vec<u8>, MlxError> {
         let arr = if self.dtype() == Dtype::UInt8 {
-            crate::ops::contiguous(self, false)?
+            self.eval()?;
+            if self.is_row_contiguous().unwrap_or(false) {
+                self.clone()
+            } else {
+                let contig = crate::ops::contiguous(self, false)?;
+                contig.eval()?;
+                contig
+            }
         } else {
             let cast = crate::ops::astype(self, Dtype::UInt8)?;
-            crate::ops::contiguous(&cast, false)?
+            let contig = crate::ops::contiguous(&cast, false)?;
+            contig.eval()?;
+            contig
         };
-        arr.eval()?;
         let len = arr.size();
         if len == 0 {
             return Ok(Vec::new());

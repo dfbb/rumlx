@@ -334,8 +334,8 @@ impl ResidentTextModel {
 
 /// Unquantized BF16 Qwen3-VL-8B prompt encoder (`skip_quantization = true`) supporting:
 /// - [`TextEncoderPolicy::Resident`]: all 36 layers stay resident in unified memory (`>= 48 GB`)
-/// - [`TextEncoderPolicy::UnloadAfterEncode`]: loads on cache miss, frees & clears MLX cache immediately after encode (`32–36 GB`)
-/// - [`TextEncoderPolicy::SsdLayerStream`]: streams 1 layer at a time from mmap safetensors, evaluates and releases each layer (`<= 24 GB`, aligned with `mflux` `Streamer(cycle=False)`)
+/// - [`TextEncoderPolicy::UnloadAfterEncode`]: streams 1 layer at a time on cache miss and frees/clears MLX cache immediately after encode (`32–36 GB`, avoiding stacking 14.5 GiB BF16 weights on top of resident DiT + VAE)
+/// - [`TextEncoderPolicy::SsdLayerStream`]: streams 1 layer at a time from mmap safetensors with tighter workspace/cache caps (`<= 24 GB`, aligned with `mflux` `Streamer(cycle=False)`)
 pub struct Qwen21TextEncoder {
     config: TextEncoderConfig,
     policy: TextEncoderPolicy,
@@ -474,16 +474,13 @@ impl Qwen21TextEncoder {
                 let model = self.resident.as_ref().expect("resident model loaded");
                 model.forward(&input_ids)?
             }
-            TextEncoderPolicy::UnloadAfterEncode => {
-                let model =
-                    ResidentTextModel::load(&self.loader, &self.key_prefix, &self.config)?;
-                let out = model.forward(&input_ids)?;
-                out.eval()?;
-                drop(model);
-                let _ = clear_cache();
-                out
+            // Because `QwenImage21Pipeline` keeps DiT + VAE permanently resident across requests,
+            // both `UnloadAfterEncode` (32–36 GB) and `SsdLayerStream` (<= 24 GB) stream the BF16
+            // text encoder one layer at a time and flush MLX caches immediately afterward so peak
+            // simultaneous weight residency stays bounded to `dit + vae + ~1.55 GiB`.
+            TextEncoderPolicy::UnloadAfterEncode | TextEncoderPolicy::SsdLayerStream => {
+                self.forward_ssd_stream(&input_ids)?
             }
-            TextEncoderPolicy::SsdLayerStream => self.forward_ssd_stream(&input_ids)?,
         };
 
         let sliced = hidden.slice_axis(1, drop_idx as i32, total_len as i32)?;

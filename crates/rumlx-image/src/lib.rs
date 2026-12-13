@@ -23,15 +23,16 @@ pub use config::{
     GRAPH_NODE_TEXT_ENCODER, GRAPH_NODE_TRANSFORMER_FIRST, ImageBudgetPlan, ImageError,
     ImageFactory, ImageRuntimeOptions, ModelIndexConfig, QuantizeOption, QwenImage21Config,
     SchedulerConfig, TextEncoderConfig, TextEncoderPolicy, TransformerConfig, VaeConfig,
-    build_image_graph_spec, select_text_encoder_policy_for_ram,
+    build_image_graph_spec, estimate_image_workspace_bytes, normalize_image_dimension,
+    select_text_encoder_policy_for_ram,
 };
 pub use pipeline::{GenerateImageParams, GeneratedImageResult, QwenImage21Pipeline};
 pub use scheduler::{
     FlowMatchEulerDiscreteScheduler, QWEN21_TURBO_SAMPLE_SIGMAS, interpolate_sample_sigmas,
 };
 pub use server::{
-    ImageBackend, ImageGenerationDefaults, ImageGenerationRequest, PipelineImageBackend,
-    build_image_router, run_worker,
+    ImageAdmissionLimits, ImageBackend, ImageGenerationDefaults, ImageGenerationRequest,
+    PipelineImageBackend, build_image_router, build_image_router_with_limits, run_worker,
 };
 pub use text_encoder::{
     CachedPromptEmbedding, PromptEmbeddingCache, QWEN21_MAX_PROMPT_TOKENS, QWEN21_SYSTEM_PREFIX,

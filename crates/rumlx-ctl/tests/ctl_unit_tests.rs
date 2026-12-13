@@ -208,3 +208,84 @@ async fn test_embedded_web_assets_and_api_routes() {
 
     server.abort();
 }
+
+#[tokio::test]
+async fn test_embedded_web_assets_protocol_fixes() {
+    let models_tmp = tempfile::tempdir().expect("models tmp");
+    let data_tmp = tempfile::tempdir().expect("data tmp");
+    create_mock_llm_dir(models_tmp.path(), "mock-qwen4-ui");
+
+    let cfg = SupervisorConfig {
+        worker_bin: PathBuf::from("/usr/bin/false"),
+        host: "127.0.0.1".to_string(),
+        serve_port: 19920,
+        models_dirs: vec![models_tmp.path().to_path_buf()],
+        data_dir: data_tmp.path().to_path_buf(),
+        mock_workers: true,
+        factories: Vec::new(),
+    };
+    let sup = Supervisor::new(cfg).expect("supervisor");
+    let router = build_ctl_router(sup);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+
+    let client = reqwest::Client::new();
+    let base = format!("http://{addr}");
+
+    let html = client.get(format!("{base}/")).send().await.unwrap().text().await.unwrap();
+    assert!(
+        html.contains(r#"id="vid-fps""#) && html.contains(r#"value="24""#),
+        "index.html default video FPS must be 24"
+    );
+    assert!(
+        html.contains(r#"id="img-strength""#) && html.contains(r#"value="0.65""#),
+        "index.html default image strength must be 0.65"
+    );
+
+    let app_js = client
+        .get(format!("{base}/app.js"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(app_js.contains("parseFiniteNumber"));
+    assert!(app_js.contains("isFishDrama3"));
+    assert!(app_js.contains("wrapPcm16AsWav"));
+    assert!(app_js.contains("x-audio-sample-rate"));
+    assert!(app_js.contains("applyVideoDefaultsFromModel"));
+    assert!(app_js.contains("mic-recording.wav"));
+    assert!(
+        !app_js.contains("MediaRecorder"),
+        "ASR recording must use AudioContext PCM -> 16 kHz WAV instead of MediaRecorder .webm"
+    );
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn test_supervisor_shutdown_broadcast_wakes_subscribers() {
+    let models_tmp = tempfile::tempdir().expect("models tmp");
+    let data_tmp = tempfile::tempdir().expect("data tmp");
+    let cfg = SupervisorConfig {
+        worker_bin: PathBuf::from("/usr/bin/false"),
+        host: "127.0.0.1".to_string(),
+        serve_port: 19930,
+        models_dirs: vec![models_tmp.path().to_path_buf()],
+        data_dir: data_tmp.path().to_path_buf(),
+        mock_workers: true,
+        factories: Vec::new(),
+    };
+    let sup = Supervisor::new(cfg).expect("supervisor");
+    let mut rx = sup.subscribe_shutdown();
+    assert!(!*rx.borrow());
+
+    sup.trigger_shutdown();
+    rx.changed().await.expect("shutdown broadcast");
+    assert!(*rx.borrow());
+}

@@ -633,12 +633,13 @@ pub(crate) struct RawGemmParams {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn gemm_bf16_nax_with_weight_offset(
+pub(crate) fn gemm_bf16_nax_with_weight_offset_typed(
     stream: &mut MetalCommandStream,
     a_bf16: &MetalBuffer,
     w_bf16_slot: &MetalBuffer,
     w_byte_offset: usize,
-    out_f32: &MetalBuffer,
+    out: &MetalBuffer,
+    out_dtype: rumlx_metal::GemmOutputDtype,
     m: usize,
     n: usize,
     k: usize,
@@ -649,15 +650,15 @@ pub(crate) fn gemm_bf16_nax_with_weight_offset(
     }
     let (has_gate, rtype_buf, gate_buf, g_stride) = match epilogue.gate {
         Some((rt, g, gs)) => (1i32, rt, g, gs as i32),
-        None => (0i32, out_f32, out_f32, 0i32),
+        None => (0i32, out, out, 0i32),
     };
     let (has_lora, lora_t_buf, lora_b_buf, lora_rank, lora_scale) = match epilogue.lora {
         Some((lt, lb, r, sc)) => (1i32, lt, lb, r as i32, sc),
-        None => (0i32, out_f32, out_f32, 0i32, 1.0f32),
+        None => (0i32, out, out, 0i32, 1.0f32),
     };
     let (has_bias, bias_buf) = match epilogue.bias {
         Some(b) => (1i32, b),
-        None => (0i32, out_f32),
+        None => (0i32, out),
     };
     let params = RawGemmParams {
         m: m as i32,
@@ -677,6 +678,11 @@ pub(crate) fn gemm_bf16_nax_with_weight_offset(
         lora_b_stride: lora_rank,
         lora_scale,
     };
+    let kernel_name = match out_dtype {
+        rumlx_metal::GemmOutputDtype::F32 => "gemm_bf16_nax_f32",
+        rumlx_metal::GemmOutputDtype::F16 => "gemm_bf16_nax_f16",
+        rumlx_metal::GemmOutputDtype::Bf16 => "gemm_bf16_nax_bf16",
+    };
     let bindings = [
         rumlx_metal::KernelBinding::Buffer {
             buffer: a_bf16,
@@ -689,7 +695,7 @@ pub(crate) fn gemm_bf16_nax_with_weight_offset(
             index: 1,
         },
         rumlx_metal::KernelBinding::Buffer {
-            buffer: out_f32,
+            buffer: out,
             offset: 0,
             index: 2,
         },
@@ -726,12 +732,38 @@ pub(crate) fn gemm_bf16_nax_with_weight_offset(
     let grid_x = (n as u32).div_ceil(128);
     let grid_y = (m as u32).div_ceil(64);
     stream.dispatch_threadgroups(
-        "gemm_bf16_nax_f32",
+        kernel_name,
         true,
         &bindings,
         None,
         (grid_x, grid_y, 1),
         (128, 1, 1),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn gemm_bf16_nax_with_weight_offset(
+    stream: &mut MetalCommandStream,
+    a_bf16: &MetalBuffer,
+    w_bf16_slot: &MetalBuffer,
+    w_byte_offset: usize,
+    out_f32: &MetalBuffer,
+    m: usize,
+    n: usize,
+    k: usize,
+    epilogue: &GemmEpilogue<'_>,
+) -> Result<(), MetalError> {
+    gemm_bf16_nax_with_weight_offset_typed(
+        stream,
+        a_bf16,
+        w_bf16_slot,
+        w_byte_offset,
+        out_f32,
+        rumlx_metal::GemmOutputDtype::F32,
+        m,
+        n,
+        k,
+        epilogue,
     )
 }
 

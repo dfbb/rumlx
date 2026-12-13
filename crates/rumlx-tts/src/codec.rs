@@ -11,7 +11,7 @@ use std::path::Path;
 use rumlx_mlx::nn::{LayerNorm, Linear, RmsNorm, RmsNormConfig};
 use rumlx_mlx::{Dtype, MlxArray, MlxError, SafetensorsLoader, eval, fast, ops};
 
-use crate::config::DECODE_FRAMES;
+use crate::config::{DECODE_FRAMES, MAX_REF_AUDIO_SAMPLES, MAX_REF_AUDIO_SECS};
 
 /// Canonical Fish S1 DAC sample rate in Hz.
 pub const FISH_S1_DAC_SAMPLE_RATE: u32 = 44_100;
@@ -1378,6 +1378,20 @@ pub struct FishS1Dac {
     pub frame_length: usize,
 }
 
+/// Validates Fish S1 DAC encoder input length against [`MAX_REF_AUDIO_SAMPLES`].
+pub(crate) fn validate_dac_encode_input(num_samples: usize, sample_rate: u32) -> Result<(), MlxError> {
+    if num_samples == 0 {
+        return Err(MlxError::InvalidArg("reference audio is empty".into()));
+    }
+    if num_samples > MAX_REF_AUDIO_SAMPLES {
+        return Err(MlxError::InvalidArg(format!(
+            "reference audio length ({num_samples} samples, {:.1}s @ {sample_rate} Hz) exceeds hard limit ({MAX_REF_AUDIO_SAMPLES} samples, {MAX_REF_AUDIO_SECS}s)",
+            num_samples as f64 / f64::from(sample_rate.max(1)),
+        )));
+    }
+    Ok(())
+}
+
 impl FishS1Dac {
     /// Loads `codec.safetensors` from `model_dir` and folds all weight-normalized kernels once.
     pub fn load_from_dir(model_dir: &Path) -> Result<Self, MlxError> {
@@ -1419,10 +1433,11 @@ impl FishS1Dac {
     }
 
     /// Encodes mono `f32` audio samples at `44100 Hz` into discrete codes `[10, frames]` (Int32).
+    ///
+    /// Enforces [`MAX_REF_AUDIO_SAMPLES`] (`<= 30 s @ 44.1 kHz`) so the first 64-channel F32
+    /// encoder convolution output remains strictly <= 340 MiB (~323 MiB).
     pub fn encode(&self, mono_samples: &[f32]) -> Result<MlxArray, MlxError> {
-        if mono_samples.is_empty() {
-            return Err(MlxError::InvalidArg("reference audio is empty".into()));
-        }
+        validate_dac_encode_input(mono_samples.len(), self.sample_rate)?;
         let len = mono_samples.len();
         let num_frames = len.div_ceil(self.frame_length);
         let padded_len = num_frames * self.frame_length;
@@ -1644,6 +1659,20 @@ mod tests {
         assert!(
             max_diff(&full, &streamed) < 1e-4,
             "WindowLimitedTransformer streaming diverged from offline"
+        );
+    }
+
+    #[test]
+    fn test_dac_encode_input_enforces_30s_hard_cap() {
+        assert!(validate_dac_encode_input(0, FISH_S1_DAC_SAMPLE_RATE).is_err());
+        assert!(validate_dac_encode_input(MAX_REF_AUDIO_SAMPLES, FISH_S1_DAC_SAMPLE_RATE).is_ok());
+        assert!(
+            validate_dac_encode_input(MAX_REF_AUDIO_SAMPLES + 1, FISH_S1_DAC_SAMPLE_RATE).is_err()
+        );
+        // 10-minute reference audio (which previously exploded DAC conv1 to 6.31 GiB) must fail
+        assert!(
+            validate_dac_encode_input(10 * 60 * FISH_S1_DAC_SAMPLE_RATE as usize, FISH_S1_DAC_SAMPLE_RATE)
+                .is_err()
         );
     }
 }

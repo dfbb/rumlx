@@ -201,7 +201,12 @@ impl MtpSnap {
             .zip(self.kv_layers.iter())
             .zip(self.indexer_layers.iter())
         {
-            d.kv = kv.deep_copy()?;
+            let prev_max_cap = d.kv.max_capacity();
+            let mut restored_kv = kv.deep_copy()?;
+            if prev_max_cap.is_some() {
+                restored_kv.set_max_capacity(prev_max_cap);
+            }
+            d.kv = restored_kv;
             idx.restore_into(&mut d.indexer)?;
         }
         match &self.last_hc_hidden {
@@ -291,8 +296,13 @@ impl Qwen4BoundarySnapshot {
             None => None,
         };
 
-        // Materialize snapshot tensors so cached prefixes never retain lazy graph ancestors.
+        // Materialize ALL 5 snapshot state groups (including all 10 full_attn_kv layers
+        // and the 11th MTP full-attention KV layer!) so cached prefixes never retain lazy
+        // computation graph ancestors or 16× oversized backing KV buffers.
         let mut to_eval: Vec<&MlxArray> = Vec::new();
+        for kv in &full_attn_kv {
+            kv.collect_eval_arrays(&mut to_eval);
+        }
         for idx in &qsa_indexer {
             if let Some(b) = &idx.block_keys_buf {
                 to_eval.push(b);
@@ -315,6 +325,9 @@ impl Qwen4BoundarySnapshot {
             to_eval.push(c);
         }
         if let Some(m) = &mtp_state {
+            for kv in &m.kv_layers {
+                kv.collect_eval_arrays(&mut to_eval);
+            }
             for idx in &m.indexer_layers {
                 if let Some(b) = &idx.block_keys_buf {
                     to_eval.push(b);
@@ -360,12 +373,12 @@ impl Qwen4BoundarySnapshot {
         })
     }
 
-    /// Restores all 5 state groups into fresh/reused live caches via deep copies,
+    /// Restores all 5 state groups into fresh/reused live caches via materialized deep copies,
     /// returning the restored trailing `last_hc_hidden` (if MTP snapshot was present).
     pub fn restore_into(
         &self,
         cache: &mut Qwen4Cache,
-        mtp_cache: Option<&mut [QsaCache]>,
+        mut mtp_cache: Option<&mut [QsaCache]>,
     ) -> Result<Option<MlxArray>, MlxError> {
         let mut full_i = 0usize;
         let mut linear_i = 0usize;
@@ -379,7 +392,12 @@ impl Qwen4BoundarySnapshot {
                     let idx_src = self.qsa_indexer.get(full_i).ok_or_else(|| {
                         MlxError::InvalidArg("Qwen4BoundarySnapshot qsa_indexer count mismatch".into())
                     })?;
-                    qsa.kv = kv_src.deep_copy()?;
+                    let prev_max_cap = qsa.kv.max_capacity().or(cache.max_context);
+                    let mut restored_kv = kv_src.deep_copy()?;
+                    if prev_max_cap.is_some() {
+                        restored_kv.set_max_capacity(prev_max_cap);
+                    }
+                    qsa.kv = restored_kv;
                     idx_src.restore_into(&mut qsa.indexer)?;
                     full_i += 1;
                 }
@@ -410,10 +428,26 @@ impl Qwen4BoundarySnapshot {
         }
         cache.mrope_position_delta = self.mrope_position_delta;
 
-        match (mtp_cache, &self.mtp_state) {
-            (Some(mc), Some(ms)) => ms.restore_into(mc),
-            _ => Ok(None),
+        let restored_last_hc = match (mtp_cache.as_deref_mut(), &self.mtp_state) {
+            (Some(mc), Some(ms)) => ms.restore_into(mc)?,
+            _ => None,
+        };
+
+        // Materialize all restored arrays (including all 10 backbone full-attn KV layers and
+        // the 11th MTP KV layer) so live request caches are fully decoupled from snapshot buffers.
+        let mut to_eval: Vec<&MlxArray> = Vec::new();
+        cache.collect_eval_arrays(&mut to_eval);
+        if let Some(mc) = mtp_cache.as_deref() {
+            for c in mc {
+                c.collect_eval_arrays(&mut to_eval);
+            }
         }
+        if let Some(h) = &restored_last_hc {
+            to_eval.push(h);
+        }
+        eval(&to_eval)?;
+
+        Ok(restored_last_hc)
     }
 }
 

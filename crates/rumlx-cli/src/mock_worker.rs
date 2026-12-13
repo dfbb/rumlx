@@ -16,9 +16,10 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use futures_util::stream;
 use image::{ImageBuffer, Rgb};
-use rumlx_audio_io::encode_wav_pcm16;
+use rumlx_audio_io::{encode_pcm16_chunk, encode_wav_pcm16};
 use rumlx_core::{
-    GraphEdge, GraphNode, ModelEntry, ModelGraphSpec, ModelKind, ProgressSnapshot, TraceRegistry,
+    ArchitectureId, GraphEdge, GraphNode, ModelEntry, ModelGraphSpec, ModelKind, ProgressSnapshot,
+    TraceRegistry,
 };
 use rumlx_server::{WorkerServerState, build_base_router, serve_worker};
 use serde_json::{Value, json};
@@ -590,79 +591,116 @@ async fn mock_tts_speech(State(ctx): State<Arc<MockWorkerContext>>, req: Request
         .unwrap_or_default()
         .to_ascii_lowercase();
 
-    let (input_text, has_ref_audio, ref_text) = if content_type.starts_with("multipart/form-data") {
-        let mut mp = match Multipart::from_request(req, &()).await {
-            Ok(m) => m,
-            Err(e) => {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    Json(json!({ "error": { "message": format!("invalid multipart: {e}") } })),
-                )
-                    .into_response();
-            }
-        };
-        let mut input = String::new();
-        let mut has_audio = false;
-        let mut rtext = String::new();
-        while let Ok(Some(field)) = mp.next_field().await {
-            let name = field.name().unwrap_or_default().to_string();
-            let bytes = field.bytes().await.unwrap_or_default();
-            match name.as_str() {
-                "input" | "text" => {
-                    input = String::from_utf8_lossy(&bytes).to_string();
+    let (input_text, has_ref_audio, ref_text, response_format, speed) =
+        if content_type.starts_with("multipart/form-data") {
+            let mut mp = match Multipart::from_request(req, &()).await {
+                Ok(m) => m,
+                Err(e) => {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({ "error": { "message": format!("invalid multipart: {e}") } })),
+                    )
+                        .into_response();
                 }
-                "ref_audio" | "reference_audio" | "ref_audio_b64" => {
-                    if !bytes.is_empty() {
-                        has_audio = true;
+            };
+            let mut input = String::new();
+            let mut has_audio = false;
+            let mut rtext = String::new();
+            let mut fmt = "wav".to_string();
+            let mut spd: Option<f32> = None;
+            while let Ok(Some(field)) = mp.next_field().await {
+                let name = field.name().unwrap_or_default().to_string();
+                let bytes = field.bytes().await.unwrap_or_default();
+                match name.as_str() {
+                    "input" | "text" => {
+                        input = String::from_utf8_lossy(&bytes).to_string();
                     }
+                    "ref_audio" | "reference_audio" | "ref_audio_b64" => {
+                        if !bytes.is_empty() {
+                            has_audio = true;
+                        }
+                    }
+                    "ref_text" => {
+                        rtext = String::from_utf8_lossy(&bytes).to_string();
+                    }
+                    "response_format" => {
+                        let s = String::from_utf8_lossy(&bytes).trim().to_ascii_lowercase();
+                        if !s.is_empty() {
+                            fmt = s;
+                        }
+                    }
+                    "speed" => {
+                        if let Ok(v) = String::from_utf8_lossy(&bytes).trim().parse::<f32>() {
+                            spd = Some(v);
+                        }
+                    }
+                    _ => {}
                 }
-                "ref_text" => {
-                    rtext = String::from_utf8_lossy(&bytes).to_string();
+            }
+            (input, has_audio, rtext, fmt, spd)
+        } else {
+            let body_bytes = match axum::body::to_bytes(req.into_body(), 32 * 1024 * 1024).await {
+                Ok(b) => b,
+                Err(e) => {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({ "error": { "message": format!("failed to read body: {e}") } })),
+                    )
+                        .into_response();
                 }
-                _ => {}
-            }
-        }
-        (input, has_audio, rtext)
-    } else {
-        let body_bytes = match axum::body::to_bytes(req.into_body(), 32 * 1024 * 1024).await {
-            Ok(b) => b,
-            Err(e) => {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    Json(json!({ "error": { "message": format!("failed to read body: {e}") } })),
-                )
-                    .into_response();
-            }
+            };
+            let val: Value = match serde_json::from_slice(&body_bytes) {
+                Ok(v) => v,
+                Err(e) => {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({ "error": { "message": format!("invalid JSON: {e}") } })),
+                    )
+                        .into_response();
+                }
+            };
+            let input = val
+                .get("input")
+                .or_else(|| val.get("text"))
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let has_audio = val
+                .get("ref_audio")
+                .or_else(|| val.get("ref_audio_b64"))
+                .or_else(|| val.get("reference_audio"))
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty());
+            let rtext = val
+                .get("ref_text")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let fmt = val
+                .get("response_format")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "wav".to_string());
+            let spd = val.get("speed").and_then(Value::as_f64).map(|v| v as f32);
+            (input, has_audio, rtext, fmt, spd)
         };
-        let val: Value = match serde_json::from_slice(&body_bytes) {
-            Ok(v) => v,
-            Err(e) => {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    Json(json!({ "error": { "message": format!("invalid JSON: {e}") } })),
-                )
-                    .into_response();
-            }
-        };
-        let input = val
-            .get("input")
-            .or_else(|| val.get("text"))
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string();
-        let has_audio = val
-            .get("ref_audio")
-            .or_else(|| val.get("ref_audio_b64"))
-            .or_else(|| val.get("reference_audio"))
-            .and_then(Value::as_str)
-            .is_some_and(|s| !s.trim().is_empty());
-        let rtext = val
-            .get("ref_text")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string();
-        (input, has_audio, rtext)
-    };
+
+    if ctx.base.entry.arch == ArchitectureId::FishDrama3
+        && let Some(sp) = speed
+        && (sp - 1.0).abs() > 1e-3
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": {
+                    "message": "Fish Audio Drama 3 does not support speed control (speed must be 1.0)",
+                    "code": "unsupported_speed"
+                }
+            })),
+        )
+            .into_response();
+    }
 
     if input_text.trim().is_empty() {
         return (
@@ -700,7 +738,11 @@ async fn mock_tts_speech(State(ctx): State<Arc<MockWorkerContext>>, req: Request
             (2.0 * std::f32::consts::PI * 440.0 * t).sin() * 0.25
         })
         .collect();
-    let wav_bytes = encode_wav_pcm16(&samples, sr);
+    let (payload_bytes, out_content_type) = if response_format == "pcm" {
+        (encode_pcm16_chunk(&samples), "audio/pcm")
+    } else {
+        (encode_wav_pcm16(&samples, sr), "audio/wav")
+    };
 
     ctx.base.update_stats(|st| {
         st.requests_completed += 1;
@@ -709,10 +751,16 @@ async fn mock_tts_speech(State(ctx): State<Arc<MockWorkerContext>>, req: Request
         st.audio_speedup = Some(5.5);
     });
 
-    let mut resp = Response::new(Body::from(wav_bytes));
+    let mut resp = Response::new(Body::from(payload_bytes));
     *resp.status_mut() = StatusCode::OK;
-    resp.headers_mut()
-        .insert(header::CONTENT_TYPE, HeaderValue::from_static("audio/wav"));
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static(out_content_type),
+    );
+    resp.headers_mut().insert(
+        HeaderName::from_static("x-audio-sample-rate"),
+        HeaderValue::from_static("24000"),
+    );
     if !ref_text.trim().is_empty()
         && let Ok(val) = HeaderValue::from_str(ref_text.trim())
     {

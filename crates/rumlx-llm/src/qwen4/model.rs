@@ -280,6 +280,8 @@ pub struct Qwen4Cache {
     pub layers: Vec<LayerCache>,
     pub mrope_position_delta: i32,
     pub kv_bits: Option<i32>,
+    /// Optional physical context ceiling enforced prior to every KV write.
+    pub max_context: Option<usize>,
 }
 
 impl Qwen4Cache {
@@ -299,6 +301,49 @@ impl Qwen4Cache {
             layers,
             mrope_position_delta: 0,
             kv_bits,
+            max_context: None,
+        }
+    }
+
+    /// Configures a hard physical capacity limit on `self` and every Full-Attention KV layer.
+    pub fn set_max_context(&mut self, max_context: usize) {
+        self.max_context = Some(max_context);
+        for layer in &mut self.layers {
+            if let LayerCache::Full(qsa) = layer {
+                qsa.kv.set_max_capacity(Some(max_context));
+            }
+        }
+    }
+
+    /// Validates that appending `new_tokens` will not exceed `self.max_context`.
+    pub fn check_capacity(&self, new_tokens: usize) -> Result<(), MlxError> {
+        if let Some(max_ctx) = self.max_context {
+            let next = self.token_pos().saturating_add(new_tokens);
+            if next > max_ctx {
+                return Err(MlxError::InvalidArg(format!(
+                    "Qwen4Cache physical capacity exceeded: token_pos ({}) + new_tokens ({new_tokens}) = {next} > max_context ({max_ctx})",
+                    self.token_pos()
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Appends all live cache tensors (Full-Attn KV, QSA Indexer, DeltaNet, PLE) to `out`
+    /// so chunked prefill can materialize every state group cleanly between chunks.
+    pub fn collect_eval_arrays<'a>(&'a self, out: &mut Vec<&'a MlxArray>) {
+        for layer in &self.layers {
+            match layer {
+                LayerCache::Full(qsa) => qsa.collect_eval_arrays(out),
+                LayerCache::Linear(dn) => {
+                    dn.deltanet.collect_eval_arrays(out);
+                    if let Some(p) = &dn.ple
+                        && let Some(c) = &p.conv_state
+                    {
+                        out.push(c);
+                    }
+                }
+            }
         }
     }
 
@@ -574,12 +619,24 @@ fn deltanet_config_from_text(cfg: &Qwen4TextConfig) -> Result<GatedDeltaNetConfi
     })
 }
 
+/// Controls which sequence positions have `hyper_connection_mixer` + `lm_head` evaluated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogitsMode {
+    /// Compute logits for every position `[B, L, vocab_size]` (used by MTP verification windows and tests).
+    AllTokens,
+    /// Compute logits only for the final token `hidden[:, -1:, :]` (`[B, 1, vocab_size]`),
+    /// avoiding multi-GiB `[B, L, 248320]` prefill allocations.
+    LastTokenOnly,
+    /// Skip `hyper_connection_mixer` and `lm_head` completely (used for intermediate prefill chunks).
+    Skip,
+}
+
 /// Output of a forward pass through [`Qwen4Model`].
 #[derive(Debug, Clone)]
 pub struct ForwardOutput {
-    /// Vocabulary logits `[B, L, vocab_size]`.
+    /// Vocabulary logits (`[B, L, V]`, `[B, 1, V]`, or empty `[B, 0, V]` depending on [`LogitsMode`]).
     pub logits: MlxArray,
-    /// Post-mixer single-stream hidden states `[B, L, hidden_size]`.
+    /// Post-mixer single-stream hidden states (`[B, L, H]`, `[B, 1, H]`, or `[B, 0, H]`).
     pub hidden_states: MlxArray,
     /// Pre-mixer 4-stream hyper-connection hidden states `[B, L, hc_count * hidden_size]`
     /// (fed to MTP head / `Qwen4SpeculativeWindow` target replay).
@@ -836,13 +893,47 @@ impl Qwen4Model {
         }
     }
 
-    /// Forward pass from token IDs (`host_ids` for `B = 1` sequence) returning logits,
+    /// Forward pass from token IDs (`host_ids` for `B = 1` sequence) returning full-window logits,
     /// post-mixer hidden states, pre-mixer 4-stream `hc_hidden`, and lazy MoE expert indices.
     pub fn forward_tokens(
         &self,
         token_ids: &[u32],
         cache: &mut Qwen4Cache,
         capture_verify: bool,
+        trace: Option<&TraceRegistry>,
+    ) -> Result<ForwardOutput, MlxError> {
+        self.forward_tokens_with_logits_mode(
+            token_ids,
+            cache,
+            capture_verify,
+            LogitsMode::AllTokens,
+            trace,
+        )
+    }
+
+    /// Forward pass from token IDs computing `lm_head` ONLY for the last token (`[1, 1, V]`).
+    pub fn forward_tokens_last_logits(
+        &self,
+        token_ids: &[u32],
+        cache: &mut Qwen4Cache,
+        trace: Option<&TraceRegistry>,
+    ) -> Result<ForwardOutput, MlxError> {
+        self.forward_tokens_with_logits_mode(
+            token_ids,
+            cache,
+            false,
+            LogitsMode::LastTokenOnly,
+            trace,
+        )
+    }
+
+    /// Forward pass from token IDs with explicit [`LogitsMode`].
+    pub fn forward_tokens_with_logits_mode(
+        &self,
+        token_ids: &[u32],
+        cache: &mut Qwen4Cache,
+        capture_verify: bool,
+        logits_mode: LogitsMode,
         trace: Option<&TraceRegistry>,
     ) -> Result<ForwardOutput, MlxError> {
         let ids_i32: Vec<i32> = token_ids.iter().map(|&t| t as i32).collect();
@@ -852,18 +943,19 @@ impl Qwen4Model {
             tr.inc_node(self.graph_ids.embed);
         }
         let inputs_embeds = self.embed_tokens(&ids_arr)?;
-        self.forward_embeddings(
+        self.forward_embeddings_with_logits_mode(
             &inputs_embeds,
             Some(&ids_i64),
             cache,
             None,
             capture_verify,
+            logits_mode,
             trace,
         )
     }
 
-    /// Forward pass from pre-computed `inputs_embeds` `[B, L, H]` (supports multimodal
-    /// spliced visual embeddings + 3D interleaved M-RoPE `(cos, sin)`).
+    /// Forward pass from pre-computed `inputs_embeds` `[B, L, H]` returning full-window logits
+    /// (supports multimodal spliced visual embeddings + 3D interleaved M-RoPE `(cos, sin)`).
     pub fn forward_embeddings(
         &self,
         inputs_embeds: &MlxArray,
@@ -873,6 +965,30 @@ impl Qwen4Model {
         capture_verify: bool,
         trace: Option<&TraceRegistry>,
     ) -> Result<ForwardOutput, MlxError> {
+        self.forward_embeddings_with_logits_mode(
+            inputs_embeds,
+            ple_host_ids,
+            cache,
+            mrope_cos_sin,
+            capture_verify,
+            LogitsMode::AllTokens,
+            trace,
+        )
+    }
+
+    /// Forward pass from pre-computed `inputs_embeds` `[B, L, H]` with explicit [`LogitsMode`]
+    /// and pre-write physical KV capacity enforcement.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_embeddings_with_logits_mode(
+        &self,
+        inputs_embeds: &MlxArray,
+        ple_host_ids: Option<&[i64]>,
+        cache: &mut Qwen4Cache,
+        mrope_cos_sin: Option<(&MlxArray, &MlxArray)>,
+        capture_verify: bool,
+        logits_mode: LogitsMode,
+        trace: Option<&TraceRegistry>,
+    ) -> Result<ForwardOutput, MlxError> {
         if cache.layers.len() != self.layers.len() {
             return Err(MlxError::InvalidArg(format!(
                 "Qwen4Cache has {} layers, expected {}",
@@ -880,6 +996,9 @@ impl Qwen4Model {
                 self.layers.len()
             )));
         }
+        let batch = inputs_embeds.dim(0);
+        let seq_len = inputs_embeds.dim(1);
+        cache.check_capacity(seq_len as usize)?;
 
         let mut h = expand_streams(inputs_embeds, self.config.text_config.hc_count)?;
         let mut captured_pre_mixer: Option<MlxArray> = None;
@@ -912,11 +1031,35 @@ impl Qwen4Model {
         }
 
         let hc_hidden = captured_pre_mixer.unwrap_or_else(|| h.clone());
-        if let Some(tr) = trace {
-            tr.inc_node(self.graph_ids.lm_head);
-        }
-        let hidden_states = self.hyper_connection_mixer.forward_mix(&h)?;
-        let logits = self.apply_lm_head(&hidden_states)?;
+        let (hidden_states, logits) = match logits_mode {
+            LogitsMode::AllTokens => {
+                if let Some(tr) = trace {
+                    tr.inc_node(self.graph_ids.lm_head);
+                }
+                let hidden_states = self.hyper_connection_mixer.forward_mix(&h)?;
+                let logits = self.apply_lm_head(&hidden_states)?;
+                (hidden_states, logits)
+            }
+            LogitsMode::LastTokenOnly => {
+                if let Some(tr) = trace {
+                    tr.inc_node(self.graph_ids.lm_head);
+                }
+                let h_last = if seq_len > 1 {
+                    h.slice_axis(1, seq_len - 1, seq_len)?
+                } else {
+                    h
+                };
+                let hidden_last = self.hyper_connection_mixer.forward_mix(&h_last)?;
+                let logits = self.apply_lm_head(&hidden_last)?;
+                (hidden_last, logits)
+            }
+            LogitsMode::Skip => {
+                let dt = h.dtype();
+                let empty_h = MlxArray::zeros(&[batch, 0, self.config.text_config.hidden_size], dt)?;
+                let empty_l = MlxArray::zeros(&[batch, 0, self.config.text_config.vocab_size], dt)?;
+                (empty_h, empty_l)
+            }
+        };
 
         Ok(ForwardOutput {
             logits,

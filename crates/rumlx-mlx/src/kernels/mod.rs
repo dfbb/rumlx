@@ -10,6 +10,7 @@ use crate::ops;
 pub const DELTANET_STEP_METAL_SOURCE: &str = include_str!("deltanet_step.metal");
 
 static DELTANET_KERNEL: OnceLock<Result<MetalKernel, String>> = OnceLock::new();
+static DELTANET_TRACE_KERNEL: OnceLock<Result<MetalKernel, String>> = OnceLock::new();
 
 fn get_deltanet_kernel() -> Result<&'static MetalKernel, MlxError> {
     let entry = DELTANET_KERNEL.get_or_init(|| {
@@ -19,6 +20,22 @@ fn get_deltanet_kernel() -> Result<&'static MetalKernel, MlxError> {
             &["y", "state_out"],
             DELTANET_STEP_METAL_SOURCE,
             "",
+            true,
+            false,
+        )
+        .map_err(|e| e.to_string())
+    });
+    entry.as_ref().map_err(|msg| MlxError::CApi(msg.clone()))
+}
+
+fn get_deltanet_trace_kernel() -> Result<&'static MetalKernel, MlxError> {
+    let entry = DELTANET_TRACE_KERNEL.get_or_init(|| {
+        MetalKernel::new(
+            "rumlx_gated_delta_step_trace",
+            &["q", "k", "v", "decay", "beta", "state_in", "T_arr"],
+            &["y", "state_out", "state_trace"],
+            DELTANET_STEP_METAL_SOURCE,
+            "#define RUMLX_DELTA_WRITE_TRACE 1\n",
             true,
             false,
         )
@@ -102,6 +119,91 @@ pub fn fused_gated_delta_step(
     } else {
         gated_delta_recurrence_ops(q, k, v, decay, beta, state, false)
             .map(|(y, st, _)| (y, st))
+    }
+}
+
+/// Runs the fused GatedDeltaNet delta-rule recurrence in ONE Metal compute kernel
+/// while simultaneously writing every intermediate recurrent step state to
+/// `state_trace: [B, T, Hv, Dv, Dk]` for zero-overhead MTP speculative verification
+/// rollback (`T <= 8`).
+///
+/// Falls back to exact op-by-op MLX recurrence when `Dk < 32`, `Dk % 32 != 0`, or
+/// Metal is unavailable.
+#[allow(non_snake_case)]
+pub fn fused_gated_delta_step_with_trace(
+    q: &MlxArray,
+    k: &MlxArray,
+    v: &MlxArray,
+    decay: &MlxArray,
+    beta: &MlxArray,
+    state: &MlxArray,
+) -> Result<(MlxArray, MlxArray, MlxArray), MlxError> {
+    let q_shape = q.shape();
+    let v_shape = v.shape();
+    let s_shape = state.shape();
+    if q_shape.len() != 4 || v_shape.len() != 4 || s_shape.len() != 4 {
+        return Err(MlxError::ShapeMismatch(format!(
+            "fused_gated_delta_step_with_trace expects 4D q={q_shape:?}, v={v_shape:?}, state={s_shape:?}"
+        )));
+    }
+
+    let (B, T, Hk, Dk) = (q_shape[0], q_shape[1], q_shape[2], q_shape[3]);
+    let (Hv, Dv) = (v_shape[2], v_shape[3]);
+    if Hv % Hk != 0 || s_shape != [B, Hv, Dv, Dk] {
+        return Err(MlxError::ShapeMismatch(format!(
+            "incompatible DeltaNet shapes: q={q_shape:?}, v={v_shape:?}, state={s_shape:?}"
+        )));
+    }
+
+    if Dk >= 32 && Dk % 32 == 0 && metal_is_available() {
+        let kernel = get_deltanet_trace_kernel()?;
+        let in_dtype = q.dtype();
+        let st_dtype = state.dtype();
+        let k_cast = k.astype(in_dtype)?;
+        let v_cast = v.astype(in_dtype)?;
+        let decay_f32 = decay.astype(Dtype::Float32)?;
+        let beta_f32 = beta.astype(Dtype::Float32)?;
+        let t_arr = MlxArray::from_slice_i32(&[T], &[1])?;
+
+        let tg_y = Dv.clamp(1, 4);
+        let out_y_shape = [B, T, Hv, Dv];
+        let out_s_shape = [B, Hv, Dv, Dk];
+        let out_trace_shape = [B, T, Hv, Dv, Dk];
+        let outputs = kernel.apply(
+            &[
+                &q.contiguous()?,
+                &k_cast.contiguous()?,
+                &v_cast.contiguous()?,
+                &decay_f32.contiguous()?,
+                &beta_f32.contiguous()?,
+                &state.contiguous()?,
+                &t_arr,
+            ],
+            &[&out_y_shape, &out_s_shape, &out_trace_shape],
+            &[in_dtype, st_dtype, st_dtype],
+            (32, Dv, B * Hv),
+            (32, tg_y, 1),
+            &[
+                ("InT", TemplateArg::Dtype(in_dtype)),
+                ("StT", TemplateArg::Dtype(st_dtype)),
+                ("Dk", TemplateArg::Int(Dk)),
+                ("Dv", TemplateArg::Int(Dv)),
+                ("Hk", TemplateArg::Int(Hk)),
+                ("Hv", TemplateArg::Int(Hv)),
+            ],
+            None,
+            false,
+        )?;
+        let mut iter = outputs.into_iter();
+        let y = iter.next().unwrap();
+        let new_state = iter.next().unwrap();
+        let state_trace = iter.next().unwrap();
+        Ok((y, new_state, state_trace))
+    } else {
+        let (y, st, steps) = gated_delta_recurrence_ops(q, k, v, decay, beta, state, true)?;
+        let refs: Vec<&MlxArray> = steps.iter().collect();
+        let state_trace = ops::stack(&refs, 1)?; // [B, T, Hv, Dv, Dk]
+        Ok((y, st, state_trace))
     }
 }
 

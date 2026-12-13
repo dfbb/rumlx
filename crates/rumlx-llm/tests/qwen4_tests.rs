@@ -11,12 +11,16 @@ use rumlx_core::{
     ModelFactory, ModelKind, TraceRegistry,
 };
 use rumlx_llm::{
-    AttentionBlock, LayerCache, LlmEffectiveParams, LlmFactory, MtpConfig, MtpStep0Snapshot,
+    AttentionBlock, ChatGenerationRequest, ChatMessage, ChatOptions, GenerationEvent, LayerCache,
+    LlmEffectiveParams, LlmEngine, LlmFactory, LogitsMode, MtpConfig, MtpStep0Snapshot,
     PREFIX_BLOCK_SIZE, PrefixCachePool, Qwen4BoundarySnapshot, Qwen4Model, Qwen4MoeConfig,
     Qwen4SpeculativeWindow, Qwen4TextConfig, Qwen4Tokenizer, ResolvedPleMode, RopeParameters,
-    build_llm_router,
+    SamplingParams, build_llm_router, per_token_kv_indexer_bytes, plan_runtime_memory_caps,
 };
-use rumlx_mlx::{MlxArray, MlxGpuExecutor, OutputGateAct, eval, ops};
+use rumlx_mlx::{
+    Linear, MaybeQuantizedLinear, MlxArray, MlxGpuExecutor, OutputGateAct, clear_cache, eval,
+    get_active_memory, ops,
+};
 use rumlx_server::WorkerServerState;
 use serde_json::{Value, json};
 use tower::ServiceExt;
@@ -1235,4 +1239,615 @@ async fn test_qwen4_real_model_e2e() {
     drop(trace_stream_resp);
     let _ = shutdown_tx.send(true);
     let _ = worker_handle.await;
+}
+
+// ============================================================================
+// Helper: Synthetic Byte-Level Tokenizer for Fast End-to-End Scheduler Tests
+// ============================================================================
+
+fn build_synthetic_byte_tokenizer() -> Arc<Qwen4Tokenizer> {
+    let mut ranks = std::collections::HashMap::new();
+    for b in 0u8..=255 {
+        ranks.insert(vec![b], b as u32);
+    }
+    let mut specials = std::collections::HashMap::new();
+    specials.insert("<|endoftext|>".to_string(), 256);
+    specials.insert("<|im_end|>".to_string(), 257);
+    specials.insert("<|im_start|>".to_string(), 258);
+    specials.insert("<think>".to_string(), 259);
+    specials.insert("</think>".to_string(), 260);
+    Arc::new(Qwen4Tokenizer::Tiktoken(Box::new(
+        rumlx_llm::TiktokenBpe::from_parts(ranks, specials).unwrap(),
+    )))
+}
+
+// ============================================================================
+// Regression Test 1 (Fix #1): Boundary Snapshot Materializes All 11 Full-Attn
+// KV Layers (Backbone + MTP) & Releases Oversized Backing Buffers
+// ============================================================================
+
+#[test]
+fn test_qwen4_boundary_snapshot_materializes_all_kv_layers_and_releases_oversized_buffers() {
+    let _guard = mlx_lock();
+    ops::random_seed(1337).expect("seed");
+
+    let mut cfg = tiny_qwen4_config(16);
+    cfg.text_config.head_dim = 64; // Supports both Full and 4-bit Quantized KV
+    let model = Qwen4Model::new_synthetic("tiny-qwen4-kv-mat", cfg, true, true).unwrap();
+    let mtp = model.mtp.as_ref().unwrap();
+
+    let prefix: Vec<u32> = (0..16).map(|i| (i * 3 + 5) % 60).collect();
+    let suffix: Vec<u32> = vec![9, 13, 17, 21];
+
+    // 1. Test BOTH Full (BF16/F32) and 4-bit Quantized KV caches
+    for &kv_bits in &[None, Some(4)] {
+        let mut live_cache = model.make_cache(kv_bits);
+        let mut live_mtp = mtp.make_cache(kv_bits);
+
+        // Inflate step allocation to 4096 (256x larger than the 16-token prefix!) so any
+        // un-materialized lazy Slice/Copy would pin giant 4096-token backing buffers.
+        for layer in &mut live_cache.layers {
+            if let LayerCache::Full(qsa) = layer {
+                match &mut qsa.kv {
+                    rumlx_llm::QsaKvStorage::Full(c) => c.step = 4096,
+                    rumlx_llm::QsaKvStorage::Quantized(c) => c.step = 4096,
+                }
+            }
+        }
+        for c in &mut live_mtp {
+            match &mut c.kv {
+                rumlx_llm::QsaKvStorage::Full(k) => k.step = 4096,
+                rumlx_llm::QsaKvStorage::Quantized(k) => k.step = 4096,
+            }
+        }
+
+        let out16 = model.forward_tokens(&prefix, &mut live_cache, false, None).unwrap();
+        let prime_h = out16.hc_hidden.slice_axis(1, 0, 15).unwrap();
+        let prime_ids: Vec<i32> = prefix[1..].iter().map(|&t| t as i32).collect();
+        let prime_emb = model
+            .embed_tokens(&MlxArray::from_slice_i32(&prime_ids, &[1, 15]).unwrap())
+            .unwrap();
+        let _ = mtp.forward(&prime_h, &prime_emb, &mut live_mtp, 0, None, None).unwrap();
+        let last_h = out16.hc_hidden.slice_axis(1, 15, 16).unwrap();
+
+        // Evaluate live caches so 4096-step backing buffers are materialized on GPU
+        let mut live_arrs = Vec::new();
+        live_cache.collect_eval_arrays(&mut live_arrs);
+        for c in &live_mtp {
+            c.collect_eval_arrays(&mut live_arrs);
+        }
+        live_arrs.push(&last_h);
+        eval(&live_arrs).unwrap();
+
+        let mem_with_oversized_live = get_active_memory().unwrap();
+
+        // Capture boundary snapshot (MUST materialize full_attn_kv + mtp_state.kv_layers!)
+        let snap = Qwen4BoundarySnapshot::capture(
+            &live_cache,
+            Some(&live_mtp),
+            Some(&last_h),
+            &model.config.text_config,
+        )
+        .unwrap();
+
+        // Verify collect_eval_arrays on snapshot KV storage matches expected array counts
+        let mut snap_kv_arrs = Vec::new();
+        for kv in &snap.full_attn_kv {
+            kv.collect_eval_arrays(&mut snap_kv_arrs);
+        }
+        for kv in &snap.mtp_state.as_ref().unwrap().kv_layers {
+            kv.collect_eval_arrays(&mut snap_kv_arrs);
+        }
+        let expected_per_layer = if kv_bits.is_some() { 6 } else { 2 };
+        assert_eq!(snap_kv_arrs.len(), 2 * expected_per_layer);
+        // Materialized snapshot KV tensors MUST have length 16 (backbone) and 15 (MTP), NOT 4096!
+        assert_eq!(snap_kv_arrs[0].dim(2), 16);
+        assert_eq!(snap_kv_arrs[expected_per_layer].dim(2), 15);
+
+        // Compute ground-truth continuation from live cache, then drop oversized live cache
+        let live_suffix = model.forward_tokens(&suffix, &mut live_cache, false, None).unwrap();
+        let live_logits_vec = live_suffix.logits.to_vec_f32().unwrap();
+        drop(live_suffix);
+        drop(out16);
+        drop(prime_h);
+        drop(prime_emb);
+        drop(last_h);
+        drop(live_cache);
+        drop(live_mtp);
+        clear_cache().unwrap();
+
+        let mem_after_drop_live = get_active_memory().unwrap();
+        assert!(
+            mem_after_drop_live < mem_with_oversized_live,
+            "dropping oversized 4096-step live KV must release GPU memory once snapshot KV is materialized (before={mem_with_oversized_live}, after={mem_after_drop_live}, kv_bits={kv_bits:?})"
+        );
+
+        // Restore into fresh caches (which also materializes all 11 KV layers), drop snapshot,
+        // and verify bit-exact continuation!
+        let mut rest_cache = model.make_cache(kv_bits);
+        let mut rest_mtp = mtp.make_cache(kv_bits);
+        let restored_hc = snap.restore_into(&mut rest_cache, Some(&mut rest_mtp)).unwrap();
+        assert!(restored_hc.is_some());
+        drop(snap);
+        clear_cache().unwrap();
+
+        let rest_suffix = model.forward_tokens(&suffix, &mut rest_cache, false, None).unwrap();
+        let rest_logits_vec = rest_suffix.logits.to_vec_f32().unwrap();
+        let max_diff = live_logits_vec
+            .iter()
+            .zip(rest_logits_vec.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_diff < 1e-6,
+            "restored snapshot drifted after dropping original caches & snapshot (kv_bits={kv_bits:?}): diff={max_diff}"
+        );
+    }
+}
+
+// ============================================================================
+// Regression Test 2 (Fix #2): Application Memory Cap Planning, `max_context`
+// Clamping, and Hard Decode-Time Context + Physical KV Enforcement
+// ============================================================================
+
+#[test]
+fn test_llm_runtime_memory_plan_clamps_max_context_and_prefix_pool() {
+    let resident_ssd = 28 * GIB;
+    let resident_inram = 45 * GIB;
+
+    // 1. Tight cap with high concurrency & huge requested max_context MUST clamp max_context
+    //    and leave `active_reserve + prefix_cache_max_bytes <= memory_cap_bytes`.
+    let mut eff = LlmEffectiveParams {
+        max_context: 131_072,
+        max_concurrent_requests: 4,
+        kv_bits: None,
+        prefix_cache_max_bytes: Some(8 * GIB),
+        ..LlmEffectiveParams::default()
+    };
+    let cap_tight = 34 * GIB;
+    let plan = plan_runtime_memory_caps(&mut eff, resident_ssd, cap_tight);
+    assert!(
+        plan.effective_max_context < 131_072,
+        "tight cap must clamp 4x131K BF16 KV context; got {}",
+        plan.effective_max_context
+    );
+    assert_eq!(plan.effective_max_context, eff.max_context);
+    assert_eq!(plan.effective_max_context % PREFIX_BLOCK_SIZE, 0);
+    assert!(
+        plan.active_reserve_bytes + plan.prefix_cache_max_bytes <= cap_tight,
+        "active_reserve ({}) + prefix_max ({}) must stay <= cap ({cap_tight})",
+        plan.active_reserve_bytes,
+        plan.prefix_cache_max_bytes
+    );
+
+    // Verify active_reserve explicitly accounts for concurrent * max_context * per_token_kv_indexer_bytes
+    let expected_kv_part =
+        4u64 * (eff.max_context as u64) * per_token_kv_indexer_bytes(eff.kv_bits);
+    assert!(plan.active_reserve_bytes >= resident_ssd + expected_kv_part);
+
+    // 2. Generous 80 GiB cap with 45 GiB InRam weights preserves 32K context & bounds prefix pool
+    let mut eff_80 = LlmEffectiveParams {
+        max_context: 32_768,
+        max_concurrent_requests: 1,
+        kv_bits: None,
+        prefix_cache_max_bytes: None,
+        ..LlmEffectiveParams::default()
+    };
+    let cap_80 = 80 * GIB;
+    let plan_80 = plan_runtime_memory_caps(&mut eff_80, resident_inram, cap_80);
+    assert_eq!(plan_80.effective_max_context, 32_768);
+    assert!(plan_80.prefix_cache_max_bytes > 0);
+    assert!(plan_80.active_reserve_bytes + plan_80.prefix_cache_max_bytes <= cap_80);
+
+    // 3. Direct Qwen4Cache physical capacity check rejects writes past max_context BEFORE writing
+    let _guard = mlx_lock();
+    let cfg = tiny_qwen4_config(16);
+    let model = Qwen4Model::new_synthetic("tiny-cap-check", cfg, true, false).unwrap();
+    let mut cache = model.make_cache(None);
+    cache.set_max_context(10);
+    let ok = model.forward_tokens(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10], &mut cache, false, None);
+    assert!(ok.is_ok());
+    assert_eq!(cache.token_pos(), 10);
+    let overflow = model.forward_tokens(&[11], &mut cache, false, None);
+    assert!(
+        overflow.is_err(),
+        "writing token 11 into max_context=10 Qwen4Cache must fail before KV write"
+    );
+    assert_eq!(cache.token_pos(), 10);
+}
+
+#[tokio::test]
+async fn test_llm_decode_enforces_max_context_both_mtp_and_standard() {
+    drop(mlx_lock());
+
+    let mut cfg = tiny_qwen4_config(16);
+    cfg.text_config.vocab_size = 300;
+    cfg.text_config.bos_token_id = Some(256);
+    cfg.text_config.eos_token_id = Some(rumlx_llm::EosTokenId::Single(257));
+    cfg.eos_token_id = Some(rumlx_llm::EosTokenId::Single(257));
+
+    let tokenizer = build_synthetic_byte_tokenizer();
+
+    // Test BOTH MTP (draft_k=3) and standard autoregressive decode with tight max_context=26
+    // and oversized max_tokens=100 (mimicking 32K + 64K -> 98K overflow scenario!).
+    for &mtp_enabled in &[true, false] {
+        let executor = MlxGpuExecutor::spawn();
+        let cfg_clone = cfg.clone();
+        let model = executor
+            .run(move || {
+                ops::random_seed(555)?;
+                Qwen4Model::new_synthetic("tiny-max-ctx", cfg_clone, true, true)
+            })
+            .unwrap();
+        let trace = Arc::new(TraceRegistry::new(model.graph_spec.clone()));
+        let base_state = Arc::new(WorkerServerState::new(synthetic_qwen4_entry(), trace));
+        let eff = LlmEffectiveParams {
+            language_only: true,
+            max_context: 26,
+            mtp_enabled,
+            num_draft_tokens: 3,
+            prefill_chunk_size: 16,
+            ..LlmEffectiveParams::default()
+        };
+        let engine = Arc::new(LlmEngine::new(
+            executor,
+            model,
+            Arc::clone(&tokenizer),
+            eff,
+            base_state,
+            4 * 1024 * 1024,
+        ));
+
+        let req = ChatGenerationRequest {
+            messages: vec![ChatMessage::user("hello")],
+            raw_images: Vec::new(),
+            tools: Vec::new(),
+            chat_options: ChatOptions {
+                add_generation_prompt: true,
+                enable_thinking: Some(false),
+                reasoning_effort: None,
+                preserve_thinking: true,
+            },
+            sampling: SamplingParams {
+                temperature: 0.0,
+                top_p: 1.0,
+                top_k: 0,
+                repetition_penalty: 1.0,
+                max_tokens: 100, // Deliberately way above max_context=26
+                seed: Some(42),
+                stop_token_ids: vec![299], // Unlikely token so we hit max_context
+                stop_sequences: Vec::new(),
+            },
+        };
+
+        let mut rx = engine.submit_chat(req).await.expect("submit_chat");
+        let mut summary = None;
+        while let Some(ev) = rx.recv().await {
+            match ev {
+                GenerationEvent::Delta(_) => {}
+                GenerationEvent::Finished(s) => {
+                    summary = Some(s);
+                    break;
+                }
+                GenerationEvent::Error(err) => {
+                    panic!("decode with mtp={mtp_enabled} failed at max_context boundary: {err}");
+                }
+            }
+        }
+        let s = summary.expect("must emit Finished event");
+        assert_eq!(
+            s.finish_reason, "length",
+            "mtp={mtp_enabled} must terminate with FinishReason::Length at max_context"
+        );
+        assert!(
+            s.prompt_tokens <= 26,
+            "prompt_tokens ({}) must be <= max_context (26)",
+            s.prompt_tokens
+        );
+        // At most `max_context - prompt_tokens + 1` tokens emitted (first_tok from final prompt
+        // logits + remaining KV slots up to cache.token_pos() == max_context).
+        assert!(
+            s.completion_tokens <= 26 - s.prompt_tokens + 1,
+            "mtp={mtp_enabled}: completion_tokens ({}) overflowed max_context=26 with prompt_tokens={}",
+            s.completion_tokens,
+            s.prompt_tokens
+        );
+    }
+}
+
+// ============================================================================
+// Regression Test 3 (Fix #3): Last-Row-Only LM Head & Chunked Multimodal
+// 3D M-RoPE Prefill Equivalence
+// ============================================================================
+
+#[test]
+fn test_last_token_logits_and_chunked_multimodal_mrope_prefill_equivalence() {
+    let _guard = mlx_lock();
+    ops::random_seed(2028).expect("seed");
+
+    let cfg = tiny_qwen4_config(8);
+    let model = Qwen4Model::new_synthetic("tiny-chunked-mm", cfg, true, true).unwrap();
+
+    // 1. Text prefill: LogitsMode::LastTokenOnly computes ONLY [1, 1, V] matching AllTokens[:, -1:, :]
+    let tokens: Vec<u32> = (0..24).map(|i| (i * 5 + 1) % 60).collect();
+    let mut c_full = model.make_cache(None);
+    let out_full = model
+        .forward_tokens_with_logits_mode(&tokens, &mut c_full, false, LogitsMode::AllTokens, None)
+        .unwrap();
+    assert_eq!(out_full.logits.shape(), vec![1, 24, 64]);
+
+    let mut c_last = model.make_cache(None);
+    let out_last = model
+        .forward_tokens_last_logits(&tokens, &mut c_last, None)
+        .unwrap();
+    assert_eq!(out_last.logits.shape(), vec![1, 1, 64]);
+    assert_eq!(out_last.hc_hidden.shape(), vec![1, 24, 128]);
+    let full_tail = out_full.logits.slice_axis(1, 23, 24).unwrap();
+    let last_diff = max_abs_diff(&out_last.logits, &full_tail);
+    // AllTokens runs lm_head as M=24 GEMM (M5 NAX TF32), while LastTokenOnly runs M=1 F32 GEMV (~1e-3 floor).
+    assert!(
+        last_diff < 5e-3,
+        "LastTokenOnly logits drifted from AllTokens[:, -1:, :]: diff={last_diff}"
+    );
+
+    let mut c_skip = model.make_cache(None);
+    let out_skip = model
+        .forward_tokens_with_logits_mode(&tokens, &mut c_skip, false, LogitsMode::Skip, None)
+        .unwrap();
+    assert_eq!(out_skip.logits.shape(), vec![1, 0, 64]);
+    assert_eq!(out_skip.hc_hidden.shape(), vec![1, 24, 128]);
+
+    // 2. Chunked multimodal 3D M-RoPE prefill vs unchunked single-shot multimodal prefill
+    //    Prompt of length 24 with an 8-token image grid (T=1, H=4, W=8, spatial_merge=2 -> 1*2*4=8 tokens)
+    //    placed at positions [5..13], crossing both block-16 boundary and compress_ratio=4 boundaries!
+    let image_tok: u32 = 59;
+    let mut mm_ids: Vec<u32> = (0..24).map(|i| (i * 3 + 2) % 58).collect();
+    for slot in &mut mm_ids[5..13] {
+        *slot = image_tok;
+    }
+    let mm_ids_i32: Vec<i32> = mm_ids.iter().map(|&t| t as i32).collect();
+    let mm_ids_i64: Vec<i64> = mm_ids.iter().map(|&t| t as i64).collect();
+    let grids = [[1i32, 4, 8]]; // merged tokens = 1 * (4/2) * (8/2) = 8
+
+    let embeds_full = model
+        .embed_tokens(&MlxArray::from_slice_i32(&mm_ids_i32, &[1, 24]).unwrap())
+        .unwrap();
+    let mrope = rumlx_llm::qwen4::vision::compute_mrope_prefill(
+        &mm_ids,
+        image_tok,
+        &grids,
+        2,
+        model.config.text_config.rotary_dim() as usize,
+        model.config.text_config.rope_parameters.rope_theta,
+        model.config.text_config.mrope_section_array(),
+        model.config.text_config.rope_parameters.mrope_interleaved,
+    )
+    .unwrap();
+
+    // Unchunked reference
+    let mut mm_cache_ref = model.make_cache(None);
+    mm_cache_ref.mrope_position_delta = mrope.mrope_position_delta;
+    let ref_out = model
+        .forward_embeddings_with_logits_mode(
+            &embeds_full,
+            Some(&mm_ids_i64),
+            &mut mm_cache_ref,
+            Some((&mrope.cos, &mrope.sin)),
+            false,
+            LogitsMode::LastTokenOnly,
+            None,
+        )
+        .unwrap();
+    assert_eq!(ref_out.logits.shape(), vec![1, 1, 64]);
+
+    // Test BOTH block-16 aligned chunking ([16, 8]) AND unaligned chunking ([7, 6, 11])
+    for chunk_plan in [vec![16usize, 8], vec![7usize, 6, 11]] {
+        let mut mm_cache_chunked = model.make_cache(None);
+        mm_cache_chunked.mrope_position_delta = mrope.mrope_position_delta;
+        let mut cursor = 0usize;
+        let mut final_logits = None;
+        for (ci, &take) in chunk_plan.iter().enumerate() {
+            let is_final = ci + 1 == chunk_plan.len();
+            let c_emb = embeds_full
+                .slice_axis(1, cursor as i32, (cursor + take) as i32)
+                .unwrap();
+            let c_cos = mrope
+                .cos
+                .slice_axis(1, cursor as i32, (cursor + take) as i32)
+                .unwrap();
+            let c_sin = mrope
+                .sin
+                .slice_axis(1, cursor as i32, (cursor + take) as i32)
+                .unwrap();
+            let mode = if is_final {
+                LogitsMode::LastTokenOnly
+            } else {
+                LogitsMode::Skip
+            };
+            let out = model
+                .forward_embeddings_with_logits_mode(
+                    &c_emb,
+                    Some(&mm_ids_i64[cursor..cursor + take]),
+                    &mut mm_cache_chunked,
+                    Some((&c_cos, &c_sin)),
+                    false,
+                    mode,
+                    None,
+                )
+                .unwrap();
+            if is_final {
+                final_logits = Some(out.logits);
+            }
+            cursor += take;
+        }
+        let got_logits = final_logits.unwrap();
+        assert_eq!(got_logits.shape(), vec![1, 1, 64]);
+        let diff = max_abs_diff(&ref_out.logits, &got_logits);
+        assert!(
+            diff < 5e-3,
+            "chunked multimodal M-RoPE prefill (plan={chunk_plan:?}) diverged from unchunked: diff={diff}"
+        );
+        assert_eq!(mm_cache_chunked.token_pos(), 24);
+        assert_eq!(
+            mm_cache_chunked.mrope_position_delta,
+            mm_cache_ref.mrope_position_delta
+        );
+        if let (LayerCache::Full(ref_qsa), LayerCache::Full(got_qsa)) =
+            (&mm_cache_ref.layers[3], &mm_cache_chunked.layers[3])
+        {
+            assert_eq!(got_qsa.indexer.num_blocks(), ref_qsa.indexer.num_blocks());
+            assert_eq!(got_qsa.indexer.total_len, ref_qsa.indexer.total_len);
+        } else {
+            panic!("layer 3 must be Full QSA");
+        }
+    }
+}
+
+// ============================================================================
+// Regression Test 4 (Fix #4 + Fix #5): MTP Repetition Penalty (2.0) Matches
+// Single-Token Greedy Decode 100%, Plus GPU Argmax & Fast Top-K/Top-P Paths
+// ============================================================================
+
+#[tokio::test]
+async fn test_mtp_repetition_penalty_matches_single_token_greedy_100_percent() {
+    drop(mlx_lock());
+
+    let mut cfg = tiny_qwen4_config(16);
+    cfg.text_config.vocab_size = 300;
+    cfg.text_config.bos_token_id = Some(256);
+    cfg.text_config.eos_token_id = Some(rumlx_llm::EosTokenId::Single(257));
+    cfg.eos_token_id = Some(rumlx_llm::EosTokenId::Single(257));
+    let hidden = cfg.text_config.hidden_size as usize;
+
+    let tokenizer = build_synthetic_byte_tokenizer();
+
+    // Construct a deterministic model whose `lm_head` has strong well-separated positive biases
+    // on ASCII letters 'A'..'P' (tokens 65..80) so:
+    // - Logit gaps are >> 0.5 (completely immune to M5 NAX TF32 GEMM vs GEMV ~1e-3 variance)
+    // - Without repetition_penalty (1.0), greedy decode repeatedly picks the highest-bias letter
+    // - With repetition_penalty = 2.0, every newly generated token inside the 3-draft MTP window
+    //   gets halved immediately, forcing a distinct sequence where missing in-window `extra_ids`
+    //   would IMMEDIATELY diverge from single-token decode!
+    let build_engine = |mtp_enabled: bool| {
+        let executor = MlxGpuExecutor::spawn();
+        let cfg_clone = cfg.clone();
+        let model = executor
+            .run(move || {
+                ops::random_seed(8080)?;
+                let mut m = Qwen4Model::new_synthetic("tiny-rep-pen", cfg_clone, true, true)?;
+                let mut w = vec![0.0f32; 300 * hidden];
+                let mut b = vec![-10.0f32; 300];
+                for (rank, tok) in (65usize..81).enumerate() {
+                    // Strong descending logits: 'A'=16.0, 'B'=14.0, 'C'=12.0, ..., 'P'=1.0 (or stepped)
+                    // Make top tokens close enough that /2.0 flips the leader EVERY step!
+                    b[tok] = 10.0 - (rank as f32) * 0.45;
+                    w[tok * hidden + (rank % hidden)] = 0.02;
+                }
+                let w_arr = MlxArray::from_slice_f32(&w, &[300, hidden as i32])?;
+                let b_arr = MlxArray::from_slice_f32(&b, &[300])?;
+                eval(&[&w_arr, &b_arr])?;
+                m.lm_head = Some(MaybeQuantizedLinear::Dense(Linear::from_weights(
+                    w_arr,
+                    Some(b_arr),
+                )));
+                Ok(m)
+            })
+            .unwrap();
+        let trace = Arc::new(TraceRegistry::new(model.graph_spec.clone()));
+        let base_state = Arc::new(WorkerServerState::new(synthetic_qwen4_entry(), trace));
+        let eff = LlmEffectiveParams {
+            language_only: true,
+            max_context: 128,
+            mtp_enabled,
+            num_draft_tokens: 3,
+            prefill_chunk_size: 16,
+            ..LlmEffectiveParams::default()
+        };
+        Arc::new(LlmEngine::new(
+            executor,
+            model,
+            Arc::clone(&tokenizer),
+            eff,
+            base_state,
+            4 * 1024 * 1024,
+        ))
+    };
+
+    let engine_mtp = build_engine(true);
+    let engine_single = build_engine(false);
+
+    let run_req = |engine: Arc<LlmEngine>, temperature: f32, rep_pen: f32| async move {
+        let req = ChatGenerationRequest {
+            messages: vec![ChatMessage::user("test repetition")],
+            raw_images: Vec::new(),
+            tools: Vec::new(),
+            chat_options: ChatOptions {
+                add_generation_prompt: true,
+                enable_thinking: Some(false),
+                reasoning_effort: None,
+                preserve_thinking: true,
+            },
+            sampling: SamplingParams {
+                temperature,
+                top_p: 0.9,
+                top_k: 8,
+                repetition_penalty: rep_pen,
+                max_tokens: 16,
+                seed: Some(777),
+                stop_token_ids: vec![256, 257],
+                stop_sequences: Vec::new(),
+            },
+        };
+        let mut rx = engine.submit_chat(req).await.unwrap();
+        let mut out = String::new();
+        let mut summary = None;
+        while let Some(ev) = rx.recv().await {
+            match ev {
+                GenerationEvent::Delta(d) => out.push_str(&d.content_delta),
+                GenerationEvent::Finished(s) => {
+                    summary = Some(s);
+                    break;
+                }
+                GenerationEvent::Error(e) => panic!("generation error: {e}"),
+            }
+        }
+        (out, summary.expect("finished summary"))
+    };
+
+    // 1. Greedy with repetition_penalty = 2.0: MTP MUST match single-token decode 100%!
+    let (mtp_pen_text, mtp_pen_sum) = run_req(Arc::clone(&engine_mtp), 0.0, 2.0).await;
+    let (single_pen_text, single_pen_sum) = run_req(Arc::clone(&engine_single), 0.0, 2.0).await;
+    assert!(
+        mtp_pen_sum.mtp_drafted > 0,
+        "MTP engine must draft tokens during speculative decoding"
+    );
+    assert_eq!(mtp_pen_sum.completion_tokens, 16);
+    assert_eq!(single_pen_sum.completion_tokens, 16);
+    assert_eq!(
+        mtp_pen_text, single_pen_text,
+        "repetition_penalty=2.0 MTP greedy output ({mtp_pen_text:?}) MUST match single-token decode ({single_pen_text:?}) 100%!"
+    );
+
+    // 2. Greedy with repetition_penalty = 1.0 (GPU argmax_axis 4-byte readback fast path):
+    //    MUST also match 100% AND differ from repetition_penalty = 2.0!
+    let (mtp_nopen_text, mtp_nopen_sum) = run_req(Arc::clone(&engine_mtp), 0.0, 1.0).await;
+    let (single_nopen_text, _) = run_req(Arc::clone(&engine_single), 0.0, 1.0).await;
+    assert!(mtp_nopen_sum.mtp_drafted > 0);
+    assert_eq!(
+        mtp_nopen_text, single_nopen_text,
+        "GPU argmax fast path MTP ({mtp_nopen_text:?}) must match single-token ({single_nopen_text:?})"
+    );
+    assert_ne!(
+        mtp_pen_text, mtp_nopen_text,
+        "repetition_penalty=2.0 must actively suppress repeated tokens compared to penalty=1.0"
+    );
+
+    // 3. Stochastic sampling (temperature=0.8, top_k=8, top_p=0.9, penalty=2.0) exercises
+    //    O(V) select_nth_unstable_by sparse distribution + residual rejection sampling + async_eval
+    let (mtp_stoch, mtp_stoch_sum) = run_req(Arc::clone(&engine_mtp), 0.8, 2.0).await;
+    let (single_stoch, single_stoch_sum) = run_req(Arc::clone(&engine_single), 0.8, 2.0).await;
+    assert_eq!(mtp_stoch_sum.completion_tokens, 16);
+    assert_eq!(single_stoch_sum.completion_tokens, 16);
+    assert_eq!(mtp_stoch.len(), 16);
+    assert_eq!(single_stoch.len(), 16);
 }

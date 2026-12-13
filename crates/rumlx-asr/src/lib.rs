@@ -28,9 +28,11 @@ pub use alignment::{
     is_chinese_or_japanese_script, normalize_ctc_piece, normalize_ctc_text, place_word_boundaries,
 };
 pub use config::{
-    AlignmentHeadConfig, AsrError, AsrGraphNodes, CohereAsrConfig, DecoderConfig, EncoderConfig,
-    ProcessorSettings, SUPPORTED_LANGUAGES, SUPPORTED_TRANSCRIPT_MODES, build_asr_graph_spec,
-    estimate_cohere_asr_budget,
+    ASR_RUNTIME_WORKSPACE_BYTES, AlignmentHeadConfig, AsrError, AsrGraphNodes, CohereAsrConfig,
+    DEFAULT_ASR_MAX_IN_FLIGHT, DEFAULT_MAX_AUDIO_MONO_SAMPLES, DEFAULT_MAX_AUDIO_SECS,
+    DecoderConfig, EncoderConfig, ProcessorSettings, SUPPORTED_LANGUAGES,
+    SUPPORTED_TRANSCRIPT_MODES, build_asr_graph_spec, estimate_cohere_asr_budget,
+    max_mono_samples_for_workspace,
 };
 pub use conformer::{
     ConformerConvolution, ConformerEncoder, ConformerEncoderLayer, ConformerSelfAttention,
@@ -41,7 +43,8 @@ pub use decoder::{
 };
 pub use model::{
     CohereAsrModel, DEFAULT_ENERGY_WINDOW_SAMPLES, TranscribeOptions, TranscriptSegment,
-    TranscriptionOutput, build_prompt_tokens, format_prompt_string, join_segment_texts,
+    TranscriptionOutput, build_prompt_tokens, decode_and_resample_asr_audio,
+    decode_and_resample_asr_audio_owned, format_prompt_string, join_segment_texts,
     plan_audio_chunks, validate_language, validate_transcript_mode,
 };
 pub use server::{
@@ -114,13 +117,24 @@ pub async fn run_worker(
         );
     }
 
-    let defaults = AsrServerDefaults::from_params(&effective_params);
+    let mut defaults = AsrServerDefaults::from_params(&effective_params);
+    let budget = estimate_cohere_asr_budget(&entry);
+    let effective_workspace = if memory_cap_bytes > budget.resident_weights_bytes {
+        (memory_cap_bytes - budget.resident_weights_bytes).min(budget.runtime_workspace_bytes)
+    } else {
+        budget.runtime_workspace_bytes
+    };
+    let admitted_max_audio_samples = max_mono_samples_for_workspace(effective_workspace);
+    defaults.max_audio_samples = defaults.max_audio_samples.min(admitted_max_audio_samples);
+
     tracing::info!(
         model_id = %entry.id,
         path = %entry.path.display(),
         host = %host,
         port = port,
         memory_cap_bytes = memory_cap_bytes,
+        max_audio_samples = defaults.max_audio_samples,
+        max_in_flight = defaults.max_in_flight,
         "Loading Cohere ASR v2 checkpoint"
     );
 

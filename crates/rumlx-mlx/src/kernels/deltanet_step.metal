@@ -10,8 +10,9 @@
 //   T_arr:    [1]              (int32 sequence length)
 //
 // Outputs:
-//   y:         [B, T, Hv, Dv]  (InT)
-//   state_out: [B, Hv, Dv, Dk] (StT)
+//   y:           [B, T, Hv, Dv]     (InT)
+//   state_out:   [B, Hv, Dv, Dk]    (StT)
+//   state_trace: [B, T, Hv, Dv, Dk] (StT, only when RUMLX_DELTA_WRITE_TRACE is defined)
 //
 // Template parameters: InT, StT, Dk (multiple of 32), Dv, Hk, Hv (multiple of Hk).
 // Launch grid: (32, Dv, B * Hv), threadgroup: (32, min(4, Dv), 1).
@@ -23,16 +24,23 @@ auto hk_idx = hv_idx / (Hv / Hk);
 constexpr int n_per_t = Dk / 32;
 int T = T_arr[0];
 
-auto q_ = q + b_idx * T * Hk * Dk + hk_idx * Dk;
-auto k_ = k + b_idx * T * Hk * Dk + hk_idx * Dk;
-auto v_ = v + b_idx * T * Hv * Dv + hv_idx * Dv;
-y += b_idx * T * Hv * Dv + hv_idx * Dv;
+auto q_ = q + (size_t)b_idx * (size_t)T * (size_t)Hk * (size_t)Dk + (size_t)hk_idx * (size_t)Dk;
+auto k_ = k + (size_t)b_idx * (size_t)T * (size_t)Hk * (size_t)Dk + (size_t)hk_idx * (size_t)Dk;
+auto v_ = v + (size_t)b_idx * (size_t)T * (size_t)Hv * (size_t)Dv + (size_t)hv_idx * (size_t)Dv;
+y += (size_t)b_idx * (size_t)T * (size_t)Hv * (size_t)Dv + (size_t)hv_idx * (size_t)Dv;
 
 auto dk_idx = thread_position_in_threadgroup.x;
 auto dv_idx = thread_position_in_grid.y;
 
-auto i_state = state_in + (n * Dv + dv_idx) * Dk;
-auto o_state = state_out + (n * Dv + dv_idx) * Dk;
+auto i_state = state_in + ((size_t)n * (size_t)Dv + (size_t)dv_idx) * (size_t)Dk;
+auto o_state = state_out + ((size_t)n * (size_t)Dv + (size_t)dv_idx) * (size_t)Dk;
+
+#ifdef RUMLX_DELTA_WRITE_TRACE
+auto t_state = state_trace +
+    ((((size_t)b_idx * (size_t)T * (size_t)Hv + (size_t)hv_idx) * (size_t)Dv) + (size_t)dv_idx) *
+        (size_t)Dk;
+const size_t trace_step_stride = (size_t)Hv * (size_t)Dv * (size_t)Dk;
+#endif
 
 float state[n_per_t];
 for (int i = 0; i < n_per_t; ++i) {
@@ -40,8 +48,8 @@ for (int i = 0; i < n_per_t; ++i) {
   state[i] = static_cast<float>(i_state[s_idx]);
 }
 
-auto decay_ = decay + b_idx * T * Hv;
-auto beta_ = beta + b_idx * T * Hv;
+auto decay_ = decay + (size_t)b_idx * (size_t)T * (size_t)Hv;
+auto beta_ = beta + (size_t)b_idx * (size_t)T * (size_t)Hv;
 
 for (int t = 0; t < T; ++t) {
   float dec_val = static_cast<float>(decay_[hv_idx]);
@@ -66,6 +74,14 @@ for (int t = 0; t < T; ++t) {
   if (thread_index_in_simdgroup == 0) {
     y[dv_idx] = static_cast<InT>(out);
   }
+
+#ifdef RUMLX_DELTA_WRITE_TRACE
+  for (int i = 0; i < n_per_t; ++i) {
+    auto s_idx = n_per_t * dk_idx + i;
+    t_state[s_idx] = static_cast<StT>(state[i]);
+  }
+  t_state += trace_step_stride;
+#endif
 
   q_ += Hk * Dk;
   k_ += Hk * Dk;

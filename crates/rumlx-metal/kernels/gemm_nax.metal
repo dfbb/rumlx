@@ -348,17 +348,18 @@ kernel void gemm_w4a8_nax_f32(device int8_t *a [[buffer(0)]],
 }
 
 // BF16 NAX GEMM (M5/M6 high-throughput BF16 path for DiT / VAE / TextEnc layers).
-kernel void gemm_bf16_nax_f32(device bfloat *a [[buffer(0)]],
-                              device bfloat *w [[buffer(1)]],
-                              device float *out [[buffer(2)]],
-                              device const float *bias [[buffer(3)]],
-                              device const uchar *rtype [[buffer(4)]],
-                              device const float *gate [[buffer(5)]],
-                              device const float *lora_t [[buffer(6)]],
-                              device const float *lora_b [[buffer(7)]],
-                              constant RumlxGemmParams &p [[buffer(8)]],
-                              uint3 tgid [[threadgroup_position_in_grid]],
-                              uint3 tgs [[threadgroups_per_grid]]) {
+template <typename OutT>
+static inline void gemm_bf16_nax_impl(device bfloat *a,
+                                      device bfloat *w,
+                                      device OutT *out,
+                                      device const float *bias,
+                                      device const uchar *rtype,
+                                      device const float *gate,
+                                      device const float *lora_t,
+                                      device const float *lora_b,
+                                      constant RumlxGemmParams &p,
+                                      uint3 tgid,
+                                      uint3 tgs) {
     const int2 origin = swizzle_tile(tgid, tgs);
     const int n0 = origin.x;
     const int m0 = origin.y;
@@ -390,4 +391,46 @@ kernel void gemm_bf16_nax_f32(device bfloat *a [[buffer(0)]],
         if (m >= p.M || n >= p.N) continue;
         epilogue_store_scalar(acc[i], m, n, out, bias, rtype, gate, lora_t, lora_b, p);
     }
+}
+
+kernel void gemm_bf16_nax_f32(device bfloat *a [[buffer(0)]],
+                              device bfloat *w [[buffer(1)]],
+                              device float *out [[buffer(2)]],
+                              device const float *bias [[buffer(3)]],
+                              device const uchar *rtype [[buffer(4)]],
+                              device const float *gate [[buffer(5)]],
+                              device const float *lora_t [[buffer(6)]],
+                              device const float *lora_b [[buffer(7)]],
+                              constant RumlxGemmParams &p [[buffer(8)]],
+                              uint3 tgid [[threadgroup_position_in_grid]],
+                              uint3 tgs [[threadgroups_per_grid]]) {
+    gemm_bf16_nax_impl<float>(a, w, out, bias, rtype, gate, lora_t, lora_b, p, tgid, tgs);
+}
+
+kernel void gemm_bf16_nax_f16(device bfloat *a [[buffer(0)]],
+                              device bfloat *w [[buffer(1)]],
+                              device half *out [[buffer(2)]],
+                              device const float *bias [[buffer(3)]],
+                              device const uchar *rtype [[buffer(4)]],
+                              device const float *gate [[buffer(5)]],
+                              device const float *lora_t [[buffer(6)]],
+                              device const float *lora_b [[buffer(7)]],
+                              constant RumlxGemmParams &p [[buffer(8)]],
+                              uint3 tgid [[threadgroup_position_in_grid]],
+                              uint3 tgs [[threadgroups_per_grid]]) {
+    gemm_bf16_nax_impl<half>(a, w, out, bias, rtype, gate, lora_t, lora_b, p, tgid, tgs);
+}
+
+kernel void gemm_bf16_nax_bf16(device bfloat *a [[buffer(0)]],
+                               device bfloat *w [[buffer(1)]],
+                               device bfloat *out [[buffer(2)]],
+                               device const float *bias [[buffer(3)]],
+                               device const uchar *rtype [[buffer(4)]],
+                               device const float *gate [[buffer(5)]],
+                               device const float *lora_t [[buffer(6)]],
+                               device const float *lora_b [[buffer(7)]],
+                               constant RumlxGemmParams &p [[buffer(8)]],
+                               uint3 tgid [[threadgroup_position_in_grid]],
+                               uint3 tgs [[threadgroups_per_grid]]) {
+    gemm_bf16_nax_impl<bfloat>(a, w, out, bias, rtype, gate, lora_t, lora_b, p, tgid, tgs);
 }

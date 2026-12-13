@@ -13,7 +13,7 @@ use rumlx_core::{
     ProgressSnapshot, TraceRegistry, TraceSnapshot,
 };
 use rumlx_server::{
-    TraceStreamEvent, WorkerServerState, build_base_router, serve_worker, serve_worker_on_listener,
+    TraceStreamEvent, WorkerServerState, build_base_router, serve_worker_on_listener,
     spawn_parent_watchdog,
 };
 use serde_json::{Value, json};
@@ -522,19 +522,21 @@ async fn test_parent_watchdog_triggers_on_process_exit_kqueue() {
 
 #[tokio::test]
 async fn test_serve_worker_graceful_shutdown_with_active_sse_client() {
-    // Allocate a free port via temporary bind, then drop and bind with `serve_worker`.
-    let probe = std::net::TcpListener::bind("127.0.0.1:0").expect("probe bind");
-    let port = probe.local_addr().expect("probe addr").port();
-    drop(probe);
+    // Bind directly to an ephemeral port with zero TOCTOU race against parallel tests.
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind ephemeral port");
+    let addr = listener.local_addr().expect("local_addr");
 
     let state = sample_state();
     let router = build_base_router(Arc::clone(&state));
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
-    let handle = tokio::spawn(async move { serve_worker("127.0.0.1", port, router, shutdown_rx).await });
+    let handle =
+        tokio::spawn(async move { serve_worker_on_listener(listener, router, shutdown_rx).await });
 
     let client = reqwest::Client::new();
-    let base_url = format!("http://127.0.0.1:{port}");
+    let base_url = format!("http://{addr}");
 
     // Wait until server accepts connections.
     let deadline = Instant::now() + Duration::from_secs(2);

@@ -81,15 +81,17 @@ pub use device::{
 pub use kernels::{
     Conv2dConfig, Conv3dConfig, DEFAULT_HADAMARD_SEED, GemmEpilogue, GemmOutputDtype,
     HadamardInputDtype, HadamardQuantMode, QuantizedWeightI4, QuantizedWeightI8, VSA_CUBE,
-    VSA_TILE, VsaAttentionDtype, VsaScratch, VsaTilePlan, bf16_vae_ops, cast_bf16_to_f32,
-    cast_f16_to_f32, cast_f32_to_bf16, cast_f32_to_f16, fwht_256_inplace, gemm_bf16_nax,
-    gemm_f32_mps, gemm_fp16_mps, gemm_w4a8_nax, gemm_w8a8_nax, hadamard_rotate_quant_i8,
-    hadamard_rotate_weights_bf16_i8, hadamard_rotate_weights_i4, hadamard_rotate_weights_i8,
-    hadamard_sign, rms_norm_bf16, rms_norm_f32, rope_f32, swiglu_bf16, swiglu_f32,
-    vsa_attention_forward, vsa_attention_forward_bf16,
+    VSA_TILE, VsaAttentionDtype, VsaScratch, VsaTilePlan, bf16_vae_ops, cast_bf16_to_f16,
+    cast_bf16_to_f32, cast_f16_to_bf16, cast_f16_to_f32, cast_f32_to_bf16, cast_f32_to_f16,
+    flash_attention_dense_bf16, flash_attention_dense_f16, flash_attention_dense_f32,
+    fwht_256_inplace, gemm_bf16_nax, gemm_bf16_nax_typed, gemm_f32_mps, gemm_fp16_mps,
+    gemm_w4a8_nax, gemm_w8a8_nax, hadamard_rotate_quant_i8, hadamard_rotate_weights_bf16_i8,
+    hadamard_rotate_weights_i4, hadamard_rotate_weights_i8, hadamard_sign, rms_norm_bf16,
+    rms_norm_f32, rope_bf16, rope_f16, rope_f32, swiglu_bf16, swiglu_f32, vsa_attention_forward,
+    vsa_attention_forward_bf16, vsa_attention_forward_f16,
 };
 pub use media::{AvMp4Writer, Mp4ProbeInfo, probe_mp4};
 pub use streaming::{
     LoraTensorPatch, SafetensorsEntry, SafetensorsIndex, SsdBlockStreamer, StreamBlockSpec,
-    StreamedBlockGuard, StreamedTensorView, TensorDtype,
+    StreamedBlockGuard, StreamedTensorView, TensorDtype, set_fd_nocache,
 };

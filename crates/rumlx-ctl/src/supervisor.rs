@@ -368,6 +368,8 @@ pub struct Supervisor {
     lifecycle_lock: tokio::sync::Mutex<()>,
     next_instance_id: AtomicU64,
     http_client: reqwest::Client,
+    /// Broadcasts control-plane shutdown to cancel all active reverse-proxy streams (e.g. SSE).
+    shutdown_tx: watch::Sender<bool>,
 }
 
 impl Supervisor {
@@ -394,6 +396,8 @@ impl Supervisor {
             persisted_with_aliases.aliases.entry(k).or_insert(v);
         }
 
+        let (shutdown_tx, _) = watch::channel(false);
+
         let sup = Arc::new(Self {
             config,
             hw,
@@ -408,6 +412,7 @@ impl Supervisor {
             lifecycle_lock: tokio::sync::Mutex::new(()),
             next_instance_id: AtomicU64::new(1),
             http_client,
+            shutdown_tx,
         });
 
         Ok(sup)
@@ -423,6 +428,16 @@ impl Supervisor {
 
     pub fn http_client(&self) -> &reqwest::Client {
         &self.http_client
+    }
+
+    /// Subscribes to the control-plane shutdown broadcast used to terminate active proxy streams.
+    pub fn subscribe_shutdown(&self) -> watch::Receiver<bool> {
+        self.shutdown_tx.subscribe()
+    }
+
+    /// Broadcasts control-plane shutdown so all active proxied SSE / streaming bodies close immediately.
+    pub fn trigger_shutdown(&self) {
+        let _ = self.shutdown_tx.send(true);
     }
 
     /// Re-scans model directories and refreshes the in-memory model catalog.
@@ -1087,12 +1102,17 @@ impl Supervisor {
         self.stop_kind_locked(kind, None).await
     }
 
-    /// Gracefully stops all active worker processes (called when `rumlx serve` exits cleanly).
+    /// Gracefully stops all active worker processes concurrently (called when `rumlx serve` exits).
     pub async fn shutdown_all(&self) {
+        self.trigger_shutdown();
         let _guard = self.lifecycle_lock.lock().await;
-        for kind in ModelKind::ALL {
-            let _ = self.stop_kind_locked(kind, None).await;
-        }
+        let _ = tokio::join!(
+            self.stop_kind_locked(ModelKind::Llm, None),
+            self.stop_kind_locked(ModelKind::Image, None),
+            self.stop_kind_locked(ModelKind::Tts, None),
+            self.stop_kind_locked(ModelKind::Asr, None),
+            self.stop_kind_locked(ModelKind::Video, None),
+        );
     }
 
     async fn stop_kind_locked(

@@ -9,9 +9,11 @@ use rumlx_metal::{
     AvMp4Writer, BASE_METALLIB_BYTES, Conv2dConfig, DEFAULT_HADAMARD_SEED, GemmEpilogue,
     GemmOutputDtype, HadamardInputDtype, HadamardQuantMode, LoraTensorPatch, MetalContext,
     NAX_METALLIB_BYTES, SafetensorsIndex, SsdBlockStreamer, VsaTilePlan, base_metallib_sha256,
-    bf16_vae_ops, gemm_fp16_mps, gemm_w4a8_nax, gemm_w8a8_nax, hadamard_rotate_quant_i8,
+    bf16_vae_ops, flash_attention_dense_bf16, flash_attention_dense_f16, flash_attention_dense_f32,
+    gemm_fp16_mps, gemm_w4a8_nax, gemm_w8a8_nax, hadamard_rotate_quant_i8,
     hadamard_rotate_weights_i4, hadamard_rotate_weights_i8, nax_metallib_sha256, probe_metal_device,
-    probe_mp4, vsa_attention_forward, vsa_attention_forward_bf16,
+    probe_mp4, rope_f16, rope_f32, vsa_attention_forward, vsa_attention_forward_bf16,
+    vsa_attention_forward_f16,
 };
 
 const GIB: u64 = 1024 * 1024 * 1024;
@@ -577,6 +579,312 @@ fn test_vsa_kernel_matches_cpu_reference_with_coarse_gate() {
         max_err_bf16 < 2.5e-2,
         "VSA BF16 max_abs_err {max_err_bf16:.6e} too large"
     );
+
+    // Also verify FP16 VSA forward (production FastH3 DiT path) matches CPU reference tightly.
+    let q_f16: Vec<f16> = q.iter().map(|&x| f16::from_f32(x)).collect();
+    let k_f16: Vec<f16> = k.iter().map(|&x| f16::from_f32(x)).collect();
+    let v_f16: Vec<f16> = v.iter().map(|&x| f16::from_f32(x)).collect();
+    let g_f16: Vec<f16> = g.iter().map(|&x| f16::from_f32(x)).collect();
+    let qh = ctx.buffer_from_slice(&q_f16).unwrap();
+    let kh = ctx.buffer_from_slice(&k_f16).unwrap();
+    let vh = ctx.buffer_from_slice(&v_f16).unwrap();
+    let gh = ctx.buffer_from_slice(&g_f16).unwrap();
+    let out_f16 = ctx.alloc_shared(total * 2).unwrap();
+
+    vsa_attention_forward_f16(
+        &mut stream,
+        &qh,
+        &kh,
+        &vh,
+        Some(&gh),
+        &out_f16,
+        &plan,
+        heads,
+        head_dim,
+        scale,
+        sparsity,
+        None,
+    )
+    .expect("vsa_attention_forward_f16 failed");
+    stream.sync().unwrap();
+
+    let got_f16 = out_f16.as_slice::<f16>().unwrap();
+    let mut max_err_f16 = 0.0f32;
+    for (a, b) in got_f16.iter().zip(expected.iter()) {
+        max_err_f16 = max_err_f16.max((a.to_f32() - b).abs());
+    }
+    println!("VSA GPU (f16, with coarse gate) max_abs_err = {max_err_f16:.6e}");
+    assert!(
+        max_err_f16 < 5e-3,
+        "VSA FP16 max_abs_err {max_err_f16:.6e} exceeded 5e-3"
+    );
+}
+
+fn cpu_dense_attention_reference(
+    query: &[f32],
+    key: &[f32],
+    value: &[f32],
+    tokens: usize,
+    heads: usize,
+    dim: usize,
+    scale: f32,
+) -> Vec<f32> {
+    let mut out = vec![0.0f32; tokens * heads * dim];
+    let at = |t: &[f32], tok: usize, h: usize, d: usize| t[(tok * heads + h) * dim + d] as f64;
+    for h in 0..heads {
+        for qi in 0..tokens {
+            let mut logits = vec![0.0f64; tokens];
+            let mut max_l = f64::MIN;
+            for (ki, slot) in logits.iter_mut().enumerate() {
+                let mut dot = 0.0f64;
+                for d in 0..dim {
+                    dot += at(query, qi, h, d) * at(key, ki, h, d);
+                }
+                let sc = dot * scale as f64;
+                *slot = sc;
+                if sc > max_l {
+                    max_l = sc;
+                }
+            }
+            let mut denom = 0.0f64;
+            for slot in &mut logits {
+                *slot = (*slot - max_l).exp();
+                denom += *slot;
+            }
+            for d in 0..dim {
+                let mut acc = 0.0f64;
+                for (ki, &p) in logits.iter().enumerate() {
+                    acc += p * at(value, ki, h, d);
+                }
+                out[(qi * heads + h) * dim + d] = (acc / denom) as f32;
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn test_flash_attention_dense_accuracy_d64_d128_d256_and_videovae_perf() {
+    let ctx = MetalContext::new().expect("MetalContext::new failed");
+    let mut stream = ctx.new_stream().expect("new_stream failed");
+    let mut rng = Rng::new(0xCAFE_BABE);
+
+    // Verify all 3 head_dim specializations (D=64 VideoVAE, D=128 DiT/Refiner, D=256 general)
+    // with non-multiple-of-64 sequence lengths across F32, F16, and BF16.
+    for (tokens, heads, dim) in [(137usize, 4usize, 64usize), (91, 3, 128), (53, 2, 256)] {
+        let total = tokens * heads * dim;
+        let scale = 1.0f32 / (dim as f32).sqrt();
+        let mut q = vec![0.0f32; total];
+        let mut k = vec![0.0f32; total];
+        let mut v = vec![0.0f32; total];
+        for i in 0..total {
+            q[i] = rng.next_f32() * 0.7;
+            k[i] = rng.next_f32() * 0.7;
+            v[i] = rng.next_f32() * 0.7;
+        }
+        let expected = cpu_dense_attention_reference(&q, &k, &v, tokens, heads, dim, scale);
+
+        // F32
+        let q_buf = ctx.buffer_from_slice(&q).unwrap();
+        let k_buf = ctx.buffer_from_slice(&k).unwrap();
+        let v_buf = ctx.buffer_from_slice(&v).unwrap();
+        let out_f32 = ctx.alloc_shared(total * 4).unwrap();
+        flash_attention_dense_f32(&mut stream, &q_buf, &k_buf, &v_buf, &out_f32, tokens, heads, dim, scale)
+            .expect("flash_attention_dense_f32 failed");
+
+        // F16
+        let q_f16: Vec<f16> = q.iter().map(|&x| f16::from_f32(x)).collect();
+        let k_f16: Vec<f16> = k.iter().map(|&x| f16::from_f32(x)).collect();
+        let v_f16: Vec<f16> = v.iter().map(|&x| f16::from_f32(x)).collect();
+        let qh = ctx.buffer_from_slice(&q_f16).unwrap();
+        let kh = ctx.buffer_from_slice(&k_f16).unwrap();
+        let vh = ctx.buffer_from_slice(&v_f16).unwrap();
+        let out_f16 = ctx.alloc_shared(total * 2).unwrap();
+        flash_attention_dense_f16(&mut stream, &qh, &kh, &vh, &out_f16, tokens, heads, dim, scale)
+            .expect("flash_attention_dense_f16 failed");
+
+        // BF16
+        let q_bf16: Vec<bf16> = q.iter().map(|&x| bf16::from_f32(x)).collect();
+        let k_bf16: Vec<bf16> = k.iter().map(|&x| bf16::from_f32(x)).collect();
+        let v_bf16: Vec<bf16> = v.iter().map(|&x| bf16::from_f32(x)).collect();
+        let qb = ctx.buffer_from_slice(&q_bf16).unwrap();
+        let kb = ctx.buffer_from_slice(&k_bf16).unwrap();
+        let vb = ctx.buffer_from_slice(&v_bf16).unwrap();
+        let out_bf16 = ctx.alloc_shared(total * 2).unwrap();
+        flash_attention_dense_bf16(&mut stream, &qb, &kb, &vb, &out_bf16, tokens, heads, dim, scale)
+            .expect("flash_attention_dense_bf16 failed");
+
+        stream.sync().unwrap();
+
+        let err_f32 = out_f32
+            .as_slice::<f32>()
+            .unwrap()
+            .iter()
+            .zip(&expected)
+            .fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
+        let err_f16 = out_f16
+            .as_slice::<f16>()
+            .unwrap()
+            .iter()
+            .zip(&expected)
+            .fold(0.0f32, |m, (a, b)| m.max((a.to_f32() - b).abs()));
+        let err_bf16 = out_bf16
+            .as_slice::<bf16>()
+            .unwrap()
+            .iter()
+            .zip(&expected)
+            .fold(0.0f32, |m, (a, b)| m.max((a.to_f32() - b).abs()));
+
+        println!(
+            "FlashAttn dense [T={tokens}, H={heads}, D={dim}]: err_f32={err_f32:.3e}, err_f16={err_f16:.3e}, err_bf16={err_bf16:.3e}"
+        );
+        assert!(err_f32 < 3e-3, "dense F32 err too large for D={dim}: {err_f32}");
+        assert!(err_f16 < 3e-3, "dense F16 err too large for D={dim}: {err_f16}");
+        assert!(err_bf16 < 2.5e-2, "dense BF16 err too large for D={dim}: {err_bf16}");
+    }
+
+    // Also test VSA at head_dim = 128 (FastH3 DiT production shape!)
+    {
+        let tile_lens = vec![64usize, 19, 64, 64, 41, 64, 64, 33];
+        let plan = VsaTilePlan::from_tile_lengths(2, &tile_lens).unwrap();
+        let tokens = plan.total_tokens();
+        let (heads, dim) = (2usize, 128usize);
+        let scale = 1.0f32 / (dim as f32).sqrt();
+        let sparsity = 0.67;
+        let kept = plan.kept_video_tiles(sparsity);
+        let total = tokens * heads * dim;
+        let q: Vec<f32> = (0..total).map(|_| rng.next_f32() * 0.6).collect();
+        let k: Vec<f32> = (0..total).map(|_| rng.next_f32() * 0.6).collect();
+        let v: Vec<f32> = (0..total).map(|_| rng.next_f32() * 0.6).collect();
+        let g: Vec<f32> = (0..total).map(|_| rng.next_f32() * 0.4).collect();
+        let expected = cpu_vsa_reference(&q, &k, &v, Some(&g), &plan, heads, dim, scale, kept);
+
+        let qh = ctx.buffer_from_slice(&q.iter().map(|&x| f16::from_f32(x)).collect::<Vec<_>>()).unwrap();
+        let kh = ctx.buffer_from_slice(&k.iter().map(|&x| f16::from_f32(x)).collect::<Vec<_>>()).unwrap();
+        let vh = ctx.buffer_from_slice(&v.iter().map(|&x| f16::from_f32(x)).collect::<Vec<_>>()).unwrap();
+        let gh = ctx.buffer_from_slice(&g.iter().map(|&x| f16::from_f32(x)).collect::<Vec<_>>()).unwrap();
+        let out_h = ctx.alloc_shared(total * 2).unwrap();
+        vsa_attention_forward_f16(&mut stream, &qh, &kh, &vh, Some(&gh), &out_h, &plan, heads, dim, scale, sparsity, None)
+            .expect("vsa_attention_forward_f16 D=128 failed");
+        stream.sync().unwrap();
+        let err = out_h
+            .as_slice::<f16>()
+            .unwrap()
+            .iter()
+            .zip(&expected)
+            .fold(0.0f32, |m, (a, b)| m.max((a.to_f32() - b).abs()));
+        println!("VSA GPU (f16, D=128, K={kept}) max_abs_err = {err:.3e}");
+        assert!(err < 5e-3, "VSA F16 D=128 err too large: {err}");
+    }
+
+    // Micro-benchmark: VideoVAE tile shape (1797 tokens, 32 heads, D=64) in FP16
+    let (v_tok, v_heads, v_dim) = (1797usize, 32usize, 64usize);
+    let q_v = ctx.alloc_private(v_tok * v_heads * v_dim * 2).unwrap();
+    let k_v = ctx.alloc_private(v_tok * v_heads * v_dim * 2).unwrap();
+    let v_v = ctx.alloc_private(v_tok * v_heads * v_dim * 2).unwrap();
+    let o_v = ctx.alloc_private(v_tok * v_heads * v_dim * 2).unwrap();
+    let scale_v = 1.0f32 / (v_dim as f32).sqrt();
+    // Warmup
+    flash_attention_dense_f16(&mut stream, &q_v, &k_v, &v_v, &o_v, v_tok, v_heads, v_dim, scale_v).unwrap();
+    stream.sync().unwrap();
+    let iters = 10usize;
+    let t0 = std::time::Instant::now();
+    for _ in 0..iters {
+        flash_attention_dense_f16(&mut stream, &q_v, &k_v, &v_v, &o_v, v_tok, v_heads, v_dim, scale_v).unwrap();
+    }
+    stream.sync().unwrap();
+    let ms_per_call = t0.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+    println!(
+        "FlashAttn dense F16 VideoVAE [T={v_tok}, H={v_heads}, D={v_dim}]: {ms_per_call:.2} ms/call (864 calls est = {:.2} s)",
+        ms_per_call * 864.0 / 1000.0
+    );
+
+    // Micro-benchmark: FastH3 DiT VSA shape (768x448x49 -> 4 prefix + 120 video tiles, H=56, D=128, sparsity=0.9)
+    let mut dit_lens = vec![32usize, 64, 64, 58]; // text + audio prefix
+    dit_lens.extend(std::iter::repeat_n(64usize, 120));
+    let dit_plan = VsaTilePlan::from_tile_lengths(4, &dit_lens).unwrap();
+    let d_tok = dit_plan.total_tokens();
+    let (d_heads, d_dim) = (56usize, 128usize);
+    let d_scratch = rumlx_metal::VsaScratch::new(&ctx, &dit_plan, d_heads, d_dim).unwrap();
+    let q_d = ctx.alloc_private(d_tok * d_heads * d_dim * 2).unwrap();
+    let k_d = ctx.alloc_private(d_tok * d_heads * d_dim * 2).unwrap();
+    let v_d = ctx.alloc_private(d_tok * d_heads * d_dim * 2).unwrap();
+    let g_d = ctx.alloc_private(d_tok * d_heads * d_dim * 2).unwrap();
+    let o_d = ctx.alloc_private(d_tok * d_heads * d_dim * 2).unwrap();
+    let scale_d = 1.0f32 / (d_dim as f32).sqrt();
+    vsa_attention_forward_f16(
+        &mut stream,
+        &q_d,
+        &k_d,
+        &v_d,
+        Some(&g_d),
+        &o_d,
+        &dit_plan,
+        d_heads,
+        d_dim,
+        scale_d,
+        0.9,
+        Some(&d_scratch),
+    )
+    .unwrap();
+    stream.sync().unwrap();
+    let t1 = std::time::Instant::now();
+    for _ in 0..5 {
+        vsa_attention_forward_f16(
+            &mut stream,
+            &q_d,
+            &k_d,
+            &v_d,
+            Some(&g_d),
+            &o_d,
+            &dit_plan,
+            d_heads,
+            d_dim,
+            scale_d,
+            0.9,
+            Some(&d_scratch),
+        )
+        .unwrap();
+    }
+    stream.sync().unwrap();
+    let dit_ms = t1.elapsed().as_secs_f64() * 1000.0 / 5.0;
+    println!(
+        "VSA F16 DiT [T={d_tok}, H={d_heads}, D={d_dim}, 120 tiles, sparsity=0.9]: {dit_ms:.2} ms/call (200 calls est = {:.2} s)",
+        dit_ms * 200.0 / 1000.0
+    );
+}
+
+#[test]
+fn test_rope_f16_matches_rope_f32() {
+    let ctx = MetalContext::new().expect("MetalContext::new failed");
+    let mut stream = ctx.new_stream().expect("new_stream failed");
+    let mut rng = Rng::new(0x1357_2468);
+    let (m, h, d, rot_dim) = (37usize, 8usize, 128usize, 96usize);
+    let x: Vec<f32> = (0..m * h * d).map(|_| rng.next_f32() * 1.5).collect();
+    let nw: Vec<f32> = (0..d).map(|_| 0.8 + rng.next_f32() * 0.2).collect();
+    let cos_tab: Vec<f32> = (0..m * (rot_dim / 2)).map(|i| (i as f32 * 0.1).cos()).collect();
+    let sin_tab: Vec<f32> = (0..m * (rot_dim / 2)).map(|i| (i as f32 * 0.1).sin()).collect();
+
+    let x_f32_buf = ctx.buffer_from_slice(&x).unwrap();
+    let x_f16: Vec<f16> = x.iter().map(|&v| f16::from_f32(v)).collect();
+    let x_f16_buf = ctx.buffer_from_slice(&x_f16).unwrap();
+    let nw_buf = ctx.buffer_from_slice(&nw).unwrap();
+    let cos_buf = ctx.buffer_from_slice(&cos_tab).unwrap();
+    let sin_buf = ctx.buffer_from_slice(&sin_tab).unwrap();
+    let out_f32 = ctx.alloc_shared(x.len() * 4).unwrap();
+    let out_f16 = ctx.alloc_shared(x.len() * 2).unwrap();
+
+    rope_f32(&mut stream, &x_f32_buf, Some(&nw_buf), &cos_buf, &sin_buf, &out_f32, m, h, d, rot_dim, 1e-5).unwrap();
+    rope_f16(&mut stream, &x_f16_buf, Some(&nw_buf), &cos_buf, &sin_buf, &out_f16, m, h, d, rot_dim, 1e-5).unwrap();
+    stream.sync().unwrap();
+
+    let err = out_f16
+        .as_slice::<f16>()
+        .unwrap()
+        .iter()
+        .zip(out_f32.as_slice::<f32>().unwrap())
+        .fold(0.0f32, |mx, (a, b)| mx.max((a.to_f32() - b).abs()));
+    assert!(err < 5e-3, "rope_f16 diverged from rope_f32: max_abs_err={err}");
 }
 
 #[test]
@@ -967,4 +1275,98 @@ fn test_bf16_vae_ops_accuracy() {
     assert_eq!(up_got[1], gn_got[0]);
     assert_eq!(up_got[4], gn_got[0]);
     assert_eq!(up_got[5], gn_got[0]);
+}
+
+/// Regression test for SsdBlockStreamer prefetch eviction race / deadlock (Astra-Sys #5 + Carbon-Sys Critical-2):
+/// Verifies that with `ring_slots = 2`:
+/// 1. Background IO NEVER evicts a `loaded && !consumed` slot (zero deadlock, zero 2x SSD thrashing).
+/// 2. Even if a caller bursts `prefetch(0..N)` or calls `prefetch(i+1)` before `acquire(i)`,
+///    each block is loaded from disk AT MOST ONCE per pass.
+/// 3. Multi-pass streaming (e.g., 4 DiT denoising steps) works cleanly without stale `consumed` races.
+#[test]
+fn test_ssd_block_streamer_no_eviction_race_or_thrashing() {
+    let ctx = MetalContext::new().expect("MetalContext::new failed");
+    let tmp = tempfile::tempdir().expect("tempdir");
+
+    let num_layers = 10usize;
+    let mut tensors = Vec::new();
+    let mut expected: HashMap<String, Vec<u8>> = HashMap::new();
+    for l in 0..num_layers {
+        let key = format!("model.language_model.layers.{l}.self_attn.q_proj.weight");
+        let payload: Vec<u8> = (0..4096usize).map(|i| ((l * 37 + i) % 251) as u8).collect();
+        expected.insert(key.clone(), payload.clone());
+        tensors.push((key, "BF16", vec![32, 64], payload));
+    }
+    let refs: Vec<(&str, &str, Vec<usize>, Vec<u8>)> = tensors
+        .iter()
+        .map(|(k, dt, sh, b)| (k.as_str(), *dt, sh.clone(), b.clone()))
+        .collect();
+    let shard = tmp.path().join("shard.safetensors");
+    write_synthetic_safetensors(&shard, &refs);
+
+    let index = Arc::new(SafetensorsIndex::open_dir(tmp.path()).expect("open_dir"));
+    let blocks = index.qwen3_vl_text_encoder_blocks(Some(num_layers));
+    assert_eq!(blocks.len(), num_layers);
+
+    // Case 1: Adversarial prefetch-ahead burst (`prefetch(0..10)` before acquiring anything) with 2 slots.
+    let streamer1 = SsdBlockStreamer::new(&ctx, Arc::clone(&index), blocks.clone(), 2).unwrap();
+    for l in 0..num_layers {
+        streamer1.prefetch(l).unwrap();
+    }
+    // Give background thread plenty of time to try evicting if the bug still existed!
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    for l in 0..num_layers {
+        let guard = streamer1.acquire(l).unwrap();
+        let key = format!("model.language_model.layers.{l}.self_attn.q_proj.weight");
+        assert_eq!(guard.copy_tensor_bytes(&key).unwrap(), expected[&key]);
+        drop(guard);
+    }
+    assert_eq!(
+        streamer1.blocks_loaded_count(),
+        num_layers as u64,
+        "expected exactly {num_layers} disk loads (zero 2x eviction thrashing)"
+    );
+
+    // Case 2: Old racy order (`prefetch(i+1)` BEFORE `acquire(i)`) with artificial consumer jitter.
+    let streamer2 = SsdBlockStreamer::new(&ctx, Arc::clone(&index), blocks.clone(), 2).unwrap();
+    streamer2.prefetch(0).unwrap();
+    for l in 0..num_layers {
+        if l + 1 < num_layers {
+            streamer2.prefetch(l + 1).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        let guard = streamer2.acquire(l).unwrap();
+        let key = format!("model.language_model.layers.{l}.self_attn.q_proj.weight");
+        assert_eq!(guard.copy_tensor_bytes(&key).unwrap(), expected[&key]);
+        drop(guard);
+    }
+    assert_eq!(
+        streamer2.blocks_loaded_count(),
+        num_layers as u64,
+        "prefetch-before-acquire must not evict unconsumed blocks"
+    );
+
+    // Case 3: Recommended order (`acquire(i)` FIRST, then `prefetch(i+1)`) across 3 repeated passes.
+    let streamer3 = SsdBlockStreamer::new(&ctx, Arc::clone(&index), blocks, 2).unwrap();
+    for _pass in 0..3 {
+        streamer3.prefetch(0).unwrap();
+        for l in 0..num_layers {
+            let guard = streamer3.acquire(l).unwrap();
+            if l + 1 < num_layers {
+                streamer3.prefetch(l + 1).unwrap();
+            }
+            let key = format!("model.language_model.layers.{l}.self_attn.q_proj.weight");
+            assert_eq!(guard.copy_tensor_bytes(&key).unwrap(), expected[&key]);
+            drop(guard);
+        }
+    }
+    // Because eviction prefers the consumed slot with smallest `loaded_block`, the highest block
+    // from pass `p` may remain cached into pass `p+1` (a valid cache hit), so total loads <= 3 * N
+    // and strictly >= N (zero 2x eviction thrashing).
+    let loads3 = streamer3.blocks_loaded_count();
+    assert!(
+        loads3 >= num_layers as u64 && loads3 <= (num_layers * 3) as u64,
+        "3 passes of {num_layers} blocks should load between {num_layers} and {} times, got {loads3}",
+        num_layers * 3
+    );
 }

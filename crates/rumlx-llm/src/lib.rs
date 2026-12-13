@@ -18,15 +18,17 @@ pub use cache::{
     QsaIndexerSnap, Qwen4BoundarySnapshot, Qwen4SpeculativeWindow,
 };
 pub use config::{
-    DFlash2Config, EosTokenId, LayerType, LlmEffectiveParams, LlmFactory, LlmWeightBreakdown,
-    MtpConfig, PleMode, PreprocessorConfig, Qwen4MoeConfig, Qwen4TextConfig, Qwen4VisionConfig,
-    ResolvedPleMode, RopeParameters,
+    BASE_ACTIVATION_SCRATCH_BYTES, DELTANET_STATE_PER_SLOT_BYTES, DFlash2Config, EosTokenId,
+    HOST_OVERHEAD_BYTES, INDEXER_BYTES_PER_TOKEN, LayerType, LlmEffectiveParams, LlmFactory,
+    LlmWeightBreakdown, MtpConfig, PleMode, PreprocessorConfig, Qwen4MoeConfig, Qwen4TextConfig,
+    Qwen4VisionConfig, ResolvedPleMode, RopeParameters, RuntimeMemoryPlan, kv_bytes_per_token,
+    per_token_kv_indexer_bytes, plan_runtime_memory_caps,
 };
 pub use qwen4::dflash::DFlash2DraftModel;
 pub use qwen4::hc::{GatedResidual, expand_streams, inject_residual};
 pub use qwen4::model::{
-    AttentionBlock, DecoderLayer, DeltaNetLayerCache, ForwardOutput, LayerCache, Qwen4Cache,
-    Qwen4GraphNodeIds, Qwen4Model, build_qwen4_graph_spec,
+    AttentionBlock, DecoderLayer, DeltaNetLayerCache, ForwardOutput, LayerCache, LogitsMode,
+    Qwen4Cache, Qwen4GraphNodeIds, Qwen4Model, build_qwen4_graph_spec,
 };
 pub use qwen4::mtp::{MtpStep0Snapshot, Qwen4MtpLayer, Qwen4MtpModule};
 pub use qwen4::ple::{
