@@ -18,7 +18,9 @@ use rumlx_server::{WorkerServerState, build_base_router};
 use serde_json::{Value, json};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 
-use crate::config::{AsrError, DEFAULT_ASR_MAX_IN_FLIGHT, DEFAULT_MAX_AUDIO_MONO_SAMPLES};
+use crate::config::{
+    AsrError, DEFAULT_ASR_MAX_IN_FLIGHT, DEFAULT_MAX_AUDIO_MONO_SAMPLES, DEFAULT_TRANSCRIPT_MODE,
+};
 use crate::model::{
     CohereAsrModel, TranscribeOptions, TranscriptionOutput, validate_language,
     validate_transcript_mode,
@@ -39,7 +41,7 @@ impl Default for AsrServerDefaults {
     fn default() -> Self {
         Self {
             language: "auto".to_string(),
-            transcript_mode: "clean".to_string(),
+            transcript_mode: DEFAULT_TRANSCRIPT_MODE.to_string(),
             word_timestamps: false,
             max_tokens: 1024,
             max_audio_samples: DEFAULT_MAX_AUDIO_MONO_SAMPLES,
@@ -57,7 +59,7 @@ impl AsrServerDefaults {
             d.language = valid;
         }
         if let Some(mode) = params.get("transcript_mode").and_then(Value::as_str)
-            && let Ok(valid) = validate_transcript_mode(Some(mode), "clean")
+            && let Ok(valid) = validate_transcript_mode(Some(mode), DEFAULT_TRANSCRIPT_MODE)
         {
             d.transcript_mode = valid;
         }

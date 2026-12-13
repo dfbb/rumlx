@@ -1,5 +1,6 @@
 //! Complete Qwen4-MoE text/multimodal backbone (`Qwen4Model`), hybrid layer caches,
-//! static `ModelGraphSpec` builder, and zero-overhead `TraceRegistry` hooks.
+//! static `ModelGraphSpec` builder, batched `B > 1` cache (`BatchQwen4Cache`),
+//! and zero-overhead `TraceRegistry` hooks.
 //!
 //! **Strict Norm Separation (v1.2 §6.1)**:
 //! - Standard & grouped norms (`hc_norm`, `q_norm`, `k_norm`, `indexer.{q,k}_layernorm`,
@@ -7,23 +8,36 @@
 //!   `RmsNorm` with `RmsNormConfig { zero_centered_unshifted: true, ... }`.
 //! - All 30 Gated DeltaNet `linear_attn.norm`:
 //!   independent 1-centered `RmsNormGated::from_weight(..., OutputGateAct::Sigmoid)` (**NEVER `+1`**!).
+//!
+//! **Wave B Upgrades**:
+//! - Load-time MoE `gate_up` fusion & 1-expert views (`load_moe_layer` / `fuse_moe_layers`) (P0-1)
+//! - Cross-subblock HC `defer_write` residual fusion (P0-3)
+//! - Zero-trace Gated DeltaNet deferred MTP verify (`forward_verify_deferred` + `commit_deferred`) (P0-4)
+//! - Last-layer QSA KV quantization protection (`should_quantize_kv_layer`), asymmetric/RHT KV &
+//!   `reserve_prefill_capacity` (P0-9 / P0-12)
+//! - 8-anchor `hc_norm.weight` median voting for RMSNorm centering + `advise_dontneed` + `safe_clear_cache` (P0-8 / P1-12)
+//! - Multi-layer target hidden capture for `DFlash2DraftModel` (P1-8)
+//! - `BatchQwen4Cache` + `forward_tokens_batched` backed by `rumlx_mlx::BatchKvCache` (P0-13).
 
 use std::collections::HashMap;
 use std::path::Path;
 
 use rumlx_core::{GraphEdge, GraphNode, ModelGraphSpec, TraceRegistry};
 use rumlx_mlx::{
-    DeltaNetCache, Dtype, Embedding, GatedDeltaNetConfig, GatedDeltaNetLayer, Linear,
+    BatchKvCache, DeltaNetCache, Dtype, Embedding, GatedDeltaNetConfig, GatedDeltaNetLayer, Linear,
     MaybeQuantizedEmbedding, MaybeQuantizedLinear, MlxArray, MlxError, MoeLayer, OutputGateAct,
-    RmsNormGated, SafetensorsLoader, ops,
+    RmsNormGated, SafetensorsLoader, eval, ops, safe_clear_cache,
 };
 
-use crate::config::{LayerType, PreprocessorConfig, Qwen4MoeConfig, Qwen4TextConfig, ResolvedPleMode};
+use crate::config::{
+    LayerType, PreprocessorConfig, Qwen4MoeConfig, Qwen4TextConfig, ResolvedPleMode,
+    should_quantize_kv_layer,
+};
 use crate::qwen4::dflash::DFlash2DraftModel;
 use crate::qwen4::hc::{GatedResidual, expand_streams, inject_residual};
 use crate::qwen4::mtp::{Qwen4MtpModule, load_moe_layer};
 use crate::qwen4::ple::{PleCache, PleConfig, Qwen4PleLayer};
-use crate::qwen4::qsa::{QsaAttention, QsaCache, QsaRopeInput};
+use crate::qwen4::qsa::{QsaAttention, QsaCache, QsaKvStorage, QsaRopeInput};
 use crate::qwen4::vision::Qwen4VisionTower;
 
 // ============================================================================
@@ -286,7 +300,24 @@ pub struct Qwen4Cache {
 
 impl Qwen4Cache {
     pub fn new(config: &Qwen4TextConfig, kv_bits: Option<i32>) -> Self {
+        Self::new_with_kv_options(config, kv_bits, kv_bits, false)
+    }
+
+    /// Creates a [`Qwen4Cache`] with optional asymmetric `(k_bits, v_bits)` and RHT rotation,
+    /// protecting the final QSA full-attention layer from quantization on deep stacks
+    /// (`should_quantize_kv_layer`, P0-9).
+    pub fn new_with_kv_options(
+        config: &Qwen4TextConfig,
+        k_bits: Option<i32>,
+        v_bits: Option<i32>,
+        use_rht: bool,
+    ) -> Self {
         let layer_types = config.effective_layer_types();
+        let num_full = layer_types
+            .iter()
+            .filter(|&&lt| lt == LayerType::FullAttention)
+            .count();
+        let mut full_idx = 0usize;
         let layers = layer_types
             .into_iter()
             .enumerate()
@@ -294,13 +325,23 @@ impl Qwen4Cache {
                 LayerType::LinearAttention => {
                     LayerCache::Linear(DeltaNetLayerCache::new(config.has_ple_on_layer(i)))
                 }
-                LayerType::FullAttention => LayerCache::Full(QsaCache::new(kv_bits)),
+                LayerType::FullAttention => {
+                    let quantize_this = (k_bits.is_some() || v_bits.is_some())
+                        && should_quantize_kv_layer(full_idx, num_full);
+                    let seed = 0x517C_C1B7u64.wrapping_add(full_idx as u64);
+                    full_idx += 1;
+                    if quantize_this {
+                        LayerCache::Full(QsaCache::new_with_options(k_bits, v_bits, use_rht, seed))
+                    } else {
+                        LayerCache::Full(QsaCache::new_with_options(None, None, false, 0))
+                    }
+                }
             })
             .collect();
         Self {
             layers,
             mrope_position_delta: 0,
-            kv_bits,
+            kv_bits: k_bits.or(v_bits),
             max_context: None,
         }
     }
@@ -313,6 +354,38 @@ impl Qwen4Cache {
                 qsa.kv.set_max_capacity(Some(max_context));
             }
         }
+    }
+
+    /// Pre-allocates backing KV + QSA Indexer buffers for `min_tokens` across all Full-Attention
+    /// layers, preventing `O(N^2 / step)` reallocations during chunked prefill (P0-12).
+    pub fn reserve_prefill_capacity(
+        &mut self,
+        min_tokens: usize,
+        batch: i32,
+        config: &Qwen4TextConfig,
+        dtype: Dtype,
+    ) -> Result<(), MlxError> {
+        let target = match self.max_context {
+            Some(cap) => min_tokens.min(cap),
+            None => min_tokens,
+        };
+        if target == 0 {
+            return Ok(());
+        }
+        for layer in &mut self.layers {
+            if let LayerCache::Full(qsa) = layer {
+                qsa.reserve_capacity(
+                    target,
+                    batch,
+                    config.num_key_value_heads,
+                    config.head_dim,
+                    config.indexer_head_dim,
+                    config.indexer_compress_ratio,
+                    dtype,
+                )?;
+            }
+        }
+        Ok(())
     }
 
     /// Validates that appending `new_tokens` will not exceed `self.max_context`.
@@ -392,6 +465,315 @@ impl Qwen4Cache {
             }
         }
         total
+    }
+}
+
+// ============================================================================
+// Continuous-Batching `BatchQwen4Cache` (`B >= 1`, backed by `BatchKvCache`)
+// ============================================================================
+
+/// Per-layer batched cache for simultaneous `B > 1` decode (P0-13).
+#[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)]
+pub enum BatchLayerCache {
+    Linear(DeltaNetLayerCache),
+    Full(BatchKvCache),
+}
+
+/// Multi-request continuous-batching cache combining right-aligned [`BatchKvCache`] for all
+/// Full-Attention layers with batched `[B, ...]` DeltaNet + Layer-1 PLE recurrent states.
+#[derive(Debug, Clone)]
+pub struct BatchQwen4Cache {
+    pub layers: Vec<BatchLayerCache>,
+    pub row_offsets: Vec<usize>,
+    pub mrope_position_deltas: Vec<i32>,
+}
+
+impl BatchQwen4Cache {
+    /// Returns `true` if `cache` can participate in full-precision `BatchKvCache` batching
+    /// (every Full-Attention layer is unquantized and within dense attention budget).
+    pub fn is_compatible_single(cache: &Qwen4Cache, config: &Qwen4TextConfig) -> bool {
+        let budget = config.indexer_budget as usize;
+        cache.layers.iter().all(|l| match l {
+            LayerCache::Linear(_) => true,
+            LayerCache::Full(qsa) => {
+                matches!(qsa.kv, QsaKvStorage::Full(_)) && qsa.offset() < budget
+            }
+        })
+    }
+
+    /// Merges `caches` (`B >= 1` single-sequence [`Qwen4Cache`]s) into one [`BatchQwen4Cache`].
+    pub fn merge(caches: Vec<Qwen4Cache>) -> Result<Self, MlxError> {
+        if caches.is_empty() {
+            return Err(MlxError::InvalidArg(
+                "BatchQwen4Cache::merge requires at least one cache".into(),
+            ));
+        }
+        let n_layers = caches[0].layers.len();
+        let b_cnt = caches.len();
+        let row_offsets: Vec<usize> = caches.iter().map(Qwen4Cache::token_pos).collect();
+        let mrope_position_deltas: Vec<i32> =
+            caches.iter().map(|c| c.mrope_position_delta).collect();
+
+        let mut layers = Vec::with_capacity(n_layers);
+        for l_idx in 0..n_layers {
+            match &caches[0].layers[l_idx] {
+                LayerCache::Full(_) => {
+                    let mut singles = Vec::with_capacity(b_cnt);
+                    for c in &caches {
+                        match &c.layers[l_idx] {
+                            LayerCache::Full(qsa) => match &qsa.kv {
+                                QsaKvStorage::Full(kv) => singles.push(kv.clone()),
+                                QsaKvStorage::Quantized(_) => {
+                                    return Err(MlxError::InvalidArg(
+                                        "BatchQwen4Cache::merge requires full-precision KvCache"
+                                            .into(),
+                                    ));
+                                }
+                            },
+                            _ => {
+                                return Err(MlxError::InvalidArg(
+                                    "BatchQwen4Cache::merge layer type mismatch".into(),
+                                ));
+                            }
+                        }
+                    }
+                    layers.push(BatchLayerCache::Full(BatchKvCache::merge(singles)?));
+                }
+                LayerCache::Linear(_) => {
+                    let mut states = Vec::with_capacity(b_cnt);
+                    let mut convs = Vec::with_capacity(b_cnt);
+                    let mut has_ple = false;
+                    let mut ple_hists = Vec::new();
+                    let mut ple_convs = Vec::new();
+                    let mut max_step = 0i32;
+
+                    for c in &caches {
+                        let LayerCache::Linear(dn) = &c.layers[l_idx] else {
+                            return Err(MlxError::InvalidArg(
+                                "BatchQwen4Cache::merge linear layer mismatch".into(),
+                            ));
+                        };
+                        max_step = max_step.max(dn.deltanet.step);
+                        if let Some(s) = &dn.deltanet.state {
+                            states.push(s.clone());
+                        }
+                        if let Some(cv) = &dn.deltanet.conv_state {
+                            convs.push(cv.clone());
+                        }
+                        if let Some(p) = &dn.ple {
+                            has_ple = true;
+                            if let Some(h) = &p.token_history {
+                                ple_hists.extend_from_slice(h);
+                            }
+                            if let Some(pc) = &p.conv_state {
+                                ple_convs.push(pc.clone());
+                            }
+                        }
+                    }
+
+                    let merged_state = if states.len() == b_cnt {
+                        let refs: Vec<&MlxArray> = states.iter().collect();
+                        Some(ops::concatenate(&refs, 0)?)
+                    } else {
+                        None
+                    };
+                    let merged_conv = if convs.len() == b_cnt {
+                        let refs: Vec<&MlxArray> = convs.iter().collect();
+                        Some(ops::concatenate(&refs, 0)?)
+                    } else {
+                        None
+                    };
+                    let merged_ple = if has_ple {
+                        let conv_state = if ple_convs.len() == b_cnt {
+                            let refs: Vec<&MlxArray> = ple_convs.iter().collect();
+                            Some(ops::concatenate(&refs, 0)?)
+                        } else {
+                            None
+                        };
+                        Some(PleCache {
+                            token_history: if ple_hists.is_empty() {
+                                None
+                            } else {
+                                Some(ple_hists)
+                            },
+                            batch_size: b_cnt,
+                            conv_state,
+                            speculative_snapshot: None,
+                        })
+                    } else {
+                        None
+                    };
+                    layers.push(BatchLayerCache::Linear(DeltaNetLayerCache {
+                        deltanet: DeltaNetCache {
+                            state: merged_state,
+                            conv_state: merged_conv,
+                            step: max_step,
+                            speculative_snapshot: None,
+                            deferred_verify: None,
+                            pending_replay: None,
+                        },
+                        ple: merged_ple,
+                    }));
+                }
+            }
+        }
+
+        Ok(Self {
+            layers,
+            row_offsets,
+            mrope_position_deltas,
+        })
+    }
+
+    pub fn batch_size(&self) -> usize {
+        self.row_offsets.len()
+    }
+
+    /// Retains only rows in `keep_indices` across all Full-Attention (`BatchKvCache`)
+    /// and Linear-Attention (DeltaNet + PLE) layers.
+    pub fn filter_indices(&mut self, keep_indices: &[usize]) -> Result<(), MlxError> {
+        let old_b = self.batch_size();
+        if keep_indices.is_empty() {
+            self.row_offsets.clear();
+            self.mrope_position_deltas.clear();
+            for l in &mut self.layers {
+                match l {
+                    BatchLayerCache::Full(kv) => kv.filter_indices(&[])?,
+                    BatchLayerCache::Linear(dn) => dn.reset(),
+                }
+            }
+            return Ok(());
+        }
+        let idx_i32: Vec<i32> = keep_indices.iter().map(|&i| i as i32).collect();
+        let idx_arr = MlxArray::from_slice_i32(&idx_i32, &[idx_i32.len() as i32])?;
+
+        for l in &mut self.layers {
+            match l {
+                BatchLayerCache::Full(kv) => kv.filter_indices(keep_indices)?,
+                BatchLayerCache::Linear(dn) => {
+                    if let Some(s) = &dn.deltanet.state {
+                        dn.deltanet.state = Some(ops::take_axis(s, &idx_arr, 0)?);
+                    }
+                    if let Some(cv) = &dn.deltanet.conv_state {
+                        dn.deltanet.conv_state = Some(ops::take_axis(cv, &idx_arr, 0)?);
+                    }
+                    if let Some(p) = &mut dn.ple {
+                        if let Some(hist) = &p.token_history
+                            && old_b > 0
+                        {
+                            let ctx_len = hist.len() / old_b;
+                            let mut next_h = Vec::with_capacity(keep_indices.len() * ctx_len);
+                            for &k in keep_indices {
+                                next_h.extend_from_slice(&hist[k * ctx_len..(k + 1) * ctx_len]);
+                            }
+                            p.token_history = Some(next_h);
+                        }
+                        if let Some(pc) = &p.conv_state {
+                            p.conv_state = Some(ops::take_axis(pc, &idx_arr, 0)?);
+                        }
+                        p.batch_size = keep_indices.len();
+                    }
+                }
+            }
+        }
+        self.row_offsets = keep_indices.iter().map(|&i| self.row_offsets[i]).collect();
+        self.mrope_position_deltas = keep_indices
+            .iter()
+            .map(|&i| self.mrope_position_deltas[i])
+            .collect();
+        Ok(())
+    }
+
+    /// Extracts row `idx` back into a standalone single-sequence [`Qwen4Cache`].
+    pub fn extract_row(&self, idx: usize) -> Result<Qwen4Cache, MlxError> {
+        let old_b = self.batch_size();
+        if idx >= old_b {
+            return Err(MlxError::InvalidArg(format!(
+                "BatchQwen4Cache::extract_row index {idx} out of bounds (B={old_b})"
+            )));
+        }
+        let i32_idx = idx as i32;
+        let row_off = self.row_offsets[idx];
+        let mut layers = Vec::with_capacity(self.layers.len());
+        for l in &self.layers {
+            match l {
+                BatchLayerCache::Full(kv) => {
+                    let single_kv = kv.extract_row(idx)?;
+                    layers.push(LayerCache::Full(QsaCache {
+                        kv: QsaKvStorage::Full(single_kv),
+                        indexer: crate::qwen4::qsa::QsaIndexerCache::new(),
+                    }));
+                }
+                BatchLayerCache::Linear(dn) => {
+                    let st = dn
+                        .deltanet
+                        .state
+                        .as_ref()
+                        .map(|s| s.slice_axis(0, i32_idx, i32_idx + 1)?.contiguous())
+                        .transpose()?;
+                    let cv = dn
+                        .deltanet
+                        .conv_state
+                        .as_ref()
+                        .map(|c| c.slice_axis(0, i32_idx, i32_idx + 1)?.contiguous())
+                        .transpose()?;
+                    let ple = match &dn.ple {
+                        Some(p) => {
+                            let hist = p.token_history.as_ref().map(|h| {
+                                let ctx_len = h.len() / old_b.max(1);
+                                h[idx * ctx_len..(idx + 1) * ctx_len].to_vec()
+                            });
+                            let pc = p
+                                .conv_state
+                                .as_ref()
+                                .map(|c| c.slice_axis(0, i32_idx, i32_idx + 1)?.contiguous())
+                                .transpose()?;
+                            Some(PleCache {
+                                token_history: hist,
+                                batch_size: 1,
+                                conv_state: pc,
+                                speculative_snapshot: None,
+                            })
+                        }
+                        None => None,
+                    };
+                    layers.push(LayerCache::Linear(DeltaNetLayerCache {
+                        deltanet: DeltaNetCache {
+                            state: st,
+                            conv_state: cv,
+                            step: row_off as i32,
+                            speculative_snapshot: None,
+                            deferred_verify: None,
+                            pending_replay: None,
+                        },
+                        ple,
+                    }));
+                }
+            }
+        }
+        Ok(Qwen4Cache {
+            layers,
+            mrope_position_delta: self.mrope_position_deltas[idx],
+            kv_bits: None,
+            max_context: None,
+        })
+    }
+
+    pub fn collect_eval_arrays<'a>(&'a self, out: &mut Vec<&'a MlxArray>) {
+        for l in &self.layers {
+            match l {
+                BatchLayerCache::Full(kv) => kv.collect_eval_arrays(out),
+                BatchLayerCache::Linear(dn) => {
+                    dn.deltanet.collect_eval_arrays(out);
+                    if let Some(p) = &dn.ple
+                        && let Some(c) = &p.conv_state
+                    {
+                        out.push(c);
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -539,34 +921,90 @@ impl DecoderLayer {
         layer_node_id: usize,
         ple_node_id: Option<usize>,
     ) -> Result<(MlxArray, Option<MlxArray>), MlxError> {
-        // 1. Optional PLE residual before attn_hyper_connection (Layer 1)
-        let h = if let (Some(ple), Some(ids)) = (ple_layer, ple_host_ids) {
-            if let (Some(tr), Some(pid)) = (trace, ple_node_id) {
-                tr.inc_node(pid);
-            }
-            let ple_cache = match cache {
-                LayerCache::Linear(c) => c.ple.get_or_insert_with(PleCache::new),
-                LayerCache::Full(_) => {
-                    return Err(MlxError::InvalidArg(
-                        "PLE is only supported on linear_attention layers".into(),
-                    ));
+        let (h_base, pending_out, pending_beta, tracked) = self.forward_with_deferred(
+            hidden_states,
+            None,
+            ple_host_ids,
+            ple_layer,
+            cache,
+            mrope_cos_sin,
+            mrope_position_delta,
+            capture_verify,
+            trace,
+            layer_node_id,
+            ple_node_id,
+        )?;
+        let h_out = inject_residual(&h_base, &pending_out, &pending_beta)?;
+        Ok((h_out, tracked))
+    }
+
+    /// Executes one Qwen4 decoder layer with cross-subblock `defer_write` HC fusion (P0-3)
+    /// and zero-trace deferred GDN verification (`forward_verify_deferred`, P0-4).
+    ///
+    /// Returns `(h_after_attn, mlp_out, mlp_inject_beta, tracked_experts)` so the caller can
+    /// fuse `h_after_attn + mlp_inject_beta * mlp_out` directly into the NEXT layer's
+    /// `attn_hyper_connection` norm kernel (eliminating ~80 `[B, L, 8192]` DRAM round-trips!).
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_with_deferred(
+        &self,
+        hidden_states: &MlxArray,
+        incoming_pending: Option<(&MlxArray, &MlxArray)>,
+        ple_host_ids: Option<&[i64]>,
+        ple_layer: Option<&Qwen4PleLayer>,
+        cache: &mut LayerCache,
+        mrope_cos_sin: Option<(&MlxArray, &MlxArray)>,
+        mrope_position_delta: i32,
+        capture_verify: bool,
+        trace: Option<&TraceRegistry>,
+        layer_node_id: usize,
+        ple_node_id: Option<usize>,
+    ) -> Result<(MlxArray, MlxArray, MlxArray, Option<MlxArray>), MlxError> {
+        // 1. Optional PLE residual before attn_hyper_connection (Layer 1): must materialize
+        //    any incoming pending write before feeding PLE query norm.
+        let (h_for_attn, pending_for_attn) =
+            if let (Some(ple), Some(ids)) = (ple_layer, ple_host_ids) {
+                let h_mat = match incoming_pending {
+                    Some((blk, beta)) => inject_residual(hidden_states, blk, beta)?,
+                    None => hidden_states.clone(),
+                };
+                if let (Some(tr), Some(pid)) = (trace, ple_node_id) {
+                    tr.inc_node(pid);
                 }
+                let ple_cache = match cache {
+                    LayerCache::Linear(c) => c.ple.get_or_insert_with(PleCache::new),
+                    LayerCache::Full(_) => {
+                        return Err(MlxError::InvalidArg(
+                            "PLE is only supported on linear_attention layers".into(),
+                        ));
+                    }
+                };
+                let delta =
+                    ple.forward_with_host_ids(&h_mat, ids, Some(ple_cache), capture_verify)?;
+                (h_mat.add(&delta)?, None)
+            } else {
+                (hidden_states.clone(), incoming_pending)
             };
-            let delta = ple.forward_with_host_ids(hidden_states, ids, Some(ple_cache), capture_verify)?;
-            hidden_states.add(&delta)?
-        } else {
-            hidden_states.clone()
-        };
 
         if let Some(tr) = trace {
             tr.inc_node(layer_node_id);
         }
 
-        // 2. Attention branch with 4-stream hyper-connection
-        let (attn_in, attn_inject) = self.attn_hyper_connection.forward_branch(&h)?;
+        // 2. Attention branch with fused deferred residual write + 4-stream HC
+        let (attn_in, attn_inject, h_pre_attn) = self
+            .attn_hyper_connection
+            .forward_branch_with_deferred(
+                &h_for_attn,
+                pending_for_attn.map(|(b, _)| b),
+                pending_for_attn.map(|(_, w)| w),
+            )?;
         let attn_out = match (&self.attention, cache) {
             (AttentionBlock::Linear(dn), LayerCache::Linear(c)) => {
-                dn.forward_with_snapshot(&attn_in, &mut c.deltanet, capture_verify)?
+                if capture_verify {
+                    // P0-4: Zero-trace deferred MTP verify (saves 300-480 MB/verify!)
+                    dn.forward_verify_deferred(&attn_in, &mut c.deltanet)?
+                } else {
+                    dn.forward_with_snapshot(&attn_in, &mut c.deltanet, false)?
+                }
             }
             (AttentionBlock::Full(qsa), LayerCache::Full(c)) => {
                 let rope_input = match mrope_cos_sin {
@@ -588,12 +1026,12 @@ impl DecoderLayer {
                 )));
             }
         };
-        let h = inject_residual(&h, &attn_out, &attn_inject)?;
 
-        // 3. MoE MLP branch with 4-stream hyper-connection (ZERO inter-layer eval!)
-        let (mlp_in, mlp_inject) = self.mlp_hyper_connection.forward_branch(&h)?;
+        // 3. MoE MLP branch: fuse `attn_out` residual write into `mlp_hyper_connection` norm!
+        let (mlp_in, mlp_inject, h_after_attn) = self
+            .mlp_hyper_connection
+            .forward_branch_with_deferred(&h_pre_attn, Some(&attn_out), Some(&attn_inject))?;
         let moe_out = self.mlp.forward_with_indices(&mlp_in)?;
-        let h_out = inject_residual(&h, &moe_out.hidden, &mlp_inject)?;
 
         let tracked_experts = if trace.is_some_and(TraceRegistry::expert_tracing_enabled) {
             Some(moe_out.topk_indices)
@@ -601,7 +1039,80 @@ impl DecoderLayer {
             None
         };
 
-        Ok((h_out, tracked_experts))
+        Ok((h_after_attn, moe_out.hidden, mlp_inject, tracked_experts))
+    }
+
+    /// Batched `B >= 1` decode step for continuous batching (`BatchLayerCache`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_batched(
+        &self,
+        hidden_states: &MlxArray,
+        incoming_pending: Option<(&MlxArray, &MlxArray)>,
+        ple_host_ids: Option<&[i64]>,
+        ple_layer: Option<&Qwen4PleLayer>,
+        cache: &mut BatchLayerCache,
+        rope_offsets: &[i32],
+        trace: Option<&TraceRegistry>,
+        layer_node_id: usize,
+        ple_node_id: Option<usize>,
+    ) -> Result<(MlxArray, MlxArray, MlxArray, Option<MlxArray>), MlxError> {
+        let (h_for_attn, pending_for_attn) =
+            if let (Some(ple), Some(ids)) = (ple_layer, ple_host_ids) {
+                let h_mat = match incoming_pending {
+                    Some((blk, beta)) => inject_residual(hidden_states, blk, beta)?,
+                    None => hidden_states.clone(),
+                };
+                if let (Some(tr), Some(pid)) = (trace, ple_node_id) {
+                    tr.inc_node(pid);
+                }
+                let BatchLayerCache::Linear(c) = cache else {
+                    return Err(MlxError::InvalidArg(
+                        "PLE is only supported on linear_attention layers".into(),
+                    ));
+                };
+                let ple_cache = c.ple.get_or_insert_with(PleCache::new);
+                let delta = ple.forward_with_host_ids(&h_mat, ids, Some(ple_cache), false)?;
+                (h_mat.add(&delta)?, None)
+            } else {
+                (hidden_states.clone(), incoming_pending)
+            };
+
+        if let Some(tr) = trace {
+            tr.inc_node(layer_node_id);
+        }
+
+        let (attn_in, attn_inject, h_pre_attn) = self
+            .attn_hyper_connection
+            .forward_branch_with_deferred(
+                &h_for_attn,
+                pending_for_attn.map(|(b, _)| b),
+                pending_for_attn.map(|(_, w)| w),
+            )?;
+        let attn_out = match (&self.attention, cache) {
+            (AttentionBlock::Linear(dn), BatchLayerCache::Linear(c)) => {
+                dn.forward_with_snapshot(&attn_in, &mut c.deltanet, false)?
+            }
+            (AttentionBlock::Full(qsa), BatchLayerCache::Full(bkv)) => {
+                qsa.forward_batched(&attn_in, bkv, rope_offsets)?
+            }
+            _ => {
+                return Err(MlxError::InvalidArg(format!(
+                    "batched cache/layer mismatch at layer {}",
+                    self.layer_idx
+                )));
+            }
+        };
+
+        let (mlp_in, mlp_inject, h_after_attn) = self
+            .mlp_hyper_connection
+            .forward_branch_with_deferred(&h_pre_attn, Some(&attn_out), Some(&attn_inject))?;
+        let moe_out = self.mlp.forward_with_indices(&mlp_in)?;
+        let tracked_experts = if trace.is_some_and(TraceRegistry::expert_tracing_enabled) {
+            Some(moe_out.topk_indices)
+        } else {
+            None
+        };
+        Ok((h_after_attn, moe_out.hidden, mlp_inject, tracked_experts))
     }
 }
 
@@ -641,6 +1152,9 @@ pub struct ForwardOutput {
     /// Pre-mixer 4-stream hyper-connection hidden states `[B, L, hc_count * hidden_size]`
     /// (fed to MTP head / `Qwen4SpeculativeWindow` target replay).
     pub hc_hidden: MlxArray,
+    /// Concatenated multi-layer target hidden states `[B, L, K * H]` populated when
+    /// `DFlash2DraftModel` is loaded on `Qwen4Model` (P1-8).
+    pub dflash_target_hiddens: Option<MlxArray>,
     /// Lazy `(graph_node_id, topk_indices)` pairs populated ONLY when
     /// `trace.expert_tracing_enabled() == true` so callers evaluate them in the step's
     /// natural `eval()` with zero inter-layer GPU sync barriers.
@@ -738,12 +1252,27 @@ impl Qwen4Model {
         })
     }
 
+    /// Fuses `gate_proj` + `up_proj` and prepares verified 1-expert Metal views across all
+    /// backbone layers and MTP layers (also performed automatically in `load_from_dir`).
+    pub fn fuse_moe_layers(&mut self) -> Result<usize, MlxError> {
+        let mut fused = 0usize;
+        for layer in &mut self.layers {
+            if layer.mlp.fuse_gate_up()? {
+                fused += 1;
+            } else {
+                let _ = layer.mlp.switch_mlp.gate_proj.prepare_one_expert_views()?;
+                let _ = layer.mlp.switch_mlp.up_proj.prepare_one_expert_views()?;
+                let _ = layer.mlp.switch_mlp.down_proj.prepare_one_expert_views()?;
+            }
+        }
+        if let Some(mtp) = &mut self.mtp {
+            fused += mtp.fuse_moe_layers()?;
+        }
+        Ok(fused)
+    }
+
     /// Loads `Qwen4-35B-A3B` (mixed-precision `oQ6e` / `oQ4e` / BF16) from `model_dir`
     /// using mmap-backed [`SafetensorsLoader`].
-    ///
-    /// - When `ple_mode == ResolvedPleMode::Ssd`: NEVER loads the 128 PLE n-gram shards into RAM.
-    /// - When `ple_mode == ResolvedPleMode::Off`: skips PLE completely.
-    /// - When `language_only == true`: skips `vision_tower.*` completely.
     pub fn load_from_dir(
         model_id: &str,
         model_dir: &Path,
@@ -758,7 +1287,7 @@ impl Qwen4Model {
 
         let loader = SafetensorsLoader::open(model_dir)?;
         let (model_prefix, lm_head_prefix) = detect_weight_prefixes(&loader);
-        let zero_centered_unshifted = detect_zero_centered_norms(&loader);
+        let zero_centered_unshifted = detect_zero_centered_norms(&loader, model_prefix);
 
         tracing::info!(
             model_dir = %model_dir.display(),
@@ -856,7 +1385,9 @@ impl Qwen4Model {
             mtp.is_some(),
         );
 
-        rumlx_mlx::clear_cache()?;
+        // Release OS file page cache for mapped weight shards (P1-12) and safely clear Metal pool (P0-8).
+        loader.advise_dontneed();
+        safe_clear_cache()?;
 
         Ok(Self {
             config,
@@ -878,8 +1409,28 @@ impl Qwen4Model {
         Qwen4Cache::new(&self.config.text_config, kv_bits)
     }
 
+    pub fn make_cache_with_options(
+        &self,
+        k_bits: Option<i32>,
+        v_bits: Option<i32>,
+        use_rht: bool,
+    ) -> Qwen4Cache {
+        Qwen4Cache::new_with_kv_options(&self.config.text_config, k_bits, v_bits, use_rht)
+    }
+
     pub fn make_mtp_cache(&self, kv_bits: Option<i32>) -> Option<Vec<QsaCache>> {
         self.mtp.as_ref().map(|m| m.make_cache(kv_bits))
+    }
+
+    pub fn make_mtp_cache_with_options(
+        &self,
+        k_bits: Option<i32>,
+        v_bits: Option<i32>,
+        use_rht: bool,
+    ) -> Option<Vec<QsaCache>> {
+        self.mtp
+            .as_ref()
+            .map(|m| m.make_cache_with_options(k_bits, v_bits, use_rht))
     }
 
     pub fn embed_tokens(&self, token_ids: &MlxArray) -> Result<MlxArray, MlxError> {
@@ -890,6 +1441,25 @@ impl Qwen4Model {
         match &self.lm_head {
             Some(head) => head.forward(hidden),
             None => self.embed_tokens.as_linear(hidden),
+        }
+    }
+
+    /// Triggers background SSD PLE lookahead prefetch for the upcoming prefill chunk.
+    pub fn prefetch_ple_next_chunk(&self, cache: &Qwen4Cache, next_chunk_ids: &[u32]) {
+        if self.ple_layers.is_empty() || next_chunk_ids.is_empty() {
+            return;
+        }
+        let next_i64: Vec<i64> = next_chunk_ids.iter().map(|&t| t as i64).collect();
+        for (&layer_idx, ple) in &self.ple_layers {
+            let prev_ctx = match cache.layers.get(layer_idx) {
+                Some(LayerCache::Linear(dn)) => dn
+                    .ple
+                    .as_ref()
+                    .and_then(|p| p.token_history.clone())
+                    .unwrap_or_else(|| vec![ple.config.eos_token_id; ple.config.context_len()]),
+                _ => vec![ple.config.eos_token_id; ple.config.context_len()],
+            };
+            ple.prefetch_next_chunk(&prev_ctx, 1, &next_i64);
         }
     }
 
@@ -954,6 +1524,97 @@ impl Qwen4Model {
         )
     }
 
+    /// Simultaneous `B >= 1` single-token decode step across `BatchQwen4Cache` (P0-13).
+    ///
+    /// `token_ids` has length `B` (one next token per active sequence); returns `logits` of
+    /// shape `[B, 1, V]`.
+    pub fn forward_tokens_batched(
+        &self,
+        token_ids: &[u32],
+        batch_cache: &mut BatchQwen4Cache,
+        trace: Option<&TraceRegistry>,
+    ) -> Result<ForwardOutput, MlxError> {
+        let b = token_ids.len();
+        if b == 0 || b != batch_cache.batch_size() {
+            return Err(MlxError::ShapeMismatch(format!(
+                "forward_tokens_batched token_ids len ({b}) != batch_cache ({})",
+                batch_cache.batch_size()
+            )));
+        }
+        if batch_cache.layers.len() != self.layers.len() {
+            return Err(MlxError::InvalidArg(format!(
+                "BatchQwen4Cache layers ({}) != model layers ({})",
+                batch_cache.layers.len(),
+                self.layers.len()
+            )));
+        }
+        let ids_i32: Vec<i32> = token_ids.iter().map(|&t| t as i32).collect();
+        let ids_i64: Vec<i64> = token_ids.iter().map(|&t| t as i64).collect();
+        let ids_arr = MlxArray::from_slice_i32(&ids_i32, &[b as i32, 1])?;
+        if let Some(tr) = trace {
+            tr.inc_node(self.graph_ids.embed);
+        }
+        let inputs_embeds = self.embed_tokens(&ids_arr)?;
+        let rope_offsets: Vec<i32> = batch_cache
+            .row_offsets
+            .iter()
+            .zip(batch_cache.mrope_position_deltas.iter())
+            .map(|(&off, &delta)| off as i32 + delta)
+            .collect();
+
+        let mut h = expand_streams(&inputs_embeds, self.config.text_config.hc_count)?;
+        let mut pending: Option<(MlxArray, MlxArray)> = None;
+        let mut expert_indices = Vec::new();
+
+        for (i, (layer, layer_cache)) in self
+            .layers
+            .iter()
+            .zip(batch_cache.layers.iter_mut())
+            .enumerate()
+        {
+            let ple = self.ple_layers.get(&i);
+            let node_id = self.graph_ids.layers[i];
+            let (h_after_attn, mlp_out, mlp_beta, topk_opt) = layer.forward_batched(
+                &h,
+                pending.as_ref().map(|(o, b)| (o, b)),
+                Some(&ids_i64),
+                ple,
+                layer_cache,
+                &rope_offsets,
+                trace,
+                node_id,
+                self.graph_ids.ple,
+            )?;
+            h = h_after_attn;
+            pending = Some((mlp_out, mlp_beta));
+            if let Some(topk) = topk_opt {
+                expert_indices.push((node_id, topk));
+            }
+        }
+
+        if let Some(tr) = trace {
+            tr.inc_node(self.graph_ids.lm_head);
+        }
+        let (hidden_states, hc_hidden) = self.hyper_connection_mixer.forward_mix_with_deferred(
+            &h,
+            pending.as_ref().map(|(o, _)| o),
+            pending.as_ref().map(|(_, b)| b),
+        )?;
+        let logits = self.apply_lm_head(&hidden_states)?;
+
+        for off in &mut batch_cache.row_offsets {
+            *off += 1;
+        }
+
+        Ok(ForwardOutput {
+            logits,
+            hidden_states,
+            hc_hidden,
+            dflash_target_hiddens: None,
+            expert_indices,
+        })
+    }
+
     /// Forward pass from pre-computed `inputs_embeds` `[B, L, H]` returning full-window logits
     /// (supports multimodal spliced visual embeddings + 3D interleaved M-RoPE `(cos, sin)`).
     pub fn forward_embeddings(
@@ -976,8 +1637,9 @@ impl Qwen4Model {
         )
     }
 
-    /// Forward pass from pre-computed `inputs_embeds` `[B, L, H]` with explicit [`LogitsMode`]
-    /// and pre-write physical KV capacity enforcement.
+    /// Forward pass from pre-computed `inputs_embeds` `[B, L, H]` with explicit [`LogitsMode`],
+    /// cross-subblock `defer_write` HC fusion, deferred GDN verify, optional DFlash2 target-layer
+    /// hidden state capture, and pre-write physical KV capacity enforcement.
     #[allow(clippy::too_many_arguments)]
     pub fn forward_embeddings_with_logits_mode(
         &self,
@@ -1001,16 +1663,23 @@ impl Qwen4Model {
         cache.check_capacity(seq_len as usize)?;
 
         let mut h = expand_streams(inputs_embeds, self.config.text_config.hc_count)?;
+        let mut pending: Option<(MlxArray, MlxArray)> = None;
         let mut captured_pre_mixer: Option<MlxArray> = None;
+        let dflash_ids: Option<&[usize]> = self.dflash.as_ref().map(|d| d.target_layer_ids.as_slice());
+        let mut dflash_captures: Vec<MlxArray> = Vec::new();
+
         let mrope_delta = cache.mrope_position_delta;
         let mut expert_indices = Vec::new();
+        let hc_count = self.config.text_config.hc_count;
+        let hidden_size = self.config.text_config.hidden_size;
 
         for (i, (layer, layer_cache)) in self.layers.iter().zip(cache.layers.iter_mut()).enumerate()
         {
             let ple = self.ple_layers.get(&i);
             let node_id = self.graph_ids.layers[i];
-            let (h_next, topk_opt) = layer.forward(
+            let (h_after_attn, mlp_out, mlp_beta, topk_opt) = layer.forward_with_deferred(
                 &h,
+                pending.as_ref().map(|(o, b)| (o, b)),
                 ple_host_ids,
                 ple,
                 layer_cache,
@@ -1021,57 +1690,107 @@ impl Qwen4Model {
                 node_id,
                 self.graph_ids.ple,
             )?;
-            h = h_next;
+            h = h_after_attn;
+            pending = Some((mlp_out, mlp_beta));
             if let Some(topk) = topk_opt {
                 expert_indices.push((node_id, topk));
             }
-            if self.mtp_hidden_layer_idx == Some(i) {
-                captured_pre_mixer = Some(h.clone());
+
+            let need_mtp_capture = self.mtp_hidden_layer_idx == Some(i);
+            let need_dflash_capture = dflash_ids.is_some_and(|ids| ids.contains(&i));
+            if need_mtp_capture || need_dflash_capture {
+                if let Some((blk, beta)) = pending.take() {
+                    h = inject_residual(&h, &blk, &beta)?;
+                }
+                if need_mtp_capture {
+                    captured_pre_mixer = Some(h.clone());
+                }
+                if need_dflash_capture {
+                    // Collapse 4 HC streams into `[B, L, H]` for DFlash2 multi-layer context
+                    let single = h
+                        .reshape(&[batch, seq_len, hc_count, hidden_size])?
+                        .mean_axis(-2, false)?;
+                    dflash_captures.push(single);
+                }
             }
         }
 
-        let hc_hidden = captured_pre_mixer.unwrap_or_else(|| h.clone());
-        let (hidden_states, logits) = match logits_mode {
+        let dflash_target_hiddens = if !dflash_captures.is_empty() {
+            if dflash_captures.len() == 1 {
+                Some(dflash_captures.pop().unwrap())
+            } else {
+                let refs: Vec<&MlxArray> = dflash_captures.iter().collect();
+                Some(ops::concatenate(&refs, -1)?)
+            }
+        } else {
+            None
+        };
+
+        let (hidden_states, logits, final_h) = match logits_mode {
             LogitsMode::AllTokens => {
                 if let Some(tr) = trace {
                     tr.inc_node(self.graph_ids.lm_head);
                 }
-                let hidden_states = self.hyper_connection_mixer.forward_mix(&h)?;
+                // Fuse final layer MLP residual injection into `hyper_connection_mixer`!
+                let (hidden_states, final_h) =
+                    self.hyper_connection_mixer.forward_mix_with_deferred(
+                        &h,
+                        pending.as_ref().map(|(o, _)| o),
+                        pending.as_ref().map(|(_, b)| b),
+                    )?;
                 let logits = self.apply_lm_head(&hidden_states)?;
-                (hidden_states, logits)
+                (hidden_states, logits, final_h)
             }
             LogitsMode::LastTokenOnly => {
                 if let Some(tr) = trace {
                     tr.inc_node(self.graph_ids.lm_head);
                 }
-                let h_last = if seq_len > 1 {
-                    h.slice_axis(1, seq_len - 1, seq_len)?
+                if seq_len == 1 {
+                    let (hidden_last, final_h) =
+                        self.hyper_connection_mixer.forward_mix_with_deferred(
+                            &h,
+                            pending.as_ref().map(|(o, _)| o),
+                            pending.as_ref().map(|(_, b)| b),
+                        )?;
+                    let logits = self.apply_lm_head(&hidden_last)?;
+                    (hidden_last, logits, final_h)
                 } else {
-                    h
-                };
-                let hidden_last = self.hyper_connection_mixer.forward_mix(&h_last)?;
-                let logits = self.apply_lm_head(&hidden_last)?;
-                (hidden_last, logits)
+                    let final_h = match pending.take() {
+                        Some((blk, beta)) => inject_residual(&h, &blk, &beta)?,
+                        None => h,
+                    };
+                    let h_last = final_h.slice_axis(1, seq_len - 1, seq_len)?;
+                    let hidden_last = self.hyper_connection_mixer.forward_mix(&h_last)?;
+                    let logits = self.apply_lm_head(&hidden_last)?;
+                    (hidden_last, logits, final_h)
+                }
             }
             LogitsMode::Skip => {
-                let dt = h.dtype();
-                let empty_h = MlxArray::zeros(&[batch, 0, self.config.text_config.hidden_size], dt)?;
+                let final_h = match pending.take() {
+                    Some((blk, beta)) => inject_residual(&h, &blk, &beta)?,
+                    None => h,
+                };
+                let dt = final_h.dtype();
+                let empty_h = MlxArray::zeros(&[batch, 0, hidden_size], dt)?;
                 let empty_l = MlxArray::zeros(&[batch, 0, self.config.text_config.vocab_size], dt)?;
-                (empty_h, empty_l)
+                (empty_h, empty_l, final_h)
             }
         };
+
+        let hc_hidden = captured_pre_mixer.unwrap_or(final_h);
 
         Ok(ForwardOutput {
             logits,
             hidden_states,
             hc_hidden,
+            dflash_target_hiddens,
             expert_indices,
         })
     }
 
-    /// Rolls back all backbone layer caches (30 DeltaNet + Layer-1 PLE + 10 Full-Attn KV &
-    /// QSA Indexer) after a speculative verify window of length `num_drafts + 1` in which
-    /// `accepted` draft tokens (`0..=num_drafts`) were accepted.
+    /// Rolls back all backbone layer caches (30 DeltaNet via zero-trace `commit_deferred` +
+    /// Layer-1 PLE + 10 Full-Attn KV & QSA Indexer) after a speculative verify window of length
+    /// `num_drafts + 1` in which `accepted` draft tokens (`0..=num_drafts`) were accepted.
     pub fn rollback_backbone_cache(
         &self,
         cache: &mut Qwen4Cache,
@@ -1089,7 +1808,9 @@ impl Qwen4Model {
         for (layer, layer_cache) in self.layers.iter().zip(cache.layers.iter_mut()) {
             match (&layer.attention, layer_cache) {
                 (AttentionBlock::Linear(_), LayerCache::Linear(dn_layer_cache)) => {
-                    if dn_layer_cache.deltanet.speculative_snapshot.is_some() {
+                    if dn_layer_cache.deltanet.has_deferred_verify()
+                        || dn_layer_cache.deltanet.speculative_snapshot.is_some()
+                    {
                         dn_layer_cache.deltanet.rollback(accepted)?;
                     }
                     if let Some(ple_cache) = dn_layer_cache.ple.as_mut()
@@ -1142,7 +1863,57 @@ fn detect_weight_prefixes(loader: &SafetensorsLoader) -> (&'static str, &'static
     (model_prefix, lm_head_prefix)
 }
 
-fn detect_zero_centered_norms(loader: &SafetensorsLoader) -> bool {
+/// 8-anchor median voting on `layers.{i}.attn_hyper_connection.hc_norm.weight` (P1-12,
+/// aligned with `3rd/omlx/.../qwen4_exp.py:_normalize_ones_centered_rmsnorm_weights`):
+/// distinguishes genuine zero-centered Qwen4 RMSNorm checkpoints (`mean ≈ 0`, needs `1 + w`)
+/// from community direct-gamma checkpoints (`mean ≈ 1`, no `+1`), falling back to key
+/// prefix heuristics only if fewer than 2 anchor tensors exist.
+fn detect_zero_centered_norms(loader: &SafetensorsLoader, model_prefix: &str) -> bool {
+    let mut anchor_keys: Vec<String> = Vec::new();
+    for i in 0..64 {
+        let k = format!("{model_prefix}.layers.{i}.attn_hyper_connection.hc_norm.weight");
+        if loader.contains(&k) {
+            anchor_keys.push(k);
+            if anchor_keys.len() >= 16 {
+                break;
+            }
+        }
+    }
+    if anchor_keys.len() >= 2 {
+        let mut means: Vec<f32> = Vec::with_capacity(anchor_keys.len());
+        for k in &anchor_keys {
+            if let Ok(t) = loader.load_tensor(k)
+                && let Ok(t_f32) = t.astype(Dtype::Float32)
+                && let Ok(flat) = t_f32.flatten(0, -1)
+                && let Ok(m) = flat.mean_axis(0, false)
+                && eval(&[&m]).is_ok()
+                && let Ok(v) = m.to_vec_f32()
+                && let Some(&val) = v.first()
+                && val.is_finite()
+            {
+                means.push(val);
+            }
+        }
+        if means.len() >= 2 {
+            means.sort_by(|a, b| a.total_cmp(b));
+            let median = means[means.len() / 2];
+            let ones_votes = means.iter().filter(|&&v| v > 0.5).count();
+            let ones_ratio = (ones_votes as f32) / (means.len() as f32);
+            if ones_ratio >= 0.75 && (0.5..=2.0).contains(&median) {
+                tracing::info!(
+                    anchors = means.len(),
+                    median,
+                    ones_ratio,
+                    "detected ones-centered (direct-gamma) Qwen4 RMSNorm checkpoint"
+                );
+                return false;
+            }
+            if ones_ratio <= 0.25 && (-0.5..=0.5).contains(&median) {
+                return true;
+            }
+        }
+    }
+
     loader.keys().any(|k| {
         k.starts_with("model.language_model.")
             || k.starts_with("language_model.")

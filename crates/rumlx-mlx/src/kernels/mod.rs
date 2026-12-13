@@ -1,3 +1,37 @@
+pub mod deltanet;
+pub mod elementwise;
+pub mod hc;
+pub mod moe;
+pub mod qsa;
+pub mod quant_kv;
+pub mod sampling;
+
+pub use deltanet::{
+    fused_gdn_decode, fused_gdn_prefill_pipelined, fused_gdn_replay_state,
+    fused_gdn_verify_with_replay,
+};
+pub use elementwise::{
+    fused_qk_norm_rope, fused_qk_norm_rope_ex, fused_residual_rmsnorm, fused_snake1d, fused_swiglu,
+};
+pub use hc::{
+    HcQuantDecodeOutput, fused_hc_grouped_norm_inject, fused_hc_post_combine, fused_hc_pre_mix,
+    fused_hc_quantized_decode,
+};
+pub use moe::{
+    MoeQuantBankView, MoeSharedExpertBundle, make_one_expert_view, moe_routed_decode_verify,
+    moe_weighted_sum_tiled, qmv_fast_layout, router_gemv, router_gemv_topk, router_softmax_topk,
+};
+pub use qsa::{QsaTopkSelection, qsa_indexer_score_topk, sparse_gqa_attention};
+pub use quant_kv::{
+    quantized_kv_sdpa, quantized_kv_sdpa_with_visible, rht_rotate_forward, rht_rotate_inverse,
+    rht_sign_vector,
+};
+pub use sampling::{
+    GpuSampleResult, GpuSamplingConfig, apply_min_p, apply_presence_frequency_penalty,
+    apply_repetition_penalty, apply_top_k, apply_top_p, fused_topk_logprobs, gpu_sample,
+    gpu_sample_with_density,
+};
+
 use std::sync::OnceLock;
 
 use crate::array::{Dtype, MlxArray};
@@ -95,8 +129,9 @@ pub fn fused_gated_delta_step(
         let tg_y = Dv.clamp(1, 4);
         let out_y_shape = [B, T, Hv, Dv];
         let out_s_shape = [B, Hv, Dv, Dk];
+        // `ensure_row_contiguous = true` on `MetalKernel` handles contiguity inside MLX.
         let outputs = kernel.apply(
-            &[&q.contiguous()?, &k_cast.contiguous()?, &v_cast.contiguous()?, &decay_f32.contiguous()?, &beta_f32.contiguous()?, &state.contiguous()?, &t_arr],
+            &[q, &k_cast, &v_cast, &decay_f32, &beta_f32, state, &t_arr],
             &[&out_y_shape, &out_s_shape],
             &[in_dtype, st_dtype],
             (32, Dv, B * Hv),
@@ -170,15 +205,7 @@ pub fn fused_gated_delta_step_with_trace(
         let out_s_shape = [B, Hv, Dv, Dk];
         let out_trace_shape = [B, T, Hv, Dv, Dk];
         let outputs = kernel.apply(
-            &[
-                &q.contiguous()?,
-                &k_cast.contiguous()?,
-                &v_cast.contiguous()?,
-                &decay_f32.contiguous()?,
-                &beta_f32.contiguous()?,
-                &state.contiguous()?,
-                &t_arr,
-            ],
+            &[q, &k_cast, &v_cast, &decay_f32, &beta_f32, state, &t_arr],
             &[&out_y_shape, &out_s_shape, &out_trace_shape],
             &[in_dtype, st_dtype, st_dtype],
             (32, Dv, B * Hv),

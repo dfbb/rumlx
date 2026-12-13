@@ -389,16 +389,26 @@ async fn videos_generations_handler(
     };
 
     let base_for_task = Arc::clone(&state.base);
+    let disk_only = matches!(req.response_format.as_deref(), Some("file_path"));
     let result = tokio::task::spawn_blocking(move || {
         // Keep `active_guard` (holding `OwnedMutexGuard<()>`) alive inside the blocking GPU thread
         // until `pipeline.generate` truly completes, even if the caller HTTP future is cancelled.
         let _guard = active_guard;
-        pipeline.generate(
-            &gen_params,
-            &base_for_task.trace,
-            Some(&base_for_task),
-            &base_for_task.cancel_flag,
-        )
+        if disk_only {
+            pipeline.generate_to_disk(
+                &gen_params,
+                &base_for_task.trace,
+                Some(&base_for_task),
+                &base_for_task.cancel_flag,
+            )
+        } else {
+            pipeline.generate(
+                &gen_params,
+                &base_for_task.trace,
+                Some(&base_for_task),
+                &base_for_task.cancel_flag,
+            )
+        }
     })
     .await;
 

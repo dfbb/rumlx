@@ -2,17 +2,43 @@
 //! (`4` `shared_enrichment` layers + `9` `residual` layers), aligned with
 //! `3rd/mlx-audio/mlx_audio/tts/models/fish_drama3/tower.py`.
 //!
-//! Each of the 13 layers maintains its own cross-frame [`KvCache`] and temporal RoPE offset.
+//! Each of the 13 layers maintains its own cross-frame ladder-growth [`KvCache`] and temporal RoPE offset.
 //! All tower norms use pre-shifted F32 `RmsNormConfig::fish_drama3_f32(norm_eps)`.
+//! Feed-forward `w1`/`w3` projections are fused at load time via `concat_out_features` and activated
+//! via `fused_swiglu`; residual + RMSNorm boundaries use `fused_residual_rmsnorm_preshifted`.
 
 use rumlx_core::TraceRegistry;
+use rumlx_mlx::kernels::fused_swiglu;
 use rumlx_mlx::nn::{
     Embedding, KvCache, Linear, MaybeQuantizedEmbedding, MaybeQuantizedLinear, RmsNorm,
     RmsNormConfig,
 };
-use rumlx_mlx::{Dtype, MlxArray, MlxError, SafetensorsLoader, fast, ops};
+use rumlx_mlx::{Dtype, MlxArray, MlxError, SafetensorsLoader, eval, fast, ops};
 
 use crate::config::TowerConfig;
+use crate::fused::{compiled_attn_sigmoid_gate, fused_residual_rmsnorm_preshifted};
+
+fn eval_linear_weights(lin: &MaybeQuantizedLinear) -> Result<(), MlxError> {
+    match lin {
+        MaybeQuantizedLinear::Dense(l) => {
+            let mut arrs: Vec<&MlxArray> = vec![&l.weight];
+            if let Some(b) = &l.bias {
+                arrs.push(b);
+            }
+            eval(&arrs)
+        }
+        MaybeQuantizedLinear::Quantized(ql) => {
+            let mut arrs: Vec<&MlxArray> = vec![&ql.weight, &ql.scales];
+            if let Some(b) = &ql.biases {
+                arrs.push(b);
+            }
+            if let Some(b) = &ql.bias {
+                arrs.push(b);
+            }
+            eval(&arrs)
+        }
+    }
+}
 
 /// Gated GQA attention inside a tower block.
 ///
@@ -94,8 +120,13 @@ impl TowerAttention {
 
     fn apply_rope_f32(&self, x: &MlxArray, offset: i32) -> Result<MlxArray, MlxError> {
         let orig_dtype = x.dtype();
+        let x_f32 = if orig_dtype == Dtype::Float32 {
+            x.clone()
+        } else {
+            x.astype(Dtype::Float32)?
+        };
         let rotated = fast::rope(
-            &x.astype(Dtype::Float32)?,
+            &x_f32,
             self.rotary_dims,
             true, // traditional=True in tower.py:43
             Some(self.rope_base),
@@ -103,7 +134,11 @@ impl TowerAttention {
             offset,
             None,
         )?;
-        rotated.astype(orig_dtype)
+        if orig_dtype == Dtype::Float32 {
+            Ok(rotated)
+        } else {
+            rotated.astype(orig_dtype)
+        }
     }
 
     #[allow(non_snake_case)]
@@ -151,38 +186,97 @@ impl TowerAttention {
         let out = out
             .transpose_axes(&[0, 2, 1, 3])?
             .reshape(&[B, T, self.q_width])?;
-        let gated = out.mul(&ops::sigmoid(&gate)?)?;
+        let gated = compiled_attn_sigmoid_gate(&out, &gate)?;
         self.wo.forward(&gated)
     }
 }
 
-/// SwiGLU feed-forward block (`w2(silu(w1(x)) * w3(x))`) inside a [`TowerBlock`].
+/// Fused or split gate/up projection storage for [`TowerMlp`].
+#[derive(Debug, Clone)]
+pub enum TowerGateUpProj {
+    Fused(MaybeQuantizedLinear),
+    Split {
+        w1: MaybeQuantizedLinear,
+        w3: MaybeQuantizedLinear,
+    },
+}
+
+/// SwiGLU feed-forward block (`w2(fused_swiglu(w1(x), w3(x)))`) inside a [`TowerBlock`].
 #[derive(Debug, Clone)]
 pub struct TowerMlp {
-    pub w1: MaybeQuantizedLinear,
+    pub w13: TowerGateUpProj,
     pub w2: MaybeQuantizedLinear,
-    pub w3: MaybeQuantizedLinear,
 }
 
 impl TowerMlp {
+    pub fn from_split_parts(
+        w1: MaybeQuantizedLinear,
+        w2: MaybeQuantizedLinear,
+        w3: MaybeQuantizedLinear,
+    ) -> Self {
+        Self {
+            w13: TowerGateUpProj::Split { w1, w3 },
+            w2,
+        }
+    }
+
+    pub fn is_gate_up_fused(&self) -> bool {
+        matches!(self.w13, TowerGateUpProj::Fused(_))
+    }
+
+    /// Merges `w1` and `w3` along `axis=0` via `concat_out_features` and evaluates the fused
+    /// tensor immediately so separate copies can be freed.
+    pub fn fuse_gate_up(&mut self) -> Result<bool, MlxError> {
+        if self.is_gate_up_fused() {
+            return Ok(true);
+        }
+        let TowerGateUpProj::Split { w1, w3 } = &self.w13 else {
+            return Ok(true);
+        };
+        match MaybeQuantizedLinear::concat_out_features(&[w1, w3]) {
+            Ok(fused) => {
+                eval_linear_weights(&fused)?;
+                self.w13 = TowerGateUpProj::Fused(fused);
+                Ok(true)
+            }
+            Err(_) => Ok(false),
+        }
+    }
+
     pub fn new_synthetic(cfg: &TowerConfig) -> Result<Self, MlxError> {
-        Ok(Self {
-            w1: MaybeQuantizedLinear::Dense(Linear::new(cfg.dim, cfg.intermediate_size, false)?),
-            w2: MaybeQuantizedLinear::Dense(Linear::new(cfg.intermediate_size, cfg.dim, false)?),
-            w3: MaybeQuantizedLinear::Dense(Linear::new(cfg.dim, cfg.intermediate_size, false)?),
-        })
+        let mut mlp = Self::from_split_parts(
+            MaybeQuantizedLinear::Dense(Linear::new(cfg.dim, cfg.intermediate_size, false)?),
+            MaybeQuantizedLinear::Dense(Linear::new(cfg.intermediate_size, cfg.dim, false)?),
+            MaybeQuantizedLinear::Dense(Linear::new(cfg.dim, cfg.intermediate_size, false)?),
+        );
+        let _ = mlp.fuse_gate_up()?;
+        Ok(mlp)
     }
 
     pub fn load(loader: &SafetensorsLoader, prefix: &str) -> Result<Self, MlxError> {
-        Ok(Self {
-            w1: loader.load_linear(&format!("{prefix}.w1"))?,
-            w2: loader.load_linear(&format!("{prefix}.w2"))?,
-            w3: loader.load_linear(&format!("{prefix}.w3"))?,
-        })
+        let w1 = loader.load_linear(&format!("{prefix}.w1"))?;
+        let w2 = loader.load_linear(&format!("{prefix}.w2"))?;
+        let w3 = loader.load_linear(&format!("{prefix}.w3"))?;
+        let mut mlp = Self::from_split_parts(w1, w2, w3);
+        let _ = mlp.fuse_gate_up()?;
+        Ok(mlp)
     }
 
     pub fn forward(&self, x: &MlxArray) -> Result<MlxArray, MlxError> {
-        let h = ops::silu(&self.w1.forward(x)?)?.mul(&self.w3.forward(x)?)?;
+        let h = match &self.w13 {
+            TowerGateUpProj::Fused(w13) => {
+                let gu = w13.forward(x)?;
+                let mut parts = ops::split(&gu, 2, -1)?;
+                let up = parts.pop().unwrap();
+                let gate = parts.pop().unwrap();
+                fused_swiglu(&gate, &up)?
+            }
+            TowerGateUpProj::Split { w1, w3 } => {
+                let gate = w1.forward(x)?;
+                let up = w3.forward(x)?;
+                fused_swiglu(&gate, &up)?
+            }
+        };
         self.w2.forward(&h)
     }
 }
@@ -227,9 +321,20 @@ impl TowerBlock {
         })
     }
 
+    fn forward_split_residual(
+        &self,
+        x: &MlxArray,
+        cache: &mut KvCache,
+    ) -> Result<(MlxArray, MlxArray), MlxError> {
+        let attn_out = self.attention.forward(&self.attention_norm.forward(x)?, cache)?;
+        let (ffn_in, h) = fused_residual_rmsnorm_preshifted(x, &attn_out, &self.ffn_norm)?;
+        let ffn_out = self.feed_forward.forward(&ffn_in)?;
+        Ok((h, ffn_out))
+    }
+
     pub fn forward(&self, x: &MlxArray, cache: &mut KvCache) -> Result<MlxArray, MlxError> {
-        let h = x.add(&self.attention.forward(&self.attention_norm.forward(x)?, cache)?)?;
-        h.add(&self.feed_forward.forward(&self.ffn_norm.forward(&h)?)?)
+        let (h, ffn_out) = self.forward_split_residual(x, cache)?;
+        h.add(&ffn_out)
     }
 }
 
@@ -319,16 +424,24 @@ impl TowerLayer {
         let zeros_e = ops::zeros_like(&e)?;
         e = ops::where_cond(&sem_mask, &e, &zeros_e)?;
         if let Some(ext) = extra {
-            e = e.add(&ext.astype(e.dtype())?)?;
+            let ext_cast = if ext.dtype() == e.dtype() {
+                ext.clone()
+            } else {
+                ext.astype(e.dtype())?
+            };
+            e = e.add(&ext_cast)?;
         }
         let e_normed = self.enorm.forward(&e)?;
         let h_normed = self.hnorm.forward(hidden)?;
         let cat = ops::concatenate(&[&e_normed, &h_normed], -1)?;
         let mixed = self.eh_proj.forward(&cat)?;
-        let out = self
-            .final_layernorm
-            .forward(&self.transformer_layer.forward(&mixed, cache)?)?;
-        out.astype(mixed.dtype())
+        let (h, ffn_out) = self.transformer_layer.forward_split_residual(&mixed, cache)?;
+        let (out, _) = fused_residual_rmsnorm_preshifted(&h, &ffn_out, &self.final_layernorm)?;
+        if out.dtype() == mixed.dtype() {
+            Ok(out)
+        } else {
+            out.astype(mixed.dtype())
+        }
     }
 }
 
@@ -429,9 +542,35 @@ impl CodebookTower {
         self.shared_layers.len() + self.residual_layers.len()
     }
 
-    /// Allocates 13 fresh cross-frame [`KvCache`]s (4 shared enrichment + 9 residual).
+    /// Allocates 13 fresh cross-frame ladder-growth [`KvCache`]s (4 shared enrichment + 9 residual).
     pub fn make_cache(&self) -> Vec<KvCache> {
-        (0..self.num_layers()).map(|_| KvCache::new()).collect()
+        (0..self.num_layers())
+            .map(|_| KvCache::new().with_geometric_growth(true))
+            .collect()
+    }
+
+    /// Pre-allocates backing KV buffers for all 13 tower layers to hold at least `min_capacity` tokens.
+    pub fn reserve_cache_capacity(
+        &self,
+        caches: &mut [KvCache],
+        min_capacity: usize,
+        batch: i32,
+        dtype: Dtype,
+    ) -> Result<(), MlxError> {
+        if min_capacity == 0 {
+            return Ok(());
+        }
+        for c in caches.iter_mut() {
+            c.reserve_capacity(
+                min_capacity,
+                batch,
+                self.config.n_local_heads,
+                self.config.head_dim,
+                self.config.head_dim,
+                dtype,
+            )?;
+        }
+        Ok(())
     }
 
     /// Returns a Bool mask of tokens falling within `[semantic_begin, semantic_end]`.
@@ -463,7 +602,12 @@ impl CodebookTower {
         let scale = ((1 + count) as f32).powf(-0.5);
         let cb_sum = self.embedding_sum(frames, 1, 1 + count)?;
         let scale_arr = MlxArray::from_f32(scale).astype(text.dtype())?;
-        let mixed = text.add(&cb_sum.astype(text.dtype())?)?.mul(&scale_arr)?;
+        let cb_cast = if cb_sum.dtype() == text.dtype() {
+            cb_sum
+        } else {
+            cb_sum.astype(text.dtype())?
+        };
+        let mixed = text.add(&cb_cast)?.mul(&scale_arr)?;
         let main_tokens = frames.slice_axis(-1, 0, 1)?.squeeze_axis(-1)?;
         let sem = self.is_semantic(&main_tokens)?.expand_dims(-1)?;
         ops::where_cond(&sem, &mixed, text)

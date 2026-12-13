@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use axum::extract::State;
+use axum::extract::{Path as AxumPath, State};
 use axum::http::StatusCode;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
@@ -22,12 +22,15 @@ use serde_json::{Value, json};
 use tokio::sync::watch;
 use uuid::Uuid;
 
-use crate::config::{LlmEffectiveParams, LlmFactory, plan_runtime_memory_caps};
+use crate::config::{
+    LlmEffectiveParams, LlmFactory, Qwen4MoeConfig, plan_runtime_memory_caps,
+    plan_runtime_memory_caps_for_config,
+};
 use crate::qwen4::model::Qwen4Model;
 use crate::scheduler::{ChatGenerationRequest, GenerationEvent, LlmEngine, SamplingParams};
 use crate::tokenizer::{
-    ChatMessage, ChatOptions, ChatPart, ChatRole, ParsedToolCall, Qwen4Tokenizer, ReasoningEffort,
-    ToolDefinition,
+    ChatMessage, ChatOptions, ChatPart, ChatRole, ChatToolCall, ParsedToolCall, Qwen4Tokenizer,
+    ReasoningEffort, ToolDefinition,
 };
 
 // ============================================================================
@@ -48,7 +51,15 @@ pub struct ChatCompletionRequest {
     #[serde(default)]
     pub top_k: Option<usize>,
     #[serde(default)]
+    pub min_p: Option<f32>,
+    #[serde(default)]
     pub repetition_penalty: Option<f32>,
+    #[serde(default)]
+    pub presence_penalty: Option<f32>,
+    #[serde(default)]
+    pub frequency_penalty: Option<f32>,
+    #[serde(default)]
+    pub repetition_context_size: Option<usize>,
     #[serde(default, alias = "max_completion_tokens")]
     pub max_tokens: Option<usize>,
     #[serde(default)]
@@ -61,6 +72,8 @@ pub struct ChatCompletionRequest {
     pub enable_thinking: Option<bool>,
     #[serde(default)]
     pub reasoning_effort: Option<String>,
+    #[serde(default)]
+    pub preserve_thinking: Option<bool>,
     #[serde(default)]
     pub chat_template_kwargs: Option<Value>,
 }
@@ -89,7 +102,11 @@ pub struct OpenAiMessage {
     #[serde(default)]
     pub reasoning_content: Option<String>,
     #[serde(default)]
+    pub tool_calls: Option<Vec<Value>>,
+    #[serde(default)]
     pub tool_call_id: Option<String>,
+    #[serde(default)]
+    pub name: Option<String>,
 }
 
 // ============================================================================
@@ -99,13 +116,26 @@ pub struct OpenAiMessage {
 /// Builds the complete `rumlx-llm` worker HTTP router:
 /// - `POST /v1/chat/completions` (OpenAI SSE streaming + non-streaming, reasoning/thinking,
 ///   tool calls, and optional vision image input governed by `effective_params["language_only"]`)
+/// - `POST /api/cancel/{request_id}` (per-request cancellation isolation, P0-13)
 /// - Merged with `rumlx_server::build_base_router` (`/health`, `/v1/models`, `/api/stats`,
 ///   `/api/progress`, `/api/cancel`, `/api/graph`, `/api/trace`, `/api/trace/stream`, `/api/trace/reset`).
 pub fn build_llm_router(engine: Arc<LlmEngine>, base_state: Arc<WorkerServerState>) -> Router {
     let llm_routes = Router::new()
         .route("/v1/chat/completions", post(chat_completions_handler))
+        .route("/api/cancel/{request_id}", post(cancel_request_handler))
         .with_state(engine);
     llm_routes.merge(build_base_router(base_state))
+}
+
+async fn cancel_request_handler(
+    State(engine): State<Arc<LlmEngine>>,
+    AxumPath(request_id): AxumPath<String>,
+) -> impl IntoResponse {
+    let cancelled = engine.cancel_request(&request_id);
+    Json(json!({
+        "request_id": request_id,
+        "cancelled": cancelled,
+    }))
 }
 
 fn unix_timestamp() -> u64 {
@@ -208,11 +238,32 @@ fn parse_openai_request(
             }
         }
 
+        let mut parsed_tool_calls = Vec::new();
+        if let Some(raw_calls) = m.tool_calls {
+            for raw in raw_calls {
+                let func = raw.get("function").unwrap_or(&raw);
+                if let Some(name) = func.get("name").and_then(Value::as_str) {
+                    let id = raw.get("id").and_then(Value::as_str).map(String::from);
+                    let arguments = func
+                        .get("arguments")
+                        .cloned()
+                        .unwrap_or_else(|| Value::Object(serde_json::Map::new()));
+                    parsed_tool_calls.push(ChatToolCall {
+                        id,
+                        name: name.to_string(),
+                        arguments,
+                    });
+                }
+            }
+        }
+
         messages.push(ChatMessage {
             role,
             parts,
             reasoning_content: m.reasoning_content,
+            tool_calls: parsed_tool_calls,
             tool_call_id: m.tool_call_id,
+            name: m.name,
         });
     }
 
@@ -244,11 +295,22 @@ fn parse_openai_request(
         None => None,
     };
 
+    let preserve_thinking = req.preserve_thinking.or_else(|| {
+        req.chat_template_kwargs
+            .as_ref()
+            .and_then(|v| v.get("preserve_thinking"))
+            .and_then(Value::as_bool)
+    });
+
     let sampling = SamplingParams {
         temperature: req.temperature.unwrap_or(0.7).max(0.0),
         top_p: req.top_p.unwrap_or(0.95).clamp(0.0, 1.0),
         top_k: req.top_k.unwrap_or(20),
+        min_p: req.min_p.unwrap_or(0.0).clamp(0.0, 1.0),
         repetition_penalty: req.repetition_penalty.unwrap_or(1.0).max(0.1),
+        presence_penalty: req.presence_penalty.unwrap_or(0.0),
+        frequency_penalty: req.frequency_penalty.unwrap_or(0.0),
+        repetition_context_size: req.repetition_context_size.unwrap_or(0),
         max_tokens: req.max_tokens.unwrap_or(2048).min(max_context),
         seed: req.seed,
         stop_token_ids: vec![248_046, 248_044],
@@ -263,7 +325,8 @@ fn parse_openai_request(
             add_generation_prompt: true,
             enable_thinking,
             reasoning_effort,
-            preserve_thinking: true,
+            preserve_thinking: preserve_thinking.unwrap_or(true),
+            reorder_tool_results: true,
         },
         sampling,
     })
@@ -309,13 +372,13 @@ async fn chat_completions_handler(
         );
     }
 
-    let mut rx = match engine.submit_chat(parsed).await {
+    let completion_id = format!("chatcmpl-{}", Uuid::new_v4().simple());
+    let created = unix_timestamp();
+
+    let mut rx = match engine.submit_chat_with_id(completion_id.clone(), parsed).await {
         Ok(rx) => rx,
         Err(msg) => return error_response(StatusCode::BAD_REQUEST, msg),
     };
-
-    let completion_id = format!("chatcmpl-{}", Uuid::new_v4().simple());
-    let created = unix_timestamp();
 
     if stream_mode {
         let sse_stream = build_sse_stream(rx, completion_id, created, model_name);
@@ -529,26 +592,41 @@ pub async fn run_worker(
     port: u16,
     memory_cap_bytes: u64,
     metal_wired_cap_bytes: u64,
-    _data_dir: PathBuf,
+    data_dir: PathBuf,
     shutdown_rx: watch::Receiver<bool>,
 ) -> anyhow::Result<()> {
     // 1. MUST be first MLX call: extract embedded `mlx.metallib` by SHA-256 and inject path.
     let metallib_path = rumlx_mlx::init_embedded_mlx_runtime(Some(memory_cap_bytes), None)?;
+    let hw = rumlx_mlx::probe_hardware_profile()?;
+    // Bound MLX free-buffer cache & clamp Metal wired limit to macOS safe ceiling (P0-8).
+    let _ = rumlx_mlx::set_cache_limit(hw.total_ram_bytes);
     if metal_wired_cap_bytes > 0 {
-        let _ = rumlx_mlx::set_wired_limit(metal_wired_cap_bytes);
+        let safe_wired = rumlx_mlx::recommended_safe_wired_limit(hw.total_ram_bytes);
+        let target_wired = if safe_wired > 0 {
+            metal_wired_cap_bytes.min(safe_wired)
+        } else {
+            metal_wired_cap_bytes
+        };
+        let _ = rumlx_mlx::set_wired_limit(target_wired);
     }
 
-    let hw = rumlx_mlx::probe_hardware_profile()?;
     let mut eff = LlmEffectiveParams::from_value(&effective_params)?;
     let (resolved_ple_mode, budget) =
         LlmFactory::new().resolve_ple_mode_and_budget(&entry, &effective_params, &hw)?;
 
-    // Enforce application-level memory hard cap: explicitly account for active KV + QSA
-    // indexer (`max_concurrent_requests * max_context * per_token_kv_indexer_bytes`) +
-    // DeltaNet states + workspace, clamp `eff.max_context`, and cap PrefixCachePool strictly
-    // inside remaining `memory_cap_bytes`.
+    // Enforce application-level memory hard cap dynamically using actual `Qwen4TextConfig`
+    // geometry (and safe non-zero Prefix Cache default when `memory_cap_bytes == 0`, P2-6).
     let requested_max_context = eff.max_context;
-    let mem_plan = plan_runtime_memory_caps(&mut eff, budget.resident_weights_bytes, memory_cap_bytes);
+    let mem_plan = match Qwen4MoeConfig::from_model_dir(&entry.path) {
+        Ok(cfg) => plan_runtime_memory_caps_for_config(
+            &mut eff,
+            &cfg.text_config,
+            budget.resident_weights_bytes,
+            memory_cap_bytes,
+            Some(&hw),
+        ),
+        Err(_) => plan_runtime_memory_caps(&mut eff, budget.resident_weights_bytes, memory_cap_bytes),
+    };
     if eff.max_context < requested_max_context {
         tracing::warn!(
             requested_max_context,
@@ -600,13 +678,14 @@ pub async fn run_worker(
     let trace = Arc::new(TraceRegistry::new(model.graph_spec.clone()));
     let base_state = Arc::new(WorkerServerState::new(entry, trace));
 
-    let engine = Arc::new(LlmEngine::new(
+    let engine = Arc::new(LlmEngine::new_with_data_dir(
         executor,
         model,
         tokenizer,
         eff,
         Arc::clone(&base_state),
         mem_plan.prefix_cache_max_bytes,
+        Some(data_dir),
     ));
 
     let router = build_llm_router(engine, base_state);

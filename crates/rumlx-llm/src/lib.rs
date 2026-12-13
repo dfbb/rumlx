@@ -4,7 +4,8 @@
 //! Public integration contract (Wave 4 `rumlx-cli`):
 //! - [`LlmFactory`] implementing [`rumlx_core::ModelFactory`]
 //! - [`run_worker`] initializing embedded `mlx.metallib` and serving OpenAI + observability routes
-//! - [`build_llm_router`] mounting `POST /v1/chat/completions` + [`rumlx_server::build_base_router`]
+//! - [`build_llm_router`] mounting `POST /v1/chat/completions`, `POST /api/cancel/{request_id}`,
+//!   + [`rumlx_server::build_base_router`]
 
 pub mod cache;
 pub mod config;
@@ -14,21 +15,30 @@ pub mod server;
 pub mod tokenizer;
 
 pub use cache::{
-    DeltaNetSnap, MtpSnap, PREFIX_BLOCK_SIZE, PleLayerSnap, PrefixCachePool, PrefixCacheStats,
-    QsaIndexerSnap, Qwen4BoundarySnapshot, Qwen4SpeculativeWindow,
+    BlockPagedPrefixCache, CacheBlock, CachedVisionFeatures, CompressedDeltaNetSnap,
+    DEFAULT_VISION_CACHE_MAX_ENTRIES, DEFAULT_VISION_CACHE_RAM_BYTES,
+    DEFAULT_VISION_CACHE_SSD_BYTES, DeltaNetSidecarDtype, DeltaNetSnap, HybridRecurrentSidecar,
+    IndexerBlockSlice, KvBlockSlice, MtpSnap, PREFIX_BLOCK_SIZE, PagedPrefixMatch,
+    PagedSsdCacheStore, PendingMtpCatchup, PleLayerSnap, PrefixCachePool, PrefixCacheStats,
+    QsaIndexerSnap, Qwen4BoundarySnapshot, Qwen4SpeculativeWindow, VisionCacheStats,
+    VisionFeatureCache, array_all_finite, compute_paged_block_hashes,
 };
 pub use config::{
-    BASE_ACTIVATION_SCRATCH_BYTES, DELTANET_STATE_PER_SLOT_BYTES, DFlash2Config, EosTokenId,
-    HOST_OVERHEAD_BYTES, INDEXER_BYTES_PER_TOKEN, LayerType, LlmEffectiveParams, LlmFactory,
-    LlmWeightBreakdown, MtpConfig, PleMode, PreprocessorConfig, Qwen4MoeConfig, Qwen4TextConfig,
-    Qwen4VisionConfig, ResolvedPleMode, RopeParameters, RuntimeMemoryPlan, kv_bytes_per_token,
-    per_token_kv_indexer_bytes, plan_runtime_memory_caps,
+    BASE_ACTIVATION_SCRATCH_BYTES, DEFAULT_UNBOUNDED_PREFIX_CACHE_BYTES,
+    DELTANET_STATE_PER_SLOT_BYTES, DFlash2Config, EosTokenId, HOST_OVERHEAD_BYTES,
+    INDEXER_BYTES_PER_TOKEN, LayerType, LlmEffectiveParams, LlmFactory, LlmWeightBreakdown,
+    MtpConfig, PleMode, PreprocessorConfig, Qwen4MoeConfig, Qwen4TextConfig, Qwen4VisionConfig,
+    ResolvedPleMode, RopeParameters, RuntimeMemoryPlan, deltanet_state_bytes_for_config,
+    indexer_bytes_per_token_for_config, kv_bytes_per_token, kv_bytes_per_token_for_config,
+    per_token_kv_indexer_bytes, per_token_kv_indexer_bytes_for_config, plan_runtime_memory_caps,
+    plan_runtime_memory_caps_for_config, should_quantize_kv_layer,
 };
-pub use qwen4::dflash::DFlash2DraftModel;
+pub use qwen4::dflash::{DFlash2DraftModel, DFlashConfidenceSizer};
 pub use qwen4::hc::{GatedResidual, expand_streams, inject_residual};
 pub use qwen4::model::{
-    AttentionBlock, DecoderLayer, DeltaNetLayerCache, ForwardOutput, LayerCache, LogitsMode,
-    Qwen4Cache, Qwen4GraphNodeIds, Qwen4Model, build_qwen4_graph_spec,
+    AttentionBlock, BatchLayerCache, BatchQwen4Cache, DecoderLayer, DeltaNetLayerCache,
+    ForwardOutput, LayerCache, LogitsMode, Qwen4Cache, Qwen4GraphNodeIds, Qwen4Model,
+    build_qwen4_graph_spec,
 };
 pub use qwen4::mtp::{MtpStep0Snapshot, Qwen4MtpLayer, Qwen4MtpModule};
 pub use qwen4::ple::{
@@ -41,11 +51,12 @@ pub use qwen4::qsa::{
 };
 pub use qwen4::vision::{MRopePrefillData, PreprocessedImage, Qwen4VisionTower};
 pub use scheduler::{
-    ChatGenerationRequest, GenerationEvent, GenerationSummary, LlmEngine, SamplingParams,
+    ChatGenerationRequest, ContextCopy, DecodeFairnessGate, DepthController, GenerationEvent,
+    GenerationSummary, LlmEngine, SamplingParams, StopSequenceMatcher, gpu_sample_from_logits,
 };
 pub use server::{build_llm_router, run_worker};
 pub use tokenizer::{
-    ChatMessage, ChatOptions, ChatPart, ChatRole, IncrementalTokenDecoder, ParsedToolCall,
-    Qwen4ChatEncoder, Qwen4Tokenizer, ReasoningEffort, StreamingDelta, StreamingResponseParser,
-    TiktokenBpe, ToolDefinition,
+    ChatMessage, ChatOptions, ChatPart, ChatRole, ChatToolCall, IncrementalTokenDecoder,
+    ParsedToolCall, Qwen4ChatEncoder, Qwen4Tokenizer, ReasoningEffort, StreamingDelta,
+    StreamingResponseParser, TiktokenBpe, ToolDefinition,
 };

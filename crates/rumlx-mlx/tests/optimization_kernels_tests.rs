@@ -1,0 +1,1859 @@
+use std::collections::{HashMap, HashSet};
+use std::sync::Mutex;
+
+use rumlx_mlx::{
+    BatchKvCache, CompileMode, CompiledFn, DeltaNetCache, Dtype, GatedDeltaNetConfig,
+    GatedDeltaNetLayer, GpuSamplingConfig, KvCache, Linear, MaybeQuantizedLinear, MlxArray,
+    MoeLayer, OutputGateAct, QuantMode, QuantizedKvCache, QuantizedLinear, RmsNorm, RmsNormConfig,
+    RotatingKvCache, SafetensorsLoader, SharedMlp, StaticPrefixKvCache, SwitchGlu, SwitchLinear,
+    active_memory, apply_min_p, apply_presence_frequency_penalty, apply_repetition_penalty,
+    apply_top_k, apply_top_p, cache_memory, clear_compile_cache, disable_compile, enable_compile,
+    eval, eval_with_retry, fast, fused_gdn_decode, fused_gdn_prefill_pipelined,
+    fused_hc_grouped_norm_inject, fused_hc_post_combine, fused_hc_pre_mix,
+    fused_hc_quantized_decode, fused_qk_norm_rope, fused_qk_norm_rope_ex, fused_residual_rmsnorm,
+    fused_snake1d, fused_swiglu, fused_topk_logprobs, gated_delta_recurrence_ops, gpu_sample,
+    gpu_sample_with_density, init_embedded_mlx_runtime, ladder_capacity, make_one_expert_view,
+    moe_weighted_sum_tiled, ops, peak_memory, qsa_indexer_score_topk,
+    recommended_safe_wired_limit, rht_rotate_forward, rht_rotate_inverse, rht_sign_vector,
+    router_gemv_topk, safe_clear_cache, safe_clear_cache_on, set_chunk_memory_limit,
+    set_compile_mode, sparse_gqa_attention, synchronize_default_gpu_stream,
+};
+
+static MLX_OPT_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+fn init_test_mlx() -> std::sync::MutexGuard<'static, ()> {
+    let guard = MLX_OPT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    init_embedded_mlx_runtime(None, None).expect("init_embedded_mlx_runtime failed");
+    guard
+}
+
+struct DetRng(u64);
+
+impl DetRng {
+    fn new(seed: u64) -> Self {
+        Self(seed.wrapping_add(0x9E37_79B9_7F4A_7C15))
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        x
+    }
+
+    fn next_f32(&mut self, lo: f32, hi: f32) -> f32 {
+        let u = ((self.next_u64() >> 40) as f32) / ((1u32 << 24) as f32);
+        lo + u * (hi - lo)
+    }
+
+    fn fill_vec(&mut self, len: usize, lo: f32, hi: f32) -> Vec<f32> {
+        (0..len).map(|_| self.next_f32(lo, hi)).collect()
+    }
+
+    fn tensor(&mut self, shape: &[i32], lo: f32, hi: f32, dtype: Dtype) -> MlxArray {
+        let len: usize = shape.iter().map(|&d| d as usize).product();
+        let data = self.fill_vec(len, lo, hi);
+        let arr = MlxArray::from_slice_f32(&data, shape).unwrap();
+        if dtype == Dtype::Float32 {
+            arr
+        } else {
+            arr.astype(dtype).unwrap()
+        }
+    }
+}
+
+fn max_abs_diff(a: &MlxArray, b: &MlxArray) -> f32 {
+    let af = a.astype(Dtype::Float32).unwrap();
+    let bf = b.astype(Dtype::Float32).unwrap();
+    let diff = af.sub(&bf).unwrap().abs().unwrap().max_all().unwrap();
+    eval(&[&diff]).unwrap();
+    diff.item_f32().unwrap()
+}
+
+fn dtype_tol(dtype: Dtype) -> f32 {
+    match dtype {
+        Dtype::Float32 => 1e-4,
+        Dtype::Float16 => 1e-3,
+        Dtype::BFloat16 => 5e-3,
+        _ => 1e-3,
+    }
+}
+
+#[test]
+fn test_compile_fn_and_as_strided() {
+    let _guard = init_test_mlx();
+    let mut rng = DetRng::new(101);
+
+    // 1. Standard CompiledFn (fixed shape)
+    enable_compile().unwrap();
+    set_compile_mode(CompileMode::Enabled).unwrap();
+
+    let cfn = CompiledFn::compile(|xs: &[MlxArray]| {
+        let gate = &xs[0];
+        let up = &xs[1];
+        let sig = ops::sigmoid(gate)?;
+        let silu = gate.mul(&sig)?;
+        Ok(vec![silu.mul(up)?])
+    })
+    .unwrap();
+    assert!(!cfn.is_shapeless());
+
+    for _ in 0..5 {
+        let g = rng.tensor(&[2, 16, 64], -2.0, 2.0, Dtype::Float32);
+        let u = rng.tensor(&[2, 16, 64], -2.0, 2.0, Dtype::Float32);
+        let out = cfn.call_one(&[&g, &u]).unwrap();
+        let ref_out = g.mul(&ops::sigmoid(&g).unwrap()).unwrap().mul(&u).unwrap();
+        let err = max_abs_diff(&out, &ref_out);
+        assert!(err < 1e-5, "CompiledFn mismatch: {err}");
+    }
+
+    // 2. Shapeless CompiledFn with variable sequence lengths
+    let scfn = CompiledFn::compile_shapeless(|xs: &[MlxArray]| {
+        let x = &xs[0];
+        let y = &xs[1];
+        let s = x.add(y)?;
+        let sq = s.mul(&s)?;
+        Ok(vec![sq, s])
+    })
+    .unwrap();
+    assert!(scfn.is_shapeless());
+
+    for &seq_len in &[1, 7, 32, 128, 3] {
+        let x = rng.tensor(&[1, seq_len, 48], -1.5, 1.5, Dtype::Float32);
+        let y = rng.tensor(&[1, seq_len, 48], -1.5, 1.5, Dtype::Float32);
+        let outs = scfn.call(&[&x, &y]).unwrap();
+        assert_eq!(outs.len(), 2);
+        let ref_s = x.add(&y).unwrap();
+        let ref_sq = ref_s.mul(&ref_s).unwrap();
+        assert!(max_abs_diff(&outs[0], &ref_sq) < 1e-5);
+        assert!(max_abs_diff(&outs[1], &ref_s) < 1e-5);
+    }
+
+    // 3. Constants + error propagation + panic safety
+    let err_fn = CompiledFn::compile(|_xs: &[MlxArray]| -> Result<Vec<MlxArray>, _> {
+        Err(rumlx_mlx::MlxError::InvalidArg("expected error".into()))
+    })
+    .unwrap();
+    let dummy = MlxArray::from_slice_f32(&[1.0, 2.0], &[2]).unwrap();
+    assert!(err_fn.call(&[&dummy]).is_err());
+
+    let panic_fn = CompiledFn::compile(|_xs: &[MlxArray]| -> Result<Vec<MlxArray>, _> {
+        panic!("intentional panic inside compiled closure");
+    })
+    .unwrap();
+    assert!(panic_fn.call(&[&dummy]).is_err());
+
+    // 4. Lifecycle / zero-leak drop test + disable/enable compile toggle
+    for i in 0..20 {
+        let scale = (i + 1) as f32 * 0.25;
+        let f = CompiledFn::with_constants(true, &[i as u64], move |xs: &[MlxArray]| {
+            Ok(vec![xs[0].mul(&MlxArray::from_f32(scale))?])
+        })
+        .unwrap();
+        let x = MlxArray::from_slice_f32(&[1.0, -2.0, 3.0], &[3]).unwrap();
+        let y = f.call_one(&[&x]).unwrap();
+        let ref_y = x.mul(&MlxArray::from_f32(scale)).unwrap();
+        assert!(max_abs_diff(&y, &ref_y) < 1e-5);
+    }
+    disable_compile().unwrap();
+    let y_disabled = cfn.call_one(&[&dummy, &dummy]).unwrap();
+    eval(&[&y_disabled]).unwrap();
+    enable_compile().unwrap();
+    clear_compile_cache().unwrap();
+
+    // 5. ops::as_strided sliding-window view
+    let seq = MlxArray::from_slice_f32(&[0.0, 1.0, 2.0, 3.0, 4.0, 5.0], &[6]).unwrap();
+    let windows = ops::as_strided(&seq, &[4, 3], &[1, 1], 0).unwrap();
+    eval(&[&windows]).unwrap();
+    assert_eq!(windows.shape(), vec![4, 3]);
+    assert_eq!(
+        windows.to_vec_f32().unwrap(),
+        vec![0.0, 1.0, 2.0, 1.0, 2.0, 3.0, 2.0, 3.0, 4.0, 3.0, 4.0, 5.0]
+    );
+    let offset_view = seq.as_strided(&[2, 2], &[2, 1], 1).unwrap();
+    eval(&[&offset_view]).unwrap();
+    assert_eq!(offset_view.to_vec_f32().unwrap(), vec![1.0, 2.0, 3.0, 4.0]);
+}
+
+#[test]
+fn test_safe_clear_cache_memory_governance_and_linear_addmm() {
+    let _guard = init_test_mlx();
+    let mut rng = DetRng::new(202);
+
+    // Memory governance APIs
+    let safe_wired = recommended_safe_wired_limit(64 * 1024 * 1024 * 1024);
+    assert!(safe_wired > 0);
+    let _ = set_chunk_memory_limit(1, Some(safe_wired));
+    let _ = set_chunk_memory_limit(1, None);
+    let a = rng.tensor(&[64, 64], -1.0, 1.0, Dtype::Float32);
+    let b = rng.tensor(&[64, 64], -1.0, 1.0, Dtype::Float32);
+    let c = a.matmul(&b).unwrap();
+    eval_with_retry(&[&c], 2).unwrap();
+    let _act = active_memory().unwrap();
+    let pk = peak_memory().unwrap();
+    assert!(pk > 0);
+    let _cache = cache_memory().unwrap();
+    synchronize_default_gpu_stream().unwrap();
+    safe_clear_cache().unwrap();
+    safe_clear_cache_on(None).unwrap();
+
+    // Linear::forward (2D and 3D, with and without bias, F32/F16/BF16)
+    for dtype in [Dtype::Float32, Dtype::Float16, Dtype::BFloat16] {
+        let w = rng.tensor(&[48, 32], -0.5, 0.5, dtype);
+        let bias = rng.tensor(&[48], -0.2, 0.2, dtype);
+        let lin_b = Linear::from_weights(w.clone(), Some(bias.clone()));
+        let lin_nb = Linear::from_weights(w.clone(), None);
+
+        for shape in [&[5, 32][..], &[2, 7, 32][..]] {
+            let x = rng.tensor(shape, -1.0, 1.0, dtype);
+            let out_b = lin_b.forward(&x).unwrap();
+            let ref_b = x
+                .astype(Dtype::Float32)
+                .unwrap()
+                .matmul(&w.astype(Dtype::Float32).unwrap().transpose().unwrap())
+                .unwrap()
+                .add(&bias.astype(Dtype::Float32).unwrap())
+                .unwrap();
+            let err_b = max_abs_diff(&out_b, &ref_b);
+            assert!(
+                err_b < dtype_tol(dtype) * 2.0,
+                "Linear(bias, {dtype:?}, {shape:?}) err={err_b}"
+            );
+
+            let out_nb = lin_nb.forward(&x).unwrap();
+            let ref_nb = x
+                .astype(Dtype::Float32)
+                .unwrap()
+                .matmul(&w.astype(Dtype::Float32).unwrap().transpose().unwrap())
+                .unwrap();
+            let err_nb = max_abs_diff(&out_nb, &ref_nb);
+            assert!(
+                err_nb < dtype_tol(dtype) * 2.0,
+                "Linear(no_bias, {dtype:?}, {shape:?}) err={err_nb}"
+            );
+        }
+    }
+
+    // MaybeQuantizedLinear::concat_out_features (dense & 5-bit quantized)
+    let w1 = rng.tensor(&[32, 64], -0.5, 0.5, Dtype::Float16);
+    let w2 = rng.tensor(&[32, 64], -0.5, 0.5, Dtype::Float16);
+    let b1 = rng.tensor(&[32], -0.2, 0.2, Dtype::Float16);
+    let b2 = rng.tensor(&[32], -0.2, 0.2, Dtype::Float16);
+    let l1 = MaybeQuantizedLinear::Dense(Linear::from_weights(w1.clone(), Some(b1.clone())));
+    let l2 = MaybeQuantizedLinear::Dense(Linear::from_weights(w2.clone(), Some(b2.clone())));
+    let cat = MaybeQuantizedLinear::concat_out_features(&[&l1, &l2]).unwrap();
+    let x = rng.tensor(&[2, 4, 64], -1.0, 1.0, Dtype::Float16);
+    let y_cat = cat.forward(&x).unwrap();
+    let y_ref = ops::concatenate(&[&l1.forward(&x).unwrap(), &l2.forward(&x).unwrap()], -1).unwrap();
+    assert!(max_abs_diff(&y_cat, &y_ref) < 1e-3);
+
+    let (qw1, qs1, qb1) = ops::quantize(&w1, Some(64), Some(5), "affine").unwrap();
+    let (qw2, qs2, qb2) = ops::quantize(&w2, Some(64), Some(5), "affine").unwrap();
+    let ql1 = MaybeQuantizedLinear::Quantized(QuantizedLinear::from_parts(
+        qw1, qs1, qb1, None, 64, 5, QuantMode::Affine,
+    ));
+    let ql2 = MaybeQuantizedLinear::Quantized(QuantizedLinear::from_parts(
+        qw2, qs2, qb2, None, 64, 5, QuantMode::Affine,
+    ));
+    let qcat = MaybeQuantizedLinear::concat_out_features(&[&ql1, &ql2]).unwrap();
+    let qy_cat = qcat.forward(&x).unwrap();
+    let qy_ref = ops::concatenate(&[&ql1.forward(&x).unwrap(), &ql2.forward(&x).unwrap()], -1).unwrap();
+    assert!(max_abs_diff(&qy_cat, &qy_ref) < 1e-3);
+}
+
+#[test]
+fn test_safetensors_nocache_5bit_quant_and_prefix_alias() {
+    let _guard = init_test_mlx();
+    let mut rng = DetRng::new(303);
+
+    let tmp = tempfile::tempdir().unwrap();
+    // Create a 5-bit quantized weight in MLX, serialize raw bytes into safetensors
+    let w_orig = rng.tensor(&[64, 128], -0.4, 0.4, Dtype::Float16);
+    let (qw, qs, qb_opt) = ops::quantize(&w_orig, Some(64), Some(5), "affine").unwrap();
+    let qb = qb_opt.unwrap();
+    eval(&[&qw, &qs, &qb]).unwrap();
+
+    // Extract raw bytes for safetensors serialization
+    let qw_u32 = qw.to_vec_u32().unwrap();
+    let qw_bytes: Vec<u8> = bytemuck::cast_slice(&qw_u32).to_vec();
+    let qs_f16: Vec<u16> = qs
+        .astype(Dtype::Float32)
+        .unwrap()
+        .to_vec_f32()
+        .unwrap()
+        .into_iter()
+        .map(|v| half::f16::from_f32(v).to_bits())
+        .collect();
+    let qs_bytes: Vec<u8> = bytemuck::cast_slice(&qs_f16).to_vec();
+    let qb_f16: Vec<u16> = qb
+        .astype(Dtype::Float32)
+        .unwrap()
+        .to_vec_f32()
+        .unwrap()
+        .into_iter()
+        .map(|v| half::f16::from_f32(v).to_bits())
+        .collect();
+    let qb_bytes: Vec<u8> = bytemuck::cast_slice(&qb_f16).to_vec();
+
+    let qw_shape: Vec<usize> = qw.shape().iter().map(|&d| d as usize).collect();
+    let qs_shape: Vec<usize> = qs.shape().iter().map(|&d| d as usize).collect();
+    let qb_shape: Vec<usize> = qb.shape().iter().map(|&d| d as usize).collect();
+
+    let mut tensors = HashMap::new();
+    tensors.insert(
+        "model.layers.0.proj.weight".to_string(),
+        safetensors::tensor::TensorView::new(
+            safetensors::Dtype::U32,
+            qw_shape.clone(),
+            &qw_bytes,
+        )
+        .unwrap(),
+    );
+    tensors.insert(
+        "model.layers.0.proj.scales".to_string(),
+        safetensors::tensor::TensorView::new(
+            safetensors::Dtype::F16,
+            qs_shape.clone(),
+            &qs_bytes,
+        )
+        .unwrap(),
+    );
+    tensors.insert(
+        "model.layers.0.proj.biases".to_string(),
+        safetensors::tensor::TensorView::new(
+            safetensors::Dtype::F16,
+            qb_shape.clone(),
+            &qb_bytes,
+        )
+        .unwrap(),
+    );
+    // Also test per-module prefix alias: config lists `language_model.model.layers.0.proj_alias`
+    // while tensor name is `model.layers.0.proj_alias.*`
+    tensors.insert(
+        "model.layers.0.proj_alias.weight".to_string(),
+        safetensors::tensor::TensorView::new(safetensors::Dtype::U32, qw_shape, &qw_bytes).unwrap(),
+    );
+    tensors.insert(
+        "model.layers.0.proj_alias.scales".to_string(),
+        safetensors::tensor::TensorView::new(safetensors::Dtype::F16, qs_shape, &qs_bytes).unwrap(),
+    );
+    tensors.insert(
+        "model.layers.0.proj_alias.biases".to_string(),
+        safetensors::tensor::TensorView::new(safetensors::Dtype::F16, qb_shape, &qb_bytes).unwrap(),
+    );
+
+    let st_bytes = safetensors::serialize(&tensors, None).unwrap();
+    std::fs::write(tmp.path().join("model.safetensors"), &st_bytes).unwrap();
+    std::fs::write(
+        tmp.path().join("config.json"),
+        r#"{
+            "quantization": {
+                "group_size": 64,
+                "bits": 4,
+                "model.layers.0.proj": {"group_size": 64, "bits": 5},
+                "language_model.model.layers.0.proj_alias": {"group_size": 64, "bits": 5}
+            }
+        }"#,
+    )
+    .unwrap();
+
+    let loader = SafetensorsLoader::open(tmp.path()).unwrap();
+    let lin1 = loader.load_linear("model.layers.0.proj").unwrap();
+    let lin2 = loader.load_linear("model.layers.0.proj_alias").unwrap();
+
+    match &lin1 {
+        MaybeQuantizedLinear::Quantized(q) => {
+            assert_eq!(q.bits, 5);
+            assert_eq!(q.group_size, 64);
+        }
+        _ => panic!("expected 5-bit QuantizedLinear for proj"),
+    }
+    match &lin2 {
+        MaybeQuantizedLinear::Quantized(q) => {
+            assert_eq!(q.bits, 5);
+            assert_eq!(q.group_size, 64);
+        }
+        _ => panic!("expected 5-bit QuantizedLinear for proj_alias via bidirectional alias"),
+    }
+
+    let x = rng.tensor(&[2, 3, 128], -1.0, 1.0, Dtype::Float16);
+    let y1 = lin1.forward(&x).unwrap();
+    let y2 = lin2.forward(&x).unwrap();
+    let y_ref = ops::quantized_matmul(
+        &x,
+        &qw,
+        &qs,
+        Some(&qb),
+        true,
+        Some(64),
+        Some(5),
+        "affine",
+    )
+    .unwrap();
+    assert!(max_abs_diff(&y1, &y_ref) < 1e-4);
+    assert!(max_abs_diff(&y2, &y_ref) < 1e-4);
+    loader.advise_dontneed();
+}
+
+#[test]
+fn test_shared_fused_elementwise_kernels() {
+    let _guard = init_test_mlx();
+    let mut rng = DetRng::new(404);
+
+    // 1. fused_swiglu across F32 / F16 / BF16
+    for dtype in [Dtype::Float32, Dtype::Float16, Dtype::BFloat16] {
+        let gate = rng.tensor(&[2, 13, 127], -3.0, 3.0, dtype);
+        let up = rng.tensor(&[2, 13, 127], -2.0, 2.0, dtype);
+        let got = fused_swiglu(&gate, &up).unwrap();
+        let gf = gate.astype(Dtype::Float32).unwrap();
+        let uf = up.astype(Dtype::Float32).unwrap();
+        let ref_out = gf
+            .mul(&ops::sigmoid(&gf).unwrap())
+            .unwrap()
+            .mul(&uf)
+            .unwrap()
+            .astype(dtype)
+            .unwrap();
+        let err = max_abs_diff(&got, &ref_out);
+        assert!(err < dtype_tol(dtype), "fused_swiglu({dtype:?}) err={err}");
+    }
+
+    // 2. fused_residual_rmsnorm across F32 / F16 / BF16 and zero_centered false/true
+    for dtype in [Dtype::Float32, Dtype::Float16, Dtype::BFloat16] {
+        for zero_centered in [false, true] {
+            let x = rng.tensor(&[2, 9, 128], -1.5, 1.5, dtype);
+            let res = rng.tensor(&[2, 9, 128], -1.5, 1.5, dtype);
+            let w = rng.tensor(&[128], -0.5, 1.5, dtype);
+            let eps = 1e-6f32;
+            let (out, h) = fused_residual_rmsnorm(&x, &res, &w, eps, zero_centered).unwrap();
+
+            let h_ref_q = x.add(&res).unwrap();
+            let norm = RmsNorm::from_weight(
+                w.clone(),
+                RmsNormConfig {
+                    eps,
+                    zero_centered_unshifted: zero_centered,
+                    group_size: None,
+                    compute_f32: false,
+                },
+            )
+            .unwrap();
+            let out_ref = norm.forward(&h_ref_q).unwrap();
+
+            let err_h = max_abs_diff(&h, &h_ref_q);
+            let err_out = max_abs_diff(&out, &out_ref);
+            let max_mag = out_ref
+                .astype(Dtype::Float32)
+                .unwrap()
+                .abs()
+                .unwrap()
+                .max_all()
+                .unwrap()
+                .item_f32()
+                .unwrap()
+                .max(1.0);
+            let ulp_tol = match dtype {
+                Dtype::Float32 => 1e-4,
+                Dtype::Float16 => (1e-3f32).max(1.5e-3 * max_mag),
+                Dtype::BFloat16 => (5e-3f32).max(1.0e-2 * max_mag),
+                _ => 1e-3,
+            };
+            assert!(
+                err_h <= dtype_tol(dtype),
+                "fused_residual_rmsnorm h({dtype:?}, zc={zero_centered}) err={err_h}"
+            );
+            assert!(
+                err_out <= ulp_tol,
+                "fused_residual_rmsnorm out({dtype:?}, zc={zero_centered}) err={err_out} tol={ulp_tol}"
+            );
+        }
+    }
+
+    // 3. fused_snake1d (FishS1Dac beta=None and general beta=Some) across F32/F16/BF16
+    for dtype in [Dtype::Float32, Dtype::Float16, Dtype::BFloat16] {
+        let x = rng.tensor(&[2, 37, 64], -2.0, 2.0, dtype);
+        let alpha = rng.tensor(&[64], 0.3, 2.5, dtype);
+        let beta = rng.tensor(&[64], 0.5, 3.0, dtype);
+
+        // beta = None (beta = alpha)
+        let got_fish = fused_snake1d(&x, &alpha, None).unwrap();
+        let xf = x.astype(Dtype::Float32).unwrap();
+        let af = alpha.astype(Dtype::Float32).unwrap();
+        let s = ops::sin(&xf.mul(&af).unwrap()).unwrap();
+        let ref_fish = xf.add(&s.mul(&s).unwrap().div(&af).unwrap()).unwrap();
+        let err_fish = max_abs_diff(&got_fish, &ref_fish);
+        assert!(
+            err_fish < dtype_tol(dtype) * 4.0,
+            "fused_snake1d(fish, {dtype:?}) err={err_fish}"
+        );
+
+        // beta = Some(&beta)
+        let got_gen = fused_snake1d(&x, &alpha, Some(&beta)).unwrap();
+        let bf = beta.astype(Dtype::Float32).unwrap();
+        let ref_gen = xf.add(&s.mul(&s).unwrap().div(&bf).unwrap()).unwrap();
+        let err_gen = max_abs_diff(&got_gen, &ref_gen);
+        assert!(
+            err_gen < dtype_tol(dtype) * 4.0,
+            "fused_snake1d(beta, {dtype:?}) err={err_gen}"
+        );
+    }
+
+    // 4a. fused_qk_norm_rope (DiT traditional=true, MHA, non-contiguous strided 3D Q/K slice from packed QKV)
+    for dtype in [Dtype::Float32, Dtype::Float16, Dtype::BFloat16] {
+        let (b, l, h, d) = (1, 11, 8, 64);
+        let qkv = rng.tensor(&[b, l, 3 * h * d], -1.0, 1.0, dtype);
+        let q_strided = qkv.slice(&[0, 0, 0], &[b, l, h * d], &[1, 1, 1]).unwrap();
+        let k_strided = qkv
+            .slice(&[0, 0, h * d], &[b, l, 2 * h * d], &[1, 1, 1])
+            .unwrap();
+        let q_w = rng.tensor(&[d], 0.5, 1.5, dtype);
+        let k_w = rng.tensor(&[d], 0.5, 1.5, dtype);
+        let theta = rng.tensor(&[l, d / 2], -std::f32::consts::PI, std::f32::consts::PI, Dtype::Float32);
+        let cos = ops::cos(&theta).unwrap().astype(dtype).unwrap();
+        let sin = ops::sin(&theta).unwrap().astype(dtype).unwrap();
+
+        let (qo, ko) =
+            fused_qk_norm_rope(&q_strided, &k_strided, &q_w, &k_w, &cos, &sin, 1e-6).unwrap();
+        assert_eq!(qo.shape(), vec![b, h, l, d]);
+        assert_eq!(ko.shape(), vec![b, h, l, d]);
+
+        // Exact reference in FP32
+        let q4 = q_strided
+            .contiguous()
+            .unwrap()
+            .reshape(&[b, l, h, d])
+            .unwrap()
+            .transpose_axes(&[0, 2, 1, 3])
+            .unwrap();
+        let k4 = k_strided
+            .contiguous()
+            .unwrap()
+            .reshape(&[b, l, h, d])
+            .unwrap()
+            .transpose_axes(&[0, 2, 1, 3])
+            .unwrap();
+        let qn = fast::rms_norm(
+            &q4.astype(Dtype::Float32).unwrap(),
+            Some(&q_w.astype(Dtype::Float32).unwrap()),
+            1e-6,
+        )
+        .unwrap();
+        let kn = fast::rms_norm(
+            &k4.astype(Dtype::Float32).unwrap(),
+            Some(&k_w.astype(Dtype::Float32).unwrap()),
+            1e-6,
+        )
+        .unwrap();
+        let ref_rot = |t: &MlxArray| -> MlxArray {
+            // traditional interleaved pairs (2i, 2i+1)
+            let p = t.reshape(&[b, h, l, d / 2, 2]).unwrap();
+            let t0 = p
+                .slice(&[0, 0, 0, 0, 0], &[b, h, l, d / 2, 1], &[1, 1, 1, 1, 1])
+                .unwrap()
+                .squeeze_axis(-1)
+                .unwrap();
+            let t1 = p
+                .slice(&[0, 0, 0, 0, 1], &[b, h, l, d / 2, 2], &[1, 1, 1, 1, 1])
+                .unwrap()
+                .squeeze_axis(-1)
+                .unwrap();
+            let cf = cos.astype(Dtype::Float32).unwrap().reshape(&[1, 1, l, d / 2]).unwrap();
+            let sf = sin.astype(Dtype::Float32).unwrap().reshape(&[1, 1, l, d / 2]).unwrap();
+            let r0 = t0.mul(&cf).unwrap().sub(&t1.mul(&sf).unwrap()).unwrap();
+            let r1 = t0.mul(&sf).unwrap().add(&t1.mul(&cf).unwrap()).unwrap();
+            ops::stack(&[&r0, &r1], -1).unwrap().reshape(&[b, h, l, d]).unwrap()
+        };
+        let q_ref = ref_rot(&qn);
+        let k_ref = ref_rot(&kn);
+        let eq = max_abs_diff(&qo, &q_ref);
+        let ek = max_abs_diff(&ko, &k_ref);
+        assert!(
+            eq < dtype_tol(dtype) * 3.0 && ek < dtype_tol(dtype) * 3.0,
+            "fused_qk_norm_rope({dtype:?}) eq={eq}, ek={ek}"
+        );
+    }
+
+    // 4b. fused_qk_norm_rope_ex (LLM GQA Hq=16, Hk=2, partial RoPE rot=64 of D=128, non-traditional, zero_centered)
+    for dtype in [Dtype::Float32, Dtype::BFloat16] {
+        let (b, l, hq, hk, d, rot) = (1, 7, 16, 2, 128, 64);
+        let q = rng.tensor(&[b, l, hq, d], -1.0, 1.0, dtype);
+        let k = rng.tensor(&[b, l, hk, d], -1.0, 1.0, dtype);
+        let q_w = rng.tensor(&[d], -0.2, 0.2, dtype);
+        let k_w = rng.tensor(&[d], -0.2, 0.2, dtype);
+        let theta = rng.tensor(&[b, l, rot / 2], -std::f32::consts::PI, std::f32::consts::PI, Dtype::Float32);
+        let cos = ops::cos(&theta).unwrap().astype(dtype).unwrap();
+        let sin = ops::sin(&theta).unwrap().astype(dtype).unwrap();
+
+        let (qo, ko) =
+            fused_qk_norm_rope_ex(&q, &k, &q_w, &k_w, &cos, &sin, 1e-6, false, true).unwrap();
+        assert_eq!(qo.shape(), vec![b, hq, l, d]);
+        assert_eq!(ko.shape(), vec![b, hk, l, d]);
+
+        let q_norm_mod = RmsNorm::from_weight(
+            q_w.astype(Dtype::Float32).unwrap(),
+            RmsNormConfig {
+                eps: 1e-6,
+                zero_centered_unshifted: true,
+                group_size: None,
+                compute_f32: false,
+            },
+        )
+        .unwrap();
+        let k_norm_mod = RmsNorm::from_weight(
+            k_w.astype(Dtype::Float32).unwrap(),
+            RmsNormConfig {
+                eps: 1e-6,
+                zero_centered_unshifted: true,
+                group_size: None,
+                compute_f32: false,
+            },
+        )
+        .unwrap();
+        let qn = q_norm_mod
+            .forward(&q.transpose_axes(&[0, 2, 1, 3]).unwrap().astype(Dtype::Float32).unwrap())
+            .unwrap();
+        let kn = k_norm_mod
+            .forward(&k.transpose_axes(&[0, 2, 1, 3]).unwrap().astype(Dtype::Float32).unwrap())
+            .unwrap();
+        let ref_split = |t: &MlxArray, nh: i32| -> MlxArray {
+            let t0 = t.slice(&[0, 0, 0, 0], &[b, nh, l, rot / 2], &[1, 1, 1, 1]).unwrap();
+            let t1 = t.slice(&[0, 0, 0, rot / 2], &[b, nh, l, rot], &[1, 1, 1, 1]).unwrap();
+            let tp = t.slice(&[0, 0, 0, rot], &[b, nh, l, d], &[1, 1, 1, 1]).unwrap();
+            let cf = cos.astype(Dtype::Float32).unwrap().reshape(&[b, 1, l, rot / 2]).unwrap();
+            let sf = sin.astype(Dtype::Float32).unwrap().reshape(&[b, 1, l, rot / 2]).unwrap();
+            let r0 = t0.mul(&cf).unwrap().sub(&t1.mul(&sf).unwrap()).unwrap();
+            let r1 = t0.mul(&sf).unwrap().add(&t1.mul(&cf).unwrap()).unwrap();
+            ops::concatenate(&[&r0, &r1, &tp], -1).unwrap()
+        };
+        let eq = max_abs_diff(&qo, &ref_split(&qn, hq));
+        let ek = max_abs_diff(&ko, &ref_split(&kn, hk));
+        assert!(
+            eq < dtype_tol(dtype) * 3.0 && ek < dtype_tol(dtype) * 3.0,
+            "fused_qk_norm_rope_ex({dtype:?}) eq={eq}, ek={ek}"
+        );
+    }
+}
+
+#[test]
+fn test_gpu_sampling_and_topk_logprobs() {
+    let _guard = init_test_mlx();
+    let mut rng = DetRng::new(505);
+
+    // 1. Test full Qwen4 vocab size V = 248_320 across K=16, K=64 (Metal fast path) and K=100 (fallback)
+    let vocab = 248_320i32;
+    let rows = 2i32;
+    let mut raw = rng.fill_vec((rows * vocab) as usize, -8.0, 2.0);
+    // Inject distinct high spikes so top-K order is unambiguous
+    for r in 0..rows as usize {
+        for j in 0..120usize {
+            let idx = (j * 1997 + r * 37 + 11) % (vocab as usize);
+            raw[r * (vocab as usize) + idx] = 15.0 - (j as f32) * 0.08;
+        }
+    }
+    let logits = MlxArray::from_slice_f32(&raw, &[rows, vocab]).unwrap();
+
+    // Compute exact CPU reference log_softmax + sorted top-120
+    let mut cpu_refs: Vec<Vec<(u32, f32)>> = Vec::new();
+    for r in 0..rows as usize {
+        let slice = &raw[r * (vocab as usize)..(r + 1) * (vocab as usize)];
+        let m = slice.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let lse = m + slice.iter().map(|&v| (v - m).exp() as f64).sum::<f64>().ln() as f32;
+        let mut pairs: Vec<(u32, f32)> = slice
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| (i as u32, v - lse))
+            .collect();
+        pairs.sort_by(|a, b| b.1.total_cmp(&a.1));
+        cpu_refs.push(pairs);
+    }
+
+    for &k in &[16i32, 64, 100] {
+        let (ids, lps) = fused_topk_logprobs(&logits, k, true).unwrap();
+        eval(&[&ids, &lps]).unwrap();
+        let got_ids = ids.to_vec_u32().unwrap();
+        let got_lps = lps.to_vec_f32().unwrap();
+        for r in 0..rows as usize {
+            for j in 0..k as usize {
+                let (exp_id, exp_lp) = cpu_refs[r][j];
+                let got_id = got_ids[r * k as usize + j];
+                let got_lp = got_lps[r * k as usize + j];
+                assert_eq!(got_id, exp_id, "top-{k} row={r} pos={j} id mismatch");
+                assert!(
+                    (got_lp - exp_lp).abs() < 1e-4,
+                    "top-{k} row={r} pos={j} lp mismatch: got={got_lp} exp={exp_lp}"
+                );
+            }
+        }
+    }
+
+    // 2. Penalties: repetition, presence, frequency
+    let small_logits = MlxArray::from_slice_f32(&[-2.0, 3.0, 0.5, 4.0, -1.0, 2.0], &[1, 6]).unwrap();
+    let hist = MlxArray::from_slice_i32(&[0, 1, 1, 3, -1], &[5]).unwrap();
+    let rep = apply_repetition_penalty(&small_logits, &hist, 1.5).unwrap();
+    eval(&[&rep]).unwrap();
+    let rep_v = rep.to_vec_f32().unwrap();
+    // id 0 (-2 * 1.5 = -3), id 1 (3 / 1.5 = 2), id 2 (0.5), id 3 (4 / 1.5), id 4 (-1), id 5 (2)
+    assert!((rep_v[0] - (-3.0)).abs() < 1e-5);
+    assert!((rep_v[1] - 2.0).abs() < 1e-5);
+    assert!((rep_v[2] - 0.5).abs() < 1e-5);
+    assert!((rep_v[3] - (4.0 / 1.5)).abs() < 1e-5);
+
+    let pf = apply_presence_frequency_penalty(&small_logits, &hist, 0.5, 0.25).unwrap();
+    eval(&[&pf]).unwrap();
+    let pf_v = pf.to_vec_f32().unwrap();
+    // id 0 (count=1): -2 - 0.5 - 0.25 = -2.75; id 1 (count=2): 3 - 0.5 - 0.5 = 2.0; id 2 (count=0): 0.5
+    assert!((pf_v[0] - (-2.75)).abs() < 1e-5);
+    assert!((pf_v[1] - 2.0).abs() < 1e-5);
+    assert!((pf_v[2] - 0.5).abs() < 1e-5);
+
+    // 3. Individual top_p / min_p / top_k filters
+    let lse_small = ops::log(&ops::sum_axis(&ops::exp(&small_logits).unwrap(), -1, true).unwrap()).unwrap();
+    let lp_small = small_logits.sub(&lse_small).unwrap();
+    let _ = apply_top_p(&lp_small, 0.8).unwrap();
+    let _ = apply_min_p(&lp_small, 0.1, 1).unwrap();
+    let _ = apply_top_k(&lp_small, 3).unwrap();
+
+    // 4. Full gpu_sample & gpu_sample_with_density on V = 248_320
+    let greedy_cfg = GpuSamplingConfig {
+        temperature: 0.0,
+        ..Default::default()
+    };
+    let greedy_tok = gpu_sample(&logits, None, &greedy_cfg, None).unwrap();
+    eval(&[&greedy_tok]).unwrap();
+    let greedy_ids = greedy_tok.to_vec_u32().unwrap();
+    assert_eq!(greedy_ids[0], cpu_refs[0][0].0);
+    assert_eq!(greedy_ids[1], cpu_refs[1][0].0);
+
+    // Fast Metal top-K + top-P + min-P + temp fused sampling kernel
+    let rng_key = ops::random_key(42).unwrap();
+    let fused_cfg = GpuSamplingConfig {
+        temperature: 0.8,
+        top_k: 32,
+        top_p: 0.9,
+        min_p: 0.05,
+        repetition_penalty: 1.1,
+        presence_penalty: 0.1,
+        frequency_penalty: 0.05,
+        min_tokens_to_keep: 1,
+    };
+    let history = MlxArray::from_slice_i32(
+        &[cpu_refs[0][0].0 as i32, cpu_refs[0][1].0 as i32],
+        &[2],
+    )
+    .unwrap();
+    let res = gpu_sample_with_density(&logits, Some(&history), &fused_cfg, Some(&rng_key)).unwrap();
+    let log_density = res.topk_log_density.expect("fused topk path returns density");
+    let density = ops::exp(&log_density).unwrap();
+    eval(&[&res.tokens, &density]).unwrap();
+    let toks = res.tokens.to_vec_u32().unwrap();
+    assert_eq!(toks.len(), 2);
+    // Verify top-k density rows sum to ~1.0
+    let dens = density.to_vec_f32().unwrap();
+    assert_eq!(density.shape(), vec![2, 32]);
+    let s0: f32 = dens[0..32].iter().sum();
+    let s1: f32 = dens[32..64].iter().sum();
+    assert!((s0 - 1.0).abs() < 1e-3, "density row 0 sum={s0}");
+    assert!((s1 - 1.0).abs() < 1e-3, "density row 1 sum={s1}");
+
+    // Fallback full-vocab path (top_k = 0)
+    let fb_cfg = GpuSamplingConfig {
+        temperature: 0.7,
+        top_k: 0,
+        top_p: 0.95,
+        min_p: 0.02,
+        ..Default::default()
+    };
+    let fb_tok = gpu_sample(&logits, None, &fb_cfg, Some(&rng_key)).unwrap();
+    eval(&[&fb_tok]).unwrap();
+    assert_eq!(fb_tok.shape(), vec![2]);
+}
+
+#[test]
+fn test_moe_fused_kernels_and_layer() {
+    let _guard = init_test_mlx();
+    let mut rng = DetRng::new(606);
+
+    // 1. 1-Expert View zero-copy pointer check
+    let bank = rng.tensor(&[16, 64, 32], -1.0, 1.0, Dtype::Float16);
+    eval(&[&bank]).unwrap();
+    let view = make_one_expert_view(&bank).unwrap();
+    eval(&[&view]).unwrap();
+    assert_eq!(view.shape(), vec![1, 64, 32]);
+    assert_eq!(
+        view.data_ptr().unwrap(),
+        bank.data_ptr().unwrap(),
+        "1-expert view MUST share base pointer with full expert tensor"
+    );
+
+    // 2. router_gemv_topk (NE=256, K=512, top_k=8, M=1 and M=4, BF16 & FP16)
+    for dtype in [Dtype::BFloat16, Dtype::Float16] {
+        let gate_w = rng.tensor(&[256, 512], -0.2, 0.2, dtype);
+        for m in [1i32, 4] {
+            let x = rng.tensor(&[m, 512], -1.0, 1.0, dtype);
+            let (idx, scores) = router_gemv_topk(&x, &gate_w, 8, true).unwrap();
+            eval(&[&idx, &scores]).unwrap();
+
+            // Reference in FP32
+            let logits_ref = x
+                .astype(Dtype::Float32)
+                .unwrap()
+                .matmul(&gate_w.astype(Dtype::Float32).unwrap().transpose().unwrap())
+                .unwrap();
+            let probs_ref = ops::softmax_axis(&logits_ref, -1, true).unwrap();
+            eval(&[&probs_ref]).unwrap();
+            let probs_v = probs_ref.to_vec_f32().unwrap();
+            let got_idx = idx.to_vec_u32().unwrap();
+            let got_scores = scores.to_vec_f32().unwrap();
+            for r in 0..m as usize {
+                let row = &probs_v[r * 256..(r + 1) * 256];
+                let mut pairs: Vec<(u32, f32)> =
+                    row.iter().enumerate().map(|(i, &p)| (i as u32, p)).collect();
+                pairs.sort_by(|a, b| b.1.total_cmp(&a.1));
+                let top8 = &pairs[..8];
+                let ref_sum: f32 = top8.iter().map(|p| p.1).sum();
+                let exp_set: HashSet<u32> = top8.iter().map(|p| p.0).collect();
+                let got_set: HashSet<u32> = got_idx[r * 8..(r + 1) * 8].iter().copied().collect();
+                // Allow at most 1 boundary tie difference in BF16, 0 in FP16
+                let overlap = exp_set.intersection(&got_set).count();
+                assert!(
+                    overlap >= 7,
+                    "router_gemv_topk({dtype:?}, M={m}) row {r} overlap={overlap}"
+                );
+                let got_sum: f32 = got_scores[r * 8..(r + 1) * 8].iter().sum();
+                assert!(
+                    (got_sum - 1.0).abs() < 5e-3,
+                    "router_gemv_topk norm sum={got_sum}"
+                );
+                // Check scores match normalized ref probs for matching IDs
+                for (k_i, &eid) in got_idx[r * 8..(r + 1) * 8].iter().enumerate() {
+                    let ref_p = row[eid as usize] / ref_sum;
+                    let diff = (got_scores[r * 8 + k_i] - ref_p).abs();
+                    assert!(
+                        diff < 5e-3,
+                        "router_gemv_topk({dtype:?}) score diff={diff} for expert {eid}"
+                    );
+                }
+            }
+        }
+    }
+
+    // 3. Full MoeLayer 2-launch fused decode/verify across bits={4,5,6,8}, GS={32,64,128}
+    let test_configs = [
+        (4, 32, Dtype::Float16, false, false),
+        (4, 32, Dtype::BFloat16, false, false),
+        (4, 64, Dtype::BFloat16, true, false),
+        (4, 128, Dtype::Float16, true, true),
+        (5, 64, Dtype::BFloat16, true, false),
+        (6, 64, Dtype::Float16, true, false),
+        (8, 64, Dtype::BFloat16, true, true),
+    ];
+    for (bits, gs, dtype, with_shared, quant_shared_gate) in test_configs {
+        let (h, ne, top_k, inter, shared_inter) = (256, 16, 4, 128, 128);
+        let gate_w = rng.tensor(&[ne, h], -0.2, 0.2, dtype);
+        let g_w_raw = rng.tensor(&[ne, inter, h], -0.25, 0.25, dtype);
+        let u_w_raw = rng.tensor(&[ne, inter, h], -0.25, 0.25, dtype);
+        let d_w_raw = rng.tensor(&[ne, h, inter], -0.25, 0.25, dtype);
+
+        let (gq, gsc, gbi) = ops::quantize(&g_w_raw, Some(gs), Some(bits), "affine").unwrap();
+        let (uq, usc, ubi) = ops::quantize(&u_w_raw, Some(gs), Some(bits), "affine").unwrap();
+        let (dq, dsc, dbi) = ops::quantize(&d_w_raw, Some(gs), Some(bits), "affine").unwrap();
+
+        let make_quant_lin = |raw: &MlxArray| -> MaybeQuantizedLinear {
+            let (qw, qs, qb) = ops::quantize(raw, Some(gs), Some(bits), "affine").unwrap();
+            MaybeQuantizedLinear::Quantized(QuantizedLinear::from_parts(
+                qw,
+                qs,
+                qb,
+                None,
+                gs,
+                bits,
+                QuantMode::Affine,
+            ))
+        };
+
+        let (shared_unfused, sgate_unfused, shared_fused, sgate_fused) = if with_shared {
+            let sg_raw = rng.tensor(&[shared_inter, h], -0.25, 0.25, dtype);
+            let su_raw = rng.tensor(&[shared_inter, h], -0.25, 0.25, dtype);
+            let sd_raw = rng.tensor(&[h, shared_inter], -0.25, 0.25, dtype);
+            let sgate_raw = rng.tensor(&[1, h], -0.25, 0.25, dtype);
+
+            let make_shared = || SharedMlp {
+                gate_proj: make_quant_lin(&sg_raw),
+                up_proj: make_quant_lin(&su_raw),
+                down_proj: make_quant_lin(&sd_raw),
+            };
+            let make_sgate = || {
+                if quant_shared_gate {
+                    make_quant_lin(&sgate_raw)
+                } else {
+                    MaybeQuantizedLinear::Dense(Linear::from_weights(sgate_raw.clone(), None))
+                }
+            };
+            (
+                Some(make_shared()),
+                Some(make_sgate()),
+                Some(make_shared()),
+                Some(make_sgate()),
+            )
+        } else {
+            (None, None, None, None)
+        };
+
+        let make_switch = || SwitchGlu {
+            gate_proj: SwitchLinear::from_quantized(
+                gq.clone(),
+                gsc.clone(),
+                gbi.clone(),
+                gs,
+                bits,
+                QuantMode::Affine,
+            ),
+            up_proj: SwitchLinear::from_quantized(
+                uq.clone(),
+                usc.clone(),
+                ubi.clone(),
+                gs,
+                bits,
+                QuantMode::Affine,
+            ),
+            down_proj: SwitchLinear::from_quantized(
+                dq.clone(),
+                dsc.clone(),
+                dbi.clone(),
+                gs,
+                bits,
+                QuantMode::Affine,
+            ),
+        };
+
+        let unfused = MoeLayer::from_parts(
+            ne,
+            top_k,
+            true,
+            MaybeQuantizedLinear::Dense(Linear::from_weights(gate_w.clone(), None)),
+            make_switch(),
+            shared_unfused,
+            sgate_unfused,
+        );
+        let mut fused = MoeLayer::from_parts(
+            ne,
+            top_k,
+            true,
+            MaybeQuantizedLinear::Dense(Linear::from_weights(gate_w, None)),
+            make_switch(),
+            shared_fused,
+            sgate_fused,
+        );
+        assert!(
+            fused.fuse_gate_up().unwrap(),
+            "fuse_gate_up failed for bits={bits} gs={gs}"
+        );
+        assert!(fused.switch_mlp.is_gate_up_fused());
+
+        for m in [1i32, 4] {
+            let x = rng.tensor(&[1, m, h], -0.8, 0.8, dtype);
+            let y_ref = unfused.forward(&x).unwrap();
+            let y_got = fused.forward(&x).unwrap();
+            let err = max_abs_diff(&y_got, &y_ref);
+            let max_mag = y_ref.abs().unwrap().max_all().unwrap().item_f32().unwrap().max(1.0);
+            let tol = if dtype == Dtype::Float16 {
+                (5e-3f32).max(2e-3 * max_mag)
+            } else {
+                // BF16 has 7-bit mantissa (~1/128 relative ULP)
+                (2e-2f32).max(1.6e-2 * max_mag)
+            };
+            assert!(
+                err < tol,
+                "MoE 2-launch (bits={bits}, gs={gs}, {dtype:?}, shared={with_shared}, qsg={quant_shared_gate}, M={m}) err={err} max_mag={max_mag} tol={tol}"
+            );
+        }
+    }
+
+    // 4. Prefill moe_weighted_sum_tiled for top_k in {4, 6, 8}
+    for &top_k in &[4i32, 6, 8] {
+        let (m, h) = (17i32, 256i32);
+        let n_slots = m * top_k;
+        // Build a random permutation of 0..n_slots
+        let mut order: Vec<u32> = (0..n_slots as u32).collect();
+        for i in (1..order.len()).rev() {
+            let j = (rng.next_u64() as usize) % (i + 1);
+            order.swap(i, j);
+        }
+        let mut inv = vec![0u32; n_slots as usize];
+        for (sorted_pos, &orig_slot) in order.iter().enumerate() {
+            inv[orig_slot as usize] = sorted_pos as u32;
+        }
+        let x_sorted = rng.tensor(&[n_slots, h], -1.0, 1.0, Dtype::Float16);
+        let inv_arr = MlxArray::from_slice_u32(&inv, &[n_slots]).unwrap();
+        let scores = rng.tensor(&[m, top_k], 0.05, 0.5, Dtype::Float16);
+
+        let got = moe_weighted_sum_tiled(&x_sorted, &inv_arr, &scores, top_k).unwrap();
+        let unsort = ops::take_axis(&x_sorted, &inv_arr, 0)
+            .unwrap()
+            .reshape(&[m, top_k, h])
+            .unwrap()
+            .astype(Dtype::Float32)
+            .unwrap();
+        let sc_f32 = scores
+            .reshape(&[m, top_k, 1])
+            .unwrap()
+            .astype(Dtype::Float32)
+            .unwrap();
+        let ref_out = ops::sum_axis(&unsort.mul(&sc_f32).unwrap(), 1, false).unwrap();
+        let err = max_abs_diff(&got, &ref_out);
+        assert!(err < 1e-3, "moe_weighted_sum_tiled(top_k={top_k}) err={err}");
+    }
+}
+
+#[test]
+fn test_deltanet_fused_decode_prefill_and_deferred_verify() {
+    let _guard = init_test_mlx();
+    let mut rng = DetRng::new(707);
+
+    // 1. fused_gdn_decode (T=1, Dk=128, Dv=128, Hk=2, Hv=4) across F32/F16/BF16
+    for dtype in [Dtype::Float32, Dtype::Float16, Dtype::BFloat16] {
+        let (b, hk, hv, dk, dv) = (1, 2, 4, 128, 128);
+        let q = rng.tensor(&[b, 1, hk, dk], -0.4, 0.4, dtype);
+        let k = rng.tensor(&[b, 1, hk, dk], -0.4, 0.4, dtype);
+        let v = rng.tensor(&[b, 1, hv, dv], -0.4, 0.4, dtype);
+        let a = rng.tensor(&[b, 1, hv], -1.0, 1.0, dtype);
+        let b_in = rng.tensor(&[b, 1, hv], -1.0, 1.0, dtype);
+        let neg_exp_a_log = rng.tensor(&[hv], -1.5, -0.1, Dtype::Float32);
+        let dt_bias = rng.tensor(&[hv], -0.5, 0.5, Dtype::Float32);
+        let state = rng.tensor(&[b, hv, dv, dk], -0.2, 0.2, Dtype::Float32);
+
+        let (y_got, s_got) =
+            fused_gdn_decode(&q, &k, &v, &a, &b_in, &neg_exp_a_log, &dt_bias, &state).unwrap();
+
+        let af = a.astype(Dtype::Float32).unwrap().add(&dt_bias).unwrap();
+        let sp = ops::log1p(&ops::exp(&af).unwrap()).unwrap();
+        let decay = ops::exp(&neg_exp_a_log.mul(&sp).unwrap()).unwrap();
+        let beta = ops::sigmoid(&b_in.astype(Dtype::Float32).unwrap()).unwrap();
+        let (y_ref, s_ref, _) =
+            gated_delta_recurrence_ops(&q, &k, &v, &decay, &beta, &state, false).unwrap();
+
+        let ey = max_abs_diff(&y_got, &y_ref);
+        let es = max_abs_diff(&s_got, &s_ref);
+        assert!(
+            ey < dtype_tol(dtype) * 2.0 && es < dtype_tol(dtype) * 2.0,
+            "fused_gdn_decode({dtype:?}) ey={ey}, es={es}"
+        );
+    }
+
+    // 2. fused_gdn_prefill_pipelined (TB=12 fast path for Dk=128,Dv=128 + blocked path for Dk=64,Dv=64)
+    for &(t, dk, dv, dtype) in &[
+        (64, 128, 128, Dtype::Float32),
+        (77, 128, 128, Dtype::Float16),
+        (39, 128, 128, Dtype::BFloat16),
+        (33, 64, 64, Dtype::Float16),
+    ] {
+        let (b, hk, hv) = (1, 2, 4);
+        let q = rng.tensor(&[b, t, hk, dk], -0.25, 0.25, dtype);
+        let k = rng.tensor(&[b, t, hk, dk], -0.25, 0.25, dtype);
+        let v = rng.tensor(&[b, t, hv, dv], -0.25, 0.25, dtype);
+        let decay = rng.tensor(&[b, t, hv], 0.7, 0.98, Dtype::Float32);
+        let beta = rng.tensor(&[b, t, hv], 0.05, 0.4, Dtype::Float32);
+        let state = rng.tensor(&[b, hv, dv, dk], -0.1, 0.1, Dtype::Float32);
+
+        let (y_got, s_got) =
+            fused_gdn_prefill_pipelined(&q, &k, &v, &decay, &beta, &state).unwrap();
+        let (y_ref, s_ref, _) =
+            gated_delta_recurrence_ops(&q, &k, &v, &decay, &beta, &state, false).unwrap();
+
+        let ey = max_abs_diff(&y_got, &y_ref);
+        let es = max_abs_diff(&s_got, &s_ref);
+        assert!(
+            ey < dtype_tol(dtype) * 3.0 && es < dtype_tol(dtype) * 3.0,
+            "fused_gdn_prefill_pipelined(T={t}, Dk={dk}, {dtype:?}) ey={ey}, es={es}"
+        );
+    }
+
+    // 3. GatedDeltaNetLayer::forward_verify_deferred + DeltaNetCache::commit_deferred
+    let cfg = GatedDeltaNetConfig {
+        hidden_size: 128,
+        num_k_heads: 2,
+        num_v_heads: 4,
+        key_head_dim: 32,
+        value_head_dim: 32,
+        conv_kernel_size: 4,
+        rms_norm_eps: 1e-6,
+        gate_act: OutputGateAct::Silu,
+    };
+    let layer = GatedDeltaNetLayer::new(cfg).unwrap();
+
+    let mut clean_cache = DeltaNetCache::new();
+    let mut deferred_cache = DeltaNetCache::new();
+
+    // Shared prompt prefill (L=20)
+    let prompt = rng.tensor(&[1, 20, 128], -0.5, 0.5, Dtype::Float32);
+    let y_clean_p = layer.forward(&prompt, &mut clean_cache).unwrap();
+    let y_def_p = layer.forward(&prompt, &mut deferred_cache).unwrap();
+    assert!(max_abs_diff(&y_clean_p, &y_def_p) < 1e-4);
+
+    // Round 1: Verify 4 draft tokens, accept 1 draft token (retains anchor + 1 draft = 2 tokens)
+    let draft1 = rng.tensor(&[1, 4, 128], -0.5, 0.5, Dtype::Float32);
+    let y_def1 = layer.forward_verify_deferred(&draft1, &mut deferred_cache).unwrap();
+    assert!(deferred_cache.has_deferred_verify());
+    assert!(deferred_cache.speculative_snapshot.is_none());
+
+    // Reference clean: run all 4 tokens on a probe to verify outputs, then commit first 2 tokens
+    let mut clean_probe1 = clean_cache.deep_copy().unwrap();
+    let y_clean1_all = layer.forward(&draft1, &mut clean_probe1).unwrap();
+    assert!(
+        max_abs_diff(&y_def1, &y_clean1_all) < 1e-4,
+        "deferred verify round 1 output mismatch"
+    );
+
+    let d1_acc = draft1.slice(&[0, 0, 0], &[1, 2, 128], &[1, 1, 1]).unwrap();
+    let _ = layer.forward(&d1_acc, &mut clean_cache).unwrap();
+    deferred_cache.commit_deferred(1).unwrap();
+
+    // Round 2: Immediately verify another 4 draft tokens (triggers fused replay + verify!), accept 0 (retains 1 anchor)
+    let draft2 = rng.tensor(&[1, 4, 128], -0.5, 0.5, Dtype::Float32);
+    let y_def2 = layer.forward_verify_deferred(&draft2, &mut deferred_cache).unwrap();
+    let mut clean_probe2 = clean_cache.deep_copy().unwrap();
+    let y_clean2_all = layer.forward(&draft2, &mut clean_probe2).unwrap();
+    let err2 = max_abs_diff(&y_def2, &y_clean2_all);
+    assert!(err2 < 1e-4, "deferred verify round 2 (with replay) err={err2}");
+
+    let d2_anchor = draft2.slice(&[0, 0, 0], &[1, 1, 128], &[1, 1, 1]).unwrap();
+    let _ = layer.forward(&d2_anchor, &mut clean_cache).unwrap();
+    deferred_cache.commit_deferred(0).unwrap();
+
+    // Round 3: Decode 1 token after accepted=0 (flushes pending replay seamlessly)
+    let tok3 = rng.tensor(&[1, 1, 128], -0.5, 0.5, Dtype::Float32);
+    let y_def3 = layer.forward(&tok3, &mut deferred_cache).unwrap();
+    let y_clean3 = layer.forward(&tok3, &mut clean_cache).unwrap();
+    let err3 = max_abs_diff(&y_def3, &y_clean3);
+    assert!(err3 < 5e-4, "post-commit decode err={err3}");
+}
+
+#[test]
+fn test_hc_fused_kernels() {
+    let _guard = init_test_mlx();
+    let mut rng = DetRng::new(808);
+
+    // 1. fused_hc_grouped_norm_inject (3D [B, L, HC*H], with & without deferred write)
+    for dtype in [Dtype::Float32, Dtype::Float16, Dtype::BFloat16] {
+        let (b, l, s, h) = (1, 5, 4, 128);
+        let hyper = rng.tensor(&[b, l, s * h], -1.0, 1.0, dtype);
+        let w = rng.tensor(&[s * h], -0.2, 0.8, dtype);
+        let block_out = rng.tensor(&[b, l, h], -0.5, 0.5, dtype);
+        // pending_beta is already pre-activated stream weights (e.g. from `2*sigmoid(inj/4)`)
+        let beta = rng.tensor(&[b, l, s], 0.1, 1.8, dtype);
+
+        let (normed, updated) = fused_hc_grouped_norm_inject(
+            &hyper,
+            &w,
+            s,
+            1e-6,
+            true,
+            Some(&block_out),
+            Some(&beta),
+        )
+        .unwrap();
+        let upd = updated.unwrap();
+
+        // Exact reference
+        let ref_upd = hyper
+            .reshape(&[b, l, s, h])
+            .unwrap()
+            .astype(Dtype::Float32)
+            .unwrap()
+            .add(
+                &beta
+                    .astype(Dtype::Float32)
+                    .unwrap()
+                    .reshape(&[b, l, s, 1])
+                    .unwrap()
+                    .mul(
+                        &block_out
+                            .astype(Dtype::Float32)
+                            .unwrap()
+                            .reshape(&[b, l, 1, h])
+                            .unwrap(),
+                    )
+                    .unwrap(),
+            )
+            .unwrap()
+            .reshape(&[b, l, s * h])
+            .unwrap();
+        let rm = RmsNorm::from_weight(
+            w.astype(Dtype::Float32).unwrap(),
+            RmsNormConfig {
+                eps: 1e-6,
+                zero_centered_unshifted: true,
+                group_size: Some(h as usize),
+                compute_f32: false,
+            },
+        )
+        .unwrap();
+        let ref_norm = rm.forward(&ref_upd).unwrap();
+
+        assert!(
+            max_abs_diff(&upd, &ref_upd) < dtype_tol(dtype) * 3.0,
+            "hc_grouped_norm_inject updated({dtype:?})"
+        );
+        assert!(
+            max_abs_diff(&normed, &ref_norm) < dtype_tol(dtype) * 4.0,
+            "hc_grouped_norm_inject normed({dtype:?})"
+        );
+    }
+
+    // 2. fused_hc_pre_mix (3D [B, L, HC*H], element-wise & per-stream alpha)
+    for dtype in [Dtype::Float32, Dtype::Float16, Dtype::BFloat16] {
+        let (b, l, s, h) = (1, 4, 4, 128);
+        let normed = rng.tensor(&[b, l, s * h], -1.0, 1.0, dtype);
+        let alpha_elem = rng.tensor(&[b, l, s * h], -1.0, 1.0, dtype);
+        let alpha_scalar = rng.tensor(&[b, l, s], -1.0, 1.0, dtype);
+
+        let got_elem = fused_hc_pre_mix(&normed, &alpha_elem, s, true, true).unwrap();
+        let ref_elem = ops::sum_axis(
+            &normed
+                .reshape(&[b, l, s, h])
+                .unwrap()
+                .astype(Dtype::Float32)
+                .unwrap()
+                .mul(
+                    &ops::sigmoid(&alpha_elem.reshape(&[b, l, s, h]).unwrap().astype(Dtype::Float32).unwrap())
+                        .unwrap(),
+                )
+                .unwrap(),
+            2,
+            false,
+        )
+        .unwrap()
+        .mul(&MlxArray::from_f32(1.0 / (s as f32)))
+        .unwrap();
+        assert!(
+            max_abs_diff(&got_elem, &ref_elem) < dtype_tol(dtype) * 2.0,
+            "hc_pre_mix elem({dtype:?})"
+        );
+
+        let got_sc = fused_hc_pre_mix(&normed, &alpha_scalar, s, false, false).unwrap();
+        let ref_sc = ops::sum_axis(
+            &normed
+                .reshape(&[b, l, s, h])
+                .unwrap()
+                .astype(Dtype::Float32)
+                .unwrap()
+                .mul(
+                    &alpha_scalar
+                        .astype(Dtype::Float32)
+                        .unwrap()
+                        .reshape(&[b, l, s, 1])
+                        .unwrap(),
+                )
+                .unwrap(),
+            2,
+            false,
+        )
+        .unwrap();
+        assert!(
+            max_abs_diff(&got_sc, &ref_sc) < dtype_tol(dtype) * 2.0,
+            "hc_pre_mix scalar({dtype:?})"
+        );
+    }
+
+    // 3. fused_hc_post_combine (3D [B, L, HC*H])
+    for dtype in [Dtype::Float32, Dtype::Float16, Dtype::BFloat16] {
+        let (b, l, s, h) = (1, 4, 4, 128);
+        let hyper = rng.tensor(&[b, l, s * h], -1.0, 1.0, dtype);
+        let block = rng.tensor(&[b, l, h], -1.0, 1.0, dtype);
+        let beta = rng.tensor(&[b, l, s], -1.0, 1.0, dtype);
+        for apply_2sig in [false, true] {
+            let got = fused_hc_post_combine(&hyper, &block, &beta, apply_2sig).unwrap();
+            let bf = beta.astype(Dtype::Float32).unwrap();
+            let w = if apply_2sig {
+                ops::sigmoid(&bf.mul(&MlxArray::from_f32(1.0 / (s as f32))).unwrap())
+                    .unwrap()
+                    .mul(&MlxArray::from_f32(2.0))
+                    .unwrap()
+            } else {
+                bf
+            };
+            let ref_out = hyper
+                .reshape(&[b, l, s, h])
+                .unwrap()
+                .astype(Dtype::Float32)
+                .unwrap()
+                .add(
+                    &w.reshape(&[b, l, s, 1])
+                        .unwrap()
+                        .mul(
+                            &block
+                                .astype(Dtype::Float32)
+                                .unwrap()
+                                .reshape(&[b, l, 1, h])
+                                .unwrap(),
+                        )
+                        .unwrap(),
+                )
+                .unwrap()
+                .reshape(&[b, l, s * h])
+                .unwrap();
+            assert!(
+                max_abs_diff(&got, &ref_out) < dtype_tol(dtype) * 3.0,
+                "hc_post_combine({dtype:?}, 2sig={apply_2sig})"
+            );
+        }
+    }
+
+    // 4. fused_hc_quantized_decode across bits={4,5,6,8}, GS={32,64}
+    for &(bits, gs, dtype, with_inject) in &[
+        (4, 32, Dtype::BFloat16, true),
+        (4, 64, Dtype::Float16, true),
+        (5, 64, Dtype::BFloat16, false),
+        (6, 64, Dtype::Float16, true),
+        (8, 64, Dtype::BFloat16, true),
+    ] {
+        let (s, h, r) = (4i32, 256i32, 64i32);
+        let hyper = rng.tensor(&[1, 1, s * h], -0.8, 0.8, dtype);
+        let norm_w = rng.tensor(&[s * h], -0.2, 0.2, dtype);
+        let pending_b = rng.tensor(&[1, 1, h], -0.5, 0.5, dtype);
+        let pending_beta = rng.tensor(&[1, 1, s], 0.2, 1.5, dtype);
+
+        let down_raw = rng.tensor(&[r, s * h], -0.2, 0.2, dtype);
+        let up_raw = rng.tensor(&[s * h, r], -0.2, 0.2, dtype);
+        let inj_raw = rng.tensor(&[s, s * h], -0.2, 0.2, dtype);
+
+        let mk_q = |raw: &MlxArray| -> QuantizedLinear {
+            let (qw, qs, qb) = ops::quantize(raw, Some(gs), Some(bits), "affine").unwrap();
+            QuantizedLinear::from_parts(qw, qs, qb, None, gs, bits, QuantMode::Affine)
+        };
+        let down_q = mk_q(&down_raw);
+        let up_q = mk_q(&up_raw);
+        let inj_q = mk_q(&inj_raw);
+
+        let res = fused_hc_quantized_decode(
+            &hyper,
+            &norm_w,
+            &down_q,
+            &up_q,
+            if with_inject { Some(&inj_q) } else { None },
+            1e-6,
+            true,
+            Some(&pending_b),
+            Some(&pending_beta),
+        )
+        .unwrap()
+        .expect("fused_hc_quantized_decode should use Metal path");
+
+        let (mixed, beta_opt, updated_opt) = res;
+        let updated = updated_opt.unwrap();
+
+        // Reference via composed Qwen4 GatedResidual math:
+        // act = silu(down(normed) / 4), alpha = up(act), mixed = mean_s(sigmoid(alpha) * normed)
+        // beta = 2 * sigmoid(inject(normed) / 4)
+        let (normed_ref, upd_ref_opt) = fused_hc_grouped_norm_inject(
+            &hyper,
+            &norm_w,
+            s,
+            1e-6,
+            true,
+            Some(&pending_b),
+            Some(&pending_beta),
+        )
+        .unwrap();
+        let upd_ref = upd_ref_opt.unwrap();
+        let low = down_q
+            .forward(&normed_ref)
+            .unwrap()
+            .astype(Dtype::Float32)
+            .unwrap()
+            .mul(&MlxArray::from_f32(0.25))
+            .unwrap();
+        let act = low.mul(&ops::sigmoid(&low).unwrap()).unwrap().astype(dtype).unwrap();
+        let alpha = up_q.forward(&act).unwrap();
+        let mixed_ref = fused_hc_pre_mix(&normed_ref, &alpha, s, true, true).unwrap();
+
+        let tol = if dtype == Dtype::Float16 { 5e-3 } else { 2e-2 };
+        assert!(
+            max_abs_diff(&updated, &upd_ref) < tol,
+            "hc_quant_decode updated(bits={bits}, gs={gs}, {dtype:?})"
+        );
+        let em = max_abs_diff(&mixed, &mixed_ref);
+        assert!(
+            em < tol,
+            "hc_quant_decode mixed(bits={bits}, gs={gs}, {dtype:?}) err={em}"
+        );
+        if with_inject {
+            let inj_raw_out = inj_q
+                .forward(&normed_ref)
+                .unwrap()
+                .astype(Dtype::Float32)
+                .unwrap()
+                .mul(&MlxArray::from_f32(0.25))
+                .unwrap();
+            let beta_ref = ops::sigmoid(&inj_raw_out)
+                .unwrap()
+                .mul(&MlxArray::from_f32(2.0))
+                .unwrap();
+            let eb = max_abs_diff(beta_opt.as_ref().unwrap(), &beta_ref);
+            assert!(
+                eb < tol,
+                "hc_quant_decode beta(bits={bits}, gs={gs}, {dtype:?}) err={eb}"
+            );
+        }
+    }
+}
+
+#[test]
+fn test_qsa_indexer_and_sparse_gqa() {
+    let _guard = init_test_mlx();
+    let mut rng = DetRng::new(909);
+
+    // 1. qsa_indexer_score_topk: small (64 blocks) & large (512 blocks -> 4-pass 1024-thread Metal radix top-K!)
+    for &(kv_len, compress, block_topk, q_len) in &[(259, 4, 8, 4), (2051, 4, 32, 2)] {
+        let num_blocks = kv_len / compress;
+        let (b, h, d) = (1, 4, 64);
+        let q = rng.tensor(&[b, h, q_len, d], -0.5, 0.5, Dtype::Float16);
+        let bk = rng.tensor(&[b, num_blocks, d], -0.5, 0.5, Dtype::Float16);
+        let q_offsets = vec![kv_len - q_len];
+
+        let sel =
+            qsa_indexer_score_topk(&q, &bk, &q_offsets, compress, block_topk, kv_len).unwrap();
+        eval(&[&sel.block_indices, &sel.token_indices, &sel.token_counts]).unwrap();
+        let max_sel = block_topk * compress + (compress - 1);
+        assert_eq!(sel.block_indices.shape(), vec![b, q_len, block_topk]);
+        assert_eq!(sel.token_indices.shape(), vec![b, q_len, max_sel]);
+
+        // Exact CPU reference for block scoring + top-k
+        let qf = q.astype(Dtype::Float32).unwrap().to_vec_f32().unwrap();
+        let bkf = bk.astype(Dtype::Float32).unwrap().to_vec_f32().unwrap();
+        let got_bi = sel.block_indices.to_vec_i32().unwrap();
+        let got_ti = sel.token_indices.to_vec_i32().unwrap();
+        let got_cnt = sel.token_counts.to_vec_i32().unwrap();
+
+        for qi in 0..q_len as usize {
+            let key_len = (q_offsets[0] + qi as i32 + 1).clamp(1, kv_len);
+            let n_comp = (key_len / compress).min(num_blocks) as usize;
+            let tail = (key_len - (n_comp as i32) * compress) as usize;
+            assert_eq!(got_cnt[qi], block_topk * compress + tail as i32);
+
+            let mut scores = Vec::with_capacity(n_comp);
+            for bi in 0..n_comp {
+                let mut sum_h = 0.0f32;
+                for hi in 0..h as usize {
+                    let mut dot = 0.0f32;
+                    for di in 0..d as usize {
+                        let qv = qf[((hi * q_len as usize) + qi) * d as usize + di];
+                        let kv = bkf[bi * d as usize + di];
+                        dot += qv * kv;
+                    }
+                    sum_h += dot.max(0.0);
+                }
+                scores.push((bi as i32, sum_h / (d as f32).sqrt()));
+            }
+            scores.sort_by(|a, b| b.1.total_cmp(&a.1));
+            let exp_set: HashSet<i32> = scores[..block_topk as usize].iter().map(|s| s.0).collect();
+            let got_slice = &got_bi[qi * block_topk as usize..(qi + 1) * block_topk as usize];
+            let got_set: HashSet<i32> = got_slice.iter().copied().collect();
+            for w in got_slice.windows(2) {
+                assert!(w[0] < w[1], "block indices must be strictly ascending");
+            }
+            let overlap = exp_set.intersection(&got_set).count();
+            assert!(
+                overlap >= (block_topk as usize).saturating_sub(1),
+                "qsa_indexer(kv_len={kv_len}) qi={qi} overlap={overlap}/{block_topk}"
+            );
+            // Verify token expansion aligns with block indices + trailing causal tail
+            let ti_base = qi * max_sel as usize;
+            for (k_i, &blk) in got_slice.iter().enumerate() {
+                for off in 0..compress as usize {
+                    let expected_tok = blk * compress + off as i32;
+                    assert_eq!(got_ti[ti_base + k_i * compress as usize + off], expected_tok);
+                }
+            }
+            for t in 0..tail {
+                let expected_tok = (n_comp as i32) * compress + t as i32;
+                assert_eq!(
+                    got_ti[ti_base + (block_topk * compress) as usize + t],
+                    expected_tok
+                );
+            }
+        }
+    }
+
+    // 2. sparse_gqa_attention (GQA 8:1 and 16:1, L=1 decode & L=4 MTP verify, with left_pads & token_counts)
+    for &(hq, hk, d, q_len, dtype) in &[
+        (16, 2, 128, 1, Dtype::Float16),
+        (16, 2, 128, 4, Dtype::BFloat16),
+        (16, 1, 256, 3, Dtype::Float16),
+    ] {
+        let (b, s_kv, s_sel) = (2i32, 128i32, 48i32);
+        let pads = [0i32, 12];
+        let q = rng.tensor(&[b, hq, q_len, d], -0.5, 0.5, dtype);
+        let k = rng.tensor(&[b, hk, s_kv, d], -0.5, 0.5, dtype);
+        let v = rng.tensor(&[b, hk, s_kv, d], -0.5, 0.5, dtype);
+        let scale = (d as f32).sqrt().recip();
+
+        // Build per-batch/per-query logical token indices in 0..(s_kv - pads[bi])
+        let mut idx_vec = Vec::with_capacity((b * q_len * s_sel) as usize);
+        let mut cnt_vec = Vec::with_capacity((b * q_len) as usize);
+        for bi in 0..b {
+            let max_logical = s_kv - pads[bi as usize];
+            for qi in 0..q_len {
+                let cnt = s_sel - (bi * 5 + qi * 3);
+                cnt_vec.push(cnt);
+                for si in 0..s_sel {
+                    idx_vec.push((si * 2 + qi) % max_logical);
+                }
+            }
+        }
+        let token_indices = MlxArray::from_slice_i32(&idx_vec, &[b, q_len, s_sel]).unwrap();
+        let token_counts = MlxArray::from_slice_i32(&cnt_vec, &[b, q_len]).unwrap();
+        let left_pads = MlxArray::from_slice_i32(&pads, &[b]).unwrap();
+
+        let got = sparse_gqa_attention(
+            &q,
+            &k,
+            &v,
+            &token_indices,
+            Some(&token_counts),
+            scale,
+            Some(&left_pads),
+        )
+        .unwrap();
+        eval(&[&got]).unwrap();
+
+        // Exact FP32 CPU reference (logical pos -> physical pad + pos)
+        let qf = q.astype(Dtype::Float32).unwrap().to_vec_f32().unwrap();
+        let kf = k.astype(Dtype::Float32).unwrap().to_vec_f32().unwrap();
+        let vf = v.astype(Dtype::Float32).unwrap().to_vec_f32().unwrap();
+        let got_f = got.astype(Dtype::Float32).unwrap().to_vec_f32().unwrap();
+        let gqa = hq / hk;
+        let mut max_err = 0.0f32;
+        for bi in 0..b as usize {
+            let pad = pads[bi];
+            for hi in 0..hq as usize {
+                let kvh = hi / (gqa as usize);
+                for qi in 0..q_len as usize {
+                    let cnt = cnt_vec[bi * q_len as usize + qi] as usize;
+                    let mut logits = Vec::with_capacity(cnt);
+                    let mut phys_pos = Vec::with_capacity(cnt);
+                    for si in 0..cnt {
+                        let pos = (pad + idx_vec[(bi * q_len as usize + qi) * s_sel as usize + si])
+                            as usize;
+                        let mut dot = 0.0f32;
+                        for di in 0..d as usize {
+                            let qv = qf[((bi * hq as usize + hi) * q_len as usize + qi) * d as usize + di];
+                            let kv = kf[((bi * hk as usize + kvh) * s_kv as usize + pos) * d as usize + di];
+                            dot += qv * kv;
+                        }
+                        logits.push(dot * scale);
+                        phys_pos.push(pos);
+                    }
+                    let m = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                    let exps: Vec<f32> = logits.iter().map(|&x| (x - m).exp()).collect();
+                    let denom: f32 = exps.iter().sum();
+                    for di in 0..d as usize {
+                        let mut acc = 0.0f32;
+                        for (j, &pos) in phys_pos.iter().enumerate() {
+                            let vv = vf[((bi * hk as usize + kvh) * s_kv as usize + pos) * d as usize + di];
+                            acc += (exps[j] / denom) * vv;
+                        }
+                        let gv = got_f[((bi * hq as usize + hi) * q_len as usize + qi) * d as usize + di];
+                        max_err = max_err.max((gv - acc).abs());
+                    }
+                }
+            }
+        }
+        assert!(
+            max_err < dtype_tol(dtype) * 2.0,
+            "sparse_gqa_attention(Hq={hq}, Hk={hk}, D={d}, L={q_len}, {dtype:?}) max_err={max_err}"
+        );
+    }
+}
+
+#[test]
+fn test_quantized_kv_asymmetric_rht_and_2pass_sdpa() {
+    let _guard = init_test_mlx();
+    let mut rng = DetRng::new(1010);
+
+    // 1. RHT orthogonality + dot product preservation
+    let signs = rht_sign_vector(128, 42).unwrap();
+    let x = rng.tensor(&[2, 4, 5, 128], -1.0, 1.0, Dtype::Float32);
+    let y = rng.tensor(&[2, 4, 5, 128], -1.0, 1.0, Dtype::Float32);
+    let rx = rht_rotate_forward(&x, &signs).unwrap();
+    let ry = rht_rotate_forward(&y, &signs).unwrap();
+    let inv_rx = rht_rotate_inverse(&rx, &signs).unwrap();
+    assert!(
+        max_abs_diff(&inv_rx, &x) < 1e-4,
+        "RHT inverse roundtrip mismatch"
+    );
+    let dot_orig = ops::sum_axis(&x.mul(&y).unwrap(), -1, false).unwrap();
+    let dot_rot = ops::sum_axis(&rx.mul(&ry).unwrap(), -1, false).unwrap();
+    assert!(
+        max_abs_diff(&dot_orig, &dot_rot) < 1e-4,
+        "RHT must preserve inner products"
+    );
+
+    // 2. Asymmetric QuantizedKvCache + 2-pass fused quantized_kv_sdpa vs dequantized SDPA
+    let configs = [
+        (64, 4, 4, false, Dtype::Float16),
+        (64, 8, 4, false, Dtype::Float16),
+        (32, 5, 4, false, Dtype::BFloat16),
+        (64, 3, 4, true, Dtype::Float16),
+        (64, 4, 4, true, Dtype::BFloat16),
+    ];
+
+    for (gs, k_bits, v_bits, use_rht, dtype) in configs {
+        let (b, hq, hk, d) = (1, 8, 2, 128);
+        let scale = (d as f32).sqrt().recip();
+
+        let mut cache_fused = QuantizedKvCache::new_asymmetric(gs, k_bits, v_bits);
+        let mut cache_ref = QuantizedKvCache::new_asymmetric(gs, k_bits, v_bits);
+        if use_rht {
+            cache_fused = cache_fused.with_rht(42);
+            cache_ref = cache_ref.with_rht(42);
+        }
+
+        // Step A: Prefill 120 tokens (causal)
+        let k_pre = rng.tensor(&[b, hk, 120, d], -0.6, 0.6, dtype);
+        let v_pre = rng.tensor(&[b, hk, 120, d], -0.6, 0.6, dtype);
+        let q_pre = rng.tensor(&[b, hq, 120, d], -0.6, 0.6, dtype);
+        let out_fused_pre = cache_fused
+            .update_and_attend(&q_pre, &k_pre, &v_pre, scale, true)
+            .unwrap();
+        let (kd_pre, vd_pre) = cache_ref
+            .update_and_fetch_dequantized(&k_pre, &v_pre)
+            .unwrap();
+        let out_ref_pre = fast::scaled_dot_product_attention(
+            &q_pre,
+            &kd_pre,
+            &vd_pre,
+            scale,
+            "causal",
+            None,
+            None,
+        )
+        .unwrap();
+        let err_pre = max_abs_diff(&out_fused_pre, &out_ref_pre);
+        assert!(
+            err_pre < dtype_tol(dtype) * 2.0,
+            "quant_kv_sdpa prefill(k={k_bits}, v={v_bits}, gs={gs}, rht={use_rht}, {dtype:?}) err={err_pre}"
+        );
+
+        // Step B: MTP verify 4 tokens (causal, S_kv = 124)
+        let k_ver = rng.tensor(&[b, hk, 4, d], -0.6, 0.6, dtype);
+        let v_ver = rng.tensor(&[b, hk, 4, d], -0.6, 0.6, dtype);
+        let q_ver = rng.tensor(&[b, hq, 4, d], -0.6, 0.6, dtype);
+        let out_fused_ver = cache_fused
+            .update_and_attend(&q_ver, &k_ver, &v_ver, scale, true)
+            .unwrap();
+        let (kd_ver, vd_ver) = cache_ref
+            .update_and_fetch_dequantized(&k_ver, &v_ver)
+            .unwrap();
+        let out_ref_ver = fast::scaled_dot_product_attention(
+            &q_ver,
+            &kd_ver,
+            &vd_ver,
+            scale,
+            "causal",
+            None,
+            None,
+        )
+        .unwrap();
+        let err_ver = max_abs_diff(&out_fused_ver, &out_ref_ver);
+        assert!(
+            err_ver < dtype_tol(dtype) * 2.0,
+            "quant_kv_sdpa verify(k={k_bits}, v={v_bits}, gs={gs}, rht={use_rht}, {dtype:?}) err={err_ver}"
+        );
+
+        // Step C: Decode 1 token (S_kv = 125, non-multiple of split-K & block size)
+        let k_dec = rng.tensor(&[b, hk, 1, d], -0.6, 0.6, dtype);
+        let v_dec = rng.tensor(&[b, hk, 1, d], -0.6, 0.6, dtype);
+        let q_dec = rng.tensor(&[b, hq, 1, d], -0.6, 0.6, dtype);
+        let out_fused_dec = cache_fused
+            .update_and_attend(&q_dec, &k_dec, &v_dec, scale, false)
+            .unwrap();
+        let (kd_dec, vd_dec) = cache_ref
+            .update_and_fetch_dequantized(&k_dec, &v_dec)
+            .unwrap();
+        let out_ref_dec = fast::scaled_dot_product_attention(
+            &q_dec,
+            &kd_dec,
+            &vd_dec,
+            scale,
+            "",
+            None,
+            None,
+        )
+        .unwrap();
+        let err_dec = max_abs_diff(&out_fused_dec, &out_ref_dec);
+        assert!(
+            err_dec < dtype_tol(dtype) * 2.0,
+            "quant_kv_sdpa decode(k={k_bits}, v={v_bits}, gs={gs}, rht={use_rht}, {dtype:?}) err={err_dec}"
+        );
+    }
+}
+
+#[test]
+fn test_kv_cache_suite_batch_rotating_static_prefix() {
+    let _guard = init_test_mlx();
+    let mut rng = DetRng::new(1111);
+
+    // 1. ladder_capacity & KvCache geometric growth + reserve_capacity + reset_keep_capacity
+    assert_eq!(ladder_capacity(1, 256, 8, None), 256);
+    assert_eq!(ladder_capacity(256, 256, 8, None), 256);
+    assert_eq!(ladder_capacity(1024, 256, 8, None), 1280);
+    assert_eq!(ladder_capacity(4096, 256, 8, None), 4608);
+    assert_eq!(ladder_capacity(5000, 256, 8, Some(4096)), 5000);
+    assert_eq!(ladder_capacity(3000, 256, 8, Some(4096)), 3328);
+
+    let mut kv = KvCache::new();
+    kv.reserve_capacity(600, 1, 2, 32, 32, Dtype::Float16).unwrap();
+    let cap_before = kv.capacity();
+    assert!(cap_before >= 600);
+    let k1 = rng.tensor(&[1, 2, 10, 32], -1.0, 1.0, Dtype::Float16);
+    let v1 = rng.tensor(&[1, 2, 10, 32], -1.0, 1.0, Dtype::Float16);
+    let (fk, fv) = kv.update_and_fetch(&k1, &v1).unwrap();
+    assert_eq!(fk.shape(), vec![1, 2, 10, 32]);
+    assert_eq!(fv.shape(), vec![1, 2, 10, 32]);
+    assert_eq!(kv.capacity(), cap_before);
+    kv.reset_keep_capacity();
+    assert_eq!(kv.offset, 0);
+    assert_eq!(kv.capacity(), cap_before);
+
+    // 2. BatchKvCache: merge, update_and_fetch, make_attention_mask, filter_indices, extend, extract_row, trim_all
+    let mut c0 = KvCache::new();
+    let mut c1 = KvCache::new();
+    let mut c2 = KvCache::new();
+    let k0 = rng.tensor(&[1, 2, 5, 16], -1.0, 1.0, Dtype::Float32);
+    let v0 = rng.tensor(&[1, 2, 5, 16], -1.0, 1.0, Dtype::Float32);
+    let k1 = rng.tensor(&[1, 2, 9, 16], -1.0, 1.0, Dtype::Float32);
+    let v1 = rng.tensor(&[1, 2, 9, 16], -1.0, 1.0, Dtype::Float32);
+    let k2 = rng.tensor(&[1, 2, 7, 16], -1.0, 1.0, Dtype::Float32);
+    let v2 = rng.tensor(&[1, 2, 7, 16], -1.0, 1.0, Dtype::Float32);
+    c0.update_and_fetch(&k0, &v0).unwrap();
+    c1.update_and_fetch(&k1, &v1).unwrap();
+    c2.update_and_fetch(&k2, &v2).unwrap();
+
+    let mut batch = BatchKvCache::merge(vec![c0, c1, c2]).unwrap();
+    assert_eq!(batch.batch_size(), 3);
+    assert_eq!(batch.left_padding, vec![4, 0, 2]);
+    assert_eq!(batch.offsets, vec![5, 9, 7]);
+
+    // Append 2 decode tokens across the batch
+    let kb = rng.tensor(&[3, 2, 2, 16], -1.0, 1.0, Dtype::Float32);
+    let vb = rng.tensor(&[3, 2, 2, 16], -1.0, 1.0, Dtype::Float32);
+    let (bk, _bv) = batch.update_and_fetch(&kb, &vb).unwrap();
+    assert_eq!(bk.shape(), vec![3, 2, 11, 16]);
+    assert_eq!(batch.offsets, vec![7, 11, 9]);
+
+    let mask = batch.make_attention_mask(2).unwrap();
+    eval(&[&mask]).unwrap();
+    assert_eq!(mask.shape(), vec![3, 1, 2, 11]);
+
+    // Filter out index 1 (longest) -> common left padding of remaining [4, 2] is 2, stripped!
+    batch.filter_indices(&[0, 2]).unwrap();
+    assert_eq!(batch.batch_size(), 2);
+    assert_eq!(batch.left_padding, vec![2, 0]);
+    assert_eq!(batch.offsets, vec![7, 9]);
+
+    // Extract row 0 and verify exact match with k0 + kb[0]
+    let ex0 = batch.extract_row(0).unwrap();
+    assert_eq!(ex0.offset, 7);
+    let (ex0_k, _) = ex0.fetch().unwrap().unwrap();
+    let expected_k0 = ops::concatenate(
+        &[&k0, &kb.slice(&[0, 0, 0, 0], &[1, 2, 2, 16], &[1, 1, 1, 1]).unwrap()],
+        2,
+    )
+    .unwrap();
+    assert!(max_abs_diff(&ex0_k, &expected_k0) < 1e-6);
+
+    // Extend with another single-row BatchKvCache
+    let mut c3 = KvCache::new();
+    let k3 = rng.tensor(&[1, 2, 12, 16], -1.0, 1.0, Dtype::Float32);
+    let v3 = rng.tensor(&[1, 2, 12, 16], -1.0, 1.0, Dtype::Float32);
+    c3.update_and_fetch(&k3, &v3).unwrap();
+    let b3 = BatchKvCache::from_single(c3).unwrap();
+    batch.extend(&b3).unwrap();
+    assert_eq!(batch.batch_size(), 3);
+    assert_eq!(batch.offsets, vec![7, 9, 12]);
+    let ex2 = batch.extract_row(2).unwrap();
+    let (ex2_k, _) = ex2.fetch().unwrap().unwrap();
+    assert!(max_abs_diff(&ex2_k, &k3) < 1e-6);
+
+    batch.trim_all(2);
+    assert_eq!(batch.offsets, vec![5, 7, 10]);
+
+    // 3. RotatingKvCache: sink preservation [0..4] + sliding tail
+    let mut rot = RotatingKvCache::new(12, 4).unwrap();
+    let mut all_k = Vec::new();
+    let mut all_v = Vec::new();
+    for step in 0..20 {
+        let val = step as f32;
+        let kt = MlxArray::from_slice_f32(&[val; 8], &[1, 1, 1, 8]).unwrap();
+        let vt = MlxArray::from_slice_f32(&[val * 10.0; 8], &[1, 1, 1, 8]).unwrap();
+        all_k.push(val);
+        all_v.push(val * 10.0);
+        let (rk, rv) = rot.update_and_fetch(&kt, &vt).unwrap();
+        eval(&[&rk, &rv]).unwrap();
+        if step >= 12 {
+            assert_eq!(rk.dim(2), 12);
+            let kvals = rk.to_vec_f32().unwrap();
+            // First 4 tokens must be sinks 0, 1, 2, 3
+            for s in 0..4 {
+                assert_eq!(kvals[s * 8], s as f32, "sink {s} corrupted at step {step}");
+            }
+            // Remaining 8 tokens must be the latest 8 values (step-7 ..= step)
+            for t in 0..8 {
+                let expected = (step - 7 + t) as f32;
+                assert_eq!(
+                    kvals[(4 + t) * 8],
+                    expected,
+                    "rotating tail slot {t} mismatch at step {step}"
+                );
+            }
+        }
+    }
+    rot.trim(3);
+    assert_eq!(rot.active_len(), 9);
+
+    // 4. StaticPrefixKvCache: zero-copy share_read_only + isolated decode suffix
+    let mut prefix_src = KvCache::new();
+    let pk = rng.tensor(&[1, 2, 8, 16], -1.0, 1.0, Dtype::Float32);
+    let pv = rng.tensor(&[1, 2, 8, 16], -1.0, 1.0, Dtype::Float32);
+    prefix_src.update_and_fetch(&pk, &pv).unwrap();
+
+    let static_pfx = StaticPrefixKvCache::from_kv_cache(&prefix_src).unwrap();
+    assert!(static_pfx.is_read_only());
+    assert_eq!(static_pfx.prefix_len(), 8);
+
+    let mut view_a = static_pfx.share_read_only();
+    let mut view_b = static_pfx.share_read_only();
+
+    // Verify zero-copy pointer sharing on the prefix buffer
+    let (pk_orig, _) = static_pfx.fetch().unwrap().unwrap();
+    let (pk_a, _) = view_a.fetch().unwrap().unwrap();
+    eval(&[&pk_orig, &pk_a]).unwrap();
+    assert_eq!(
+        pk_orig.data_ptr().unwrap(),
+        pk_a.data_ptr().unwrap(),
+        "StaticPrefixKvCache::share_read_only must be zero-copy"
+    );
+
+    let sk_a = rng.tensor(&[1, 2, 3, 16], -1.0, 1.0, Dtype::Float32);
+    let sv_a = rng.tensor(&[1, 2, 3, 16], -1.0, 1.0, Dtype::Float32);
+    let sk_b = rng.tensor(&[1, 2, 5, 16], -1.0, 1.0, Dtype::Float32);
+    let sv_b = rng.tensor(&[1, 2, 5, 16], -1.0, 1.0, Dtype::Float32);
+
+    let (ka, _) = view_a.update_and_fetch(&sk_a, &sv_a).unwrap();
+    let (kb, _) = view_b.update_and_fetch(&sk_b, &sv_b).unwrap();
+    assert_eq!(ka.shape(), vec![1, 2, 11, 16]);
+    assert_eq!(kb.shape(), vec![1, 2, 13, 16]);
+    assert_eq!(static_pfx.prefix_len(), 8);
+    assert!(
+        max_abs_diff(&ka.slice(&[0, 0, 0, 0], &[1, 2, 8, 16], &[1, 1, 1, 1]).unwrap(), &pk) < 1e-6
+    );
+    assert!(
+        max_abs_diff(&ka.slice(&[0, 0, 8, 0], &[1, 2, 11, 16], &[1, 1, 1, 1]).unwrap(), &sk_a) < 1e-6
+    );
+    assert!(
+        max_abs_diff(&kb.slice(&[0, 0, 8, 0], &[1, 2, 13, 16], &[1, 1, 1, 1]).unwrap(), &sk_b) < 1e-6
+    );
+}

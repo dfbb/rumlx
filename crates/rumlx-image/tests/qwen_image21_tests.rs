@@ -1,6 +1,16 @@
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+
+static MLX_LEGACY_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+fn init_legacy_test_mlx() -> MutexGuard<'static, ()> {
+    let guard = MLX_LEGACY_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    init_embedded_mlx_runtime(None, None).expect("init embedded MLX runtime");
+    guard
+}
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -255,7 +265,7 @@ fn test_image_budget_selects_text_enc_policy_by_ram() {
 
 #[test]
 fn test_qwen21_flow_match_4step_sigmas_and_3axis_rope() {
-    init_embedded_mlx_runtime(None, None).expect("init embedded MLX runtime");
+    let _mlx_guard = init_legacy_test_mlx();
 
     // Load exact 8-node sample_sigmas from local checkpoint when present, or default Turbo table.
     let sched_4 = if PathBuf::from(MODEL_DIR).join("model_index.json").is_file() {
@@ -354,7 +364,7 @@ fn test_prompt_lru_cache_hits_and_eviction() {
 
 #[test]
 fn test_png_codec_roundtrip_and_img2img_strength() {
-    init_embedded_mlx_runtime(None, None).expect("init embedded MLX runtime");
+    let _mlx_guard = init_legacy_test_mlx();
 
     // Create a colorful 32x32 RGB gradient in [-1, 1]
     let (h, w) = (32usize, 32usize);
@@ -1007,7 +1017,7 @@ fn test_qwen_image21_turbo_real_generation() {
         "Qwen-Image-2.1-Turbo checkpoint missing at {MODEL_DIR}"
     );
 
-    init_embedded_mlx_runtime(None, None).expect("init embedded MLX runtime");
+    let _mlx_guard = init_legacy_test_mlx();
     let hw = rumlx_mlx::probe_hardware_profile().expect("probe hardware");
     let entry = sample_image_entry();
     let params_json = json!({
@@ -1035,6 +1045,7 @@ fn test_qwen_image21_turbo_real_generation() {
         guidance: 1.0,
         image_bytes: None,
         image_strength: None,
+        ..Default::default()
     };
 
     // Run 1: cold prompt encode + 4 denoising steps + VAE decode

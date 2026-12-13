@@ -3,6 +3,11 @@ use std::thread::{self, JoinHandle};
 
 use rumlx_core::{HardwareProfile, read_chip_name, read_total_ram_bytes};
 
+pub use crate::array::{
+    active_memory, cache_memory, eval_with_retry, peak_memory, safe_clear_cache,
+    safe_clear_cache_on, set_cache_limit, set_chunk_memory_limit, set_memory_limit,
+    set_wired_limit, synchronize_default_gpu_stream,
+};
 use crate::array::device_recommended_max_working_set_size;
 use crate::error::MlxError;
 use crate::metallib::{init_embedded_mlx_runtime, is_nax_available};
@@ -125,4 +130,16 @@ pub fn probe_hardware_profile() -> Result<HardwareProfile, MlxError> {
         metal_wired_limit_bytes,
         has_metal4_nax,
     })
+}
+
+/// Computes a safe wired Metal memory limit leaving at least 5% OS headroom
+/// and clamping against `MTLDevice.recommendedMaxWorkingSetSize`.
+pub fn recommended_safe_wired_limit(total_ram_bytes: u64) -> u64 {
+    let os_headroom_cap = total_ram_bytes.saturating_mul(95) / 100;
+    let metal_cap = device_recommended_max_working_set_size();
+    if metal_cap > 0 {
+        metal_cap.min(os_headroom_cap)
+    } else {
+        os_headroom_cap
+    }
 }

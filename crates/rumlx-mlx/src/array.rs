@@ -441,6 +441,53 @@ impl MlxArray {
         Ok(res)
     }
 
+    /// Returns the element strides of the array.
+    pub fn strides(&self) -> Vec<usize> {
+        let ndim = self.ndim();
+        if ndim == 0 {
+            return Vec::new();
+        }
+        let ptr = unsafe { mlx_sys::mlx_array_strides(self.raw) };
+        if ptr.is_null() {
+            return Vec::new();
+        }
+        unsafe { std::slice::from_raw_parts(ptr, ndim) }.to_vec()
+    }
+
+    /// Evaluates the array (if not already evaluated) and returns the raw
+    /// underlying memory address of its first element (used to verify zero-copy
+    /// buffer aliasing such as 1-expert views).
+    pub fn data_ptr(&self) -> Result<usize, MlxError> {
+        self.eval()?;
+        if self.size() == 0 {
+            return Ok(0);
+        }
+        let addr = match self.dtype() {
+            Dtype::Bool => unsafe { mlx_sys::mlx_array_data_bool(self.raw) as usize },
+            Dtype::UInt8 => unsafe { mlx_sys::mlx_array_data_uint8(self.raw) as usize },
+            Dtype::Int8 => unsafe { mlx_sys::mlx_array_data_int8(self.raw) as usize },
+            Dtype::UInt16 => unsafe { mlx_sys::mlx_array_data_uint16(self.raw) as usize },
+            Dtype::Int16 => unsafe { mlx_sys::mlx_array_data_int16(self.raw) as usize },
+            Dtype::UInt32 => unsafe { mlx_sys::mlx_array_data_uint32(self.raw) as usize },
+            Dtype::Int32 => unsafe { mlx_sys::mlx_array_data_int32(self.raw) as usize },
+            Dtype::UInt64 => unsafe { mlx_sys::mlx_array_data_uint64(self.raw) as usize },
+            Dtype::Int64 => unsafe { mlx_sys::mlx_array_data_int64(self.raw) as usize },
+            Dtype::Float32 => unsafe { mlx_sys::mlx_array_data_float32(self.raw) as usize },
+            Dtype::Float64 => unsafe { mlx_sys::mlx_array_data_float64(self.raw) as usize },
+            Dtype::Complex64 => unsafe { mlx_sys::mlx_array_data_complex64(self.raw) as usize },
+            Dtype::Float16 | Dtype::BFloat16 => {
+                // `mlx_array_data_uint16` returns `data<uint16_t>()` which matches
+                // 2-byte element stride for both FP16 and BF16 without requiring
+                // `HAS_FLOAT16`/`HAS_BFLOAT16` C macros.
+                unsafe { mlx_sys::mlx_array_data_uint16(self.raw) as usize }
+            }
+        };
+        if addr == 0 {
+            return Err(MlxError::CApi("mlx_array_data_* returned null".into()));
+        }
+        Ok(addr)
+    }
+
     /// Evaluates and reads back all elements as `Vec<f32>` (converting dtype if needed).
     ///
     /// Fast path: when `self` is already `Float32`, evaluated, and row-contiguous,
@@ -762,11 +809,116 @@ pub fn async_eval(arrays: &[&MlxArray]) -> Result<(), MlxError> {
     check_status(rc, "mlx_async_eval")
 }
 
-/// Releases idle buffers in MLX's allocator cache back to macOS.
-pub fn clear_cache() -> Result<(), MlxError> {
+/// Process-wide lock serializing Metal buffer-pool reclamation (`safe_clear_cache`)
+/// against concurrent host-side buffer readers.
+static METAL_CACHE_SYNC_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Per-owner temporary prefill chunk memory limits (`3rd/omlx/omlx/utils/metal_sync.py`).
+struct ChunkLimitState {
+    limits: std::collections::HashMap<u64, u64>,
+    default_limit: Option<u64>,
+}
+
+static CHUNK_MEMORY_LIMITS: std::sync::OnceLock<std::sync::Mutex<ChunkLimitState>> =
+    std::sync::OnceLock::new();
+
+fn chunk_limit_state() -> &'static std::sync::Mutex<ChunkLimitState> {
+    CHUNK_MEMORY_LIMITS.get_or_init(|| {
+        std::sync::Mutex::new(ChunkLimitState {
+            limits: std::collections::HashMap::new(),
+            default_limit: None,
+        })
+    })
+}
+
+/// Synchronizes the calling thread's default GPU stream with the host.
+pub fn synchronize_default_gpu_stream() -> Result<(), MlxError> {
+    clear_last_error();
+    let rc = unsafe { mlx_sys::mlx_synchronize(default_gpu_stream()) };
+    check_status(rc, "mlx_synchronize(default_gpu)")
+}
+
+/// Synchronizes in-flight GPU work on `stream` (if provided) and the default GPU
+/// stream before releasing MLX's idle Metal buffer pool back to macOS.
+///
+/// Prevents Metal driver UAF / `completeMemory() prepare count underflow` panics
+/// when `async_eval` command buffers are still in flight (see `3rd/omlx/omlx/utils/metal_sync.py`).
+pub fn safe_clear_cache_on(stream: Option<&Stream>) -> Result<(), MlxError> {
+    let _guard = METAL_CACHE_SYNC_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(s) = stream {
+        s.synchronize()?;
+    }
+    synchronize_default_gpu_stream()?;
     clear_last_error();
     let rc = unsafe { mlx_sys::mlx_clear_cache() };
     check_status(rc, "mlx_clear_cache")
+}
+
+/// Synchronizes the default GPU stream and safely clears MLX's Metal buffer cache.
+pub fn safe_clear_cache() -> Result<(), MlxError> {
+    safe_clear_cache_on(None)
+}
+
+/// Releases idle buffers in MLX's allocator cache back to macOS after draining
+/// in-flight GPU work on the default stream.
+pub fn clear_cache() -> Result<(), MlxError> {
+    safe_clear_cache()
+}
+
+/// Applies or removes an advisory MLX memory limit for a specific prefill chunk owner.
+///
+/// When multiple owners register limits concurrently, the tightest (minimum) limit
+/// wins; when the last owner clears its limit (`None`), the original limit is restored.
+pub fn set_chunk_memory_limit(owner: u64, limit_bytes: Option<u64>) -> Result<(), MlxError> {
+    let mut state = chunk_limit_state()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    match limit_bytes {
+        None => {
+            if state.limits.remove(&owner).is_none() {
+                return Ok(());
+            }
+        }
+        Some(lim) => {
+            state.limits.insert(owner, lim.max(1));
+        }
+    }
+    if let Some(&effective) = state.limits.values().min() {
+        let prev = set_memory_limit(effective)?;
+        if state.default_limit.is_none() {
+            state.default_limit = Some(prev);
+        }
+    } else if let Some(orig) = state.default_limit.take() {
+        let _ = set_memory_limit(orig)?;
+    }
+    Ok(())
+}
+
+/// Evaluates `arrays`, automatically draining and clearing MLX's Metal buffer cache
+/// and retrying on transient memory-pressure failures (`eval_with_retry`).
+pub fn eval_with_retry(arrays: &[&MlxArray], max_retries: usize) -> Result<(), MlxError> {
+    if arrays.is_empty() {
+        return Ok(());
+    }
+    let mut attempt = 0usize;
+    loop {
+        match eval(arrays) {
+            Ok(()) => return Ok(()),
+            Err(err) if attempt < max_retries => {
+                attempt += 1;
+                let _ = safe_clear_cache();
+                tracing::warn!(
+                    attempt,
+                    max_retries,
+                    error = %err,
+                    "eval_with_retry: retrying after safe_clear_cache()"
+                );
+            }
+            Err(err) => return Err(err),
+        }
+    }
 }
 
 /// Sets MLX's advisory memory limit (returns previous limit).
@@ -805,6 +957,12 @@ pub fn get_active_memory() -> Result<u64, MlxError> {
     Ok(val as u64)
 }
 
+/// Alias for [`get_active_memory`].
+#[inline]
+pub fn active_memory() -> Result<u64, MlxError> {
+    get_active_memory()
+}
+
 /// Returns cached idle MLX memory in bytes.
 pub fn get_cache_memory() -> Result<u64, MlxError> {
     let mut val: usize = 0;
@@ -814,6 +972,12 @@ pub fn get_cache_memory() -> Result<u64, MlxError> {
     Ok(val as u64)
 }
 
+/// Alias for [`get_cache_memory`].
+#[inline]
+pub fn cache_memory() -> Result<u64, MlxError> {
+    get_cache_memory()
+}
+
 /// Returns peak MLX memory observed since startup or last reset.
 pub fn get_peak_memory() -> Result<u64, MlxError> {
     let mut val: usize = 0;
@@ -821,6 +985,12 @@ pub fn get_peak_memory() -> Result<u64, MlxError> {
     let rc = unsafe { mlx_sys::mlx_get_peak_memory(&mut val) };
     check_status(rc, "mlx_get_peak_memory")?;
     Ok(val as u64)
+}
+
+/// Alias for [`get_peak_memory`].
+#[inline]
+pub fn peak_memory() -> Result<u64, MlxError> {
+    get_peak_memory()
 }
 
 /// Resets MLX's peak memory high-water mark.

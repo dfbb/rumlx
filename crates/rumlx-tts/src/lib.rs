@@ -9,14 +9,22 @@ pub mod backbone;
 pub mod chunking;
 pub mod codec;
 pub mod config;
+pub(crate) mod fused;
 pub mod model;
 pub mod sampling;
 pub mod server;
 pub mod tower;
 pub mod voice_cache;
 
-pub use backbone::{BackboneAttn, BackboneFullAttention, BackboneLayer, BackboneLayerCache, FishBackbone};
-pub use chunking::{CHUNK_BYTES, CHUNK_SPEAKERS, flatten_lines, reference_transcript, split_text, validate_text, with_speaker_tag};
+pub use backbone::{
+    BackboneAttn, BackboneFullAttention, BackboneLayer, BackboneLayerCache, BackboneQkvProj,
+    FishBackbone,
+};
+pub use chunking::{
+    CHUNK_BYTES, CHUNK_SPEAKERS, flatten_lines, primary_speaker_tag, reference_transcript,
+    reference_transcript_for, split_text, split_text_for_speaker, validate_speaker_tag,
+    validate_text, with_speaker_tag, with_speaker_tag_for,
+};
 pub use codec::{FISH_S1_DAC_FRAME_LENGTH, FISH_S1_DAC_HOP_LENGTH, FISH_S1_DAC_SAMPLE_RATE, FishS1Dac};
 pub use config::{
     BackboneConfig, CODEBOOK_TOP_K, DECODE_FRAMES, DEFAULT_MAX_FRAMES, DEFAULT_TEMPERATURE,
@@ -34,7 +42,7 @@ pub use server::{
     AudioResponseFormat, FishDrama3Backend, MockTtsBackend, TtsBackend, TtsFactory,
     TtsRouterState, ValidatedSpeechRequest, build_tts_router, run_worker,
 };
-pub use tower::{CodebookTower, TowerAttention, TowerBlock, TowerLayer, TowerMlp};
+pub use tower::{CodebookTower, TowerAttention, TowerBlock, TowerGateUpProj, TowerLayer, TowerMlp};
 pub use voice_cache::{
     CachedVoice, VoicePrefixCache, VoicePrefixSnapshot, compute_voice_cache_key,
 };

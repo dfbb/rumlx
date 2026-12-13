@@ -63,6 +63,9 @@ fn main() {
         "kernels/params.h",
         "kernels/nax.h",
         "kernels/gemm_nax.metal",
+        "kernels/gemm_nax_reg.metal",
+        "kernels/fused_dit_nax.metal",
+        "kernels/attn_nax.metal",
         "kernels/vsa_attn.metal",
         "kernels/ops_vae.metal",
     ] {
@@ -71,6 +74,55 @@ fn main() {
 
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR set by cargo"));
+
+    let manifest_dir =
+        PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR set"));
+    let kernels_dir = manifest_dir.join("kernels");
+
+    // Bundle self-contained Metal 4.0 register-fragment source (`params.h` + `nax.h` +
+    // `gemm_nax_reg.metal` + `attn_nax.metal`) for live device-targeted `newLibraryWithSource:`
+    // compilation (avoids Xcode offline-AIR `execution_simdgroup` cooperative-tensor bug and
+    // specializes `RUMLX_FRAG_PAIRS` dynamically for M1-M4 vs M5/M6).
+    let nax_reg_src_path = out_dir.join("rumlx_nax_reg.metal");
+    {
+        let mut combined = String::with_capacity(64 * 1024);
+        for (idx, file) in [
+            "params.h",
+            "nax.h",
+            "gemm_nax_reg.metal",
+            "attn_nax.metal",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let content = std::fs::read_to_string(kernels_dir.join(file))
+                .unwrap_or_else(|e| panic!("failed to read kernels/{file}: {e}"));
+            if idx > 0 {
+                combined.push('\n');
+            }
+            for line in content.lines() {
+                let trimmed = line.trim();
+                if idx >= 2
+                    && (trimmed == "#include \"params.h\""
+                        || trimmed == "#include \"nax.h\""
+                        || trimmed == "#include <metal_stdlib>"
+                        || trimmed == "#include <metal_tensor>"
+                        || trimmed == "#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>"
+                        || trimmed == "using namespace metal;"
+                        || trimmed == "using namespace mpp::tensor_ops;")
+                {
+                    continue;
+                }
+                combined.push_str(line);
+                combined.push('\n');
+            }
+        }
+        std::fs::write(&nax_reg_src_path, combined).expect("write bundled rumlx_nax_reg.metal");
+    }
+    println!(
+        "cargo:rustc-env=RUMLX_NAX_REG_SOURCE_PATH={}",
+        nax_reg_src_path.display()
+    );
 
     if target_os != "macos" {
         // Provide empty placeholder metallibs on non-macOS hosts so host-side
@@ -91,10 +143,7 @@ fn main() {
         return;
     }
 
-    let manifest_dir =
-        PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR set"));
     let objc_dir = manifest_dir.join("objc");
-    let kernels_dir = manifest_dir.join("kernels");
 
     // 1. Compile Objective-C Metal & AVFoundation media bridges via `cc` (zero Swift toolchain).
     cc::Build::new()
@@ -167,8 +216,12 @@ fn main() {
     let base_metallib = out_dir.join("rumlx_base.metallib");
     link_metallib(&[&vsa_air, &ops_air], &base_metallib, "rumlx_base.metallib");
 
-    //    (b) `rumlx_nax.metallib`: Metal 4.0 / macOS 26.0 (loaded ONLY when `has_metal4_nax == true`)
+    //    (b) `rumlx_nax.metallib`: Metal 4.0 / macOS 26.0 (loaded ONLY when `has_metal4_nax == true`).
+    //        Contains threadgroup cooperative-tensor kernels (`gemm_nax.metal`, `fused_dit_nax.metal`);
+    //        register-fragment `execution_simdgroup` kernels (`gemm_nax_reg.metal`, `attn_nax.metal`)
+    //        are compiled online via `newLibraryWithSource:` for exact device layout targeting.
     let nax_air = out_dir.join("gemm_nax.air");
+    let fused_dit_air = out_dir.join("fused_dit_nax.air");
     compile_metal_to_air(
         &kernels_dir.join("gemm_nax.metal"),
         &nax_air,
@@ -176,8 +229,19 @@ fn main() {
         "-std=metal4.0",
         "26.0",
     );
+    compile_metal_to_air(
+        &kernels_dir.join("fused_dit_nax.metal"),
+        &fused_dit_air,
+        &kernels_dir,
+        "-std=metal4.0",
+        "26.0",
+    );
     let nax_metallib = out_dir.join("rumlx_nax.metallib");
-    link_metallib(&[&nax_air], &nax_metallib, "rumlx_nax.metallib");
+    link_metallib(
+        &[&nax_air, &fused_dit_air],
+        &nax_metallib,
+        "rumlx_nax.metallib",
+    );
 
     println!(
         "cargo:rustc-env=RUMLX_BASE_METALLIB_PATH={}",

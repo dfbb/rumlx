@@ -44,16 +44,57 @@ impl Linear {
     }
 
     pub fn forward(&self, x: &MlxArray) -> Result<MlxArray, MlxError> {
-        let w = self.weight.astype(x.dtype())?;
-        let wt = w.transpose()?;
-        let out = x.matmul(&wt)?;
+        let x_dtype = x.dtype();
+        let wt = if self.weight.dtype() == x_dtype {
+            self.weight.transpose()?
+        } else {
+            self.weight.astype(x_dtype)?.transpose()?
+        };
         match &self.bias {
             Some(b) => {
-                let b_cast = b.astype(out.dtype())?;
-                out.add(&b_cast)
+                if b.dtype() == x_dtype {
+                    ops::addmm(b, x, &wt, 1.0, 1.0)
+                } else {
+                    let b_cast = b.astype(x_dtype)?;
+                    ops::addmm(&b_cast, x, &wt, 1.0, 1.0)
+                }
             }
-            None => Ok(out),
+            None => x.matmul(&wt),
         }
+    }
+
+    /// Concatenates multiple dense [`Linear`] layers sharing the same `in_features`
+    /// along `axis=0` (out_features) into a single fused projection (e.g. QKV or Gate+Up).
+    pub fn concat_out_features(layers: &[&Linear]) -> Result<Self, MlxError> {
+        if layers.is_empty() {
+            return Err(MlxError::InvalidArg(
+                "Linear::concat_out_features requires at least one layer".into(),
+            ));
+        }
+        let in_feat = layers[0].in_features();
+        let has_bias = layers[0].bias.is_some();
+        for (i, l) in layers.iter().enumerate() {
+            if l.in_features() != in_feat {
+                return Err(MlxError::ShapeMismatch(format!(
+                    "Linear::concat_out_features layer {i} in_features ({}) != {in_feat}",
+                    l.in_features()
+                )));
+            }
+            if l.bias.is_some() != has_bias {
+                return Err(MlxError::InvalidArg(
+                    "Linear::concat_out_features requires uniform bias presence".into(),
+                ));
+            }
+        }
+        let ws: Vec<&MlxArray> = layers.iter().map(|l| &l.weight).collect();
+        let weight = ops::concatenate(&ws, 0)?;
+        let bias = if has_bias {
+            let bs: Vec<&MlxArray> = layers.iter().map(|l| l.bias.as_ref().unwrap()).collect();
+            Some(ops::concatenate(&bs, 0)?)
+        } else {
+            None
+        };
+        Ok(Self { weight, bias })
     }
 
     /// Quantizes this dense linear layer in-place into a [`QuantizedLinear`].
@@ -131,11 +172,66 @@ impl QuantizedLinear {
         )?;
         match &self.bias {
             Some(b) => {
-                let b_cast = b.astype(out.dtype())?;
-                out.add(&b_cast)
+                if b.dtype() == out.dtype() {
+                    out.add(b)
+                } else {
+                    let b_cast = b.astype(out.dtype())?;
+                    out.add(&b_cast)
+                }
             }
             None => Ok(out),
         }
+    }
+
+    /// Concatenates multiple [`QuantizedLinear`] layers sharing the same quantization
+    /// config and `in_features` along `axis=0` (out_features).
+    pub fn concat_out_features(layers: &[&QuantizedLinear]) -> Result<Self, MlxError> {
+        if layers.is_empty() {
+            return Err(MlxError::InvalidArg(
+                "QuantizedLinear::concat_out_features requires at least one layer".into(),
+            ));
+        }
+        let first = layers[0];
+        let has_biases = first.biases.is_some();
+        let has_bias = first.bias.is_some();
+        for (i, l) in layers.iter().enumerate() {
+            if l.group_size != first.group_size
+                || l.bits != first.bits
+                || l.mode != first.mode
+                || l.in_features() != first.in_features()
+                || l.biases.is_some() != has_biases
+                || l.bias.is_some() != has_bias
+            {
+                return Err(MlxError::InvalidArg(format!(
+                    "QuantizedLinear::concat_out_features incompatible layer {i}"
+                )));
+            }
+        }
+        let ws: Vec<&MlxArray> = layers.iter().map(|l| &l.weight).collect();
+        let ss: Vec<&MlxArray> = layers.iter().map(|l| &l.scales).collect();
+        let weight = ops::concatenate(&ws, 0)?;
+        let scales = ops::concatenate(&ss, 0)?;
+        let biases = if has_biases {
+            let bs: Vec<&MlxArray> = layers.iter().map(|l| l.biases.as_ref().unwrap()).collect();
+            Some(ops::concatenate(&bs, 0)?)
+        } else {
+            None
+        };
+        let bias = if has_bias {
+            let bs: Vec<&MlxArray> = layers.iter().map(|l| l.bias.as_ref().unwrap()).collect();
+            Some(ops::concatenate(&bs, 0)?)
+        } else {
+            None
+        };
+        Ok(Self {
+            weight,
+            scales,
+            biases,
+            bias,
+            group_size: first.group_size,
+            bits: first.bits,
+            mode: first.mode,
+        })
     }
 
     /// Dequantizes the packed weight matrix back into a dense float tensor.
@@ -184,6 +280,45 @@ impl MaybeQuantizedLinear {
             Self::Quantized(ql) => ql.out_features(),
         }
     }
+
+    /// Concatenates homogeneous dense or quantized layers along `axis=0` (out_features).
+    pub fn concat_out_features(layers: &[&MaybeQuantizedLinear]) -> Result<Self, MlxError> {
+        if layers.is_empty() {
+            return Err(MlxError::InvalidArg(
+                "MaybeQuantizedLinear::concat_out_features requires at least one layer".into(),
+            ));
+        }
+        match layers[0] {
+            Self::Dense(_) => {
+                let mut dense = Vec::with_capacity(layers.len());
+                for l in layers {
+                    match l {
+                        Self::Dense(d) => dense.push(d),
+                        Self::Quantized(_) => {
+                            return Err(MlxError::InvalidArg(
+                                "cannot concat mixed Dense and Quantized linear layers".into(),
+                            ));
+                        }
+                    }
+                }
+                Ok(Self::Dense(Linear::concat_out_features(&dense)?))
+            }
+            Self::Quantized(_) => {
+                let mut quant = Vec::with_capacity(layers.len());
+                for l in layers {
+                    match l {
+                        Self::Quantized(q) => quant.push(q),
+                        Self::Dense(_) => {
+                            return Err(MlxError::InvalidArg(
+                                "cannot concat mixed Dense and Quantized linear layers".into(),
+                            ));
+                        }
+                    }
+                }
+                Ok(Self::Quantized(QuantizedLinear::concat_out_features(&quant)?))
+            }
+        }
+    }
 }
 
 /// Dense token embedding table `[vocab_size, hidden_size]`.
@@ -203,8 +338,12 @@ impl Embedding {
 
     /// Projects `x` against `weight^T` (used for tied `lm_head` embeddings).
     pub fn as_linear(&self, x: &MlxArray) -> Result<MlxArray, MlxError> {
-        let w = self.weight.astype(x.dtype())?;
-        x.matmul(&w.transpose()?)
+        if self.weight.dtype() == x.dtype() {
+            x.matmul(&self.weight.transpose()?)
+        } else {
+            let w = self.weight.astype(x.dtype())?;
+            x.matmul(&w.transpose()?)
+        }
     }
 }
 

@@ -5,10 +5,12 @@ use rumlx_core::{
     ArchitectureId, CoreError, GIB, GraphEdge, GraphNode, HardwareProfile, MIB, MemoryBudget,
     ModelEntry, ModelFactory, ModelGraphSpec, ModelKind,
 };
-use rumlx_mlx::{MlxError, QuantConfig, QuantMode};
+use rumlx_mlx::{Dtype, MlxArray, MlxError, QuantConfig, QuantMode, ops};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
+
+use crate::lora::LoraSpec;
 
 /// Canonical runtime errors for `rumlx-image`.
 #[derive(Debug, Error)]
@@ -41,21 +43,49 @@ pub enum ImageError {
     Other(String),
 }
 
+/// Official `Qwen-Image-2.1-Turbo` default step count (all 8 `sample_sigmas` nodes,
+/// matching `3rd/mflux/src/mflux/models/qwen21/model/qwen21_scheduler.py:94,134`).
+pub const QWEN21_TURBO_DEFAULT_STEPS: usize = 8;
+
+/// Fast interpolated step count for `Qwen-Image-2.1-Turbo` (4 evenly spaced nodes along the
+/// 8-node curve: `[1.0, 0.95418, 0.89508, 0.704534, 0.0]`).
+pub const QWEN21_TURBO_FAST_STEPS: usize = 4;
+
 /// DiT quantization setting selected via `effective_params["quantize"]`.
 ///
-/// Matches `mflux` Qwen-Image-2.1 (`-q 4`, `-q 8`, or unquantized BF16).
-/// Note that the Qwen3-VL-8B text encoder is NEVER quantized (`skip_quantization = true`).
+/// Matches `mflux` Qwen-Image-2.1 (`-q 4`, `-q 6`, `-q 8`, unquantized BF16, or `"auto"`
+/// RAM-adaptive selection). Note that the Qwen3-VL-8B text encoder is NEVER quantized
+/// (`skip_quantization = true`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum QuantizeOption {
     #[default]
     Q4,
+    Q6,
     Q8,
     None,
 }
 
 impl QuantizeOption {
-    /// Parses `effective_params["quantize"]` (`4 | 8 | "none" | 0 | null`, default `4`).
+    /// Selects a RAM-appropriate quantization tier for `QwenImage21Transformer2DModel`:
+    /// - `< 20 GiB` (16 GB Macs): `Q4` (~3.95 GiB)
+    /// - `20..32 GiB` (24 GB Macs): `Q6` (~5.65 GiB)
+    /// - `32..64 GiB` (32–48 GB Macs): `Q8` (~7.30 GiB)
+    /// - `>= 64 GiB` (64–128+ GB Macs): `None` (BF16 ~13.6 GiB, fastest and highest quality on Apple Silicon)
+    pub const fn for_total_ram(total_ram_bytes: u64) -> Self {
+        if total_ram_bytes >= 64 * GIB {
+            Self::None
+        } else if total_ram_bytes >= 32 * GIB {
+            Self::Q8
+        } else if total_ram_bytes >= 20 * GIB {
+            Self::Q6
+        } else {
+            Self::Q4
+        }
+    }
+
+    /// Parses `effective_params["quantize"]` (`4 | 6 | 8 | "none" | "auto" | 0 | null`),
+    /// defaulting to `Q4` when omitted or `"auto"` without hardware context.
     pub fn from_params(params: &Value) -> Result<Self, CoreError> {
         let Some(val) = params.get("quantize") else {
             return Ok(Self::Q4);
@@ -66,10 +96,11 @@ impl QuantizeOption {
         if let Some(n) = val.as_u64() {
             return match n {
                 4 => Ok(Self::Q4),
+                6 => Ok(Self::Q6),
                 8 => Ok(Self::Q8),
                 0 => Ok(Self::None),
                 other => Err(CoreError::InvalidConfig(format!(
-                    "unsupported image quantize bits `{other}`; expected 4, 8, or \"none\""
+                    "unsupported image quantize bits `{other}`; expected 4, 6, 8, \"none\", or \"auto\""
                 ))),
             };
         }
@@ -83,10 +114,12 @@ impl QuantizeOption {
         if let Some(s) = val.as_str() {
             return match s.trim().to_ascii_lowercase().as_str() {
                 "4" | "q4" | "4bit" | "4-bit" => Ok(Self::Q4),
+                "6" | "q6" | "6bit" | "6-bit" => Ok(Self::Q6),
                 "8" | "q8" | "8bit" | "8-bit" => Ok(Self::Q8),
                 "none" | "bf16" | "fp16" | "0" | "false" => Ok(Self::None),
+                "auto" => Ok(Self::Q4),
                 other => Err(CoreError::InvalidConfig(format!(
-                    "unsupported image quantize setting `{other}`; expected 4, 8, or \"none\""
+                    "unsupported image quantize setting `{other}`; expected 4, 6, 8, \"none\", or \"auto\""
                 ))),
             };
         }
@@ -95,11 +128,32 @@ impl QuantizeOption {
         )))
     }
 
+    /// Resolves `effective_params["quantize"]` with hardware-aware auto-selection when
+    /// `"quantize"` is `"auto"` or omitted.
+    pub fn resolve(hw: &HardwareProfile, params: &Value) -> Result<Self, CoreError> {
+        match params.get("quantize") {
+            None => Ok(Self::for_total_ram(hw.total_ram_bytes)),
+            Some(v) if v.is_null() => Ok(Self::for_total_ram(hw.total_ram_bytes)),
+            Some(v)
+                if v.as_str()
+                    .is_some_and(|s| s.trim().eq_ignore_ascii_case("auto")) =>
+            {
+                Ok(Self::for_total_ram(hw.total_ram_bytes))
+            }
+            Some(_) => Self::from_params(params),
+        }
+    }
+
     /// Returns the MLX affine quantization config (`group_size = 64`), or `None` for BF16.
     pub const fn quant_config(self) -> Option<QuantConfig> {
         match self {
             Self::Q4 => Some(QuantConfig {
                 bits: 4,
+                group_size: 64,
+                mode: QuantMode::Affine,
+            }),
+            Self::Q6 => Some(QuantConfig {
+                bits: 6,
                 group_size: 64,
                 mode: QuantMode::Affine,
             }),
@@ -115,8 +169,143 @@ impl QuantizeOption {
     pub const fn bits(self) -> Option<i32> {
         match self {
             Self::Q4 => Some(4),
+            Self::Q6 => Some(6),
             Self::Q8 => Some(8),
             Self::None => None,
+        }
+    }
+}
+
+/// Compute precision tier for DiT attention/FFN sub-modules and VAE execution.
+///
+/// Aligns with `3rd/mflux/src/mflux/models/common/compute_precision/compute_precision.py`:
+/// - `Bf16` (default on M3/M4/M5+): native BF16 throughout, no clipping required.
+/// - `Fp16` (fast path on M1/M2): runs Attention/FFN weights & activations in FP16 while
+///   keeping the residual stream, AdaLN, and LayerNorms in BF16 (clamping module outputs to
+///   `[-65504.0, 65504.0]` before returning to the residual stream to prevent `inf` overflow).
+/// - `F32`: full float32 compute (also selectable for VAE load-time weight widening).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ComputePrecision {
+    #[default]
+    Bf16,
+    Fp16,
+    F32,
+}
+
+impl ComputePrecision {
+    /// Maximum finite FP16 magnitude (`65504.0`) used to guard the residual stream.
+    pub const FP16_MAX: f32 = 65_504.0;
+
+    /// Selects the hardware-optimal default compute precision:
+    /// `Fp16` on Apple M1/M2 (faster native FP16 ALU), `Bf16` on M3/M4/M5+.
+    pub fn for_hardware(hw: &HardwareProfile) -> Self {
+        if !hw.has_metal4_nax {
+            let chip = hw.chip_name.to_ascii_uppercase();
+            if chip.contains("M1") || chip.contains("M2") {
+                return Self::Fp16;
+            }
+        }
+        Self::Bf16
+    }
+
+    pub fn parse_str(raw: &str, hw: Option<&HardwareProfile>) -> Result<Self, CoreError> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "bf16" | "bfloat16" => Ok(Self::Bf16),
+            "fp16" | "f16" | "float16" => Ok(Self::Fp16),
+            "fp32" | "f32" | "float32" => Ok(Self::F32),
+            "auto" | "" => Ok(hw.map(Self::for_hardware).unwrap_or(Self::Bf16)),
+            other => Err(CoreError::InvalidConfig(format!(
+                "unsupported compute_precision `{other}`; expected \"bf16\", \"fp16\", \"f32\", or \"auto\""
+            ))),
+        }
+    }
+
+    pub fn resolve(hw: &HardwareProfile, params: &Value) -> Result<Self, CoreError> {
+        if let Some(raw) = params.get("compute_precision").and_then(Value::as_str) {
+            return Self::parse_str(raw, Some(hw));
+        }
+        Ok(Self::for_hardware(hw))
+    }
+
+    pub fn resolve_vae(params: &Value) -> Result<Self, CoreError> {
+        if let Some(raw) = params.get("vae_precision").and_then(Value::as_str) {
+            return Self::parse_str(raw, None);
+        }
+        // Default BF16 matches on-disk BF16 VAE weights with zero hot-path cast overhead
+        // and fits within the 700 MiB `VAE_RESIDENT_BYTES` budget.
+        Ok(Self::Bf16)
+    }
+
+    pub const fn dtype(self) -> Dtype {
+        match self {
+            Self::Bf16 => Dtype::BFloat16,
+            Self::Fp16 => Dtype::Float16,
+            Self::F32 => Dtype::Float32,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Bf16 => "bf16",
+            Self::Fp16 => "fp16",
+            Self::F32 => "f32",
+        }
+    }
+
+    /// Casts a floating activation into this compute precision (no-op if already matching).
+    pub fn to_compute(self, x: &MlxArray) -> Result<MlxArray, MlxError> {
+        let target = self.dtype();
+        if x.dtype() == target {
+            Ok(x.clone())
+        } else {
+            x.astype(target)
+        }
+    }
+
+    /// Returns a compute-precision module output back to `stream_dtype`, clamping FP16 outputs
+    /// to `[-65504.0, 65504.0]` so local overflow never injects `inf` into the residual stream.
+    pub fn to_stream(self, x: &MlxArray, stream_dtype: Dtype) -> Result<MlxArray, MlxError> {
+        let guarded = if self == Self::Fp16 {
+            let lo = MlxArray::from_f32(-Self::FP16_MAX).astype(Dtype::Float16)?;
+            let hi = MlxArray::from_f32(Self::FP16_MAX).astype(Dtype::Float16)?;
+            ops::clip(x, Some(&lo), Some(&hi))?
+        } else {
+            x.clone()
+        };
+        if guarded.dtype() == stream_dtype {
+            Ok(guarded)
+        } else {
+            guarded.astype(stream_dtype)
+        }
+    }
+}
+
+/// Behavior when `guidance > 1.0` is supplied on a distilled `Qwen-Image-2.1-Turbo` checkpoint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TurboGuidancePolicy {
+    /// Log a warning (Turbo is distilled for `guidance = 1.0`) and execute CFG as requested.
+    #[default]
+    WarnAndAllow,
+    /// Log a warning and force `guidance = 1.0` (skip unconditional branch).
+    WarnAndDisable,
+    /// Strictly reject `guidance > 1.0` with `ImageError::InvalidRequest` (matches `mflux`).
+    Reject,
+}
+
+impl TurboGuidancePolicy {
+    pub fn from_params(params: &Value) -> Result<Self, CoreError> {
+        let Some(raw) = params.get("turbo_guidance_policy").and_then(Value::as_str) else {
+            return Ok(Self::WarnAndAllow);
+        };
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "warn_and_allow" | "allow" | "warn" => Ok(Self::WarnAndAllow),
+            "warn_and_disable" | "disable" | "clamp" => Ok(Self::WarnAndDisable),
+            "reject" | "strict" | "error" => Ok(Self::Reject),
+            other => Err(CoreError::InvalidConfig(format!(
+                "unknown turbo_guidance_policy `{other}`; expected \"warn_and_allow\", \"warn_and_disable\", or \"reject\""
+            ))),
         }
     }
 }
@@ -537,7 +726,16 @@ fn read_json_file<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<T, ImageE
 #[derive(Debug, Clone)]
 pub struct ImageRuntimeOptions {
     pub quantize: QuantizeOption,
+    pub compute_precision: ComputePrecision,
+    pub vae_precision: ComputePrecision,
     pub text_encoder_policy: TextEncoderPolicy,
+    /// Whether Qwen3-VL text encoder applies the final `self.norm` RMSNorm.
+    ///
+    /// Defaults to `false` (pre-final-norm features), aligned with official Diffusers,
+    /// ComfyUI, and `mflux` `QwenImage21Edit` (`VALIDATION.md:74`). Set `true` for legacy
+    /// `mflux` `text_mode = True` golden compatibility.
+    pub apply_final_norm: bool,
+    pub turbo_guidance_policy: TurboGuidancePolicy,
     pub default_width: u32,
     pub default_height: u32,
     pub default_steps: usize,
@@ -545,6 +743,16 @@ pub struct ImageRuntimeOptions {
     pub low_memory_vae: bool,
     pub prompt_cache_capacity: usize,
     pub max_in_flight: usize,
+    /// Optional FBCache first-block relative-L1 threshold (disabled by default for Turbo / `<= 8` steps).
+    pub step_cache_threshold: Option<f32>,
+    /// Optional TeaCache schedule reuse ratio in `(0, 1)`.
+    pub step_cache_ratio: Option<f32>,
+    /// Optional default CFG truncation fraction in `(0, 1]`.
+    pub cfg_end: Option<f32>,
+    /// Optional LoRA adapters baked offline into DiT linear weights at load time.
+    pub lora_specs: Vec<LoraSpec>,
+    /// Enable MLX graph compilation (`CompiledFn`) for DiT steps, gated residuals, and Euler updates.
+    pub compile_graphs: bool,
 }
 
 impl ImageRuntimeOptions {
@@ -553,8 +761,16 @@ impl ImageRuntimeOptions {
         hw: &HardwareProfile,
         is_turbo: bool,
     ) -> Result<Self, CoreError> {
-        let quantize = QuantizeOption::from_params(params)?;
+        let quantize = QuantizeOption::resolve(hw, params)?;
+        let compute_precision = ComputePrecision::resolve(hw, params)?;
+        let vae_precision = ComputePrecision::resolve_vae(params)?;
         let text_encoder_policy = TextEncoderPolicy::resolve(hw, params)?;
+        let apply_final_norm = params
+            .get("apply_final_norm")
+            .or_else(|| params.get("text_encoder_apply_final_norm"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let turbo_guidance_policy = TurboGuidancePolicy::from_params(params)?;
         let default_width = params
             .get("width")
             .and_then(Value::as_u64)
@@ -569,7 +785,11 @@ impl ImageRuntimeOptions {
             .get("steps")
             .and_then(Value::as_u64)
             .map(|v| (v as usize).max(1))
-            .unwrap_or(if is_turbo { 4 } else { 28 });
+            .unwrap_or(if is_turbo {
+                QWEN21_TURBO_DEFAULT_STEPS
+            } else {
+                28
+            });
         let default_guidance = params
             .get("guidance")
             .and_then(Value::as_f64)
@@ -589,10 +809,32 @@ impl ImageRuntimeOptions {
             .and_then(Value::as_u64)
             .map(|v| (v as usize).clamp(1, 4))
             .unwrap_or(1);
+        let step_cache_threshold = params
+            .get("step_cache_threshold")
+            .and_then(Value::as_f64)
+            .map(|v| v as f32);
+        let step_cache_ratio = params
+            .get("step_cache_ratio")
+            .or_else(|| params.get("teacache_ratio"))
+            .and_then(Value::as_f64)
+            .map(|v| v as f32);
+        let cfg_end = params
+            .get("cfg_end")
+            .and_then(Value::as_f64)
+            .map(|v| v as f32);
+        let lora_specs = parse_lora_specs(params)?;
+        let compile_graphs = params
+            .get("compile_graphs")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
 
         Ok(Self {
             quantize,
+            compute_precision,
+            vae_precision,
             text_encoder_policy,
+            apply_final_norm,
+            turbo_guidance_policy,
             default_width,
             default_height,
             default_steps,
@@ -600,8 +842,55 @@ impl ImageRuntimeOptions {
             low_memory_vae,
             prompt_cache_capacity,
             max_in_flight,
+            step_cache_threshold,
+            step_cache_ratio,
+            cfg_end,
+            lora_specs,
+            compile_graphs,
         })
     }
+}
+
+fn parse_lora_specs(params: &Value) -> Result<Vec<LoraSpec>, CoreError> {
+    let mut specs = Vec::new();
+    if let Some(path_str) = params.get("lora_path").and_then(Value::as_str)
+        && !path_str.trim().is_empty()
+    {
+        let scale = params
+            .get("lora_scale")
+            .and_then(Value::as_f64)
+            .map(|v| v as f32)
+            .unwrap_or(1.0);
+        if !scale.is_finite() {
+            return Err(CoreError::InvalidConfig("lora_scale must be finite".into()));
+        }
+        specs.push(LoraSpec::new(PathBuf::from(path_str.trim()), scale));
+    }
+    if let Some(paths_arr) = params.get("lora_paths").and_then(Value::as_array) {
+        let scales_arr = params.get("lora_scales").and_then(Value::as_array);
+        for (idx, p_val) in paths_arr.iter().enumerate() {
+            let Some(p_str) = p_val.as_str() else {
+                return Err(CoreError::InvalidConfig(format!(
+                    "lora_paths[{idx}] must be a string"
+                )));
+            };
+            if p_str.trim().is_empty() {
+                continue;
+            }
+            let scale = scales_arr
+                .and_then(|arr| arr.get(idx))
+                .and_then(Value::as_f64)
+                .map(|v| v as f32)
+                .unwrap_or(1.0);
+            if !scale.is_finite() {
+                return Err(CoreError::InvalidConfig(format!(
+                    "lora_scales[{idx}] must be finite"
+                )));
+            }
+            specs.push(LoraSpec::new(PathBuf::from(p_str.trim()), scale));
+        }
+    }
+    Ok(specs)
 }
 
 /// Static node IDs inside [`build_image_graph_spec`].
@@ -682,6 +971,7 @@ pub fn build_image_graph_spec(model_id: &str, num_layers: usize) -> ModelGraphSp
 /// - `text_encoder/` Qwen3-VL-8B language model (excluding unused `visual.*` & `lm_head`):
 ///   14.10 GiB pure LM BF16 (~15.8 GiB full unquantized budget per spec §6.2; NEVER quantized).
 const DIT_Q4_BYTES: u64 = 3_950 * MIB;
+const DIT_Q6_BYTES: u64 = 5_650 * MIB;
 const DIT_Q8_BYTES: u64 = 7_300 * MIB;
 const DIT_BF16_BYTES: u64 = 13_600 * MIB;
 const VAE_RESIDENT_BYTES: u64 = 700 * MIB;
@@ -690,7 +980,8 @@ const TEXT_ENC_BF16_RESIDENT_BYTES: u64 = 15_800 * MIB;
 /// Single-layer SSD streaming footprint: `embed_tokens` (~1.16 GiB) + 1 active decoder layer (~0.36 GiB).
 const TEXT_ENC_STREAM_WORKING_BYTES: u64 = 1_550 * MIB;
 
-/// Normalizes a spatial dimension to `[64, 4096]` aligned down to a multiple of `16`.
+/// Normalizes a spatial dimension to `[64, 4096]` aligned down to a multiple of `32`
+/// (matching `3rd/mflux/.../qwen_image21_latent_creator.py:25-26` where `target_tokens % 4 == 0`).
 pub const fn normalize_image_dimension(raw: u32) -> u32 {
     let clamped = if raw < 64 {
         64
@@ -699,7 +990,7 @@ pub const fn normalize_image_dimension(raw: u32) -> u32 {
     } else {
         raw
     };
-    (clamped / 16) * 16
+    (clamped / 32) * 32
 }
 
 /// Estimates peak runtime workspace bytes (attention/MLP activations + strip-decoded VAE buffers)
@@ -783,11 +1074,12 @@ impl ImageFactory {
         params: &Value,
         hw: &HardwareProfile,
     ) -> Result<ImageBudgetPlan, CoreError> {
-        let quantize = QuantizeOption::from_params(params)?;
+        let quantize = QuantizeOption::resolve(hw, params)?;
         let text_encoder_policy = TextEncoderPolicy::resolve(hw, params)?;
 
         let dit_bytes = match quantize {
             QuantizeOption::Q4 => DIT_Q4_BYTES,
+            QuantizeOption::Q6 => DIT_Q6_BYTES,
             QuantizeOption::Q8 => DIT_Q8_BYTES,
             QuantizeOption::None => DIT_BF16_BYTES,
         };

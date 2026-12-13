@@ -2,10 +2,12 @@ use std::f32::consts::PI;
 use std::path::Path;
 
 use rumlx_audio_io::{
-    AudioIoError, MelConfig, WavStreamHeader, compute_log_mel_spectrogram, decode_audio_bytes,
+    AudioIoError, CohereMelExtractor, MelConfig, MonoResampler, ResamplerKind, WavStreamHeader,
+    cohere_hann_window, cohere_mel_filterbank_f32, compute_log_mel_spectrogram, decode_audio_bytes,
     decode_audio_bytes_mono_bounded, decode_to_mono_resampled_bounded, encode_pcm16_chunk,
-    encode_wav_pcm16, encode_wav_pcm16_with_channels, into_resampled_mono,
-    probe_audio_mono_sample_count_bounded, resample_mono, to_mono,
+    encode_wav_pcm16, encode_wav_pcm16_with_channels, expected_resampled_len, into_resampled_mono,
+    is_rational_fft_fast_path, padded_hann_window, probe_audio_mono_sample_count_bounded,
+    resample_mono, slaney_mel_filterbank_f32, to_mono,
 };
 
 fn generate_sine(freq_hz: f32, sample_rate: u32, duration_secs: f32, amp: f32) -> Vec<f32> {
@@ -587,4 +589,393 @@ fn test_into_resampled_mono_zero_copy_and_target_bounded_decode() {
         decode_to_mono_resampled_bounded(&one_sec_48k_wav, Some("wav"), 44_100, 44_100, 132_300)
             .expect("1.0s @ 48 kHz bounded decode+resample must succeed");
     assert_eq!(resampled_44k.len(), 44_100);
+}
+
+#[test]
+fn test_cohere_mel_extractor_parity_exports_and_concurrency() {
+    // 1. Verify exported GPU-ready Hann window and Slaney mel filterbank matrices.
+    let win = cohere_hann_window();
+    assert_eq!(win.len(), 512);
+    assert!(std::ptr::eq(
+        win.as_ptr(),
+        CohereMelExtractor::global_default().hann_window().as_ptr()
+    ));
+    assert_eq!(win, padded_hann_window(400, 512).as_slice());
+    assert!(win[..56].iter().all(|&v| v == 0.0));
+    assert!(win[456..].iter().all(|&v| v == 0.0));
+    assert!((win[256] - 1.0).abs() < 1e-4, "Hann peak should be ~1.0");
+    for i in 0..256 {
+        assert!(
+            (win[i] - win[511 - i]).abs() < 1e-6,
+            "padded Hann window must be symmetric at {i}"
+        );
+    }
+
+    let fb = cohere_mel_filterbank_f32();
+    assert_eq!(fb.len(), 128 * 257);
+    assert!(std::ptr::eq(
+        fb.as_ptr(),
+        CohereMelExtractor::global_default()
+            .mel_filterbank_f32()
+            .as_ptr()
+    ));
+    let cfg = MelConfig::cohere_asr_v2();
+    assert_eq!(fb, slaney_mel_filterbank_f32(&cfg).as_slice());
+    assert!(fb.iter().all(|&v| v.is_finite() && v >= 0.0));
+    for m in 0..128 {
+        let row_sum: f32 = fb[m * 257..(m + 1) * 257].iter().sum();
+        assert!(row_sum > 0.0, "mel bin {m} filterbank row must be non-zero");
+    }
+
+    // 2. Verify CohereMelExtractor (extract / extract_mut / extract_into) and global
+    //    compute_log_mel_spectrogram match an independent uncached reference implementation
+    //    (original pre-optimization algorithm) within < 1e-6 across chirp, silence, and real speech.
+    fn reference_uncached_cohere_log_mel(mono_16k: &[f32], cfg: &MelConfig) -> (Vec<f32>, usize, usize) {
+        use rustfft::FftPlanner;
+        use rustfft::num_complex::Complex;
+        use std::f64::consts::PI as PI64;
+
+        let seq_len = mono_16k.len() / cfg.hop_length;
+        if seq_len == 0 {
+            return (Vec::new(), 0, cfg.n_mels);
+        }
+        let n = mono_16k.len();
+        let mut pre = Vec::with_capacity(n);
+        if cfg.dither > 0.0 {
+            let mut state = (n as u64).wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut next_u = || -> f64 {
+                let mut z = state;
+                state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+                z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                let v = ((z ^ (z >> 31)) >> 11) as f64 + 0.5;
+                v / ((1u64 << 53) as f64)
+            };
+            let dither_f64 = f64::from(cfg.dither);
+            let mut i = 0usize;
+            while i < n {
+                let u1 = next_u();
+                let u2 = next_u();
+                let r = (-2.0 * u1.ln()).sqrt();
+                let theta = 2.0 * PI64 * u2;
+                pre.push(mono_16k[i] + (r * theta.cos() * dither_f64) as f32);
+                i += 1;
+                if i < n {
+                    pre.push(mono_16k[i] + (r * theta.sin() * dither_f64) as f32);
+                    i += 1;
+                }
+            }
+        } else {
+            pre.extend_from_slice(mono_16k);
+        }
+        if cfg.preemph > 0.0 && n > 1 {
+            let mut prev = pre[0];
+            for s in pre.iter_mut().skip(1) {
+                let cur = *s;
+                *s = cur - cfg.preemph * prev;
+                prev = cur;
+            }
+        }
+
+        let window = padded_hann_window(cfg.win_length, cfg.n_fft);
+        let fb_dense = slaney_mel_filterbank_f32(cfg);
+        let pad = cfg.n_fft / 2;
+        let n_freqs = cfg.n_fft / 2 + 1;
+        let mut planner = FftPlanner::<f32>::new();
+        let fft = planner.plan_fft_forward(cfg.n_fft);
+        let mut fft_buf = vec![Complex::new(0.0_f32, 0.0_f32); cfg.n_fft];
+        let mut scratch = vec![Complex::new(0.0_f32, 0.0_f32); fft.get_inplace_scratch_len()];
+        let mut power = vec![0.0_f32; n_freqs];
+        let mut mel_mt = vec![0.0_f32; cfg.n_mels * seq_len];
+
+        for t in 0..seq_len {
+            let frame_start = t * cfg.hop_length;
+            for (k, (&win_w, slot)) in window.iter().zip(fft_buf.iter_mut()).enumerate() {
+                let padded_idx = frame_start + k;
+                let sample = if padded_idx >= pad && padded_idx < pad + n {
+                    pre[padded_idx - pad]
+                } else {
+                    0.0_f32
+                };
+                *slot = Complex::new(sample * win_w, 0.0_f32);
+            }
+            fft.process_with_scratch(&mut fft_buf, &mut scratch);
+            for (p, c) in power.iter_mut().zip(fft_buf.iter().take(n_freqs)) {
+                *p = c.re * c.re + c.im * c.im;
+            }
+            for m in 0..cfg.n_mels {
+                let row = &fb_dense[m * n_freqs..(m + 1) * n_freqs];
+                let mut acc = 0.0_f32;
+                for (&w, &p) in row.iter().zip(power.iter()) {
+                    acc += w * p;
+                }
+                mel_mt[m * seq_len + t] = (acc + 1.0_f32 / 16_777_216.0).ln();
+            }
+        }
+
+        let mut out = vec![0.0_f32; seq_len * cfg.n_mels];
+        for m in 0..cfg.n_mels {
+            let row = &mel_mt[m * seq_len..(m + 1) * seq_len];
+            let mean = row.iter().map(|&v| f64::from(v)).sum::<f64>() / (seq_len as f64);
+            let var = if seq_len > 1 {
+                row.iter()
+                    .map(|&v| {
+                        let d = f64::from(v) - mean;
+                        d * d
+                    })
+                    .sum::<f64>()
+                    / ((seq_len - 1) as f64)
+            } else {
+                0.0
+            };
+            let denom = var.sqrt() + 1e-5;
+            for (t, &v) in row.iter().enumerate() {
+                out[t * cfg.n_mels + m] = ((f64::from(v) - mean) / denom) as f32;
+            }
+        }
+        (out, seq_len, cfg.n_mels)
+    }
+
+    let chirp: Vec<f32> = (0..16_000usize)
+        .map(|i| {
+            let t = i as f32 / 16_000.0;
+            0.5 * (2.0 * PI * (200.0 * t + 1900.0 * t * t)).sin()
+        })
+        .collect();
+
+    let (orig_ref_mel, orig_frames, orig_bins) = reference_uncached_cohere_log_mel(&chirp, &cfg);
+    let (ref_mel, ref_frames, ref_bins) = compute_log_mel_spectrogram(&chirp, &cfg);
+    assert_eq!((ref_frames, ref_bins), (orig_frames, orig_bins));
+
+    let mut extractor = CohereMelExtractor::cohere_asr_v2();
+    assert_eq!(extractor.n_freqs(), 257);
+    assert_eq!(extractor.fft().len(), 512);
+
+    let (shared_mel, f1, m1) = extractor.extract(&chirp);
+    let (mut_mel, f2, m2) = extractor.extract_mut(&chirp);
+    let mut into_mel = Vec::new();
+    let (f3, m3) = extractor.extract_into(&chirp, &mut into_mel);
+    // Second call reusing `into_mel` with a different length verifies proper resize/clear.
+    let (f4, m4) = extractor.extract_into(&chirp[..8_000], &mut into_mel);
+    assert_eq!((f4, m4), (50, 128));
+    assert_eq!(into_mel.len(), 50 * 128);
+    let (f5, m5) = extractor.extract_into(&chirp, &mut into_mel);
+
+    assert_eq!((f1, m1), (ref_frames, ref_bins));
+    assert_eq!((f2, m2), (ref_frames, ref_bins));
+    assert_eq!((f3, m3), (ref_frames, ref_bins));
+    assert_eq!((f5, m5), (ref_frames, ref_bins));
+
+    for (label, cand) in [
+        ("compute_log_mel_spectrogram", &ref_mel),
+        ("extract", &shared_mel),
+        ("extract_mut", &mut_mel),
+        ("extract_into", &into_mel),
+    ] {
+        let max_diff = orig_ref_mel
+            .iter()
+            .zip(cand.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            max_diff < 1e-6,
+            "CohereMelExtractor::{label} deviated from uncached reference: max_diff={max_diff}"
+        );
+    }
+
+    // Also verify dither=0.0 hits the fast layout path and matches the uncached reference < 1e-6.
+    let mut cfg_no_dither = cfg.clone();
+    cfg_no_dither.dither = 0.0;
+    let (orig_nd_mel, _, _) = reference_uncached_cohere_log_mel(&chirp, &cfg_no_dither);
+    let (mel_nd_global, _, _) = compute_log_mel_spectrogram(&chirp, &cfg_no_dither);
+    let mut ext_nd = CohereMelExtractor::new(cfg_no_dither);
+    let (mel_nd_local, _, _) = ext_nd.extract_mut(&chirp);
+    let nd_diff = orig_nd_mel
+        .iter()
+        .zip(mel_nd_global.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0_f32, f32::max);
+    assert!(nd_diff < 1e-6, "dither=0 global parity mismatch: {nd_diff}");
+    assert_eq!(mel_nd_global, mel_nd_local);
+
+    // Verify real speech (en_woman.wav resampled to 16kHz) matches uncached reference < 1e-6.
+    let wav_path = Path::new(
+        "/Volumes/DFBBDISK/ai/local/rumlx/3rd/mlx-audio/examples/voice_prompts/en_woman.wav",
+    );
+    if wav_path.exists() {
+        let bytes = std::fs::read(wav_path).expect("read en_woman.wav");
+        let decoded = decode_audio_bytes(&bytes, Some("wav")).expect("decode en_woman.wav");
+        let mono_16k = resample_mono(&to_mono(&decoded), decoded.sample_rate, 16_000).unwrap();
+        let (speech_ref, sf, sm) = reference_uncached_cohere_log_mel(&mono_16k, &cfg);
+        let (speech_opt, sf2, sm2) = extractor.extract_mut(&mono_16k);
+        assert_eq!((sf, sm), (sf2, sm2));
+        let speech_diff = speech_ref
+            .iter()
+            .zip(speech_opt.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        println!("[parity] en_woman.wav CohereMelExtractor vs uncached reference max_abs_diff = {speech_diff:.3e}");
+        assert!(
+            speech_diff < 1e-6,
+            "real speech CohereMelExtractor diff too high: {speech_diff}"
+        );
+    }
+
+    // Custom non-default MelConfig works cleanly through both compute_log_mel_spectrogram and CohereMelExtractor.
+    let custom_cfg = MelConfig {
+        sample_rate: 16_000,
+        n_fft: 256,
+        hop_length: 80,
+        win_length: 200,
+        n_mels: 64,
+        fmin: 0.0,
+        fmax: 8_000.0,
+        dither: 0.0,
+        preemph: 0.97,
+    };
+    let (c_fn, cf, cm) = compute_log_mel_spectrogram(&chirp, &custom_cfg);
+    let c_ext = CohereMelExtractor::new(custom_cfg);
+    let (c_ex, cf2, cm2) = c_ext.extract(&chirp);
+    assert_eq!((cf, cm), (200, 64));
+    assert_eq!((cf2, cm2), (200, 64));
+    assert_eq!(c_fn, c_ex);
+
+    // 3. Multi-threaded contention safety on global OnceLock extractor.
+    let chirp_arc = std::sync::Arc::new(chirp);
+    let ref_arc = std::sync::Arc::new(ref_mel);
+    let handles: Vec<_> = (0..4)
+        .map(|_| {
+            let input = std::sync::Arc::clone(&chirp_arc);
+            let expected = std::sync::Arc::clone(&ref_arc);
+            std::thread::spawn(move || {
+                for _ in 0..8 {
+                    let (got, frames, bins) =
+                        CohereMelExtractor::global_default().extract(&input);
+                    assert_eq!((frames, bins), (100, 128));
+                    let diff = got
+                        .iter()
+                        .zip(expected.iter())
+                        .map(|(a, b)| (a - b).abs())
+                        .fold(0.0_f32, f32::max);
+                    assert!(diff < 1e-6, "concurrent extract mismatch: {diff}");
+                }
+            })
+        })
+        .collect();
+    for h in handles {
+        h.join().expect("worker thread panicked");
+    }
+}
+
+#[test]
+fn test_rational_fft_fast_path_antialiasing_impulse_and_sinc_fallback() {
+    // 1. Verify rational fast-path dispatch table.
+    for &(from_hz, to_hz) in &[
+        (48_000u32, 16_000u32),
+        (44_100, 16_000),
+        (24_000, 16_000),
+        (32_000, 16_000),
+        (16_000, 44_100),
+        (24_000, 44_100),
+        (48_000, 44_100),
+        (44_100, 48_000),
+        (22_050, 16_000),
+        (8_000, 16_000),
+    ] {
+        assert!(
+            is_rational_fft_fast_path(from_hz, to_hz),
+            "expected {from_hz}->{to_hz} to use FftFixedInOut fast path"
+        );
+        let r = MonoResampler::new(from_hz, to_hz).expect("construct rational resampler");
+        assert_eq!(r.kind(), ResamplerKind::FftRational);
+        assert_eq!((r.from_hz(), r.to_hz()), (from_hz, to_hz));
+    }
+
+    assert!(!is_rational_fft_fast_path(16_000, 16_000));
+    assert_eq!(
+        MonoResampler::new(16_000, 16_000).unwrap().kind(),
+        ResamplerKind::Identity
+    );
+
+    assert!(!is_rational_fft_fast_path(44_101, 16_000));
+    let mut non_smooth = MonoResampler::new(44_101, 16_000).expect("construct sinc fallback");
+    assert_eq!(non_smooth.kind(), ResamplerKind::Sinc);
+
+    // 2. Anti-aliasing quality on 48kHz -> 16kHz:
+    //    1 kHz passband tone + 12 kHz stopband tone (would alias to 4 kHz without anti-aliasing).
+    let n = 48_000usize;
+    let two_tone: Vec<f32> = (0..n)
+        .map(|i| {
+            let t = i as f64 / 48_000.0;
+            (0.5 * (2.0 * std::f64::consts::PI * 1_000.0 * t).sin()
+                + 0.5 * (2.0 * std::f64::consts::PI * 12_000.0 * t).sin()) as f32
+        })
+        .collect();
+    let down_16k = resample_mono(&two_tone, 48_000, 16_000).expect("48k->16k anti-alias");
+    assert_eq!(down_16k.len(), 16_000);
+
+    // Evaluate DFT power on the steady-state interior [1000..15000].
+    let interior = &down_16k[1_000..15_000];
+    let passband_power = dft_bin_power(interior, 16_000.0, 1_000.0, interior.len());
+    let alias_power = dft_bin_power(interior, 16_000.0, 4_000.0, interior.len());
+    let rejection_db = 10.0 * (passband_power / alias_power.max(1e-30)).log10();
+    println!("[anti-alias] 48k->16k 12kHz->4kHz rejection = {rejection_db:.1} dB");
+    assert!(
+        rejection_db > 80.0,
+        "expected > 80 dB stopband rejection, got {rejection_db:.1} dB"
+    );
+
+    // 3. Impulse group-delay alignment check for FftRational and Sinc.
+    let mut impulse_48k = vec![0.0_f32; 48_000];
+    impulse_48k[24_000] = 1.0;
+    let fft_imp = resample_mono(&impulse_48k, 48_000, 16_000).unwrap();
+    let fft_peak_idx = fft_imp
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1.abs().total_cmp(&b.1.abs()))
+        .unwrap()
+        .0;
+    println!("[impulse] 48k->16k FftRational peak at {fft_peak_idx} (expected 8000)");
+    assert_eq!(fft_peak_idx, 8_000);
+
+    let mut sinc_r = MonoResampler::new_sinc(48_000, 16_000).unwrap();
+    let sinc_imp = sinc_r.resample(&impulse_48k).unwrap();
+    let sinc_peak_idx = sinc_imp
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1.abs().total_cmp(&b.1.abs()))
+        .unwrap()
+        .0;
+    println!("[impulse] 48k->16k Sinc peak at {sinc_peak_idx} (expected ~8000)");
+    assert!(
+        (sinc_peak_idx as isize - 8_000).abs() <= 1,
+        "Sinc impulse peak drifted: got {sinc_peak_idx}, expected ~8000"
+    );
+
+    // 4. Non-smooth Sinc fallback accuracy check (44101 -> 16000).
+    let sig_odd = generate_sine(440.0, 44_101, 0.5, 0.7);
+    let out_odd = non_smooth.resample(&sig_odd).expect("44101->16000");
+    assert_eq!(
+        out_odd.len(),
+        expected_resampled_len(sig_odd.len(), 44_101, 16_000)
+    );
+    assert!(out_odd.iter().all(|v| v.is_finite()));
+    let odd_peak = dominant_frequency_hz(&out_odd, 16_000, 200.0, 1_000.0);
+    assert!(
+        (odd_peak - 440.0).abs() <= 2.0,
+        "44101->16000 peak mismatch: got {odd_peak} Hz"
+    );
+
+    // 5. Repeated MonoResampler reuse resets state cleanly (no leakage from prior utterance).
+    let mut r = MonoResampler::new(48_000, 16_000).unwrap();
+    let loud = generate_sine(440.0, 48_000, 0.25, 0.9);
+    let silence = vec![0.0_f32; 12_000];
+    let first = r.resample(&loud).unwrap();
+    let quiet = r.resample(&silence).unwrap();
+    let second = r.resample(&loud).unwrap();
+    assert!(
+        quiet.iter().all(|&v| v == 0.0),
+        "resampler leaked non-zero state into subsequent silence"
+    );
+    assert_eq!(first, second, "resampler output must be deterministic across resets");
 }

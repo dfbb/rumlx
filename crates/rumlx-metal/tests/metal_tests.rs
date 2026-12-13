@@ -6,14 +6,32 @@ use std::sync::Arc;
 
 use half::{bf16, f16};
 use rumlx_metal::{
-    AvMp4Writer, BASE_METALLIB_BYTES, Conv2dConfig, DEFAULT_HADAMARD_SEED, GemmEpilogue,
-    GemmOutputDtype, HadamardInputDtype, HadamardQuantMode, LoraTensorPatch, MetalContext,
-    NAX_METALLIB_BYTES, SafetensorsIndex, SsdBlockStreamer, VsaTilePlan, base_metallib_sha256,
-    bf16_vae_ops, flash_attention_dense_bf16, flash_attention_dense_f16, flash_attention_dense_f32,
-    gemm_fp16_mps, gemm_w4a8_nax, gemm_w8a8_nax, hadamard_rotate_quant_i8,
-    hadamard_rotate_weights_i4, hadamard_rotate_weights_i8, nax_metallib_sha256, probe_metal_device,
-    probe_mp4, rope_f16, rope_f32, vsa_attention_forward, vsa_attention_forward_bf16,
-    vsa_attention_forward_f16,
+    AvMp4Writer, BASE_METALLIB_BYTES, Conv2dConfig, DEFAULT_HADAMARD_SEED, FragmentLayout,
+    GateResAdalnConfig, GemmEpilogue, GemmOutputDtype, HadamardInputDtype, HadamardQuantMode,
+    LoraTensorPatch, MetalBuffer, MetalBufferPool, MetalContext, NAX_METALLIB_BYTES,
+    PurgeableState, SafetensorsIndex, SsdBlockStreamer, StorageMode, StreamerConfig,
+    VsaAttentionDtype,
+    VsaScratch, VsaTilePlan, W8A8NaxTile, audio_add_scaled_f32, audio_alias_free_snake_f32,
+    audio_causal_conv1d_im2col_f32, audio_clip_f32, audio_conv_transpose1d_col2im_f32,
+    audio_snake_beta_f32, base_metallib_sha256, bf16_vae_ops, cast_f32_to_bf16,
+    causal_gqa_attention_bf16, causal_gqa_attention_f16, fc1_swiglu_hadamard_q8_nax,
+    fc1_swiglu_int8, flash_attention_dense_bf16, flash_attention_dense_f16,
+    flash_attention_dense_f32, flash_attention_dense_m31, flash_attention_dense_qk8,
+    fwht_256_inplace, gate_residual_adaln_hadamard_q8, gated_residual_bf16, gated_residual_f16,
+    gated_residual_f32, gelu_approx_bf16, gelu_approx_f16, gelu_approx_f32, gemm_bf16_nax_typed,
+    gemm_fp16_mps, gemm_fp16_to_f32_mps, gemm_w4a8_nax, gemm_w4a8_nax_typed, gemm_w8a8_nax,
+    gemm_w8a8_nax_splitk, gemm_w8a8_nax_with_tile, hadamard_quantize_weights_i8_gpu,
+    hadamard_rotate_quant_i8, hadamard_rotate_weights_bf16_i8, hadamard_rotate_weights_i4,
+    hadamard_rotate_weights_i8, hadamard_sign, layernorm_silu_bf16, layernorm_silu_f16,
+    layernorm_silu_f32, nax_metallib_sha256, probe_metal_device, probe_mp4,
+    qkv_int8_split_qknorm_rope, qkv_split_rope_vit, quantize_qk_int8, quantize_weights_i4_gpu,
+    recommended_split_k, rgb_f32_to_nv12_buf, rms_norm_f16, rms_norm_f32_to_bf16,
+    rms_norm_f32_to_f16, rope_f16, rope_f32, swiglu_f16, swiglu_f32_to_bf16, swiglu_f32_to_f16,
+    swiglu_split_bf16, swiglu_split_f16, swiglu_split_f32_to_bf16, swiglu_split_f32_to_f16,
+    video_blend_tile_f32, video_temporal_crossfade_f32, video_unpatchify_bf16,
+    video_unpatchify_f16, video_unpatchify_f32, vsa_attention_forward,
+    vsa_attention_forward_bf16, vsa_attention_forward_f16, vsa_attention_forward_head_major,
+    vsa_attention_forward_m31, vsa_attention_forward_qk8,
 };
 
 const GIB: u64 = 1024 * 1024 * 1024;
@@ -1369,4 +1387,1815 @@ fn test_ssd_block_streamer_no_eviction_race_or_thrashing() {
         "3 passes of {num_layers} blocks should load between {num_layers} and {} times, got {loads3}",
         num_layers * 3
     );
+}
+
+// ============================================================================
+// Wave A Optimization Verification & M5 Max Micro-Benchmarks
+// ============================================================================
+
+#[test]
+fn test_fragment_layout_buffer_pool_purgeable_and_mmap_nocopy() {
+    let ctx = MetalContext::new().expect("MetalContext::new failed");
+    assert!(ctx.has_metal4_nax());
+    assert!(ctx.has_nax_library());
+    assert_eq!(
+        ctx.fragment_layout(),
+        FragmentLayout::Consecutive,
+        "M5 Max must probe FragmentLayout::Consecutive"
+    );
+
+    // 1. MetalBufferPool bucketing, reuse, volatile marking, and purge.
+    let pool = MetalBufferPool::new(&ctx, 64 * 1024 * 1024);
+    {
+        let b1 = pool
+            .acquire_pooled(100_000, StorageMode::Shared)
+            .expect("acquire_pooled shared 1");
+        assert!(b1.capacity_bytes() >= 100_000);
+        let b2 = pool
+            .acquire_pooled(200_000, StorageMode::Private)
+            .expect("acquire_pooled private 1");
+        assert!(b2.capacity_bytes() >= 200_000);
+    } // returned to pool
+    let stats_after_return = pool.stats();
+    assert_eq!(stats_after_return.allocations, 2);
+    assert_eq!(stats_after_return.pooled_count, 2);
+
+    {
+        // Both 100_000 and 105_000 map to the exact same 1/4-octave bucket (114_688 bytes).
+        let b1_reuse = pool
+            .acquire_pooled(105_000, StorageMode::Shared)
+            .expect("acquire_pooled shared 2");
+        assert!(b1_reuse.capacity_bytes() >= 105_000);
+    }
+    let stats_after_hit = pool.stats();
+    assert_eq!(stats_after_hit.reuses, 1, "expected pool reuse on same bucket");
+    assert_eq!(stats_after_hit.allocations, 2, "must not re-allocate on hit");
+
+    pool.mark_all_volatile();
+    {
+        // Re-acquiring restores NonVolatile automatically (or re-allocates if OS evicted).
+        let mut b = pool
+            .acquire_pooled(105_000, StorageMode::Shared)
+            .expect("re-acquire after volatile");
+        b.as_mut_slice::<u32>().unwrap()[0] = 0xDEAD_BEEF;
+        assert_eq!(b.as_slice::<u32>().unwrap()[0], 0xDEAD_BEEF);
+    }
+    pool.clear();
+    assert_eq!(pool.stats().pooled_count, 0);
+
+    // 2. Direct set_purgeable_state on MetalBuffer.
+    let buf = ctx.alloc_shared(16384).unwrap();
+    let prev = buf.set_purgeable_state(PurgeableState::Volatile);
+    assert_eq!(prev, PurgeableState::NonVolatile);
+    let prev2 = buf.set_purgeable_state(PurgeableState::NonVolatile);
+    assert!(prev2 == PurgeableState::Volatile || prev2 == PurgeableState::Empty);
+
+    // 3. Zero-copy read-only mmap -> MetalBuffer (`new_buffer_mmap_nocopy`) read directly by GPU!
+    let tmp = tempfile::tempdir().unwrap();
+    let mmap_path = tmp.path().join("weights_mmap.bin");
+    let count = 4096usize;
+    let src_f32: Vec<f32> = (0..count).map(|i| (i as f32) * 0.01 - 20.0).collect();
+    fs::write(&mmap_path, bytemuck::cast_slice(&src_f32)).unwrap();
+
+    let mmap_file = fs::File::open(&mmap_path).unwrap();
+    let mut mmap_buf = MetalBuffer::from_mmap_file(&ctx, &mmap_file, count * 4)
+        .expect("from_mmap_file failed");
+    assert!(mmap_buf.is_read_only());
+    assert!(mmap_buf.as_mut_slice::<f32>().is_err(), "read-only mmap must reject mut slice");
+    assert_eq!(mmap_buf.as_slice::<f32>().unwrap(), &src_f32[..]);
+
+    // Execute a GPU compute kernel reading directly from the zero-copy mmap buffer.
+    let dst_bf16 = ctx.alloc_shared(count * 2).unwrap();
+    let mut stream = ctx.new_stream().unwrap();
+    cast_f32_to_bf16(&mut stream, &mmap_buf, &dst_bf16, count).unwrap();
+    stream.sync().unwrap();
+    let got = dst_bf16.as_slice::<bf16>().unwrap();
+    for (i, (&g, &e)) in got.iter().zip(src_f32.iter()).enumerate() {
+        assert_eq!(g, bf16::from_f32(e), "mmap zero-copy GPU cast mismatch at {i}");
+    }
+}
+
+#[test]
+fn test_ssd_block_streamer_lockfree_overlap_and_gpu_async_release() {
+    let ctx = MetalContext::new().expect("MetalContext::new failed");
+    let tmp = tempfile::tempdir().unwrap();
+
+    // 6 blocks × 4 tensors × 2 MiB = 48 MiB total -> exercises 8-thread parallel pread + 3-slot ring.
+    let num_blocks = 6usize;
+    let tensor_bytes = 2 * 1024 * 1024usize;
+    let mut tensors = Vec::new();
+    let mut checksums = Vec::new();
+    for b in 0..num_blocks {
+        let mut block_sum = 0u64;
+        for t in 0..4 {
+            let key = format!("model.language_model.layers.{b}.mlp.w{t}.weight");
+            let mut payload = vec![0u8; tensor_bytes];
+            for (i, byte) in payload.iter_mut().enumerate() {
+                let v = ((b * 131 + t * 17 + i) & 0xFF) as u8;
+                *byte = v;
+                block_sum = block_sum.wrapping_add(v as u64);
+            }
+            tensors.push((key, "BF16", vec![1024, 1024], payload));
+        }
+        checksums.push(block_sum);
+    }
+    let refs: Vec<(&str, &str, Vec<usize>, Vec<u8>)> = tensors
+        .iter()
+        .map(|(k, dt, sh, b)| (k.as_str(), *dt, sh.clone(), b.clone()))
+        .collect();
+    let shard = tmp.path().join("parallel_pread.safetensors");
+    write_synthetic_safetensors(&shard, &refs);
+
+    let index = Arc::new(SafetensorsIndex::open_dir(tmp.path()).unwrap());
+    let blocks = index.qwen3_vl_text_encoder_blocks(Some(num_blocks));
+    assert_eq!(blocks.len(), num_blocks);
+
+    let cfg = StreamerConfig {
+        ring_slots: 3,
+        io_threads: 8,
+        read_chunk_bytes: 1024 * 1024,
+        block_loras: HashMap::new(),
+    };
+    let streamer = SsdBlockStreamer::with_config(&ctx, index, blocks, cfg).unwrap();
+    assert_eq!(streamer.num_slots(), 3);
+    assert_eq!(streamer.io_threads(), 8);
+
+    // Proof of 100% lock-free overlap: while `with_slot` holds block 0, background IO loads blocks 1 & 2!
+    streamer.prefetch(0).unwrap();
+    let g0 = streamer.acquire(0).unwrap();
+    let overlapped_loads = g0.with_slot(|_buf, _views, _lora| {
+        streamer.prefetch(1).unwrap();
+        streamer.prefetch(2).unwrap();
+        let start = std::time::Instant::now();
+        while streamer.blocks_loaded_count() < 3 && start.elapsed().as_millis() < 2000 {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        streamer.blocks_loaded_count()
+    });
+    assert!(
+        overlapped_loads >= 3,
+        "background IO must complete blocks 1 & 2 WHILE with_slot holds block 0 (got {overlapped_loads})"
+    );
+
+    // Test async GPU completion release (`release_after_stream`) with zero host sync inside loop!
+    let mut stream = ctx.new_stream().unwrap();
+    let scratch_out = ctx.alloc_shared(4096).unwrap();
+    cast_f32_to_bf16(&mut stream, g0.buffer(), &scratch_out, 1024).unwrap();
+    g0.release_after_stream(&mut stream, true).unwrap();
+
+    // Stream remaining blocks with 3-slot lookahead & verify exact byte integrity + throughput.
+    let t0 = std::time::Instant::now();
+    for (b, &expected_sum) in checksums.iter().enumerate().take(num_blocks).skip(1) {
+        if b + 2 < num_blocks {
+            streamer.prefetch(b + 2).unwrap();
+        }
+        let g = streamer.acquire(b).unwrap();
+        let mut sum = 0u64;
+        for t in 0..4 {
+            let key = format!("model.language_model.layers.{b}.mlp.w{t}.weight");
+            let view = g.tensor(&key).unwrap();
+            let bytes =
+                &g.buffer().as_slice::<u8>().unwrap()[view.byte_offset..view.byte_offset + view.byte_len];
+            for &byte in bytes {
+                sum = sum.wrapping_add(byte as u64);
+            }
+        }
+        assert_eq!(sum, expected_sum, "block {b} parallel pread checksum mismatch");
+        g.release_after_stream(&mut stream, true).unwrap();
+    }
+    stream.sync().unwrap();
+    let dt = t0.elapsed().as_secs_f64();
+    let mb = ((num_blocks - 1) * 4 * tensor_bytes) as f64 / (1024.0 * 1024.0);
+    println!(
+        "SsdBlockStreamer 3-slot 8-thread lock-free pread: {mb:.1} MiB in {:.2} ms ({:.1} MiB/s), overlap_loads={overlapped_loads}",
+        dt * 1e3,
+        mb / dt
+    );
+}
+
+#[test]
+fn test_gpu_offline_weight_quant_i8_i4_accuracy_and_speedup() {
+    let ctx = MetalContext::new().expect("MetalContext::new failed");
+    let mut stream = ctx.new_stream().unwrap();
+    let mut rng = Rng::new(0x1122_3344);
+
+    // 1. Accuracy check: GPU I8 & I4 (per-row and G=128) vs CPU reference.
+    let (n, k) = (256usize, 1024usize);
+    let w_f32: Vec<f32> = (0..n * k).map(|_| rng.next_f32() * 1.3).collect();
+    let w_bf16: Vec<bf16> = w_f32.iter().map(|&v| bf16::from_f32(v)).collect();
+
+    let cpu_i8 = hadamard_rotate_weights_bf16_i8(&w_bf16, n, k, DEFAULT_HADAMARD_SEED).unwrap();
+    let cpu_i4_row = hadamard_rotate_weights_i4(&w_f32, n, k, 0, DEFAULT_HADAMARD_SEED).unwrap();
+    let cpu_i4_g128 = hadamard_rotate_weights_i4(&w_f32, n, k, 128, DEFAULT_HADAMARD_SEED).unwrap();
+
+    let w_f32_buf = ctx.buffer_from_slice(&w_f32).unwrap();
+    let w_bf16_buf = ctx.buffer_from_slice(&w_bf16).unwrap();
+    let out_i8 = ctx.alloc_shared(n * k).unwrap();
+    let out_s8 = ctx.alloc_shared(n * 4).unwrap();
+    let out_i4_r = ctx.alloc_shared(n * (k / 2)).unwrap();
+    let out_s4_r = ctx.alloc_shared(n * 4).unwrap();
+    let out_i4_g = ctx.alloc_shared(n * (k / 2)).unwrap();
+    let out_s4_g = ctx.alloc_shared((k / 128) * n * 4).unwrap();
+
+    hadamard_quantize_weights_i8_gpu(
+        &mut stream,
+        &w_bf16_buf,
+        HadamardInputDtype::Bf16,
+        &out_i8,
+        &out_s8,
+        n,
+        k,
+        DEFAULT_HADAMARD_SEED,
+    )
+    .unwrap();
+    quantize_weights_i4_gpu(
+        &mut stream,
+        &w_f32_buf,
+        HadamardInputDtype::F32,
+        &out_i4_r,
+        &out_s4_r,
+        n,
+        k,
+        0,
+        DEFAULT_HADAMARD_SEED,
+    )
+    .unwrap();
+    quantize_weights_i4_gpu(
+        &mut stream,
+        &w_f32_buf,
+        HadamardInputDtype::F32,
+        &out_i4_g,
+        &out_s4_g,
+        n,
+        k,
+        128,
+        DEFAULT_HADAMARD_SEED,
+    )
+    .unwrap();
+    stream.sync().unwrap();
+
+    let gpu_s8 = out_s8.as_slice::<f32>().unwrap();
+    let gpu_i8 = out_i8.as_slice::<i8>().unwrap();
+    let max_s8_rel = gpu_s8
+        .iter()
+        .zip(cpu_i8.scales.iter())
+        .fold(0.0f32, |m, (a, b)| m.max((a - b).abs() / b.abs().max(1e-6)));
+    let max_i8_diff = gpu_i8
+        .iter()
+        .zip(cpu_i8.data.iter())
+        .fold(0i32, |m, (&a, &b)| m.max((a as i32 - b as i32).abs()));
+    assert!(max_s8_rel < 1e-4, "GPU I8 scale rel diff {max_s8_rel}");
+    assert!(max_i8_diff <= 1, "GPU I8 quant diff {max_i8_diff} > 1");
+
+    let gpu_s4_r = out_s4_r.as_slice::<f32>().unwrap();
+    let max_s4r_rel = gpu_s4_r
+        .iter()
+        .zip(cpu_i4_row.scales.iter())
+        .fold(0.0f32, |m, (a, b)| m.max((a - b).abs() / b.abs().max(1e-6)));
+    assert!(max_s4r_rel < 1e-4, "GPU I4 per-row scale rel diff {max_s4r_rel}");
+
+    let gpu_s4_g = out_s4_g.as_slice::<f32>().unwrap();
+    let max_s4g_rel = gpu_s4_g
+        .iter()
+        .zip(cpu_i4_g128.scales.iter())
+        .fold(0.0f32, |m, (a, b)| m.max((a - b).abs() / b.abs().max(1e-6)));
+    assert!(max_s4g_rel < 1e-4, "GPU I4 G128 scale rel diff {max_s4g_rel}");
+    let gpu_i4_g = out_i4_g.as_slice::<u8>().unwrap();
+    let mut max_nib_diff = 0i32;
+    for (&gb, &cb) in gpu_i4_g.iter().zip(cpu_i4_g128.packed.iter()) {
+        let g_lo = ((gb as i8) << 4) >> 4;
+        let c_lo = ((cb as i8) << 4) >> 4;
+        let g_hi = (gb as i8) >> 4;
+        let c_hi = (cb as i8) >> 4;
+        max_nib_diff = max_nib_diff
+            .max((g_lo as i32 - c_lo as i32).abs())
+            .max((g_hi as i32 - c_hi as i32).abs());
+    }
+    assert!(max_nib_diff <= 1, "GPU I4 G128 nibble diff {max_nib_diff} > 1");
+
+    // 2. Micro-benchmark: GPU vs CPU offline quantization on `[4096, 5376]` BF16 weight (~42 MiB).
+    let (bn, bk) = (4096usize, 5376usize);
+    let bw: Vec<bf16> = (0..bn * bk).map(|i| bf16::from_f32(((i % 97) as f32 - 48.0) * 0.02)).collect();
+    let t_cpu0 = std::time::Instant::now();
+    let _ = hadamard_rotate_weights_bf16_i8(&bw, bn, bk, DEFAULT_HADAMARD_SEED).unwrap();
+    let cpu_ms = t_cpu0.elapsed().as_secs_f64() * 1e3;
+
+    let bw_buf = ctx.buffer_from_slice(&bw).unwrap();
+    let bi8 = ctx.alloc_private(bn * bk).unwrap();
+    let bs8 = ctx.alloc_private(bn * 4).unwrap();
+    // Warmup
+    hadamard_quantize_weights_i8_gpu(
+        &mut stream,
+        &bw_buf,
+        HadamardInputDtype::Bf16,
+        &bi8,
+        &bs8,
+        bn,
+        bk,
+        DEFAULT_HADAMARD_SEED,
+    )
+    .unwrap();
+    stream.sync().unwrap();
+    let iters = 5usize;
+    let t_gpu0 = std::time::Instant::now();
+    for _ in 0..iters {
+        hadamard_quantize_weights_i8_gpu(
+            &mut stream,
+            &bw_buf,
+            HadamardInputDtype::Bf16,
+            &bi8,
+            &bs8,
+            bn,
+            bk,
+            DEFAULT_HADAMARD_SEED,
+        )
+        .unwrap();
+    }
+    stream.sync().unwrap();
+    let gpu_ms = t_gpu0.elapsed().as_secs_f64() * 1e3 / iters as f64;
+    let gb_per_s = ((bn * bk * 2) as f64 / 1e9) / (gpu_ms * 1e-3);
+    println!(
+        "Offline Weight Hadamard+I8 Quant [4096x5376 BF16]: CPU={cpu_ms:.2} ms vs GPU={gpu_ms:.2} ms ({:.1}x speedup, {gb_per_s:.1} GB/s)",
+        cpu_ms / gpu_ms
+    );
+}
+
+#[test]
+fn test_nax_gemm_adaptive_tiles_splitk_lora_w4a8_and_mps_cached_perf() {
+    let ctx = MetalContext::new().expect("MetalContext::new failed");
+    let mut stream = ctx.new_stream().unwrap();
+    let mut rng = Rng::new(0x7777_8888);
+
+    // 1. Accuracy across ALL W8A8 tiles, epilogues, Split-K, W4A8 BF16, BF16 NAX 128x128, and cached MPS F16->F32.
+    let (m, n, k) = (133usize, 300usize, 1024usize);
+    let a_f32: Vec<f32> = (0..m * k).map(|_| rng.next_f32() * 0.6).collect();
+    let w_f32: Vec<f32> = (0..n * k).map(|_| rng.next_f32() * 0.6).collect();
+    let bias: Vec<f32> = (0..n).map(|_| rng.next_f32() * 0.4).collect();
+    let rtype: Vec<u8> = (0..m).map(|i| (i % 3) as u8).collect();
+    let gate_tbl: Vec<f32> = (0..3 * n).map(|_| rng.next_f32() * 0.5).collect();
+    let init_res: Vec<f32> = (0..m * n).map(|_| rng.next_f32() * 0.3).collect();
+
+    let mut ref_plain = vec![0.0f32; m * n];
+    for r in 0..m {
+        for c in 0..n {
+            let mut acc = 0.0f64;
+            for j in 0..k {
+                acc += a_f32[r * k + j] as f64 * w_f32[c * k + j] as f64;
+            }
+            ref_plain[r * n + c] = acc as f32;
+        }
+    }
+
+    let a_buf = ctx.buffer_from_slice(&a_f32).unwrap();
+    let a_i8 = ctx.alloc_shared(m * k).unwrap();
+    let sa = ctx.alloc_shared(m * 4).unwrap();
+    hadamard_rotate_quant_i8(
+        &mut stream,
+        &a_buf,
+        HadamardInputDtype::F32,
+        &a_i8,
+        &sa,
+        m,
+        k,
+        DEFAULT_HADAMARD_SEED,
+        HadamardQuantMode::Plain,
+    )
+    .unwrap();
+    let qw = hadamard_rotate_weights_i8(&w_f32, n, k, DEFAULT_HADAMARD_SEED).unwrap();
+    let (w_i8, sw) = qw.upload(&ctx).unwrap();
+    let bias_buf = ctx.buffer_from_slice(&bias).unwrap();
+    let rtype_buf = ctx.buffer_from_slice(&rtype).unwrap();
+    let gate_buf = ctx.buffer_from_slice(&gate_tbl).unwrap();
+
+    // Verify every W8A8 tile schedule in Plain mode.
+    for tile in [
+        W8A8NaxTile::Reg128x128,
+        W8A8NaxTile::Tile32x256,
+        W8A8NaxTile::Tile64x128,
+        W8A8NaxTile::Tile64x256,
+        W8A8NaxTile::Tile128x128,
+        W8A8NaxTile::Tile128x256,
+    ] {
+        let out = ctx.alloc_shared(m * n * 4).unwrap();
+        gemm_w8a8_nax_with_tile(
+            &mut stream,
+            &a_i8,
+            &sa,
+            &w_i8,
+            &sw,
+            &out,
+            GemmOutputDtype::F32,
+            m,
+            n,
+            k,
+            &GemmEpilogue::default(),
+            tile,
+        )
+        .unwrap();
+        stream.sync().unwrap();
+        let got = out.as_slice::<f32>().unwrap();
+        let (se, sr) = got.iter().zip(&ref_plain).fold((0.0f64, 0.0f64), |(e, r), (&g, &t)| {
+            let d = (g - t) as f64;
+            (e + d * d, r + (t as f64) * (t as f64))
+        });
+        let rel = (se / sr).sqrt();
+        assert!(rel < 1.5e-2, "W8A8 tile {tile:?} rel_err too high: {rel}");
+    }
+
+    // Verify NAX hardware LoRA across ranks 8, 16, 32 + Gate residual specialized epilogue!
+    for rank in [8usize, 16, 32] {
+        let lt: Vec<f32> = (0..m * rank).map(|_| rng.next_f32() * 0.3).collect();
+        let lb: Vec<f32> = (0..n * rank).map(|_| rng.next_f32() * 0.3).collect();
+        let lt_buf = ctx.buffer_from_slice(&lt).unwrap();
+        let lb_buf = ctx.buffer_from_slice(&lb).unwrap();
+        let out = ctx.buffer_from_slice(&init_res).unwrap();
+        gemm_w8a8_nax(
+            &mut stream,
+            &a_i8,
+            &sa,
+            &w_i8,
+            &sw,
+            &out,
+            GemmOutputDtype::F32,
+            m,
+            n,
+            k,
+            &GemmEpilogue {
+                bias: Some(&bias_buf),
+                residual_add: true,
+                gate: Some((&rtype_buf, &gate_buf, n)),
+                lora: Some((&lt_buf, &lb_buf, rank, 0.75)),
+            },
+        )
+        .unwrap();
+        stream.sync().unwrap();
+        let got = out.as_slice::<f32>().unwrap();
+        let mut se = 0.0f64;
+        let mut sr = 0.0f64;
+        for r in 0..m {
+            let rt = rtype[r] as usize;
+            for c in 0..n {
+                let mut lr = 0.0f64;
+                for j in 0..rank {
+                    lr += lt[r * rank + j] as f64 * lb[c * rank + j] as f64;
+                }
+                let val = ref_plain[r * n + c] as f64 + 0.75 * lr + bias[c] as f64;
+                let exp = init_res[r * n + c] as f64 + gate_tbl[rt * n + c] as f64 * val;
+                let d = got[r * n + c] as f64 - exp;
+                se += d * d;
+                sr += exp * exp;
+            }
+        }
+        let rel = (se / sr).sqrt();
+        assert!(rel < 2e-2, "W8A8 NAX LoRA rank={rank} + gate res rel_err too high: {rel}");
+    }
+
+    // Verify Split-K (`k_splits = 4`) with bias + gate residual!
+    let k_splits = 4usize;
+    let partial = ctx.alloc_private(k_splits * m * n * 4).unwrap();
+    let out_sk = ctx.buffer_from_slice(&init_res).unwrap();
+    gemm_w8a8_nax_splitk(
+        &mut stream,
+        &a_i8,
+        &sa,
+        &w_i8,
+        &sw,
+        &partial,
+        &out_sk,
+        GemmOutputDtype::F32,
+        m,
+        n,
+        k,
+        k_splits,
+        &GemmEpilogue {
+            bias: Some(&bias_buf),
+            residual_add: true,
+            gate: Some((&rtype_buf, &gate_buf, n)),
+            lora: None,
+        },
+    )
+    .unwrap();
+    stream.sync().unwrap();
+    let got_sk = out_sk.as_slice::<f32>().unwrap();
+    let mut se_sk = 0.0f64;
+    let mut sr_sk = 0.0f64;
+    for r in 0..m {
+        let rt = rtype[r] as usize;
+        for c in 0..n {
+            let exp = init_res[r * n + c] as f64
+                + gate_tbl[rt * n + c] as f64 * (ref_plain[r * n + c] as f64 + bias[c] as f64);
+            let d = got_sk[r * n + c] as f64 - exp;
+            se_sk += d * d;
+            sr_sk += exp * exp;
+        }
+    }
+    let rel_sk = (se_sk / sr_sk).sqrt();
+    assert!(rel_sk < 2e-2, "Split-K W8A8 rel_err too high: {rel_sk}");
+    assert_eq!(recommended_split_k(256, 5376, 14336), 4);
+    assert_eq!(recommended_split_k(512, 5376, 7168), 2);
+
+    // Verify W4A8 BF16 output + BF16 NAX adaptive 128x128 + cached MPS FP16->F32!
+    let q4 = hadamard_rotate_weights_i4(&w_f32, n, k, 128, DEFAULT_HADAMARD_SEED).unwrap();
+    let (w4_buf, s4_buf) = q4.upload(&ctx).unwrap();
+    let out_w4_bf16 = ctx.alloc_shared(m * n * 2).unwrap();
+    gemm_w4a8_nax_typed(
+        &mut stream,
+        &a_i8,
+        &sa,
+        &w4_buf,
+        &s4_buf,
+        &out_w4_bf16,
+        GemmOutputDtype::Bf16,
+        m,
+        n,
+        k,
+        128,
+        &GemmEpilogue::default(),
+    )
+    .unwrap();
+
+    let a_bf16_buf = ctx
+        .buffer_from_slice(&a_f32.iter().map(|&v| bf16::from_f32(v)).collect::<Vec<_>>())
+        .unwrap();
+    let w_bf16_buf = ctx
+        .buffer_from_slice(&w_f32.iter().map(|&v| bf16::from_f32(v)).collect::<Vec<_>>())
+        .unwrap();
+    let out_bf16_nax = ctx.alloc_shared(m * n * 4).unwrap();
+    gemm_bf16_nax_typed(
+        &mut stream,
+        &a_bf16_buf,
+        &w_bf16_buf,
+        &out_bf16_nax,
+        GemmOutputDtype::F32,
+        m,
+        n,
+        k,
+        &GemmEpilogue::default(),
+    )
+    .unwrap();
+
+    let a_f16_buf = ctx
+        .buffer_from_slice(&a_f32.iter().map(|&v| f16::from_f32(v)).collect::<Vec<_>>())
+        .unwrap();
+    let w_f16_buf = ctx
+        .buffer_from_slice(&w_f32.iter().map(|&v| f16::from_f32(v)).collect::<Vec<_>>())
+        .unwrap();
+    let out_mps_f32 = ctx.alloc_shared(m * n * 4).unwrap();
+    gemm_fp16_to_f32_mps(
+        &mut stream,
+        &a_f16_buf,
+        &w_f16_buf,
+        &out_mps_f32,
+        m,
+        n,
+        k,
+        Some(&bias_buf),
+    )
+    .unwrap();
+    stream.sync().unwrap();
+
+    let rel_w4 = {
+        let g = out_w4_bf16.as_slice::<bf16>().unwrap();
+        let (se, sr) = g.iter().zip(&ref_plain).fold((0.0f64, 0.0f64), |(e, r), (x, &t)| {
+            let d = x.to_f32() as f64 - t as f64;
+            (e + d * d, r + (t as f64) * (t as f64))
+        });
+        (se / sr).sqrt()
+    };
+    let rel_bf16 = {
+        let g = out_bf16_nax.as_slice::<f32>().unwrap();
+        let (se, sr) = g.iter().zip(&ref_plain).fold((0.0f64, 0.0f64), |(e, r), (&x, &t)| {
+            let d = (x - t) as f64;
+            (e + d * d, r + (t as f64) * (t as f64))
+        });
+        (se / sr).sqrt()
+    };
+    let rel_mps = {
+        let g = out_mps_f32.as_slice::<f32>().unwrap();
+        let mut se = 0.0f64;
+        let mut sr = 0.0f64;
+        for r in 0..m {
+            for c in 0..n {
+                let exp = ref_plain[r * n + c] as f64 + bias[c] as f64;
+                let d = g[r * n + c] as f64 - exp;
+                se += d * d;
+                sr += exp * exp;
+            }
+        }
+        (se / sr).sqrt()
+    };
+    assert!(rel_w4 < 1.2e-1, "W4A8 BF16 rel_err {rel_w4}");
+    assert!(rel_bf16 < 5e-3, "BF16 NAX 128x128 rel_err {rel_bf16}");
+    assert!(rel_mps < 2e-3, "MPS FP16->F32 rel_err {rel_mps}");
+
+    // 2. M5 Max Micro-Benchmarks on real FastH3 DiT shapes!
+    let (bm, bn, bk) = (2048usize, 5376usize, 5376usize);
+    let ba = ctx.alloc_private(bm * bk).unwrap();
+    let bw = ctx.alloc_private(bn * bk).unwrap();
+    let bsa = ctx.alloc_private(bm * 4).unwrap();
+    let bsw = ctx.alloc_private(bn * 4).unwrap();
+    let bout = ctx.alloc_private(bm * bn * 2).unwrap();
+    let flops = 2.0 * (bm as f64) * (bn as f64) * (bk as f64);
+
+    for (label, tile) in [
+        ("Tile64x128 (4 SG, Legacy)", W8A8NaxTile::Tile64x128),
+        ("Tile64x256 (8 SG)", W8A8NaxTile::Tile64x256),
+        ("Tile128x128 (8 SG, Auto)", W8A8NaxTile::Tile128x128),
+        ("Tile128x256 (16 SG)", W8A8NaxTile::Tile128x256),
+        ("Reg128x128 (rumlx_nax::mma)", W8A8NaxTile::Reg128x128),
+    ] {
+        gemm_w8a8_nax_with_tile(
+            &mut stream,
+            &ba,
+            &bsa,
+            &bw,
+            &bsw,
+            &bout,
+            GemmOutputDtype::Bf16,
+            bm,
+            bn,
+            bk,
+            &GemmEpilogue::default(),
+            tile,
+        )
+        .unwrap();
+        stream.sync().unwrap();
+        let t0 = std::time::Instant::now();
+        for _ in 0..8 {
+            gemm_w8a8_nax_with_tile(
+                &mut stream,
+                &ba,
+                &bsa,
+                &bw,
+                &bsw,
+                &bout,
+                GemmOutputDtype::Bf16,
+                bm,
+                bn,
+                bk,
+                &GemmEpilogue::default(),
+                tile,
+            )
+            .unwrap();
+        }
+        stream.sync().unwrap();
+        let ms = t0.elapsed().as_secs_f64() * 1e3 / 8.0;
+        let tops = (flops / (ms * 1e-3)) / 1e12;
+        println!("M5 Max W8A8 [2048x5376x5376 BF16] {label}: {ms:.2} ms ({tops:.1} TOPS)");
+    }
+
+    // FC2 long-K Split-K benchmark (`M=256, N=5376, K=14336`):
+    let (sm, sn, sk) = (256usize, 5376usize, 14336usize);
+    let sa_fc2 = ctx.alloc_private(sm * sk).unwrap();
+    let sw_fc2 = ctx.alloc_private(sn * sk).unwrap();
+    let ssa = ctx.alloc_private(sm * 4).unwrap();
+    let ssw = ctx.alloc_private(sn * 4).unwrap();
+    let sout = ctx.alloc_private(sm * sn * 2).unwrap();
+    let spart = ctx.alloc_private(4 * sm * sn * 4).unwrap();
+    for &ks in &[1usize, 4usize] {
+        gemm_w8a8_nax_splitk(
+            &mut stream,
+            &sa_fc2,
+            &ssa,
+            &sw_fc2,
+            &ssw,
+            &spart,
+            &sout,
+            GemmOutputDtype::Bf16,
+            sm,
+            sn,
+            sk,
+            ks,
+            &GemmEpilogue::default(),
+        )
+        .unwrap();
+        stream.sync().unwrap();
+        let t0 = std::time::Instant::now();
+        for _ in 0..8 {
+            gemm_w8a8_nax_splitk(
+                &mut stream,
+                &sa_fc2,
+                &ssa,
+                &sw_fc2,
+                &ssw,
+                &spart,
+                &sout,
+                GemmOutputDtype::Bf16,
+                sm,
+                sn,
+                sk,
+                ks,
+                &GemmEpilogue::default(),
+            )
+            .unwrap();
+        }
+        stream.sync().unwrap();
+        let ms = t0.elapsed().as_secs_f64() * 1e3 / 8.0;
+        let tops = (2.0 * sm as f64 * sn as f64 * sk as f64 / (ms * 1e-3)) / 1e12;
+        println!("M5 Max FC2 [256x5376x14336] split_k={ks}: {ms:.2} ms ({tops:.1} TOPS)");
+    }
+}
+
+#[test]
+fn test_dit_3_fused_kernels_accuracy_and_speedup() {
+    let ctx = MetalContext::new().expect("MetalContext::new failed");
+    let mut stream = ctx.new_stream().unwrap();
+    let mut rng = Rng::new(0xABCD_EF01);
+
+    // ------------------------------------------------------------------------
+    // (a) `qkv_int8_split_qknorm_rope` (D=128, head_major=true, + gate_compress!)
+    // ------------------------------------------------------------------------
+    {
+        let (m, k, heads, head_dim, rot_dim) = (75usize, 512usize, 4usize, 128usize, 96usize);
+        let inner = heads * head_dim;
+        let n_total = 4 * inner; // Q | K | V | gate_compress
+        let eps = 1e-6f32;
+
+        let act: Vec<f32> = (0..m * k).map(|_| rng.next_f32() * 0.5).collect();
+        let w_qkv: Vec<f32> = (0..n_total * k).map(|_| rng.next_f32() * 0.4).collect();
+        let bias: Vec<f32> = (0..n_total).map(|_| rng.next_f32() * 0.2).collect();
+        let qnw: Vec<f32> = (0..head_dim).map(|_| 0.8 + rng.next_f32() * 0.3).collect();
+        let knw: Vec<f32> = (0..head_dim).map(|_| 0.8 + rng.next_f32() * 0.3).collect();
+        let half_rot = rot_dim / 2;
+        let mut cos_tab = vec![0.0f32; m * half_rot];
+        let mut sin_tab = vec![0.0f32; m * half_rot];
+        for tok in 0..m {
+            for i in 0..half_rot {
+                let ang = (tok as f32 + 1.0) * (0.01 * (i as f32 + 1.0));
+                cos_tab[tok * half_rot + i] = ang.cos();
+                sin_tab[tok * half_rot + i] = ang.sin();
+            }
+        }
+
+        let act_buf = ctx.buffer_from_slice(&act).unwrap();
+        let act_i8 = ctx.alloc_shared(m * k).unwrap();
+        let sa = ctx.alloc_shared(m * 4).unwrap();
+        hadamard_rotate_quant_i8(
+            &mut stream,
+            &act_buf,
+            HadamardInputDtype::F32,
+            &act_i8,
+            &sa,
+            m,
+            k,
+            DEFAULT_HADAMARD_SEED,
+            HadamardQuantMode::Plain,
+        )
+        .unwrap();
+        let qw = hadamard_rotate_weights_i8(&w_qkv, n_total, k, DEFAULT_HADAMARD_SEED).unwrap();
+        let (w_i8, sw) = qw.upload(&ctx).unwrap();
+
+        let bias_buf = ctx.buffer_from_slice(&bias).unwrap();
+        let qnw_buf = ctx.buffer_from_slice(&qnw).unwrap();
+        let knw_buf = ctx.buffer_from_slice(&knw).unwrap();
+        let cos_buf = ctx.buffer_from_slice(&cos_tab).unwrap();
+        let sin_buf = ctx.buffer_from_slice(&sin_tab).unwrap();
+        let q_out = ctx.alloc_shared(m * inner * 4).unwrap();
+        let k_out = ctx.alloc_shared(m * inner * 4).unwrap();
+        let v_out = ctx.alloc_shared(m * inner * 4).unwrap();
+        let g_out = ctx.alloc_shared(m * inner * 4).unwrap();
+
+        qkv_int8_split_qknorm_rope(
+            &mut stream,
+            &act_i8,
+            &sa,
+            &w_i8,
+            &sw,
+            Some(&bias_buf),
+            Some(&qnw_buf),
+            Some(&knw_buf),
+            &cos_buf,
+            &sin_buf,
+            &q_out,
+            &k_out,
+            &v_out,
+            Some((&g_out, inner)),
+            GemmOutputDtype::F32,
+            m,
+            k,
+            heads,
+            head_dim,
+            rot_dim,
+            eps,
+            true,
+        )
+        .unwrap();
+        stream.sync().unwrap();
+
+        // CPU reference
+        let mut proj = vec![0.0f32; m * n_total];
+        for r in 0..m {
+            for c in 0..n_total {
+                let mut s = bias[c] as f64;
+                for j in 0..k {
+                    s += act[r * k + j] as f64 * w_qkv[c * k + j] as f64;
+                }
+                proj[r * n_total + c] = s as f32;
+            }
+        }
+        let mut ref_q = vec![0.0f32; heads * m * head_dim];
+        let mut ref_k = vec![0.0f32; heads * m * head_dim];
+        let mut ref_v = vec![0.0f32; heads * m * head_dim];
+        let mut ref_g = vec![0.0f32; heads * m * head_dim];
+        for tok in 0..m {
+            for h in 0..heads {
+                let out_off = (h * m + tok) * head_dim;
+                for (stream_id, (dst, nw_opt)) in [
+                    (&mut ref_q, Some(&qnw)),
+                    (&mut ref_k, Some(&knw)),
+                    (&mut ref_v, None),
+                    (&mut ref_g, None),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let src = &proj[tok * n_total + stream_id * inner + h * head_dim
+                        ..tok * n_total + stream_id * inner + (h + 1) * head_dim];
+                    if let Some(nw) = nw_opt {
+                        let ss: f32 = src.iter().map(|x| x * x).sum::<f32>();
+                        let inv = 1.0 / (ss / head_dim as f32 + eps).sqrt();
+                        let normed: Vec<f32> = (0..head_dim).map(|d| src[d] * inv * nw[d]).collect();
+                        for d in 0..head_dim {
+                            dst[out_off + d] = if d < half_rot {
+                                normed[d] * cos_tab[tok * half_rot + d]
+                                    - normed[d + half_rot] * sin_tab[tok * half_rot + d]
+                            } else if d < rot_dim {
+                                let i = d - half_rot;
+                                normed[d] * cos_tab[tok * half_rot + i]
+                                    + normed[i] * sin_tab[tok * half_rot + i]
+                            } else {
+                                normed[d]
+                            };
+                        }
+                    } else {
+                        dst[out_off..out_off + head_dim].copy_from_slice(src);
+                    }
+                }
+            }
+        }
+
+        let rel_err = |got: &[f32], exp: &[f32]| -> f64 {
+            let (se, sr) = got.iter().zip(exp).fold((0.0f64, 0.0f64), |(e, r), (&a, &b)| {
+                let d = (a - b) as f64;
+                (e + d * d, r + (b as f64) * (b as f64))
+            });
+            (se / sr).sqrt()
+        };
+        let eq = rel_err(q_out.as_slice().unwrap(), &ref_q);
+        let ek = rel_err(k_out.as_slice().unwrap(), &ref_k);
+        let ev = rel_err(v_out.as_slice().unwrap(), &ref_v);
+        let eg = rel_err(g_out.as_slice().unwrap(), &ref_g);
+        println!("Fused qkv_int8_split_qknorm_rope (head_major+gate): Q={eq:.3e} K={ek:.3e} V={ev:.3e} Gate={eg:.3e}");
+        assert!(eq < 2e-2 && ek < 2e-2 && ev < 2e-2 && eg < 2e-2);
+    }
+
+    // ------------------------------------------------------------------------
+    // (b) `fc1_swiglu_int8` & `fc1_swiglu_hadamard_q8_nax`
+    // ------------------------------------------------------------------------
+    {
+        let (m, n_half, k) = (96usize, 512usize, 512usize);
+        let act: Vec<f32> = (0..m * k).map(|_| rng.next_f32() * 0.5).collect();
+        let w_fc1: Vec<f32> = (0..2 * n_half * k).map(|_| rng.next_f32() * 0.4).collect();
+        let bias: Vec<f32> = (0..2 * n_half).map(|_| rng.next_f32() * 0.2).collect();
+
+        let act_buf = ctx.buffer_from_slice(&act).unwrap();
+        let act_i8 = ctx.alloc_shared(m * k).unwrap();
+        let sa = ctx.alloc_shared(m * 4).unwrap();
+        hadamard_rotate_quant_i8(
+            &mut stream,
+            &act_buf,
+            HadamardInputDtype::F32,
+            &act_i8,
+            &sa,
+            m,
+            k,
+            DEFAULT_HADAMARD_SEED,
+            HadamardQuantMode::Plain,
+        )
+        .unwrap();
+        let qw = hadamard_rotate_weights_i8(&w_fc1, 2 * n_half, k, DEFAULT_HADAMARD_SEED).unwrap();
+        let (w_i8, sw) = qw.upload(&ctx).unwrap();
+        let bias_buf = ctx.buffer_from_slice(&bias).unwrap();
+        let out_swiglu = ctx.alloc_shared(m * n_half * 4).unwrap();
+
+        fc1_swiglu_int8(
+            &mut stream,
+            &act_i8,
+            &sa,
+            &w_i8,
+            &sw,
+            Some(&bias_buf),
+            &out_swiglu,
+            GemmOutputDtype::F32,
+            m,
+            n_half,
+            k,
+        )
+        .unwrap();
+
+        // Also test fused FC1+SwiGLU+Hadamard-256 -> INT8 output directly!
+        let rot_scratch = ctx.alloc_private(m * n_half * 2).unwrap();
+        let amax_scratch = ctx.alloc_private(m * 4).unwrap();
+        let fc1_q8 = ctx.alloc_shared(m * n_half).unwrap();
+        let fc1_s8 = ctx.alloc_shared(m * 4).unwrap();
+        fc1_swiglu_hadamard_q8_nax(
+            &mut stream,
+            &act_i8,
+            &sa,
+            &w_i8,
+            &sw,
+            Some(&bias_buf),
+            &rot_scratch,
+            &amax_scratch,
+            &fc1_q8,
+            &fc1_s8,
+            m,
+            n_half,
+            k,
+            DEFAULT_HADAMARD_SEED,
+            true,
+        )
+        .unwrap();
+        stream.sync().unwrap();
+
+        let mut ref_sw = vec![0.0f32; m * n_half];
+        for r in 0..m {
+            for c in 0..n_half {
+                let mut u = bias[c] as f64;
+                let mut g = bias[n_half + c] as f64;
+                for j in 0..k {
+                    u += act[r * k + j] as f64 * w_fc1[c * k + j] as f64;
+                    g += act[r * k + j] as f64 * w_fc1[(n_half + c) * k + j] as f64;
+                }
+                let silu = g / (1.0 + (-g).exp());
+                ref_sw[r * n_half + c] = (u * silu) as f32;
+            }
+        }
+        let got_sw = out_swiglu.as_slice::<f32>().unwrap();
+        let (se, sr) = got_sw.iter().zip(&ref_sw).fold((0.0f64, 0.0f64), |(e, r), (&a, &b)| {
+            let d = (a - b) as f64;
+            (e + d * d, r + (b as f64) * (b as f64))
+        });
+        let rel_sw = (se / sr).sqrt();
+        assert!(rel_sw < 2.5e-2, "fc1_swiglu_int8 rel_err {rel_sw}");
+
+        // Compare dequantized `fc1_q8 * fc1_s8` against Hadamard-rotated `ref_sw`!
+        let q8 = fc1_q8.as_slice::<i8>().unwrap();
+        let s8 = fc1_s8.as_slice::<f32>().unwrap();
+        let mut se_q = 0.0f64;
+        let mut sr_q = 0.0f64;
+        for r in 0..m {
+            let mut row_rot = vec![0.0f32; n_half];
+            for blk in (0..n_half).step_by(256) {
+                let mut tmp = [0.0f32; 256];
+                for i in 0..256 {
+                    tmp[i] = ref_sw[r * n_half + blk + i] * hadamard_sign(blk + i, DEFAULT_HADAMARD_SEED);
+                }
+                fwht_256_inplace(&mut tmp);
+                row_rot[blk..blk + 256].copy_from_slice(&tmp);
+            }
+            for c in 0..n_half {
+                let got = q8[r * n_half + c] as f64 * s8[r] as f64;
+                let exp = row_rot[c] as f64;
+                let d = got - exp;
+                se_q += d * d;
+                sr_q += exp * exp;
+            }
+        }
+        let rel_q8 = (se_q / sr_q).sqrt();
+        println!("Fused fc1_swiglu_int8 rel_err={rel_sw:.3e}, fc1_swiglu_hadamard_q8_nax rel_err={rel_q8:.3e}");
+        assert!(rel_q8 < 3e-2, "fc1_swiglu_hadamard_q8_nax rel_err {rel_q8}");
+    }
+
+    // ------------------------------------------------------------------------
+    // (c) `gate_residual_adaln_hadamard_q8` (Full sublayer boundary fusion!)
+    // ------------------------------------------------------------------------
+    {
+        let (m, k) = (64usize, 1024usize);
+        let eps = 1e-6f32;
+        let res: Vec<f32> = (0..m * k).map(|_| rng.next_f32()).collect();
+        let del: Vec<f32> = (0..m * k).map(|_| rng.next_f32() * 0.5).collect();
+        let rtype: Vec<u8> = (0..m).map(|i| (i % 2) as u8).collect();
+        let gate: Vec<f32> = (0..2 * k).map(|_| rng.next_f32() * 0.7).collect();
+        let norm_w: Vec<f32> = (0..k).map(|_| 0.9 + rng.next_f32() * 0.2).collect();
+        let mod_tbl: Vec<f32> = (0..2 * 2 * k).map(|_| rng.next_f32() * 0.3).collect();
+        let signs: Vec<f32> = (0..k).map(|c| hadamard_sign(c, DEFAULT_HADAMARD_SEED)).collect();
+
+        let res_buf = ctx.buffer_from_slice(&res).unwrap();
+        let del_buf = ctx.buffer_from_slice(&del).unwrap();
+        let rt_buf = ctx.buffer_from_slice(&rtype).unwrap();
+        let gate_buf = ctx.buffer_from_slice(&gate).unwrap();
+        let nw_buf = ctx.buffer_from_slice(&norm_w).unwrap();
+        let mod_buf = ctx.buffer_from_slice(&mod_tbl).unwrap();
+        let signs_buf = ctx.buffer_from_slice(&signs).unwrap();
+        let out_res = ctx.alloc_shared(m * k * 4).unwrap();
+        let out_norm = ctx.alloc_shared(m * k * 4).unwrap();
+        let out_i8 = ctx.alloc_shared(m * k).unwrap();
+        let out_sc = ctx.alloc_shared(m * 4).unwrap();
+
+        gate_residual_adaln_hadamard_q8(
+            &mut stream,
+            HadamardInputDtype::F32,
+            &res_buf,
+            &out_i8,
+            &out_sc,
+            m,
+            k,
+            &GateResAdalnConfig {
+                delta: Some(&del_buf),
+                gate: Some((&gate_buf, k)),
+                out_residual: Some(&out_res),
+                norm_w: Some(&nw_buf),
+                mod_table: Some((&mod_buf, 2 * k)),
+                rtype: Some(&rt_buf),
+                signs_buf: Some(&signs_buf),
+                out_normed: Some(&out_norm),
+                mod_add_one: true,
+                seed: 0,
+                eps,
+            },
+        )
+        .unwrap();
+        stream.sync().unwrap();
+
+        let got_res = out_res.as_slice::<f32>().unwrap();
+        let got_norm = out_norm.as_slice::<f32>().unwrap();
+        let got_i8 = out_i8.as_slice::<i8>().unwrap();
+        let got_sc = out_sc.as_slice::<f32>().unwrap();
+
+        let mut max_res_err = 0.0f32;
+        let mut max_norm_err = 0.0f32;
+        let mut max_q_diff = 0i32;
+        for r in 0..m {
+            let rt = rtype[r] as usize;
+            let mut h = vec![0.0f32; k];
+            let mut ss = 0.0f32;
+            for c in 0..k {
+                h[c] = res[r * k + c] + gate[rt * k + c] * del[r * k + c];
+                max_res_err = max_res_err.max((got_res[r * k + c] - h[c]).abs());
+                ss += h[c] * h[c];
+            }
+            let inv = 1.0 / (ss / k as f32 + eps).sqrt();
+            let mut y = vec![0.0f32; k];
+            for c in 0..k {
+                let sc = 1.0 + mod_tbl[rt * 2 * k + c];
+                let sh = mod_tbl[rt * 2 * k + k + c];
+                y[c] = h[c] * inv * norm_w[c] * sc + sh;
+                max_norm_err = max_norm_err.max((got_norm[r * k + c] - y[c]).abs());
+            }
+            let mut rot = vec![0.0f32; k];
+            for blk in (0..k).step_by(256) {
+                let mut tmp = [0.0f32; 256];
+                for i in 0..256 {
+                    tmp[i] = y[blk + i] * signs[blk + i];
+                }
+                fwht_256_inplace(&mut tmp);
+                rot[blk..blk + 256].copy_from_slice(&tmp);
+            }
+            let amax = rot.iter().fold(0.0f32, |a, &v| a.max(v.abs()));
+            let scale = if amax > 0.0 { amax / 127.0 } else { 1.0 };
+            assert!((got_sc[r] - scale).abs() / scale < 1e-4);
+            for c in 0..k {
+                let q_exp = (rot[c] / scale).round().clamp(-127.0, 127.0) as i8;
+                max_q_diff = max_q_diff.max((got_i8[r * k + c] as i32 - q_exp as i32).abs());
+            }
+        }
+        println!(
+            "Fused gate_residual_adaln_hadamard_q8: res_err={max_res_err:.2e}, norm_err={max_norm_err:.2e}, max_i8_diff={max_q_diff}"
+        );
+        assert!(max_res_err < 1e-5);
+        assert!(max_norm_err < 2e-5);
+        assert!(max_q_diff <= 1);
+    }
+
+    // ------------------------------------------------------------------------
+    // M5 Max Micro-Benchmark: Fused FC1+SwiGLU vs Unfused FC1 + SwiGLU [2048, 14336, 5376]
+    // ------------------------------------------------------------------------
+    {
+        let (bm, bn_half, bk) = (2048usize, 14336usize, 5376usize);
+        let a = ctx.alloc_private(bm * bk).unwrap();
+        let sa = ctx.alloc_private(bm * 4).unwrap();
+        let w = ctx.alloc_private(2 * bn_half * bk).unwrap();
+        let sw = ctx.alloc_private(2 * bn_half * 4).unwrap();
+        let full_out = ctx.alloc_private(bm * 2 * bn_half * 2).unwrap();
+        let sw_out = ctx.alloc_private(bm * bn_half * 2).unwrap();
+        let q_out = ctx.alloc_private(bm * bn_half).unwrap();
+        let q_sc = ctx.alloc_private(bm * 4).unwrap();
+        let amax_sc = ctx.alloc_private(bm * 4).unwrap();
+
+        // Warmup & measure unfused: W8A8 [2048, 28672, 5376] BF16 + HadamardQuant(SwiGLU)
+        gemm_w8a8_nax(&mut stream, &a, &sa, &w, &sw, &full_out, GemmOutputDtype::Bf16, bm, 2 * bn_half, bk, &GemmEpilogue::default()).unwrap();
+        hadamard_rotate_quant_i8(&mut stream, &full_out, HadamardInputDtype::Bf16, &q_out, &q_sc, bm, bn_half, DEFAULT_HADAMARD_SEED, HadamardQuantMode::SwiGlu).unwrap();
+        stream.sync().unwrap();
+        let t0 = std::time::Instant::now();
+        for _ in 0..4 {
+            gemm_w8a8_nax(&mut stream, &a, &sa, &w, &sw, &full_out, GemmOutputDtype::Bf16, bm, 2 * bn_half, bk, &GemmEpilogue::default()).unwrap();
+            hadamard_rotate_quant_i8(&mut stream, &full_out, HadamardInputDtype::Bf16, &q_out, &q_sc, bm, bn_half, DEFAULT_HADAMARD_SEED, HadamardQuantMode::SwiGlu).unwrap();
+        }
+        stream.sync().unwrap();
+        let unfused_ms = t0.elapsed().as_secs_f64() * 1e3 / 4.0;
+
+        // Warmup & measure fused `fc1_swiglu_int8` (BF16) + `fc1_swiglu_hadamard_q8_nax` (direct INT8!)
+        fc1_swiglu_int8(&mut stream, &a, &sa, &w, &sw, None, &sw_out, GemmOutputDtype::Bf16, bm, bn_half, bk).unwrap();
+        stream.sync().unwrap();
+        let t1 = std::time::Instant::now();
+        for _ in 0..4 {
+            fc1_swiglu_int8(&mut stream, &a, &sa, &w, &sw, None, &sw_out, GemmOutputDtype::Bf16, bm, bn_half, bk).unwrap();
+        }
+        stream.sync().unwrap();
+        let fused_bf16_ms = t1.elapsed().as_secs_f64() * 1e3 / 4.0;
+
+        fc1_swiglu_hadamard_q8_nax(&mut stream, &a, &sa, &w, &sw, None, &sw_out, &amax_sc, &q_out, &q_sc, bm, bn_half, bk, DEFAULT_HADAMARD_SEED, true).unwrap();
+        stream.sync().unwrap();
+        let t2 = std::time::Instant::now();
+        for _ in 0..4 {
+            fc1_swiglu_hadamard_q8_nax(&mut stream, &a, &sa, &w, &sw, None, &sw_out, &amax_sc, &q_out, &q_sc, bm, bn_half, bk, DEFAULT_HADAMARD_SEED, true).unwrap();
+        }
+        stream.sync().unwrap();
+        let fused_q8_ms = t2.elapsed().as_secs_f64() * 1e3 / 4.0;
+
+        println!(
+            "M5 Max DiT FC1+SwiGLU [2048x14336x5376]: Unfused(W8A8+SwiGLU+WHT+Q8)={unfused_ms:.2} ms | Fused fc1_swiglu_int8={fused_bf16_ms:.2} ms | Fused fc1_swiglu_hadamard_q8={fused_q8_ms:.2} ms"
+        );
+    }
+}
+
+#[test]
+fn test_nax_attention_qk8_head_major_and_causal_gqa_perf() {
+    let ctx = MetalContext::new().expect("MetalContext::new failed");
+    let mut stream = ctx.new_stream().unwrap();
+    let mut rng = Rng::new(0x55AA_66BB);
+
+    // 1. Causal GQA Attention accuracy (Qwen3-VL-32B ratio 8:1 -> 16Q / 2KV, D=128, T=97).
+    {
+        let (tokens, q_heads, kv_heads, head_dim) = (97usize, 16usize, 2usize, 128usize);
+        let scale = 1.0f32 / (head_dim as f32).sqrt();
+        let q: Vec<f32> = (0..tokens * q_heads * head_dim).map(|_| rng.next_f32() * 0.5).collect();
+        let k: Vec<f32> = (0..tokens * kv_heads * head_dim).map(|_| rng.next_f32() * 0.5).collect();
+        let v: Vec<f32> = (0..tokens * kv_heads * head_dim).map(|_| rng.next_f32() * 0.5).collect();
+
+        let mut expected = vec![0.0f32; tokens * q_heads * head_dim];
+        let group = q_heads / kv_heads;
+        for h in 0..q_heads {
+            let kvh = h / group;
+            for qi in 0..tokens {
+                let mut scores = vec![0.0f64; qi + 1];
+                let mut max_s = f64::NEG_INFINITY;
+                for ki in 0..=qi {
+                    let mut dot = 0.0f64;
+                    for d in 0..head_dim {
+                        dot += q[(qi * q_heads + h) * head_dim + d] as f64
+                            * k[(ki * kv_heads + kvh) * head_dim + d] as f64;
+                    }
+                    let s = dot * scale as f64;
+                    scores[ki] = s;
+                    max_s = max_s.max(s);
+                }
+                let mut denom = 0.0f64;
+                for s in &mut scores {
+                    *s = (*s - max_s).exp();
+                    denom += *s;
+                }
+                for d in 0..head_dim {
+                    let mut acc = 0.0f64;
+                    for ki in 0..=qi {
+                        acc += (scores[ki] / denom) * v[(ki * kv_heads + kvh) * head_dim + d] as f64;
+                    }
+                    expected[(qi * q_heads + h) * head_dim + d] = acc as f32;
+                }
+            }
+        }
+
+        let qh = ctx.buffer_from_slice(&q.iter().map(|&x| f16::from_f32(x)).collect::<Vec<_>>()).unwrap();
+        let kh = ctx.buffer_from_slice(&k.iter().map(|&x| f16::from_f32(x)).collect::<Vec<_>>()).unwrap();
+        let vh = ctx.buffer_from_slice(&v.iter().map(|&x| f16::from_f32(x)).collect::<Vec<_>>()).unwrap();
+        let out_f16 = ctx.alloc_shared(tokens * q_heads * head_dim * 2).unwrap();
+        causal_gqa_attention_f16(
+            &mut stream, &qh, &kh, &vh, &out_f16, tokens, q_heads, kv_heads, head_dim, scale,
+        )
+        .unwrap();
+
+        let qb = ctx.buffer_from_slice(&q.iter().map(|&x| bf16::from_f32(x)).collect::<Vec<_>>()).unwrap();
+        let kb = ctx.buffer_from_slice(&k.iter().map(|&x| bf16::from_f32(x)).collect::<Vec<_>>()).unwrap();
+        let vb = ctx.buffer_from_slice(&v.iter().map(|&x| bf16::from_f32(x)).collect::<Vec<_>>()).unwrap();
+        let out_bf16 = ctx.alloc_shared(tokens * q_heads * head_dim * 2).unwrap();
+        causal_gqa_attention_bf16(
+            &mut stream, &qb, &kb, &vb, &out_bf16, tokens, q_heads, kv_heads, head_dim, scale,
+        )
+        .unwrap();
+
+        // Also test INT8 QK quantized Causal GQA with 128-pt WHT smoothing!
+        let q_i8 = ctx.alloc_private(tokens * q_heads * head_dim).unwrap();
+        let k_i8 = ctx.alloc_private(tokens * kv_heads * head_dim).unwrap();
+        let q_sc = ctx.alloc_private(tokens * q_heads * 4).unwrap();
+        let k_sc = ctx.alloc_private(tokens * kv_heads * 4).unwrap();
+        let out_qk8 = ctx.alloc_shared(tokens * q_heads * head_dim * 2).unwrap();
+        quantize_qk_int8(&mut stream, &qh, VsaAttentionDtype::F16, &q_i8, &q_sc, tokens, q_heads, head_dim, false, true).unwrap();
+        quantize_qk_int8(&mut stream, &kh, VsaAttentionDtype::F16, &k_i8, &k_sc, tokens, kv_heads, head_dim, false, true).unwrap();
+        flash_attention_dense_qk8(
+            &mut stream, &q_i8, &k_i8, &q_sc, &k_sc, &vh, &out_qk8, VsaAttentionDtype::F16,
+            tokens, q_heads, kv_heads, head_dim, scale, true, false,
+        )
+        .unwrap();
+        stream.sync().unwrap();
+
+        let err_f16 = out_f16.as_slice::<f16>().unwrap().iter().zip(&expected).fold(0.0f32, |m, (a, b)| m.max((a.to_f32() - b).abs()));
+        let err_bf16 = out_bf16.as_slice::<bf16>().unwrap().iter().zip(&expected).fold(0.0f32, |m, (a, b)| m.max((a.to_f32() - b).abs()));
+        let err_qk8 = out_qk8.as_slice::<f16>().unwrap().iter().zip(&expected).fold(0.0f32, |m, (a, b)| m.max((a.to_f32() - b).abs()));
+        println!("Causal GQA [T=97, 16Q/2KV, D=128]: err_f16={err_f16:.3e}, err_bf16={err_bf16:.3e}, err_qk8_wht={err_qk8:.3e}");
+        assert!(err_f16 < 2e-3);
+        assert!(err_bf16 < 1.5e-2);
+        assert!(err_qk8 < 2e-2);
+    }
+
+    // 2. Head-major VSA & QK8 VSA accuracy check.
+    {
+        let plan = VsaTilePlan::from_tile_lengths(2, &[64, 21, 64, 64, 39, 64, 64, 29]).unwrap();
+        let tokens = plan.total_tokens();
+        let (heads, dim) = (4usize, 128usize);
+        let scale = 1.0f32 / (dim as f32).sqrt();
+        let sparsity = 0.5;
+        let kept = plan.kept_video_tiles(sparsity);
+        let total = tokens * heads * dim;
+        let q: Vec<f32> = (0..total).map(|_| rng.next_f32() * 0.5).collect();
+        let k: Vec<f32> = (0..total).map(|_| rng.next_f32() * 0.5).collect();
+        let v: Vec<f32> = (0..total).map(|_| rng.next_f32() * 0.5).collect();
+        let g: Vec<f32> = (0..total).map(|_| rng.next_f32() * 0.4).collect();
+        let expected_tm = cpu_vsa_reference(&q, &k, &v, Some(&g), &plan, heads, dim, scale, kept);
+
+        // Transpose [T, H, D] -> head-major [H, T, D]
+        let to_hm = |src: &[f32]| -> Vec<f16> {
+            let mut dst = vec![f16::ZERO; total];
+            for t in 0..tokens {
+                for h in 0..heads {
+                    for d in 0..dim {
+                        dst[(h * tokens + t) * dim + d] = f16::from_f32(src[(t * heads + h) * dim + d]);
+                    }
+                }
+            }
+            dst
+        };
+        let qhm = ctx.buffer_from_slice(&to_hm(&q)).unwrap();
+        let khm = ctx.buffer_from_slice(&to_hm(&k)).unwrap();
+        let vhm = ctx.buffer_from_slice(&to_hm(&v)).unwrap();
+        let ghm = ctx.buffer_from_slice(&to_hm(&g)).unwrap();
+        let out_hm = ctx.alloc_shared(total * 2).unwrap();
+        vsa_attention_forward_head_major(
+            &mut stream, &qhm, &khm, &vhm, Some(&ghm), &out_hm, &plan, heads, dim, scale,
+            sparsity, VsaAttentionDtype::F16, None,
+        )
+        .unwrap();
+
+        let qi8 = ctx.alloc_private(total).unwrap();
+        let ki8 = ctx.alloc_private(total).unwrap();
+        let qsc = ctx.alloc_private(tokens * heads * 4).unwrap();
+        let ksc = ctx.alloc_private(tokens * heads * 4).unwrap();
+        let out_qk8 = ctx.alloc_shared(total * 2).unwrap();
+        quantize_qk_int8(&mut stream, &qhm, VsaAttentionDtype::F16, &qi8, &qsc, tokens, heads, dim, true, true).unwrap();
+        quantize_qk_int8(&mut stream, &khm, VsaAttentionDtype::F16, &ki8, &ksc, tokens, heads, dim, true, true).unwrap();
+        vsa_attention_forward_qk8(
+            &mut stream, &qhm, &khm, &qi8, &ki8, &qsc, &ksc, &vhm, Some(&ghm), &out_qk8, &plan,
+            heads, dim, scale, sparsity, VsaAttentionDtype::F16, true, None,
+        )
+        .unwrap();
+        stream.sync().unwrap();
+
+        let hm_got = out_hm.as_slice::<f16>().unwrap();
+        let qk8_got = out_qk8.as_slice::<f16>().unwrap();
+        let mut max_hm = 0.0f32;
+        let mut max_qk8 = 0.0f32;
+        for t in 0..tokens {
+            for h in 0..heads {
+                for d in 0..dim {
+                    let e = expected_tm[(t * heads + h) * dim + d];
+                    let hi = (h * tokens + t) * dim + d;
+                    max_hm = max_hm.max((hm_got[hi].to_f32() - e).abs());
+                    max_qk8 = max_qk8.max((qk8_got[hi].to_f32() - e).abs());
+                }
+            }
+        }
+        println!("Head-major VSA [D=128]: NAX FP16 err={max_hm:.3e}, NAX QK8 err={max_qk8:.3e}");
+        assert!(max_hm < 2e-3);
+        assert!(max_qk8 < 2e-2);
+    }
+
+    // 3. M5 Max Attention A/B Micro-Benchmarks: Metal 3.1 (upgraded) vs Metal 4 NAX vs Metal 4 NAX QK8!
+    {
+        let (tokens, heads, dim) = (1797usize, 32usize, 64usize);
+        let scale = 1.0f32 / (dim as f32).sqrt();
+        let n_el = tokens * heads * dim;
+        let q = ctx.alloc_private(n_el * 2).unwrap();
+        let k = ctx.alloc_private(n_el * 2).unwrap();
+        let v = ctx.alloc_private(n_el * 2).unwrap();
+        let o = ctx.alloc_private(n_el * 2).unwrap();
+        let qi8 = ctx.alloc_private(n_el).unwrap();
+        let ki8 = ctx.alloc_private(n_el).unwrap();
+        let qsc = ctx.alloc_private(tokens * heads * 4).unwrap();
+        let ksc = ctx.alloc_private(tokens * heads * 4).unwrap();
+
+        flash_attention_dense_m31(&mut stream, &q, &k, &v, &o, tokens, heads, dim, scale, VsaAttentionDtype::F16).unwrap();
+        stream.sync().unwrap();
+        let t0 = std::time::Instant::now();
+        for _ in 0..5 {
+            flash_attention_dense_m31(&mut stream, &q, &k, &v, &o, tokens, heads, dim, scale, VsaAttentionDtype::F16).unwrap();
+        }
+        stream.sync().unwrap();
+        let m31_ms = t0.elapsed().as_secs_f64() * 1e3 / 5.0;
+
+        flash_attention_dense_f16(&mut stream, &q, &k, &v, &o, tokens, heads, dim, scale).unwrap();
+        stream.sync().unwrap();
+        let t1 = std::time::Instant::now();
+        for _ in 0..5 {
+            flash_attention_dense_f16(&mut stream, &q, &k, &v, &o, tokens, heads, dim, scale).unwrap();
+        }
+        stream.sync().unwrap();
+        let nax_ms = t1.elapsed().as_secs_f64() * 1e3 / 5.0;
+
+        flash_attention_dense_qk8(&mut stream, &qi8, &ki8, &qsc, &ksc, &v, &o, VsaAttentionDtype::F16, tokens, heads, heads, dim, scale, false, false).unwrap();
+        stream.sync().unwrap();
+        let t2 = std::time::Instant::now();
+        for _ in 0..5 {
+            flash_attention_dense_qk8(&mut stream, &qi8, &ki8, &qsc, &ksc, &v, &o, VsaAttentionDtype::F16, tokens, heads, heads, dim, scale, false, false).unwrap();
+        }
+        stream.sync().unwrap();
+        let qk8_ms = t2.elapsed().as_secs_f64() * 1e3 / 5.0;
+        println!(
+            "M5 Max VideoVAE FlashAttn [T=1797, H=32, D=64]: M3.1-direct={m31_ms:.2} ms | NAX-FP16={nax_ms:.2} ms | NAX-QK8={qk8_ms:.2} ms"
+        );
+
+        // VSA DiT [T=7898, H=56, D=128]: M3.1 vs NAX FP16 vs NAX QK8 (head-major)
+        let mut lens = vec![64usize; 120];
+        lens.push(64);
+        lens.push(64);
+        lens.push(64);
+        lens.push(26);
+        let plan = VsaTilePlan::from_tile_lengths(4, &lens).unwrap();
+        let vt = plan.total_tokens();
+        let (vh, vd) = (56usize, 128usize);
+        let vn = vt * vh * vd;
+        let vq = ctx.alloc_private(vn * 2).unwrap();
+        let vk = ctx.alloc_private(vn * 2).unwrap();
+        let vv = ctx.alloc_private(vn * 2).unwrap();
+        let vg = ctx.alloc_private(vn * 2).unwrap();
+        let vo = ctx.alloc_private(vn * 2).unwrap();
+        let vqi8 = ctx.alloc_private(vn).unwrap();
+        let vki8 = ctx.alloc_private(vn).unwrap();
+        let vqsc = ctx.alloc_private(vt * vh * 4).unwrap();
+        let vksc = ctx.alloc_private(vt * vh * 4).unwrap();
+        let scratch = VsaScratch::new(&ctx, &plan, vh, vd).unwrap();
+        let vscale = 1.0f32 / (vd as f32).sqrt();
+
+        vsa_attention_forward_m31(&mut stream, &vq, &vk, &vv, Some(&vg), &vo, &plan, vh, vd, vscale, 0.9, VsaAttentionDtype::F16, Some(&scratch)).unwrap();
+        stream.sync().unwrap();
+        let tv0 = std::time::Instant::now();
+        for _ in 0..3 {
+            vsa_attention_forward_m31(&mut stream, &vq, &vk, &vv, Some(&vg), &vo, &plan, vh, vd, vscale, 0.9, VsaAttentionDtype::F16, Some(&scratch)).unwrap();
+        }
+        stream.sync().unwrap();
+        let vm31_ms = tv0.elapsed().as_secs_f64() * 1e3 / 3.0;
+
+        vsa_attention_forward_head_major(&mut stream, &vq, &vk, &vv, Some(&vg), &vo, &plan, vh, vd, vscale, 0.9, VsaAttentionDtype::F16, Some(&scratch)).unwrap();
+        stream.sync().unwrap();
+        let tv1 = std::time::Instant::now();
+        for _ in 0..3 {
+            vsa_attention_forward_head_major(&mut stream, &vq, &vk, &vv, Some(&vg), &vo, &plan, vh, vd, vscale, 0.9, VsaAttentionDtype::F16, Some(&scratch)).unwrap();
+        }
+        stream.sync().unwrap();
+        let vnax_hm_ms = tv1.elapsed().as_secs_f64() * 1e3 / 3.0;
+
+        vsa_attention_forward_qk8(&mut stream, &vq, &vk, &vqi8, &vki8, &vqsc, &vksc, &vv, Some(&vg), &vo, &plan, vh, vd, vscale, 0.9, VsaAttentionDtype::F16, true, Some(&scratch)).unwrap();
+        stream.sync().unwrap();
+        let tv2 = std::time::Instant::now();
+        for _ in 0..3 {
+            vsa_attention_forward_qk8(&mut stream, &vq, &vk, &vqi8, &vki8, &vqsc, &vksc, &vv, Some(&vg), &vo, &plan, vh, vd, vscale, 0.9, VsaAttentionDtype::F16, true, Some(&scratch)).unwrap();
+        }
+        stream.sync().unwrap();
+        let vqk8_ms = tv2.elapsed().as_secs_f64() * 1e3 / 3.0;
+        println!(
+            "M5 Max DiT VSA [T={vt}, H=56, D=128]: M3.1-direct={vm31_ms:.2} ms | NAX-FP16-HM={vnax_hm_ms:.2} ms | NAX-QK8-HM={vqk8_ms:.2} ms"
+        );
+
+        // TextEncoder Qwen3-VL-32B Causal GQA benchmark [T=512, 64Q/8KV, D=128]
+        let (tt, tqh, tkvh, td) = (512usize, 64usize, 8usize, 128usize);
+        let tq = ctx.alloc_private(tt * tqh * td * 2).unwrap();
+        let tk = ctx.alloc_private(tt * tkvh * td * 2).unwrap();
+        let tv = ctx.alloc_private(tt * tkvh * td * 2).unwrap();
+        let to = ctx.alloc_private(tt * tqh * td * 2).unwrap();
+        causal_gqa_attention_bf16(&mut stream, &tq, &tk, &tv, &to, tt, tqh, tkvh, td, vscale).unwrap();
+        stream.sync().unwrap();
+        let tg0 = std::time::Instant::now();
+        for _ in 0..10 {
+            causal_gqa_attention_bf16(&mut stream, &tq, &tk, &tv, &to, tt, tqh, tkvh, td, vscale).unwrap();
+        }
+        stream.sync().unwrap();
+        let gqa_ms = tg0.elapsed().as_secs_f64() * 1e3 / 10.0;
+        println!(
+            "M5 Max Qwen3-VL-32B Causal GQA [T=512, 64Q/8KV, D=128 BF16]: {gqa_ms:.2} ms/layer (64 layers est = {:.1} ms)",
+            gqa_ms * 64.0
+        );
+    }
+}
+
+#[test]
+fn test_gpu_audio_vae_video_vae_and_elementwise_ops_accuracy() {
+    let ctx = MetalContext::new().expect("MetalContext::new failed");
+    let mut stream = ctx.new_stream().unwrap();
+    let mut rng = Rng::new(0xCAFE_1357);
+
+    // 1. AudioVAE 12-tap anti-alias SnakeBeta + plain SnakeBeta + causal im2col + col2im + add_scaled + clip.
+    {
+        let (b, len, ch) = (2usize, 37usize, 16usize);
+        let input: Vec<f32> = (0..b * len * ch).map(|_| rng.next_f32() * 1.5).collect();
+        let alpha: Vec<f32> = (0..ch).map(|_| rng.next_f32() * 0.5).collect();
+        let beta: Vec<f32> = (0..ch).map(|_| rng.next_f32() * 0.5).collect();
+        let up_f: Vec<f32> = (0..12).map(|i| 0.05 + 0.01 * i as f32).collect();
+        let down_f: Vec<f32> = (0..12).map(|i| 0.12 - 0.008 * i as f32).collect();
+
+        let in_buf = ctx.buffer_from_slice(&input).unwrap();
+        let a_buf = ctx.buffer_from_slice(&alpha).unwrap();
+        let b_buf = ctx.buffer_from_slice(&beta).unwrap();
+        let up_buf = ctx.buffer_from_slice(&up_f).unwrap();
+        let dn_buf = ctx.buffer_from_slice(&down_f).unwrap();
+        let out_aa = ctx.alloc_shared(input.len() * 4).unwrap();
+        let out_plain = ctx.alloc_shared(input.len() * 4).unwrap();
+
+        audio_alias_free_snake_f32(&mut stream, &in_buf, &a_buf, &b_buf, &up_buf, &dn_buf, &out_aa, b, len, ch, true).unwrap();
+        audio_snake_beta_f32(&mut stream, &in_buf, &a_buf, &b_buf, &out_plain, b, len, ch, true).unwrap();
+
+        // Causal Conv1d im2col (kernel=5, dilation=2, stride=1, pad_left=8, chunked row_offset=5)
+        let (ks, dil, st, pad_l) = (5usize, 2usize, 1usize, 8usize);
+        let out_len = len;
+        let row_off = 5usize;
+        let chunk_rows = b * out_len - row_off;
+        let col_buf = ctx.alloc_shared(chunk_rows * ks * ch * 4).unwrap();
+        audio_causal_conv1d_im2col_f32(&mut stream, &in_buf, &col_buf, b, len, ch, ks, dil, st, pad_l, out_len, row_off, chunk_rows).unwrap();
+
+        // ConvTranspose1d col2im + bias
+        let (ct_in_len, ct_k, ct_st, ct_pad) = (13usize, 8usize, 4usize, 2usize);
+        let ct_out_len = (ct_in_len - 1) * ct_st + ct_k - 2 * ct_pad;
+        let ct_col: Vec<f32> = (0..b * ct_in_len * ct_k * ch).map(|_| rng.next_f32()).collect();
+        let ct_bias: Vec<f32> = (0..ch).map(|_| rng.next_f32() * 0.2).collect();
+        let ct_col_buf = ctx.buffer_from_slice(&ct_col).unwrap();
+        let ct_bias_buf = ctx.buffer_from_slice(&ct_bias).unwrap();
+        let ct_y_buf = ctx.alloc_shared(b * ct_out_len * ch * 4).unwrap();
+        audio_conv_transpose1d_col2im_f32(&mut stream, &ct_col_buf, Some(&ct_bias_buf), &ct_y_buf, b, ct_in_len, ct_out_len, ch, ct_k, ct_st, ct_pad).unwrap();
+
+        // audio_add_scaled_f32 + audio_clip_f32
+        let sum_buf = ctx.alloc_shared(input.len() * 4).unwrap();
+        let clip_buf = ctx.alloc_shared(input.len() * 4).unwrap();
+        audio_add_scaled_f32(&mut stream, &in_buf, &out_plain, &sum_buf, input.len(), 0.5, 0.5).unwrap();
+        audio_clip_f32(&mut stream, &sum_buf, &clip_buf, input.len(), -0.75, 0.75).unwrap();
+        stream.sync().unwrap();
+
+        // CPU reference for 12-tap anti-alias SnakeBeta
+        let got_aa = out_aa.as_slice::<f32>().unwrap();
+        let mut max_aa_err = 0.0f32;
+        for bi in 0..b {
+            for t in 0..len {
+                for c in 0..ch {
+                    let av = alpha[c].exp();
+                    let ib = 1.0 / (beta[c].exp() + 1e-9);
+                    let mut res = 0.0f32;
+                    for dk in 0..12isize {
+                        let up_t = ((t as isize) * 2 + dk - 5).clamp(0, (len * 2 - 1) as isize);
+                        let raw_t = up_t + 15;
+                        let mut up_v = 0.0f32;
+                        let mut uk = raw_t & 1;
+                        while uk < 12 {
+                            let num = raw_t - uk;
+                            if num >= 0 {
+                                let src_t = ((num >> 1) - 5).clamp(0, (len - 1) as isize) as usize;
+                                up_v += input[(bi * len + src_t) * ch + c] * (2.0 * up_f[uk as usize]);
+                            }
+                            uk += 2;
+                        }
+                        let s = (av * up_v).sin();
+                        res += (up_v + s * s * ib) * down_f[dk as usize];
+                    }
+                    max_aa_err = max_aa_err.max((got_aa[(bi * len + t) * ch + c] - res).abs());
+                }
+            }
+        }
+        assert!(max_aa_err < 2e-5, "audio_alias_free_snake_f32 err {max_aa_err}");
+
+        // Verify causal im2col
+        let got_col = col_buf.as_slice::<f32>().unwrap();
+        for r in 0..chunk_rows {
+            let row = r + row_off;
+            let bi = row / out_len;
+            let t_out = row % out_len;
+            for tap in 0..ks {
+                let src_t = (t_out * st + tap * dil) as isize - pad_l as isize;
+                for c in 0..ch {
+                    let exp = if src_t >= 0 && (src_t as usize) < len {
+                        input[(bi * len + src_t as usize) * ch + c]
+                    } else {
+                        0.0
+                    };
+                    assert_eq!(got_col[(r * ks + tap) * ch + c], exp);
+                }
+            }
+        }
+
+        // Verify col2im scatter-equivalent gather + bias
+        let got_ct = ct_y_buf.as_slice::<f32>().unwrap();
+        let mut ref_ct = vec![0.0f32; b * ct_out_len * ch];
+        for bi in 0..b {
+            for t in 0..ct_out_len {
+                for c in 0..ch {
+                    ref_ct[(bi * ct_out_len + t) * ch + c] = ct_bias[c];
+                }
+            }
+            for ti in 0..ct_in_len {
+                for tap in 0..ct_k {
+                    let out_t = (ti * ct_st + tap) as isize - ct_pad as isize;
+                    if out_t >= 0 && (out_t as usize) < ct_out_len {
+                        for c in 0..ch {
+                            ref_ct[(bi * ct_out_len + out_t as usize) * ch + c] +=
+                                ct_col[((bi * ct_in_len + ti) * ct_k + tap) * ch + c];
+                        }
+                    }
+                }
+            }
+        }
+        let max_ct_err = got_ct.iter().zip(&ref_ct).fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
+        assert!(max_ct_err < 1e-5, "audio_conv_transpose1d_col2im_f32 err {max_ct_err}");
+
+        let got_clip = clip_buf.as_slice::<f32>().unwrap();
+        let got_plain = out_plain.as_slice::<f32>().unwrap();
+        for i in 0..input.len() {
+            let exp = (0.5 * input[i] + 0.5 * got_plain[i]).clamp(-0.75, 0.75);
+            assert!((got_clip[i] - exp).abs() < 1e-5);
+        }
+
+        // Micro-benchmark 12-tap SnakeBeta on realistic AudioVAE tensor [1, 8000, 128]
+        let (bl, bc) = (8000usize, 128usize);
+        let b_in = ctx.alloc_private(bl * bc * 4).unwrap();
+        let b_out = ctx.alloc_private(bl * bc * 4).unwrap();
+        let b_a = ctx.alloc_private(bc * 4).unwrap();
+        let b_b = ctx.alloc_private(bc * 4).unwrap();
+        audio_alias_free_snake_f32(&mut stream, &b_in, &b_a, &b_b, &up_buf, &dn_buf, &b_out, 1, bl, bc, true).unwrap();
+        stream.sync().unwrap();
+        let t0 = std::time::Instant::now();
+        for _ in 0..10 {
+            audio_alias_free_snake_f32(&mut stream, &b_in, &b_a, &b_b, &up_buf, &dn_buf, &b_out, 1, bl, bc, true).unwrap();
+        }
+        stream.sync().unwrap();
+        println!(
+            "M5 Max AudioVAE GPU 12-tap SnakeBeta [1, 8000, 128]: {:.3} ms/call",
+            t0.elapsed().as_secs_f64() * 1e3 / 10.0
+        );
+    }
+
+    // 2. Elementwise + VideoVAE + TextEncoder GPU ops:
+    //    `swiglu_{f16,f32_to_f16,f32_to_bf16}`, `swiglu_split_*`, `gated_residual_*`,
+    //    `rms_norm_{f16,f32_to_bf16,f32_to_f16}`, `layernorm_silu_*`, `qkv_split_rope_vit`,
+    //    `gelu_approx_*`, `video_unpatchify_*`, `video_blend_tile_f32`, `video_temporal_crossfade_f32`.
+    {
+        let (rows, cols) = (17usize, 64usize);
+        let packed: Vec<f32> = (0..rows * 2 * cols).map(|_| rng.next_f32()).collect();
+        let packed_f16: Vec<f16> = packed.iter().map(|&v| f16::from_f32(v)).collect();
+        let pf32_buf = ctx.buffer_from_slice(&packed).unwrap();
+        let pf16_buf = ctx.buffer_from_slice(&packed_f16).unwrap();
+        let sw_f16 = ctx.alloc_shared(rows * cols * 2).unwrap();
+        let sw_f32_f16 = ctx.alloc_shared(rows * cols * 2).unwrap();
+        let sw_f32_bf16 = ctx.alloc_shared(rows * cols * 2).unwrap();
+        swiglu_f16(&mut stream, &pf16_buf, &sw_f16, rows, cols).unwrap();
+        swiglu_f32_to_f16(&mut stream, &pf32_buf, &sw_f32_f16, rows, cols).unwrap();
+        swiglu_f32_to_bf16(&mut stream, &pf32_buf, &sw_f32_bf16, rows, cols).unwrap();
+
+        // Separate-buffer SwiGLU (Qwen3-VL TextEncoder)
+        let n = rows * cols;
+        let g_vec: Vec<f32> = (0..n).map(|_| rng.next_f32()).collect();
+        let u_vec: Vec<f32> = (0..n).map(|_| rng.next_f32()).collect();
+        let gf32 = ctx.buffer_from_slice(&g_vec).unwrap();
+        let uf32 = ctx.buffer_from_slice(&u_vec).unwrap();
+        let gbf = ctx.buffer_from_slice(&g_vec.iter().map(|&v| bf16::from_f32(v)).collect::<Vec<_>>()).unwrap();
+        let ubf = ctx.buffer_from_slice(&u_vec.iter().map(|&v| bf16::from_f32(v)).collect::<Vec<_>>()).unwrap();
+        let gf16 = ctx.buffer_from_slice(&g_vec.iter().map(|&v| f16::from_f32(v)).collect::<Vec<_>>()).unwrap();
+        let uf16 = ctx.buffer_from_slice(&u_vec.iter().map(|&v| f16::from_f32(v)).collect::<Vec<_>>()).unwrap();
+        let s1 = ctx.alloc_shared(n * 2).unwrap();
+        let s2 = ctx.alloc_shared(n * 2).unwrap();
+        let s3 = ctx.alloc_shared(n * 2).unwrap();
+        let s4 = ctx.alloc_shared(n * 2).unwrap();
+        swiglu_split_f32_to_bf16(&mut stream, &gf32, &uf32, &s1, n).unwrap();
+        swiglu_split_f32_to_f16(&mut stream, &gf32, &uf32, &s2, n).unwrap();
+        swiglu_split_bf16(&mut stream, &gbf, &ubf, &s3, n).unwrap();
+        swiglu_split_f16(&mut stream, &gf16, &uf16, &s4, n).unwrap();
+
+        // Gated residual + GELU + LayerNorm+SiLU + RMSNorm f16/cast
+        let x_f32 = ctx.buffer_from_slice(&g_vec).unwrap();
+        let x_bf16 = ctx.buffer_from_slice(&g_vec.iter().map(|&v| bf16::from_f32(v)).collect::<Vec<_>>()).unwrap();
+        let x_f16 = ctx.buffer_from_slice(&g_vec.iter().map(|&v| f16::from_f32(v)).collect::<Vec<_>>()).unwrap();
+        let gate_v: Vec<f32> = (0..cols).map(|_| 0.4 + rng.next_f32() * 0.2).collect();
+        let gate_b = ctx.buffer_from_slice(&gate_v).unwrap();
+        gated_residual_f32(&mut stream, &x_f32, &uf32, Some(&gate_b), None, cols, 1.0, rows, cols).unwrap();
+        gated_residual_bf16(&mut stream, &x_bf16, &ubf, Some(&gate_b), None, cols, 1.0, rows, cols).unwrap();
+        gated_residual_f16(&mut stream, &x_f16, &uf16, Some(&gate_b), None, cols, 1.0, rows, cols).unwrap();
+
+        let gelu32 = ctx.alloc_shared(n * 4).unwrap();
+        let gelubf = ctx.alloc_shared(n * 2).unwrap();
+        let geluf16 = ctx.alloc_shared(n * 2).unwrap();
+        gelu_approx_f32(&mut stream, &gf32, &gelu32, n).unwrap();
+        gelu_approx_bf16(&mut stream, &gbf, &gelubf, n).unwrap();
+        gelu_approx_f16(&mut stream, &gf16, &geluf16, n).unwrap();
+
+        let ln32 = ctx.alloc_shared(n * 4).unwrap();
+        let lnbf = ctx.alloc_shared(n * 2).unwrap();
+        let lnf16 = ctx.alloc_shared(n * 2).unwrap();
+        layernorm_silu_f32(&mut stream, &gf32, Some(&gate_b), None, &ln32, rows, cols, true, 1e-5).unwrap();
+        layernorm_silu_bf16(&mut stream, &gbf, Some(&gate_b), None, &lnbf, rows, cols, true, 1e-5).unwrap();
+        layernorm_silu_f16(&mut stream, &gf16, Some(&gate_b), None, &lnf16, rows, cols, true, 1e-5).unwrap();
+
+        let rn16 = ctx.alloc_shared(n * 2).unwrap();
+        let rn32bf = ctx.alloc_shared(n * 2).unwrap();
+        let rn3216 = ctx.alloc_shared(n * 2).unwrap();
+        rms_norm_f16(&mut stream, &gf16, Some(&gate_b), None, &rn16, rows, cols, 1e-6).unwrap();
+        rms_norm_f32_to_bf16(&mut stream, &gf32, Some(&gate_b), None, &rn32bf, rows, cols, 1e-6).unwrap();
+        rms_norm_f32_to_f16(&mut stream, &gf32, Some(&gate_b), None, &rn3216, rows, cols, 1e-6).unwrap();
+
+        // VideoVAE ViT `qkv_split_rope_vit`
+        let (vm, vh, vd) = (9usize, 4usize, 32usize);
+        let qkv_raw: Vec<f32> = (0..vm * 3 * vh * vd).map(|_| rng.next_f32()).collect();
+        let qkv_buf = ctx.buffer_from_slice(&qkv_raw).unwrap();
+        let vcos = ctx.buffer_from_slice(&vec![1.0f32; vm * (vd / 2)]).unwrap();
+        let vsin = ctx.buffer_from_slice(&vec![0.0f32; vm * (vd / 2)]).unwrap();
+        let vq_out = ctx.alloc_shared(vm * vh * vd * 4).unwrap();
+        let vk_out = ctx.alloc_shared(vm * vh * vd * 4).unwrap();
+        let vv_out = ctx.alloc_shared(vm * vh * vd * 4).unwrap();
+        qkv_split_rope_vit(
+            &mut stream, &qkv_buf, None, None, None, &vcos, &vsin,
+            &vq_out, &vk_out, &vv_out, VsaAttentionDtype::F32, vm, vh, vd, vd, 1e-6, true,
+        )
+        .unwrap();
+
+        // VideoVAE unpatchify + tile blend + temporal crossfade
+        let (tiles, frames, h, w, pt, ph, pw) = (1usize, 4usize, 16usize, 16usize, 4usize, 16usize, 16usize);
+        let pdim = 3 * pt * ph * pw;
+        let tok_in: Vec<f32> = (0..pdim).map(|i| (i as f32) * 0.001).collect();
+        let tok_f32 = ctx.buffer_from_slice(&tok_in).unwrap();
+        let tok_bf16 = ctx.buffer_from_slice(&tok_in.iter().map(|&v| bf16::from_f32(v)).collect::<Vec<_>>()).unwrap();
+        let tok_f16 = ctx.buffer_from_slice(&tok_in.iter().map(|&v| f16::from_f32(v)).collect::<Vec<_>>()).unwrap();
+        let unp32 = ctx.alloc_shared(pdim * 4).unwrap();
+        let unpbf = ctx.alloc_shared(pdim * 4).unwrap();
+        let unp16 = ctx.alloc_shared(pdim * 4).unwrap();
+        video_unpatchify_f32(&mut stream, &tok_f32, &unp32, tiles, frames, h, w, pt, ph, pw).unwrap();
+        video_unpatchify_bf16(&mut stream, &tok_bf16, &unpbf, tiles, frames, h, w, pt, ph, pw).unwrap();
+        video_unpatchify_f16(&mut stream, &tok_f16, &unp16, tiles, frames, h, w, pt, ph, pw).unwrap();
+
+        let canvas = ctx.alloc_shared(3 * frames * h * w * 4).unwrap();
+        video_blend_tile_f32(&mut stream, &unp32, None, None, &canvas, 3 * frames, h, w, h, w, 0, 0, h, w, 0, 0).unwrap();
+        let cf_out = ctx.alloc_shared(3 * frames * h * w * 4).unwrap();
+        video_temporal_crossfade_f32(&mut stream, &canvas, None, &cf_out, h * w, frames, frames, 0, frames, 0, 0).unwrap();
+
+        stream.sync().unwrap();
+
+        // Spot-check numerical accuracy of every single op above!
+        let sw16_got = sw_f16.as_slice::<f16>().unwrap();
+        let sw3216_got = sw_f32_f16.as_slice::<f16>().unwrap();
+        let sw32bf_got = sw_f32_bf16.as_slice::<bf16>().unwrap();
+        for r in 0..rows {
+            for c in 0..cols {
+                let val = packed[r * 2 * cols + c];
+                let gv = packed[r * 2 * cols + cols + c];
+                let exp = val * (gv / (1.0 + (-gv).exp()));
+                assert!((sw16_got[r * cols + c].to_f32() - exp).abs() < 3e-3);
+                assert!((sw3216_got[r * cols + c].to_f32() - exp).abs() < 2e-3);
+                assert!((sw32bf_got[r * cols + c].to_f32() - exp).abs() < 2e-2);
+            }
+        }
+        for i in 0..n {
+            let exp_sp = (g_vec[i] / (1.0 + (-g_vec[i]).exp())) * u_vec[i];
+            assert!((s1.as_slice::<bf16>().unwrap()[i].to_f32() - exp_sp).abs() < 2e-2);
+            assert!((s2.as_slice::<f16>().unwrap()[i].to_f32() - exp_sp).abs() < 2e-3);
+            assert!((s3.as_slice::<bf16>().unwrap()[i].to_f32() - exp_sp).abs() < 2e-2);
+            assert!((s4.as_slice::<f16>().unwrap()[i].to_f32() - exp_sp).abs() < 3e-3);
+
+            let exp_gr = g_vec[i] + gate_v[i % cols] * u_vec[i];
+            assert!((x_f32.as_slice::<f32>().unwrap()[i] - exp_gr).abs() < 1e-5);
+            assert!((x_bf16.as_slice::<bf16>().unwrap()[i].to_f32() - exp_gr).abs() < 2e-2);
+            assert!((x_f16.as_slice::<f16>().unwrap()[i].to_f32() - exp_gr).abs() < 3e-3);
+
+            let x = g_vec[i];
+            let exp_gelu = 0.5 * x * (1.0 + (0.797_884_6 * (x + 0.044715 * x * x * x)).tanh());
+            assert!((gelu32.as_slice::<f32>().unwrap()[i] - exp_gelu).abs() < 1e-5);
+            assert!((gelubf.as_slice::<bf16>().unwrap()[i].to_f32() - exp_gelu).abs() < 2e-2);
+            assert!((geluf16.as_slice::<f16>().unwrap()[i].to_f32() - exp_gelu).abs() < 3e-3);
+        }
+        // Check LayerNorm+SiLU row 0 & RMSNorm row 0
+        let mean0 = g_vec[0..cols].iter().sum::<f32>() / cols as f32;
+        let var0 = g_vec[0..cols].iter().map(|v| (v - mean0) * (v - mean0)).sum::<f32>() / cols as f32;
+        let inv_ln = 1.0 / (var0 + 1e-5).sqrt();
+        let inv_rn = 1.0 / (g_vec[0..cols].iter().map(|v| v * v).sum::<f32>() / cols as f32 + 1e-6).sqrt();
+        for c in 0..cols {
+            let z = (g_vec[c] - mean0) * inv_ln * gate_v[c];
+            let exp_ln = z / (1.0 + (-z).exp());
+            assert!((ln32.as_slice::<f32>().unwrap()[c] - exp_ln).abs() < 2e-5);
+            assert!((lnbf.as_slice::<bf16>().unwrap()[c].to_f32() - exp_ln).abs() < 2e-2);
+            assert!((lnf16.as_slice::<f16>().unwrap()[c].to_f32() - exp_ln).abs() < 3e-3);
+
+            let exp_rn = g_vec[c] * inv_rn * gate_v[c];
+            assert!((rn16.as_slice::<f16>().unwrap()[c].to_f32() - exp_rn).abs() < 3e-3);
+            assert!((rn32bf.as_slice::<bf16>().unwrap()[c].to_f32() - exp_rn).abs() < 2e-2);
+            assert!((rn3216.as_slice::<f16>().unwrap()[c].to_f32() - exp_rn).abs() < 3e-3);
+        }
+        // Check `qkv_split_rope_vit` head-major identity (cos=1, sin=0)
+        assert_eq!(vq_out.as_slice::<f32>().unwrap()[0], qkv_raw[0]);
+        assert_eq!(vk_out.as_slice::<f32>().unwrap()[0], qkv_raw[vh * vd]);
+        assert_eq!(vv_out.as_slice::<f32>().unwrap()[0], qkv_raw[2 * vh * vd]);
+        // Check unpatchify + crossfade ImageNet denorm [0, 1] clamp
+        assert_eq!(unp32.as_slice::<f32>().unwrap()[0], tok_in[0]);
+        assert!((unpbf.as_slice::<f32>().unwrap()[0] - tok_in[0]).abs() < 1e-2);
+        assert!((unp16.as_slice::<f32>().unwrap()[0] - tok_in[0]).abs() < 1e-3);
+        let cf0 = cf_out.as_slice::<f32>().unwrap()[0];
+        assert!((cf0 - (tok_in[0] * 0.229 + 0.485).clamp(0.0, 1.0)).abs() < 1e-5);
+    }
+}
+
+#[test]
+fn test_av_mp4_writer_bt709_nv12_and_metal_zero_copy() {
+    let ctx = MetalContext::new().expect("MetalContext::new failed");
+    let mut stream = ctx.new_stream().unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let (width, height, fps, num_frames) = (320u32, 240u32, 24.0f64, 12usize);
+
+    // 1. Direct NV12 push via GPU `rgb_f32_to_nv12_buf` + `finish_to_path` + BT.709 probe verification!
+    let plane = (width * height) as usize;
+    let mut planar_rgb = vec![0.0f32; 3 * num_frames * plane];
+    for f in 0..num_frames {
+        for y in 0..height as usize {
+            for x in 0..width as usize {
+                let idx = f * plane + y * width as usize + x;
+                planar_rgb[idx] = ((x + f * 8) % width as usize) as f32 / width as f32;
+                planar_rgb[num_frames * plane + idx] = (y as f32) / height as f32;
+                planar_rgb[2 * num_frames * plane + idx] = 0.25 + 0.5 * (f as f32 / num_frames as f32);
+            }
+        }
+    }
+    let rgb_buf = ctx.buffer_from_slice(&planar_rgb).unwrap();
+    let y_buf = ctx.alloc_shared(plane).unwrap();
+    let uv_buf = ctx.alloc_shared(plane / 2).unwrap();
+
+    let nv12_path = tmp.path().join("bt709_nv12.mp4");
+    let mut w_nv12 = AvMp4Writer::new(&nv12_path, width, height, fps, 0, 0).unwrap();
+    for f in 0..num_frames {
+        rgb_f32_to_nv12_buf(&mut stream, &rgb_buf, &y_buf, &uv_buf, width as usize, height as usize, num_frames, f, true).unwrap();
+        stream.sync().unwrap();
+        w_nv12
+            .push_video_frame_nv12(
+                f as u64,
+                y_buf.as_slice::<u8>().unwrap(),
+                width as usize,
+                uv_buf.as_slice::<u8>().unwrap(),
+                width as usize,
+            )
+            .unwrap();
+    }
+    let finalized_nv12 = w_nv12.finish_to_path().unwrap();
+    assert_eq!(finalized_nv12, nv12_path);
+    let p1 = probe_mp4(&finalized_nv12).unwrap();
+    assert!(p1.has_video && !p1.has_audio);
+    assert_eq!(p1.video_codec, "avc1");
+    assert_eq!(p1.color_primaries, "ITU_R_709_2");
+    assert_eq!(p1.transfer_function, "ITU_R_709_2");
+    assert_eq!(p1.ycbcr_matrix, "ITU_R_709_2");
+
+    // 2. Zero-copy GPU Metal planar F32 RGB -> IOSurface NV12 (`CVMetalTextureCache`) + 32 kHz stereo AAC!
+    let metal_path = tmp.path().join("bt709_metal_zerocopy.mp4");
+    let mut w_metal = AvMp4Writer::new(&metal_path, width, height, fps, 32000, 2).unwrap();
+    let audio_frames = 16000usize; // 0.5s
+    let mut pcm = Vec::with_capacity(audio_frames * 2);
+    for i in 0..audio_frames {
+        let s = (2.0 * std::f32::consts::PI * 440.0 * (i as f32) / 32000.0).sin() * 0.2;
+        pcm.push(s);
+        pcm.push(s);
+    }
+    for f in 0..num_frames {
+        w_metal
+            .push_video_frame_metal_rgb_f32(&ctx, &rgb_buf, num_frames, f, true, f as u64)
+            .unwrap();
+    }
+    w_metal.push_audio_pcm_f32(&pcm).unwrap();
+    let finalized_metal = w_metal.finish_to_path().unwrap();
+    let p2 = probe_mp4(&finalized_metal).unwrap();
+    println!("Zero-copy Metal BT.709 MP4 probe: {p2:?}");
+    assert!(p2.has_video && p2.has_audio);
+    assert_eq!(p2.video_codec, "avc1");
+    assert_eq!(p2.audio_codec, "aac ");
+    assert_eq!(p2.color_primaries, "ITU_R_709_2");
+    assert_eq!(p2.transfer_function, "ITU_R_709_2");
+    assert_eq!(p2.ycbcr_matrix, "ITU_R_709_2");
+
+    // 3. Zero-copy GPU Metal packed RGB24 u8 + `finish_bytes` compat check.
+    let rgb24_bytes: Vec<u8> = (0..plane * 3).map(|i| (i % 251) as u8).collect();
+    let rgb24_buf = ctx.buffer_from_slice(&rgb24_bytes).unwrap();
+    let u8_path = tmp.path().join("bt709_metal_u8.mp4");
+    let mut w_u8 = AvMp4Writer::new(&u8_path, width, height, fps, 0, 0).unwrap();
+    for f in 0..4u64 {
+        w_u8.push_video_frame_metal_rgb_u8(&ctx, &rgb24_buf, 1, 0, f).unwrap();
+    }
+    let mp4_bytes = w_u8.finish_bytes().unwrap();
+    assert!(mp4_bytes.len() > 2048);
+    assert!(mp4_bytes.windows(4).any(|w| w == b"ftyp"));
+    assert!(mp4_bytes.windows(4).any(|w| w == b"moov"));
 }

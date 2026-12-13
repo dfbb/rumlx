@@ -6,13 +6,13 @@
 use std::collections::{HashMap, HashSet};
 
 use rumlx_core::TraceRegistry;
-use rumlx_mlx::{Dtype, MaybeQuantizedLinear, MlxArray, SafetensorsLoader, ops};
+use rumlx_mlx::{Dtype, Linear, MaybeQuantizedLinear, MlxArray, SafetensorsLoader, eval, ops};
 use serde::{Deserialize, Serialize};
 use tokenizers::normalizers::NFKC;
 use tokenizers::{NormalizedString, Normalizer, Tokenizer};
 
 use crate::config::{AlignmentHeadConfig, AsrError, AsrGraphNodes, EncoderConfig, ProcessorSettings};
-use crate::conformer::Conv1dLayer;
+use crate::conformer::{Conv1dLayer, PointwiseConv1d, collect_linear_eval_arrays};
 
 const SPM_WORD_START: char = '\u{2581}'; // '▁'
 const CTC_UNKNOWN_PIECE: &str = "<unk>";
@@ -45,6 +45,11 @@ impl GroupNorm1Group {
         Ok(Self { weight, bias, eps })
     }
 
+    fn collect_eval_arrays<'a>(&'a self, out: &mut Vec<&'a MlxArray>) {
+        out.push(&self.weight);
+        out.push(&self.bias);
+    }
+
     fn forward(&self, x: &MlxArray) -> Result<MlxArray, AsrError> {
         let xf = if x.dtype() == Dtype::Float32 {
             x.clone()
@@ -65,7 +70,7 @@ impl GroupNorm1Group {
 struct BoundaryBlock {
     norm: GroupNorm1Group,
     conv: Conv1dLayer,
-    pointwise_conv: Conv1dLayer,
+    pointwise_conv: PointwiseConv1d,
 }
 
 impl BoundaryBlock {
@@ -92,26 +97,19 @@ impl BoundaryBlock {
         if let Some(b) = conv.bias.take() {
             conv.bias = Some(b.astype(Dtype::Float32)?);
         }
-        let mut pointwise_conv = Conv1dLayer::load(
-            loader,
-            &format!("{prefix}.pointwise_conv"),
-            d,
-            1,
-            d,
-            1,
-            0,
-            1,
-            1,
-        )?;
-        pointwise_conv.weight = pointwise_conv.weight.astype(Dtype::Float32)?;
-        if let Some(b) = pointwise_conv.bias.take() {
-            pointwise_conv.bias = Some(b.astype(Dtype::Float32)?);
-        }
+        let pointwise_conv =
+            PointwiseConv1d::load_f32(loader, &format!("{prefix}.pointwise_conv"), d, d)?;
         Ok(Self {
             norm,
             conv,
             pointwise_conv,
         })
+    }
+
+    fn collect_eval_arrays<'a>(&'a self, out: &mut Vec<&'a MlxArray>) {
+        self.norm.collect_eval_arrays(out);
+        self.conv.collect_eval_arrays(out);
+        self.pointwise_conv.collect_eval_arrays(out);
     }
 
     fn forward(&self, x: &MlxArray) -> Result<MlxArray, AsrError> {
@@ -123,15 +121,89 @@ impl BoundaryBlock {
     }
 }
 
-/// L8 CTC Word Timestamp projection head (`F32 Conv1d(1280, 14965, k=1)`).
+/// L8 CTC Word Timestamp projection head (`F32 [vocab_size, hidden_size]`).
+///
+/// Supports both full-vocabulary projection (`forward`) and sparse unique-label subset
+/// projection (`forward_subset`), reducing compute and GPU→CPU transfer by ~150×
+/// (~100 active classes ≈ 175 KiB vs 14,965 classes ≈ 26.2 MiB).
 #[derive(Debug, Clone)]
 pub struct WordTimestampHead {
     pub layer_idx: usize,
     pub vocab_size: usize,
-    conv: Conv1dLayer,
+    /// Row-major F32 projection matrix `[vocab_size, hidden_size]`.
+    weight_2d: MlxArray,
+    /// Pre-transposed `[hidden_size, vocab_size]` view for full-vocab projection.
+    weight_t: MlxArray,
+    /// Optional F32 bias `[vocab_size]`.
+    bias: Option<MlxArray>,
 }
 
 impl WordTimestampHead {
+    pub fn from_weights(
+        layer_idx: usize,
+        weight_2d: MlxArray,
+        bias: Option<MlxArray>,
+    ) -> Result<Self, AsrError> {
+        let shape = weight_2d.shape();
+        if shape.len() != 2 {
+            return Err(AsrError::Config(format!(
+                "WordTimestampHead weight_2d expected 2D [vocab, hidden], got {shape:?}"
+            )));
+        }
+        let vocab_size = shape[0] as usize;
+        let weight_2d = if weight_2d.dtype() == Dtype::Float32 {
+            weight_2d.contiguous()?
+        } else {
+            weight_2d.astype(Dtype::Float32)?.contiguous()?
+        };
+        let weight_t = weight_2d.transpose()?;
+        let bias = match bias {
+            Some(b) => Some(if b.dtype() == Dtype::Float32 {
+                b
+            } else {
+                b.astype(Dtype::Float32)?
+            }),
+            None => None,
+        };
+        let head = Self {
+            layer_idx,
+            vocab_size,
+            weight_2d,
+            weight_t,
+            bias,
+        };
+        head.eval_weights()?;
+        Ok(head)
+    }
+
+    pub fn new_synthetic(
+        layer_idx: usize,
+        vocab_size: usize,
+        hidden_size: usize,
+        has_bias: bool,
+    ) -> Result<Self, AsrError> {
+        let scale = (1.0 / (hidden_size.max(1) as f32)).sqrt();
+        let weight_2d = ops::random_normal(
+            &[vocab_size as i32, hidden_size as i32],
+            Dtype::Float32,
+            0.0,
+            scale,
+            None,
+        )?;
+        let bias = if has_bias {
+            Some(ops::random_normal(
+                &[vocab_size as i32],
+                Dtype::Float32,
+                0.0,
+                0.05,
+                None,
+            )?)
+        } else {
+            None
+        };
+        Self::from_weights(layer_idx, weight_2d, bias)
+    }
+
     pub fn load(
         loader: &SafetensorsLoader,
         enc_cfg: &EncoderConfig,
@@ -143,7 +215,7 @@ impl WordTimestampHead {
         let vocab_size = align_cfg.vocab_size.ok_or_else(|| {
             AsrError::Config("missing vocab_size in alignment_head_config".into())
         })?;
-        let mut conv = Conv1dLayer::load(
+        let conv = Conv1dLayer::load(
             loader,
             &format!("word_timestamp_head.{layer_idx}"),
             vocab_size as i32,
@@ -154,21 +226,73 @@ impl WordTimestampHead {
             1,
             1,
         )?;
-        conv.weight = conv.weight.astype(Dtype::Float32)?;
-        if let Some(b) = conv.bias.take() {
-            conv.bias = Some(b.astype(Dtype::Float32)?);
-        }
-        Ok(Self {
-            layer_idx,
-            vocab_size,
-            conv,
-        })
+        let weight_2d = conv.weight.squeeze_axis(1)?.astype(Dtype::Float32)?;
+        let bias = match conv.bias {
+            Some(b) => Some(b.astype(Dtype::Float32)?),
+            None => None,
+        };
+        Self::from_weights(layer_idx, weight_2d, bias)
     }
 
-    /// Computes `[B, T_enc, vocab_size]` Float32 CTC logits from encoder layer `layer_idx` states.
+    pub fn eval_weights(&self) -> Result<(), AsrError> {
+        let mut to_eval: Vec<&MlxArray> = vec![&self.weight_2d, &self.weight_t];
+        if let Some(b) = &self.bias {
+            to_eval.push(b);
+        }
+        eval(&to_eval)?;
+        Ok(())
+    }
+
+    /// Computes full `[B, T_enc, vocab_size]` Float32 CTC logits from encoder layer `layer_idx`
+    /// states via `addmm` / `matmul`.
     pub fn forward(&self, enc_state: &MlxArray) -> Result<MlxArray, AsrError> {
-        let xf = enc_state.astype(Dtype::Float32)?;
-        self.conv.forward(&xf)
+        let xf = if enc_state.dtype() == Dtype::Float32 {
+            enc_state.clone()
+        } else {
+            enc_state.astype(Dtype::Float32)?
+        };
+        match &self.bias {
+            Some(b) => Ok(ops::addmm(b, &xf, &self.weight_t, 1.0, 1.0)?),
+            None => Ok(xf.matmul(&self.weight_t)?),
+        }
+    }
+
+    /// Computes sparse `[B, T_enc, class_indices.len()]` Float32 CTC logits exclusively for
+    /// `class_indices` (`unique_labels + blank`) by gathering rows on GPU via `take_axis`
+    /// before `addmm` / `matmul`.
+    pub fn forward_subset(
+        &self,
+        enc_state: &MlxArray,
+        class_indices: &[i32],
+    ) -> Result<MlxArray, AsrError> {
+        if class_indices.is_empty() {
+            return Err(AsrError::InvalidArg(
+                "WordTimestampHead::forward_subset requires non-empty class_indices".into(),
+            ));
+        }
+        for &idx in class_indices {
+            if idx < 0 || (idx as usize) >= self.vocab_size {
+                return Err(AsrError::InvalidArg(format!(
+                    "WordTimestampHead::forward_subset class index {idx} out of range (vocab_size={})",
+                    self.vocab_size
+                )));
+            }
+        }
+        let xf = if enc_state.dtype() == Dtype::Float32 {
+            enc_state.clone()
+        } else {
+            enc_state.astype(Dtype::Float32)?
+        };
+        let idx_arr = MlxArray::from_slice_i32(class_indices, &[class_indices.len() as i32])?;
+        let w_sub = ops::take_axis(&self.weight_2d, &idx_arr, 0)?; // [K, hidden_size]
+        let wt_sub = w_sub.transpose()?; // [hidden_size, K]
+        match &self.bias {
+            Some(b) => {
+                let b_sub = ops::take_axis(b, &idx_arr, 0)?; // [K]
+                Ok(ops::addmm(&b_sub, &xf, &wt_sub, 1.0, 1.0)?)
+            }
+            None => Ok(xf.matmul(&wt_sub)?),
+        }
     }
 }
 
@@ -181,7 +305,7 @@ pub struct WordBoundaryHead {
     subframe_embeddings: MlxArray,
     mel_projection: Conv1dLayer,
     blocks: Vec<BoundaryBlock>,
-    classifier: Conv1dLayer,
+    classifier: PointwiseConv1d,
 }
 
 impl WordBoundaryHead {
@@ -196,7 +320,25 @@ impl WordBoundaryHead {
         let d = align_cfg.hidden_size as i32;
         let k = align_cfg.kernel_size as i32;
 
-        let encoder_projection = loader.load_linear("word_boundary_head.encoder_projection")?;
+        let encoder_projection = match loader.load_linear("word_boundary_head.encoder_projection")? {
+            MaybeQuantizedLinear::Dense(l) => {
+                let w = if l.weight.dtype() == Dtype::Float32 {
+                    l.weight
+                } else {
+                    l.weight.astype(Dtype::Float32)?
+                };
+                let b = match l.bias {
+                    Some(bias) => Some(if bias.dtype() == Dtype::Float32 {
+                        bias
+                    } else {
+                        bias.astype(Dtype::Float32)?
+                    }),
+                    None => None,
+                };
+                MaybeQuantizedLinear::Dense(Linear::from_weights(w, b))
+            }
+            q => q,
+        };
         let subframe_embeddings = loader
             .load_tensor("word_boundary_head.subframe_embeddings")?
             .astype(Dtype::Float32)?;
@@ -227,23 +369,9 @@ impl WordBoundaryHead {
             )?);
         }
 
-        let mut classifier = Conv1dLayer::load(
-            loader,
-            "word_boundary_head.classifier",
-            2,
-            1,
-            d,
-            1,
-            0,
-            1,
-            1,
-        )?;
-        classifier.weight = classifier.weight.astype(Dtype::Float32)?;
-        if let Some(b) = classifier.bias.take() {
-            classifier.bias = Some(b.astype(Dtype::Float32)?);
-        }
+        let classifier = PointwiseConv1d::load_f32(loader, "word_boundary_head.classifier", 2, d)?;
 
-        Ok(Self {
+        let head = Self {
             layer_idx,
             hidden_size: d,
             encoder_projection,
@@ -251,7 +379,24 @@ impl WordBoundaryHead {
             mel_projection,
             blocks,
             classifier,
-        })
+        };
+        head.eval_weights()?;
+        Ok(head)
+    }
+
+    pub fn eval_weights(&self) -> Result<(), AsrError> {
+        let mut to_eval = Vec::new();
+        collect_linear_eval_arrays(&self.encoder_projection, &mut to_eval);
+        to_eval.push(&self.subframe_embeddings);
+        self.mel_projection.collect_eval_arrays(&mut to_eval);
+        for block in &self.blocks {
+            block.collect_eval_arrays(&mut to_eval);
+        }
+        self.classifier.collect_eval_arrays(&mut to_eval);
+        if !to_eval.is_empty() {
+            eval(&to_eval)?;
+        }
+        Ok(())
     }
 
     /// Computes `[B, mel_len, 2]` Float32 word start/end boundary logits from L24 encoder states
@@ -369,6 +514,75 @@ impl AlignmentHeads {
         let boundary_logits = self.boundary_head.forward(&bd_sliced, &mel_sliced)?;
         Ok((ctc_logits, boundary_logits))
     }
+
+    /// Runs sparse L8 CTC (`class_indices` = `unique_labels + blank`, ~150× less compute &
+    /// host copy) and L24 Word Boundary heads for a single audio chunk.
+    pub fn forward_chunk_sparse(
+        &self,
+        captured: &HashMap<usize, MlxArray>,
+        mel_features_f32: &MlxArray,
+        mel_length: usize,
+        class_indices: &[i32],
+        trace: Option<(&TraceRegistry, &AsrGraphNodes)>,
+    ) -> Result<(MlxArray, MlxArray), AsrError> {
+        let ts_state = captured.get(&self.timestamp_head.layer_idx).ok_or_else(|| {
+            AsrError::Config(format!(
+                "missing captured encoder state at L{}",
+                self.timestamp_head.layer_idx
+            ))
+        })?;
+        let bd_state = captured.get(&self.boundary_head.layer_idx).ok_or_else(|| {
+            AsrError::Config(format!(
+                "missing captured encoder state at L{}",
+                self.boundary_head.layer_idx
+            ))
+        })?;
+
+        if let Some((reg, nodes)) = trace {
+            if let Some(id) = nodes.word_timestamp_head {
+                reg.inc_node(id);
+            }
+            if let Some(id) = nodes.word_boundary_head {
+                reg.inc_node(id);
+            }
+        }
+
+        let sub_len = mel_length.div_ceil(8) as i32;
+        let ts_sliced = ts_state.slice_axis(1, 0, sub_len.min(ts_state.dim(1)))?;
+        let bd_sliced = bd_state.slice_axis(1, 0, sub_len.min(bd_state.dim(1)))?;
+        let mel_sliced =
+            mel_features_f32.slice_axis(1, 0, (mel_length as i32).min(mel_features_f32.dim(1)))?;
+
+        let ctc_logits = self.timestamp_head.forward_subset(&ts_sliced, class_indices)?;
+        let boundary_logits = self.boundary_head.forward(&bd_sliced, &mel_sliced)?;
+        Ok((ctc_logits, boundary_logits))
+    }
+}
+
+/// CPU-prepared sparse alignment plan mapping a transcript's words into compact unique CTC
+/// class indices (`0..U-1`) plus `blank` (`U`), ready for GPU `take_axis` sparse projection.
+#[derive(Debug, Clone)]
+pub struct PreparedAlignmentPlan {
+    /// Original word texts paired with their compact label IDs in `0..unique_class_indices.len()-1`.
+    pub row_words: Vec<(String, Vec<usize>)>,
+    /// Flattened compact label sequence fed directly into [`ctc_spans`].
+    pub flat_compact_labels: Vec<usize>,
+    /// Original CTC vocabulary IDs (`[unique_label_0, ..., unique_label_{U-1}, blank]`).
+    pub unique_class_indices: Vec<i32>,
+    /// Expected full vocabulary size (`ctc_vocab.len() + 1`, e.g. `14_965`).
+    pub expected_full_classes: usize,
+}
+
+impl PreparedAlignmentPlan {
+    /// Compact index of the CTC blank class inside `unique_class_indices`.
+    pub fn compact_blank(&self) -> usize {
+        self.unique_class_indices.len().saturating_sub(1)
+    }
+
+    /// Number of compact classes projected on GPU (`unique_labels.len() + 1`).
+    pub fn compact_num_classes(&self) -> usize {
+        self.unique_class_indices.len()
+    }
 }
 
 /// Pure-Rust word aligner constructing the normalized CTC vocabulary from `tokenizer.json`
@@ -419,23 +633,21 @@ impl WordAligner {
         self.ctc_vocab.len()
     }
 
-    /// Aligns `text` against flat row-major `ctc_logits` (`[t_ctc, ctc_classes]`) and
-    /// `boundary_logits` (`[mel_len, 2]`), returning word timestamps offset by `offset_secs`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn align(
+    /// Constructs a [`WordAligner`] directly from an explicit CTC vocabulary map (for tests).
+    pub fn from_ctc_vocab(ctc_vocab: HashMap<String, usize>) -> Self {
+        Self { ctc_vocab }
+    }
+
+    /// Prepares the CPU word-to-unique-CTC-label mapping BEFORE running the GPU L8 CTC head,
+    /// enabling ~150× sparse projection over only `unique_labels + blank`.
+    pub fn prepare_plan(
         &self,
         tokenizer: &Tokenizer,
         text: &str,
         language: &str,
-        ctc_logits: &[f32],
-        ctc_classes: usize,
-        boundary_logits: &[f32],
-        mel_length: usize,
-        offset_secs: f64,
-        settings: &ProcessorSettings,
-    ) -> Result<Vec<WordTimestamp>, AsrError> {
-        if text.trim().is_empty() || mel_length == 0 {
-            return Ok(Vec::new());
+    ) -> Result<Option<PreparedAlignmentPlan>, AsrError> {
+        if text.trim().is_empty() {
+            return Ok(None);
         }
 
         let encoding = tokenizer
@@ -444,7 +656,11 @@ impl WordAligner {
         let pieces: Vec<String> = encoding.get_tokens().to_vec();
         let groups = group_word_pieces(&pieces, language);
 
+        let mut unique_class_indices: Vec<i32> = Vec::new();
+        let mut orig_to_compact: HashMap<usize, usize> = HashMap::new();
         let mut row_words: Vec<(String, Vec<usize>)> = Vec::new();
+        let mut flat_compact_labels: Vec<usize> = Vec::new();
+
         for group in groups {
             let ids: Vec<u32> = group
                 .iter()
@@ -454,7 +670,7 @@ impl WordAligner {
                 .decode(&ids, false)
                 .map_err(|e| AsrError::Tokenizer(format!("align decode failed: {e}")))?;
             let normalized = normalize_ctc_text(&word, true, Some(language));
-            let mut labels = Vec::new();
+            let mut compact_labels = Vec::new();
             if !normalized.is_empty() {
                 let norm_enc = tokenizer
                     .encode(normalized.as_str(), false)
@@ -465,34 +681,89 @@ impl WordAligner {
                     } else {
                         normalize_ctc_piece(piece)
                     };
-                    if let Some(&label_id) = self.ctc_vocab.get(&key) {
-                        labels.push(label_id);
+                    let orig_label = if let Some(&label_id) = self.ctc_vocab.get(&key) {
+                        Some(label_id)
                     } else if !key.is_empty() {
                         // Fall back to `<unk>` instead of hard-failing on rare unseen Unicode glyphs.
-                        labels.push(0);
+                        Some(0)
+                    } else {
+                        None
+                    };
+                    if let Some(orig) = orig_label {
+                        let compact = *orig_to_compact.entry(orig).or_insert_with(|| {
+                            let idx = unique_class_indices.len();
+                            unique_class_indices.push(orig as i32);
+                            idx
+                        });
+                        compact_labels.push(compact);
+                        flat_compact_labels.push(compact);
                     }
                 }
             }
-            if !labels.is_empty() {
-                row_words.push((word, labels));
+            if !compact_labels.is_empty() {
+                row_words.push((word, compact_labels));
             }
         }
 
-        let flat_labels: Vec<usize> = row_words
-            .iter()
-            .flat_map(|(_, ls)| ls.iter().copied())
-            .collect();
-        if flat_labels.is_empty() {
+        if flat_compact_labels.is_empty() {
+            return Ok(None);
+        }
+
+        let blank = self.ctc_vocab.len();
+        unique_class_indices.push(blank as i32);
+        Ok(Some(PreparedAlignmentPlan {
+            row_words,
+            flat_compact_labels,
+            unique_class_indices,
+            expected_full_classes: blank + 1,
+        }))
+    }
+
+    /// Runs Viterbi CTC alignment + word-boundary DP using sparse GPU CTC logits
+    /// (`[t_ctc, plan.compact_num_classes()]`) matching [`Self::prepare_plan`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn align_with_plan(
+        &self,
+        plan: &PreparedAlignmentPlan,
+        sparse_ctc_logits: &[f32],
+        boundary_logits: &[f32],
+        mel_length: usize,
+        offset_secs: f64,
+        settings: &ProcessorSettings,
+    ) -> Result<Vec<WordTimestamp>, AsrError> {
+        if plan.flat_compact_labels.is_empty() || mel_length == 0 {
             return Ok(Vec::new());
         }
-
-        let expected_classes = self.ctc_vocab.len() + 1;
-        if ctc_classes != expected_classes {
-            return Err(AsrError::Config(format!(
-                "CTC head vocab size ({ctc_classes}) does not match tokenizer CTC vocab + blank ({expected_classes})"
-            )));
+        let compact_classes = plan.compact_num_classes();
+        if compact_classes == 0 {
+            return Ok(Vec::new());
         }
+        self.align_core(
+            &plan.row_words,
+            &plan.flat_compact_labels,
+            plan.compact_blank(),
+            sparse_ctc_logits,
+            compact_classes,
+            boundary_logits,
+            mel_length,
+            offset_secs,
+            settings,
+        )
+    }
 
+    #[allow(clippy::too_many_arguments)]
+    fn align_core(
+        &self,
+        row_words: &[(String, Vec<usize>)],
+        flat_labels: &[usize],
+        blank: usize,
+        ctc_logits: &[f32],
+        ctc_classes: usize,
+        boundary_logits: &[f32],
+        mel_length: usize,
+        offset_secs: f64,
+        settings: &ProcessorSettings,
+    ) -> Result<Vec<WordTimestamp>, AsrError> {
         let max_ctc_frames = mel_length.div_ceil(8);
         let available_ctc_frames = (ctc_logits.len() / ctc_classes).min(max_ctc_frames);
         if available_ctc_frames == 0 {
@@ -513,13 +784,12 @@ impl WordAligner {
 
         let split = if required > available_ctc_frames { 2 } else { 1 };
         let step = 8 / split;
-        let blank = self.ctc_vocab.len();
 
         let spans = match ctc_spans(
             &ctc_logits[..available_ctc_frames * ctc_classes],
             available_ctc_frames,
             ctc_classes,
-            &flat_labels,
+            flat_labels,
             blank,
             split,
         ) {
@@ -529,7 +799,7 @@ impl WordAligner {
 
         let mut span_iter = spans.into_iter();
         let mut anchors: Vec<(f64, f64)> = Vec::with_capacity(row_words.len());
-        for (_, word_labels) in &row_words {
+        for (_, word_labels) in row_words {
             let mut first = 0usize;
             let mut last = 0usize;
             for (idx, _) in word_labels.iter().enumerate() {
@@ -583,12 +853,69 @@ impl WordAligner {
         };
 
         let mut out = Vec::with_capacity(row_words.len());
-        for ((word, _), (start_f, end_f)) in row_words.into_iter().zip(boundaries) {
+        for ((word, _), (start_f, end_f)) in row_words.iter().zip(boundaries) {
             let start = round3(offset_secs + (start_f as f64) * 0.01);
             let end = round3(offset_secs + (end_f as f64) * 0.01);
-            out.push(WordTimestamp { word, start, end });
+            out.push(WordTimestamp {
+                word: word.clone(),
+                start,
+                end,
+            });
         }
         Ok(out)
+    }
+
+    /// Aligns `text` against flat row-major full-vocab `ctc_logits` (`[t_ctc, ctc_classes]`)
+    /// and `boundary_logits` (`[mel_len, 2]`), returning word timestamps offset by `offset_secs`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn align(
+        &self,
+        tokenizer: &Tokenizer,
+        text: &str,
+        language: &str,
+        ctc_logits: &[f32],
+        ctc_classes: usize,
+        boundary_logits: &[f32],
+        mel_length: usize,
+        offset_secs: f64,
+        settings: &ProcessorSettings,
+    ) -> Result<Vec<WordTimestamp>, AsrError> {
+        if text.trim().is_empty() || mel_length == 0 {
+            return Ok(Vec::new());
+        }
+        let Some(plan) = self.prepare_plan(tokenizer, text, language)? else {
+            return Ok(Vec::new());
+        };
+        if ctc_classes != plan.expected_full_classes {
+            return Err(AsrError::Config(format!(
+                "CTC head vocab size ({ctc_classes}) does not match tokenizer CTC vocab + blank ({})",
+                plan.expected_full_classes
+            )));
+        }
+
+        let max_ctc_frames = mel_length.div_ceil(8);
+        let available_ctc_frames = (ctc_logits.len() / ctc_classes).min(max_ctc_frames);
+        if available_ctc_frames == 0 {
+            return Ok(Vec::new());
+        }
+
+        // Gather only the active compact columns so full and sparse paths share identical DP.
+        let compact_classes = plan.compact_num_classes();
+        let mut sparse_logits = Vec::with_capacity(available_ctc_frames * compact_classes);
+        for t in 0..available_ctc_frames {
+            let row = &ctc_logits[t * ctc_classes..(t + 1) * ctc_classes];
+            for &orig_idx in &plan.unique_class_indices {
+                sparse_logits.push(row[orig_idx as usize]);
+            }
+        }
+        self.align_with_plan(
+            &plan,
+            &sparse_logits,
+            boundary_logits,
+            mel_length,
+            offset_secs,
+            settings,
+        )
     }
 }
 
@@ -671,26 +998,28 @@ pub fn ctc_spans(
         return None;
     }
 
-    let mut path = vec![0usize; frames];
+    // Single-pass O(T) reverse traceback directly collecting (first, last+1) per odd label state
+    // (replaces O(L * T) post-scan and avoids allocating a separate `path` buffer).
+    let num_labels = labels.len();
+    let mut first = vec![usize::MAX; num_labels];
+    let mut last = vec![0usize; num_labels];
     for frame in (0..frames).rev() {
-        path[frame] = state;
+        if state % 2 == 1 {
+            let idx = state / 2;
+            if first[idx] == usize::MAX {
+                last[idx] = frame;
+            }
+            first[idx] = frame;
+        }
         state = state.saturating_sub(usize::from(back[frame * states + state]));
     }
 
-    let mut spans = Vec::with_capacity(labels.len());
-    for target_state in (1..states).step_by(2) {
-        let mut first = None;
-        let mut last = 0usize;
-        for (f, &st) in path.iter().enumerate() {
-            if st == target_state {
-                if first.is_none() {
-                    first = Some(f);
-                }
-                last = f;
-            }
+    let mut spans = Vec::with_capacity(num_labels);
+    for i in 0..num_labels {
+        if first[i] == usize::MAX {
+            return None;
         }
-        let start = first?;
-        spans.push((start, last + 1));
+        spans.push((first[i], last[i] + 1));
     }
     Some(spans)
 }

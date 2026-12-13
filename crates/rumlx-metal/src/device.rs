@@ -1,9 +1,39 @@
+use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
-use std::sync::Arc;
+use std::path::Path;
+use std::sync::{Arc, OnceLock};
 
+use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 
-use crate::{BASE_METALLIB_BYTES, MetalError, NAX_METALLIB_BYTES};
+use crate::buffer::{MetalBuffer, MetalBufferPool};
+use crate::{BASE_METALLIB_BYTES, MetalError, NAX_METALLIB_BYTES, NAX_REG_SOURCE};
+
+/// Cooperative-tensor fragment layout probed at runtime on macOS 26+ Apple Silicon GPUs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum FragmentLayout {
+    /// `mpp::tensor_ops` is not available or uses an unrecognized layout (use Metal 3.1 + MPS).
+    #[default]
+    Unknown = 0,
+    /// Apple M5 / M6+ Neural Accelerators (4 consecutive columns per lane per row).
+    Consecutive = 1,
+    /// Apple M1–M4 on macOS 26+ (`mpp::tensor_ops` pairs layout: columns c, c+1, c+8, c+9).
+    Pairs = 2,
+}
+
+impl FragmentLayout {
+    fn from_raw(v: u32) -> Self {
+        match v {
+            1 => Self::Consecutive,
+            2 => Self::Pairs,
+            _ => Self::Unknown,
+        }
+    }
+
+    pub fn supports_tensor_ops(self) -> bool {
+        self != Self::Unknown
+    }
+}
 
 /// Hardware capability summary probed from the system's Apple Silicon Metal GPU.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -12,6 +42,8 @@ pub struct MetalDeviceInfo {
     pub recommended_max_working_set_size: u64,
     pub has_metal4_nax: bool,
     pub architecture_gen: u32,
+    #[serde(default)]
+    pub fragment_layout: FragmentLayout,
 }
 
 #[repr(C)]
@@ -22,6 +54,7 @@ struct RawMetalDeviceInfo {
     max_buffer_length: u64,
     architecture_gen: u32,
     has_metal4_nax: u32,
+    fragment_layout: u32,
 }
 
 impl Default for RawMetalDeviceInfo {
@@ -32,6 +65,7 @@ impl Default for RawMetalDeviceInfo {
             max_buffer_length: 0,
             architecture_gen: 0,
             has_metal4_nax: 0,
+            fragment_layout: 0,
         }
     }
 }
@@ -47,6 +81,7 @@ impl RawMetalDeviceInfo {
             recommended_max_working_set_size: self.recommended_max_working_set_size,
             has_metal4_nax: self.has_metal4_nax != 0,
             architecture_gen: self.architecture_gen,
+            fragment_layout: FragmentLayout::from_raw(self.fragment_layout),
         }
     }
 }
@@ -70,7 +105,7 @@ pub(crate) struct RawMetalBinding {
     pub index: u32,
 }
 
-/// Matrix data type supported by MPS GEMM (`gemm_fp16_mps` / `gemm_f32_mps`).
+/// Matrix data type supported by MPS GEMM (`gemm_fp16_mps` / `gemm_f32_mps` / `gemm_fp16_to_f32_mps`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MpsGemmDtype {
     Float16 = 0,
@@ -80,7 +115,7 @@ pub enum MpsGemmDtype {
 /// Descriptor for a single Metal compute shader `[[buffer(index)]]` binding.
 pub enum KernelBinding<'a> {
     Buffer {
-        buffer: &'a crate::MetalBuffer,
+        buffer: &'a MetalBuffer,
         offset: usize,
         index: u32,
     },
@@ -91,6 +126,11 @@ pub enum KernelBinding<'a> {
 }
 
 #[cfg(target_os = "macos")]
+pub(crate) type MetalDeallocatorFn = extern "C" fn(*mut c_void);
+#[cfg(target_os = "macos")]
+type MetalCompletedFn = extern "C" fn(*mut c_void);
+
+#[cfg(target_os = "macos")]
 unsafe extern "C" {
     fn rumlx_metal_probe(
         info: *mut RawMetalDeviceInfo,
@@ -98,11 +138,13 @@ unsafe extern "C" {
         err_cap: usize,
     ) -> c_int;
 
-    fn rumlx_metal_ctx_create(
+    fn rumlx_metal_ctx_create_ex(
         base_lib: *const u8,
         base_len: usize,
         nax_lib: *const u8,
         nax_len: usize,
+        nax_reg_src: *const c_char,
+        nax_reg_src_len: usize,
         err_buf: *mut c_char,
         err_cap: usize,
     ) -> *mut RawMetalCtx;
@@ -115,6 +157,8 @@ unsafe extern "C" {
 
     fn rumlx_metal_ctx_has_nax_library(ctx: *const RawMetalCtx) -> c_int;
 
+    pub(crate) fn rumlx_metal_ctx_device_handle(ctx: *const RawMetalCtx) -> *mut c_void;
+
     pub(crate) fn rumlx_metal_buffer_alloc(
         ctx: *mut RawMetalCtx,
         bytes: usize,
@@ -123,9 +167,31 @@ unsafe extern "C" {
         err_cap: usize,
     ) -> *mut c_void;
 
+    pub(crate) fn rumlx_metal_buffer_wrap_nocopy(
+        ctx: *mut RawMetalCtx,
+        addr: *mut c_void,
+        bytes: usize,
+        deallocator: Option<MetalDeallocatorFn>,
+        user_data: *mut c_void,
+        err_buf: *mut c_char,
+        err_cap: usize,
+    ) -> *mut c_void;
+
+    pub(crate) fn rumlx_metal_buffer_set_purgeable(buf: *mut c_void, state: c_int) -> c_int;
+
     pub(crate) fn rumlx_metal_buffer_contents(buf: *mut c_void) -> *mut c_void;
     pub(crate) fn rumlx_metal_buffer_length(buf: *mut c_void) -> usize;
     pub(crate) fn rumlx_metal_buffer_release(buf: *mut c_void);
+
+    fn rumlx_metal_pipeline_resolve(
+        ctx: *mut RawMetalCtx,
+        kernel_name: *const c_char,
+        use_nax_lib: c_int,
+        err_buf: *mut c_char,
+        err_cap: usize,
+    ) -> *mut c_void;
+
+    fn rumlx_metal_pipeline_release(pso: *mut c_void);
 
     fn rumlx_metal_stream_create(
         ctx: *mut RawMetalCtx,
@@ -141,16 +207,24 @@ unsafe extern "C" {
         err_cap: usize,
     ) -> c_int;
 
+    fn rumlx_metal_stream_add_completed_handler(
+        stream: *mut RawMetalStream,
+        callback: MetalCompletedFn,
+        user_data: *mut c_void,
+        commit_now: c_int,
+        err_buf: *mut c_char,
+        err_cap: usize,
+    ) -> c_int;
+
     fn rumlx_metal_stream_sync(
         stream: *mut RawMetalStream,
         err_buf: *mut c_char,
         err_cap: usize,
     ) -> c_int;
 
-    fn rumlx_metal_stream_dispatch(
+    fn rumlx_metal_stream_dispatch_pso(
         stream: *mut RawMetalStream,
-        kernel_name: *const c_char,
-        use_nax_lib: c_int,
+        pso: *mut c_void,
         bindings: *const RawMetalBinding,
         num_bindings: usize,
         tg_mem_bytes: usize,
@@ -166,7 +240,7 @@ unsafe extern "C" {
         err_cap: usize,
     ) -> c_int;
 
-    fn rumlx_metal_stream_mps_gemm(
+    fn rumlx_metal_stream_mps_gemm_ex(
         stream: *mut RawMetalStream,
         buf_a: *mut c_void,
         off_a: usize,
@@ -184,7 +258,8 @@ unsafe extern "C" {
         transpose_b: c_int,
         alpha: f64,
         beta: f64,
-        dtype: c_int,
+        dtype_in: c_int,
+        dtype_out: c_int,
         err_buf: *mut c_char,
         err_cap: usize,
     ) -> c_int;
@@ -197,7 +272,8 @@ pub(crate) fn extract_err(buf: &[c_char]) -> String {
         .into_owned()
 }
 
-/// Probes the default Apple Silicon Metal GPU for working set limits and Metal 4 NAX capability.
+/// Probes the default Apple Silicon Metal GPU for working set limits and dynamic
+/// `mpp::tensor_ops` / Metal 4 NAX capability across M1–M6 Macs.
 pub fn probe_metal_device() -> Result<MetalDeviceInfo, MetalError> {
     #[cfg(target_os = "macos")]
     {
@@ -218,19 +294,53 @@ pub fn probe_metal_device() -> Result<MetalDeviceInfo, MetalError> {
     }
 }
 
+struct PipelineInner {
+    raw: *mut c_void,
+}
+
+// SAFETY: `MTLComputePipelineState` is immutable and thread-safe once compiled.
+unsafe impl Send for PipelineInner {}
+unsafe impl Sync for PipelineInner {}
+
+impl Drop for PipelineInner {
+    fn drop(&mut self) {
+        #[cfg(target_os = "macos")]
+        if !self.raw.is_null() {
+            // SAFETY: owned retained `MTLComputePipelineState` from `rumlx_metal_pipeline_resolve`.
+            unsafe { rumlx_metal_pipeline_release(self.raw) };
+        }
+    }
+}
+
+/// Pre-resolved, zero-overhead handle to a compiled `MTLComputePipelineState`.
+#[derive(Clone)]
+pub struct PipelineHandle {
+    inner: Arc<PipelineInner>,
+}
+
+impl PipelineHandle {
+    pub(crate) fn raw_ptr(&self) -> *mut c_void {
+        self.inner.raw
+    }
+}
+
 pub(crate) struct ContextInner {
     pub(crate) raw: *mut RawMetalCtx,
     pub(crate) info: MetalDeviceInfo,
     pub(crate) max_buffer_length: u64,
+    pipelines: RwLock<HashMap<(bool, String), PipelineHandle>>,
+    default_pool: OnceLock<MetalBufferPool>,
 }
 
 // SAFETY: Objective-C `MTLDevice`, `MTLCommandQueue`, `MTLLibrary`, and the synchronized
-// pipeline cache inside `RumlxMetalContextObj` are thread-safe.
+// pipeline/MPS caches inside `RumlxMetalContextObj` are thread-safe.
 unsafe impl Send for ContextInner {}
 unsafe impl Sync for ContextInner {}
 
 impl Drop for ContextInner {
     fn drop(&mut self) {
+        // Drop cached pipelines before releasing the context.
+        self.pipelines.write().clear();
         #[cfg(target_os = "macos")]
         if !self.raw.is_null() {
             // SAFETY: owned pointer created by `rumlx_metal_ctx_create`.
@@ -240,7 +350,7 @@ impl Drop for ContextInner {
 }
 
 /// Thread-safe handle to the Metal device, command queue, embedded shader libraries,
-/// and cached compute pipeline states.
+/// pre-resolved compute pipeline cache, cached MPS matrix products, and reusable buffer pool.
 #[derive(Clone)]
 pub struct MetalContext {
     pub(crate) inner: Arc<ContextInner>,
@@ -248,18 +358,20 @@ pub struct MetalContext {
 
 impl MetalContext {
     /// Initializes the Metal runtime, loading `rumlx_base.metallib` unconditionally and
-    /// `rumlx_nax.metallib` **only** when `has_metal4_nax == true`.
+    /// `rumlx_nax.metallib` when the runtime `FragmentLayout` probe detects `mpp::tensor_ops`.
     pub fn new() -> Result<Self, MetalError> {
         #[cfg(target_os = "macos")]
         {
             let mut err = [0 as c_char; 1024];
             // SAFETY: static embedded slices remain valid for the duration of the call.
             let raw = unsafe {
-                rumlx_metal_ctx_create(
+                rumlx_metal_ctx_create_ex(
                     BASE_METALLIB_BYTES.as_ptr(),
                     BASE_METALLIB_BYTES.len(),
                     NAX_METALLIB_BYTES.as_ptr(),
                     NAX_METALLIB_BYTES.len(),
+                    NAX_REG_SOURCE.as_ptr().cast::<c_char>(),
+                    NAX_REG_SOURCE.len(),
                     err.as_mut_ptr(),
                     err.len(),
                 )
@@ -277,6 +389,8 @@ impl MetalContext {
                     raw,
                     info,
                     max_buffer_length,
+                    pipelines: RwLock::new(HashMap::with_capacity(64)),
+                    default_pool: OnceLock::new(),
                 }),
             })
         }
@@ -297,6 +411,11 @@ impl MetalContext {
         self.inner.info.has_metal4_nax
     }
 
+    /// Cooperative-tensor register fragment layout probed on this GPU.
+    pub fn fragment_layout(&self) -> FragmentLayout {
+        self.inner.info.fragment_layout
+    }
+
     /// Returns `true` if `rumlx_nax.metallib` was actually loaded into the device.
     pub fn has_nax_library(&self) -> bool {
         #[cfg(target_os = "macos")]
@@ -308,6 +427,12 @@ impl MetalContext {
         {
             false
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn raw_device_ptr(&self) -> *mut c_void {
+        // SAFETY: `self.inner.raw` is valid for `&self`.
+        unsafe { rumlx_metal_ctx_device_handle(self.inner.raw) }
     }
 
     pub fn max_buffer_length(&self) -> u64 {
@@ -326,27 +451,97 @@ impl MetalContext {
         }
     }
 
+    /// Resolves and caches a [`PipelineHandle`] for zero-overhead repeated dispatches.
+    pub fn pipeline(
+        &self,
+        kernel_name: &str,
+        use_nax_lib: bool,
+    ) -> Result<PipelineHandle, MetalError> {
+        {
+            let guard = self.inner.pipelines.read();
+            if let Some(handle) = guard.get(&(use_nax_lib, kernel_name.to_string())) {
+                return Ok(handle.clone());
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            if use_nax_lib && !self.has_nax_library() {
+                return Err(MetalError::NaxUnsupported(self.device_info().name.clone()));
+            }
+            let c_name = CString::new(kernel_name)
+                .map_err(|_| MetalError::Kernel(format!("invalid kernel name: {kernel_name}")))?;
+            let mut err = [0 as c_char; 512];
+            // SAFETY: valid pointers for synchronous pipeline lookup/compilation.
+            let raw = unsafe {
+                rumlx_metal_pipeline_resolve(
+                    self.inner.raw,
+                    c_name.as_ptr(),
+                    i32::from(use_nax_lib),
+                    err.as_mut_ptr(),
+                    err.len(),
+                )
+            };
+            if raw.is_null() {
+                return Err(MetalError::Kernel(extract_err(&err)));
+            }
+            let handle = PipelineHandle {
+                inner: Arc::new(PipelineInner { raw }),
+            };
+            let mut guard = self.inner.pipelines.write();
+            let entry = guard
+                .entry((use_nax_lib, kernel_name.to_string()))
+                .or_insert_with(|| handle.clone());
+            Ok(entry.clone())
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (kernel_name, use_nax_lib);
+            Err(MetalError::Device("macOS only".to_string()))
+        }
+    }
+
+    /// Returns the context's shared bucketed [`MetalBufferPool`] (capped at `min(workingSet/2, 8 GiB)`).
+    pub fn buffer_pool(&self) -> &MetalBufferPool {
+        self.inner
+            .default_pool
+            .get_or_init(|| MetalBufferPool::with_default_limit(self))
+    }
+
     /// Creates a new single-stream batched command encoder bound to this context.
     pub fn new_stream(&self) -> Result<MetalCommandStream, MetalError> {
         MetalCommandStream::new(self)
     }
 
     /// Allocates a zero-initialized shared (CPU + GPU unified memory) Metal buffer.
-    pub fn alloc_shared(&self, bytes: usize) -> Result<crate::MetalBuffer, MetalError> {
-        crate::MetalBuffer::alloc_shared(self, bytes)
+    pub fn alloc_shared(&self, bytes: usize) -> Result<MetalBuffer, MetalError> {
+        MetalBuffer::alloc_shared(self, bytes)
+    }
+
+    /// Allocates a shared Metal buffer WITHOUT CPU zero-fill page faults (ideal for GPU outputs).
+    pub fn alloc_shared_uninit(&self, bytes: usize) -> Result<MetalBuffer, MetalError> {
+        MetalBuffer::alloc_shared_uninit(self, bytes)
     }
 
     /// Allocates a GPU-private Metal buffer (fast scratch / intermediate tensors).
-    pub fn alloc_private(&self, bytes: usize) -> Result<crate::MetalBuffer, MetalError> {
-        crate::MetalBuffer::alloc_private(self, bytes)
+    pub fn alloc_private(&self, bytes: usize) -> Result<MetalBuffer, MetalError> {
+        MetalBuffer::alloc_private(self, bytes)
     }
 
     /// Allocates a shared Metal buffer initialized from a typed POD slice.
     pub fn buffer_from_slice<T: bytemuck::Pod>(
         &self,
         data: &[T],
-    ) -> Result<crate::MetalBuffer, MetalError> {
-        crate::MetalBuffer::from_slice(self, data)
+    ) -> Result<MetalBuffer, MetalError> {
+        MetalBuffer::from_slice(self, data)
+    }
+
+    /// Maps a file read-only into a zero-copy unified-memory [`MetalBuffer`] via `mmap` +
+    /// `newBufferWithBytesNoCopy`.
+    pub fn new_buffer_mmap_nocopy(
+        &self,
+        path: impl AsRef<Path>,
+    ) -> Result<MetalBuffer, MetalError> {
+        MetalBuffer::new_buffer_mmap_nocopy(self, path)
     }
 }
 
@@ -368,6 +563,16 @@ impl Drop for MetalCommandStream {
             // SAFETY: owned pointer created by `rumlx_metal_stream_create`.
             unsafe { rumlx_metal_stream_destroy(self.raw) };
         }
+    }
+}
+
+#[cfg(target_os = "macos")]
+extern "C" fn invoke_boxed_completion(user_data: *mut c_void) {
+    if !user_data.is_null() {
+        // SAFETY: `user_data` was produced by `Box::into_raw(Box::new(callback))` and invoked once.
+        let cb: Box<Box<dyn FnOnce() + Send + 'static>> =
+            unsafe { Box::from_raw(user_data.cast()) };
+        cb();
     }
 }
 
@@ -418,6 +623,47 @@ impl MetalCommandStream {
         }
     }
 
+    /// Attaches an asynchronous GPU completion callback to the current command buffer (or commits
+    /// a lightweight fence if work is already in flight). If no work is queued or in flight,
+    /// `callback` runs immediately before returning.
+    pub fn on_completed(
+        &mut self,
+        commit_now: bool,
+        callback: impl FnOnce() + Send + 'static,
+    ) -> Result<(), MetalError> {
+        #[cfg(target_os = "macos")]
+        {
+            let boxed: Box<Box<dyn FnOnce() + Send + 'static>> = Box::new(Box::new(callback));
+            let user_data = Box::into_raw(boxed).cast::<c_void>();
+            let mut err = [0 as c_char; 512];
+            // SAFETY: `user_data` is reclaimed inside `invoke_boxed_completion` on success,
+            // or reclaimed below on failure.
+            let ok = unsafe {
+                rumlx_metal_stream_add_completed_handler(
+                    self.raw,
+                    invoke_boxed_completion,
+                    user_data,
+                    i32::from(commit_now),
+                    err.as_mut_ptr(),
+                    err.len(),
+                )
+            };
+            if ok == 0 {
+                // SAFETY: bridge failed before attaching callback, so reclaim box now.
+                unsafe {
+                    let _ = Box::from_raw(user_data.cast::<Box<dyn FnOnce() + Send + 'static>>());
+                }
+                return Err(MetalError::Kernel(extract_err(&err)));
+            }
+            Ok(())
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (commit_now, callback);
+            Err(MetalError::Device("macOS only".to_string()))
+        }
+    }
+
     /// Commits any open work and blocks until all pending command buffers on this stream finish.
     pub fn sync(&mut self) -> Result<(), MetalError> {
         #[cfg(target_os = "macos")]
@@ -447,15 +693,8 @@ impl MetalCommandStream {
         grid: (u32, u32, u32),
         threads_per_group: (u32, u32, u32),
     ) -> Result<(), MetalError> {
-        self.dispatch_impl(
-            kernel_name,
-            use_nax_lib,
-            bindings,
-            tg_mem,
-            grid,
-            threads_per_group,
-            false,
-        )
+        let pso = self.ctx.pipeline(kernel_name, use_nax_lib)?;
+        self.dispatch_pso_impl(&pso, bindings, tg_mem, grid, threads_per_group, false)
     }
 
     /// Dispatches a compute kernel by non-uniform thread count `(gx, gy, gz)` and threadgroup size `(tx, ty, tz)`.
@@ -469,22 +708,40 @@ impl MetalCommandStream {
         grid_threads: (u32, u32, u32),
         threads_per_group: (u32, u32, u32),
     ) -> Result<(), MetalError> {
-        self.dispatch_impl(
-            kernel_name,
-            use_nax_lib,
-            bindings,
-            tg_mem,
-            grid_threads,
-            threads_per_group,
-            true,
-        )
+        let pso = self.ctx.pipeline(kernel_name, use_nax_lib)?;
+        self.dispatch_pso_impl(&pso, bindings, tg_mem, grid_threads, threads_per_group, true)
+    }
+
+    /// Dispatches a pre-resolved [`PipelineHandle`] by threadgroups with zero string/lock overhead.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dispatch_pipeline_threadgroups(
+        &mut self,
+        pipeline: &PipelineHandle,
+        bindings: &[KernelBinding<'_>],
+        tg_mem: Option<(usize, u32)>,
+        grid: (u32, u32, u32),
+        threads_per_group: (u32, u32, u32),
+    ) -> Result<(), MetalError> {
+        self.dispatch_pso_impl(pipeline, bindings, tg_mem, grid, threads_per_group, false)
+    }
+
+    /// Dispatches a pre-resolved [`PipelineHandle`] by threads with zero string/lock overhead.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dispatch_pipeline_threads(
+        &mut self,
+        pipeline: &PipelineHandle,
+        bindings: &[KernelBinding<'_>],
+        tg_mem: Option<(usize, u32)>,
+        grid_threads: (u32, u32, u32),
+        threads_per_group: (u32, u32, u32),
+    ) -> Result<(), MetalError> {
+        self.dispatch_pso_impl(pipeline, bindings, tg_mem, grid_threads, threads_per_group, true)
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn dispatch_impl(
+    fn dispatch_pso_impl(
         &mut self,
-        kernel_name: &str,
-        use_nax_lib: bool,
+        pipeline: &PipelineHandle,
         bindings: &[KernelBinding<'_>],
         tg_mem: Option<(usize, u32)>,
         grid: (u32, u32, u32),
@@ -493,42 +750,51 @@ impl MetalCommandStream {
     ) -> Result<(), MetalError> {
         #[cfg(target_os = "macos")]
         {
-            if use_nax_lib && !self.ctx.has_nax_library() {
-                return Err(MetalError::NaxUnsupported(self.ctx.device_info().name.clone()));
-            }
-            let c_name = CString::new(kernel_name)
-                .map_err(|_| MetalError::Kernel(format!("invalid kernel name: {kernel_name}")))?;
-            let raw_bindings: Vec<RawMetalBinding> = bindings
-                .iter()
-                .map(|b| match b {
-                    KernelBinding::Buffer {
-                        buffer,
-                        offset,
-                        index,
-                    } => RawMetalBinding {
-                        buffer: buffer.raw_ptr(),
-                        bytes: std::ptr::null(),
-                        offset_or_len: *offset,
-                        index: *index,
-                    },
-                    KernelBinding::Bytes { data, index } => RawMetalBinding {
-                        buffer: std::ptr::null_mut(),
-                        bytes: data.as_ptr().cast::<c_void>(),
-                        offset_or_len: data.len(),
-                        index: *index,
-                    },
-                })
-                .collect();
+            let convert = |b: &KernelBinding<'_>| match b {
+                KernelBinding::Buffer {
+                    buffer,
+                    offset,
+                    index,
+                } => RawMetalBinding {
+                    buffer: buffer.raw_ptr(),
+                    bytes: std::ptr::null(),
+                    offset_or_len: *offset,
+                    index: *index,
+                },
+                KernelBinding::Bytes { data, index } => RawMetalBinding {
+                    buffer: std::ptr::null_mut(),
+                    bytes: data.as_ptr().cast::<c_void>(),
+                    offset_or_len: data.len(),
+                    index: *index,
+                },
+            };
+
+            let mut stack_buf = [RawMetalBinding {
+                buffer: std::ptr::null_mut(),
+                bytes: std::ptr::null(),
+                offset_or_len: 0,
+                index: 0,
+            }; 16];
+            let heap_buf: Vec<RawMetalBinding>;
+            let raw_slice: &[RawMetalBinding] = if bindings.len() <= stack_buf.len() {
+                for (dst, src) in stack_buf.iter_mut().zip(bindings.iter()) {
+                    *dst = convert(src);
+                }
+                &stack_buf[..bindings.len()]
+            } else {
+                heap_buf = bindings.iter().map(convert).collect();
+                &heap_buf
+            };
+
             let (tg_bytes, tg_idx) = tg_mem.unwrap_or((0, 0));
             let mut err = [0 as c_char; 512];
             // SAFETY: all pointers remain valid for the duration of this synchronous encode call.
             let ok = unsafe {
-                rumlx_metal_stream_dispatch(
+                rumlx_metal_stream_dispatch_pso(
                     self.raw,
-                    c_name.as_ptr(),
-                    i32::from(use_nax_lib),
-                    raw_bindings.as_ptr(),
-                    raw_bindings.len(),
+                    pipeline.raw_ptr(),
+                    raw_slice.as_ptr(),
+                    raw_slice.len(),
                     tg_bytes,
                     tg_idx,
                     grid.0,
@@ -549,20 +815,20 @@ impl MetalCommandStream {
         }
         #[cfg(not(target_os = "macos"))]
         {
-            let _ = (kernel_name, use_nax_lib, bindings, tg_mem, grid, tpg, dispatch_threads);
+            let _ = (pipeline, bindings, tg_mem, grid, tpg, dispatch_threads);
             Err(MetalError::Device("macOS only".to_string()))
         }
     }
 
-    /// Encodes `C = alpha * op(A) * op(B) + beta * C` using `MPSMatrixMultiplication`.
+    /// Encodes `C = alpha * op(A) * op(B) + beta * C` using cached `MPSMatrixMultiplication`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn encode_mps_gemm(
         &mut self,
-        a: &crate::MetalBuffer,
+        a: &MetalBuffer,
         off_a: usize,
-        b: &crate::MetalBuffer,
+        b: &MetalBuffer,
         off_b: usize,
-        c: &crate::MetalBuffer,
+        c: &MetalBuffer,
         off_c: usize,
         m: u32,
         n: u32,
@@ -576,12 +842,58 @@ impl MetalCommandStream {
         beta: f64,
         dtype: MpsGemmDtype,
     ) -> Result<(), MetalError> {
+        self.encode_mps_gemm_ex(
+            a,
+            off_a,
+            b,
+            off_b,
+            c,
+            off_c,
+            m,
+            n,
+            k,
+            lda,
+            ldb,
+            ldc,
+            transpose_a,
+            transpose_b,
+            alpha,
+            beta,
+            dtype,
+            dtype,
+        )
+    }
+
+    /// Extended cached `MPSMatrixMultiplication` supporting mixed input/output dtypes
+    /// (e.g., `Float16` inputs accumulating directly into `Float32` output).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn encode_mps_gemm_ex(
+        &mut self,
+        a: &MetalBuffer,
+        off_a: usize,
+        b: &MetalBuffer,
+        off_b: usize,
+        c: &MetalBuffer,
+        off_c: usize,
+        m: u32,
+        n: u32,
+        k: u32,
+        lda: u32,
+        ldb: u32,
+        ldc: u32,
+        transpose_a: bool,
+        transpose_b: bool,
+        alpha: f64,
+        beta: f64,
+        dtype_in: MpsGemmDtype,
+        dtype_out: MpsGemmDtype,
+    ) -> Result<(), MetalError> {
         #[cfg(target_os = "macos")]
         {
             let mut err = [0 as c_char; 512];
             // SAFETY: buffer handles remain valid during encoding and are retained by Metal until command completion.
             let ok = unsafe {
-                rumlx_metal_stream_mps_gemm(
+                rumlx_metal_stream_mps_gemm_ex(
                     self.raw,
                     a.raw_ptr(),
                     off_a,
@@ -599,7 +911,8 @@ impl MetalCommandStream {
                     i32::from(transpose_b),
                     alpha,
                     beta,
-                    dtype as c_int,
+                    dtype_in as c_int,
+                    dtype_out as c_int,
                     err.as_mut_ptr(),
                     err.len(),
                 )
@@ -613,7 +926,7 @@ impl MetalCommandStream {
         {
             let _ = (
                 a, off_a, b, off_b, c, off_c, m, n, k, lda, ldb, ldc, transpose_a, transpose_b,
-                alpha, beta, dtype,
+                alpha, beta, dtype_in, dtype_out,
             );
             Err(MetalError::Device("macOS only".to_string()))
         }

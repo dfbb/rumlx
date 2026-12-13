@@ -761,12 +761,24 @@ impl ToolDefinition {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ChatToolCall {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    pub name: String,
+    /// Tool arguments (JSON object, JSON string encoding an object, or array of objects).
+    #[serde(default)]
+    pub arguments: Value,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ChatMessage {
     pub role: ChatRole,
     pub parts: Vec<ChatPart>,
     pub reasoning_content: Option<String>,
+    pub tool_calls: Vec<ChatToolCall>,
     pub tool_call_id: Option<String>,
+    pub name: Option<String>,
 }
 
 impl ChatMessage {
@@ -775,7 +787,9 @@ impl ChatMessage {
             role: ChatRole::System,
             parts: vec![ChatPart::Text(text.into())],
             reasoning_content: None,
+            tool_calls: Vec::new(),
             tool_call_id: None,
+            name: None,
         }
     }
 
@@ -784,7 +798,9 @@ impl ChatMessage {
             role: ChatRole::User,
             parts: vec![ChatPart::Text(text.into())],
             reasoning_content: None,
+            tool_calls: Vec::new(),
             tool_call_id: None,
+            name: None,
         }
     }
 
@@ -793,7 +809,40 @@ impl ChatMessage {
             role: ChatRole::Assistant,
             parts: vec![ChatPart::Text(text.into())],
             reasoning_content: None,
+            tool_calls: Vec::new(),
             tool_call_id: None,
+            name: None,
+        }
+    }
+
+    pub fn assistant_with_tool_calls(
+        text: impl Into<String>,
+        tool_calls: Vec<ChatToolCall>,
+    ) -> Self {
+        let s = text.into();
+        let parts = if s.is_empty() {
+            Vec::new()
+        } else {
+            vec![ChatPart::Text(s)]
+        };
+        Self {
+            role: ChatRole::Assistant,
+            parts,
+            reasoning_content: None,
+            tool_calls,
+            tool_call_id: None,
+            name: None,
+        }
+    }
+
+    pub fn tool(tool_call_id: Option<String>, text: impl Into<String>) -> Self {
+        Self {
+            role: ChatRole::Tool,
+            parts: vec![ChatPart::Text(text.into())],
+            reasoning_content: None,
+            tool_calls: Vec::new(),
+            tool_call_id,
+            name: None,
         }
     }
 }
@@ -804,6 +853,7 @@ pub struct ChatOptions {
     pub enable_thinking: Option<bool>,
     pub reasoning_effort: Option<ReasoningEffort>,
     pub preserve_thinking: bool,
+    pub reorder_tool_results: bool,
 }
 
 impl Default for ChatOptions {
@@ -813,6 +863,7 @@ impl Default for ChatOptions {
             enable_thinking: None,
             reasoning_effort: None,
             preserve_thinking: true,
+            reorder_tool_results: true,
         }
     }
 }
@@ -856,6 +907,9 @@ impl Qwen4ChatEncoder {
                 }
             }
         }
+        if options.reorder_tool_results {
+            msgs = Self::reorder_tool_results(msgs);
+        }
 
         // Prepend Qwen4's reasoning effort system directive.
         msgs.insert(0, ChatMessage::system(effort.system_instruction()));
@@ -893,6 +947,9 @@ impl Qwen4ChatEncoder {
                     Self::dt(&mut segs, reasoning);
                     Self::sp(&mut segs, THINK_CLOSE);
                     Self::render_parts(&mut segs, &m.parts);
+                    for tc in &m.tool_calls {
+                        Self::render_tool_call(&mut segs, tc);
+                    }
                     Self::sp(&mut segs, &format!("{IM_END}\n"));
                 }
             }
@@ -971,6 +1028,138 @@ impl Qwen4ChatEncoder {
         non_empty
     }
 
+    /// Reorders consecutive `ChatRole::Tool` results to match the preceding assistant's
+    /// `tool_calls[].id` declaration order (P1-13, mirroring `encoding_qwen4`).
+    fn reorder_tool_results(messages: Vec<ChatMessage>) -> Vec<ChatMessage> {
+        let mut out = Vec::with_capacity(messages.len());
+        let mut id_index: HashMap<String, (usize, String)> = HashMap::new();
+        let mut i = 0usize;
+        let n = messages.len();
+
+        while i < n {
+            match messages[i].role {
+                ChatRole::Assistant => {
+                    id_index.clear();
+                    for (pos, tc) in messages[i].tool_calls.iter().enumerate() {
+                        if let Some(cid) = &tc.id {
+                            id_index
+                                .entry(cid.clone())
+                                .or_insert_with(|| (pos + 1, tc.name.clone()));
+                        }
+                    }
+                    out.push(messages[i].clone());
+                    i += 1;
+                }
+                ChatRole::Tool => {
+                    let mut run: Vec<(Option<usize>, usize, ChatMessage, Option<String>)> =
+                        Vec::new();
+                    let mut unresolved = false;
+                    let mut off = 0usize;
+                    while i < n && messages[i].role == ChatRole::Tool {
+                        let tm = messages[i].clone();
+                        let matched = tm
+                            .tool_call_id
+                            .as_ref()
+                            .and_then(|cid| id_index.get(cid));
+                        match matched {
+                            Some((pos, name)) => {
+                                run.push((Some(*pos), off, tm, Some(name.clone())));
+                            }
+                            None => {
+                                unresolved = true;
+                                run.push((None, off, tm, None));
+                            }
+                        }
+                        off += 1;
+                        i += 1;
+                    }
+                    if unresolved {
+                        for (_, _, tm, _) in run {
+                            out.push(tm);
+                        }
+                    } else {
+                        run.sort_by_key(|t| (t.0.unwrap(), t.1));
+                        for (_, _, mut tm, name) in run {
+                            if let Some(resolved_name) = name
+                                && tm.name.is_some()
+                            {
+                                tm.name = Some(resolved_name);
+                            }
+                            out.push(tm);
+                        }
+                    }
+                }
+                _ => {
+                    out.push(messages[i].clone());
+                    i += 1;
+                }
+            }
+        }
+        out
+    }
+
+    fn normalize_tool_call_arguments(args: &Value) -> Vec<(String, Value)> {
+        match args {
+            Value::Object(map) => map.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+            Value::Array(items) => {
+                let mut pairs = Vec::new();
+                for item in items {
+                    if let Value::Object(map) = item {
+                        for (k, v) in map {
+                            pairs.push((k.clone(), v.clone()));
+                        }
+                    }
+                }
+                pairs
+            }
+            Value::String(s) => {
+                let trimmed = s.trim();
+                if trimmed.is_empty() {
+                    return Vec::new();
+                }
+                match serde_json::from_str::<Value>(trimmed) {
+                    Ok(Value::Object(map)) => map.into_iter().collect(),
+                    Ok(Value::Array(items)) => {
+                        let mut pairs = Vec::new();
+                        for item in items {
+                            if let Value::Object(map) = item {
+                                pairs.extend(map);
+                            }
+                        }
+                        pairs
+                    }
+                    _ => Vec::new(),
+                }
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    fn render_tool_call(segs: &mut Vec<EncodeSegment>, tc: &ChatToolCall) {
+        let pairs = Self::normalize_tool_call_arguments(&tc.arguments);
+        // Keep the entire XML function/parameter body in ONE `allow_special = false` data
+        // segment for anti-injection protection and exact continuous BPE merges.
+        let mut body = String::new();
+        body.push_str("<function=");
+        body.push_str(&tc.name);
+        body.push_str(">\n");
+        for (k, v) in pairs {
+            body.push_str("<parameter=");
+            body.push_str(&k);
+            body.push_str(">\n");
+            match v {
+                Value::String(s) => body.push_str(&s),
+                other => body.push_str(&serde_json::to_string(&other).unwrap_or_default()),
+            }
+            body.push_str("\n</parameter>\n");
+        }
+        body.push_str("</function>\n");
+
+        Self::sp(segs, &format!("{TOOL_CALL_OPEN}\n"));
+        Self::dt(segs, &body);
+        Self::sp(segs, TOOL_CALL_CLOSE);
+    }
+
     fn render_tools(segs: &mut Vec<EncodeSegment>, tools: &[ToolDefinition]) {
         Self::sp(
             segs,
@@ -1028,7 +1217,32 @@ fn param_regex() -> &'static Regex {
     })
 }
 
-fn parse_tool_parameters(body: &str) -> Map<String, Value> {
+fn lookup_param_schema_type<'a>(
+    tools: &'a [ToolDefinition],
+    func_name: &str,
+    param_name: &str,
+) -> Option<&'a str> {
+    let tool = tools.iter().find(|t| t.name == func_name)?;
+    let params = tool.parameters.as_ref()?.as_object()?;
+    let props = params.get("properties")?.as_object()?;
+    let prop = props.get(param_name)?.as_object()?;
+    prop.get("type")?.as_str()
+}
+
+fn decode_param_value(raw_v: &str, expected_type: Option<&str>) -> Value {
+    // Schema-guided typing (P1-13): never coerce `"123"` or `"true"` when the JSON schema
+    // explicitly declares `"type": "string"`.
+    if matches!(expected_type, Some("string")) {
+        return Value::String(raw_v.to_string());
+    }
+    serde_json::from_str::<Value>(raw_v).unwrap_or_else(|_| Value::String(raw_v.to_string()))
+}
+
+fn parse_tool_parameters(
+    body: &str,
+    func_name: &str,
+    tools: &[ToolDefinition],
+) -> Map<String, Value> {
     let mut map = Map::new();
     for cap in param_regex().captures_iter(body) {
         let Some(k) = cap.name("k").map(|m| m.as_str().trim().to_string()) else {
@@ -1038,11 +1252,61 @@ fn parse_tool_parameters(body: &str) -> Map<String, Value> {
             .name("v")
             .map(|m| m.as_str().trim())
             .unwrap_or_default();
-        let val = serde_json::from_str::<Value>(raw_v)
-            .unwrap_or_else(|_| Value::String(raw_v.to_string()));
+        let expected_type = lookup_param_schema_type(tools, func_name, &k);
+        let val = decode_param_value(raw_v, expected_type);
         map.insert(k, val);
     }
     map
+}
+
+/// Parses one closed `<tool_call>...</tool_call>` block (supporting both Qwen4 XML
+/// `<function=...><parameter=...>` and Hermes JSON `{"name":..., "arguments":...}` fallback).
+fn parse_single_tool_call_block(
+    block: &str,
+    tools: &[ToolDefinition],
+) -> Option<ParsedToolCall> {
+    // 1. Primary Qwen4 XML format
+    if let Some(cap) = tool_call_find_regex().captures(block) {
+        let name = cap.name("name")?.as_str().trim().to_string();
+        if name.is_empty() {
+            return None;
+        }
+        let body = cap
+            .name("body")
+            .map(|m| m.as_str())
+            .unwrap_or("")
+            .replace("\r\n", "\n");
+        return Some(ParsedToolCall {
+            arguments: parse_tool_parameters(&body, &name, tools),
+            name,
+        });
+    }
+
+    // 2. Hermes JSON fallback inside `<tool_call>...</tool_call>`
+    let inner = block
+        .trim()
+        .strip_prefix(TOOL_CALL_OPEN)
+        .unwrap_or(block)
+        .trim()
+        .strip_suffix(TOOL_CALL_CLOSE)
+        .unwrap_or(block)
+        .trim();
+    if let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(inner) {
+        let name = obj.get("name")?.as_str()?.trim().to_string();
+        if name.is_empty() {
+            return None;
+        }
+        let arguments = match obj.get("arguments") {
+            Some(Value::Object(m)) => m.clone(),
+            Some(Value::String(s)) => match serde_json::from_str::<Value>(s.trim()) {
+                Ok(Value::Object(m)) => m,
+                _ => Map::new(),
+            },
+            _ => Map::new(),
+        };
+        return Some(ParsedToolCall { name, arguments });
+    }
+    None
 }
 
 fn partial_suffix_len(text: &str, tag: &str) -> usize {
@@ -1056,16 +1320,29 @@ fn partial_suffix_len(text: &str, tag: &str) -> usize {
 }
 
 /// Incremental streaming parser that splits Qwen4 output cleanly into
-/// `reasoning_content` (`<think>...</think>`), visible `content`, and XML `tool_calls`.
+/// `reasoning_content` (`<think>...</think>`), visible `content`, and XML/JSON `tool_calls`.
+///
+/// Key P1-13 properties:
+/// - **O(1) amortized `ToolCalls` drain**: scans only for `</tool_call>`, parses the closed
+///   block once, drains `..close_end`, and returns to `StreamPhase::Content` (zero O(N²)
+///   full-buffer regex rescan and no permanent trap in `ToolCalls`).
+/// - **Schema-guided typing**: preserves string parameters when declared `"type": "string"`.
+/// - **Control-token-ID gating**: [`Self::push_token_text`] triggers phase transitions ONLY
+///   on true Qwen4 control token IDs (`THINK_END_ID`, `TOOL_CALL_START_ID`, `TOOL_CALL_END_ID`),
+///   preventing literal tag strings in code from falsely switching phases.
 #[derive(Debug)]
 pub struct StreamingResponseParser {
     phase: StreamPhase,
     buffer: String,
-    emitted_tool_calls: usize,
+    tools: Vec<ToolDefinition>,
 }
 
 impl StreamingResponseParser {
     pub fn new(in_thinking: bool) -> Self {
+        Self::with_tools(in_thinking, Vec::new())
+    }
+
+    pub fn with_tools(in_thinking: bool, tools: Vec<ToolDefinition>) -> Self {
         Self {
             phase: if in_thinking {
                 StreamPhase::Thinking
@@ -1073,8 +1350,66 @@ impl StreamingResponseParser {
                 StreamPhase::Content
             },
             buffer: String::new(),
-            emitted_tool_calls: 0,
+            tools,
         }
+    }
+
+    /// Control-token-aware incremental step: when `token_id` is `Some(id)`, uses exact Qwen4
+    /// special token IDs (`THINK_END_ID`, `TOOL_CALL_START_ID`, `TOOL_CALL_END_ID`) so
+    /// literal tags inside code blocks never mis-trigger transitions.
+    pub fn push_token_text(&mut self, token_id: Option<u32>, text: &str) -> StreamingDelta {
+        let Some(id) = token_id else {
+            return self.push(text);
+        };
+        let mut delta = StreamingDelta::default();
+        match self.phase {
+            StreamPhase::Thinking => {
+                if id == THINK_END_ID {
+                    if !self.buffer.is_empty() {
+                        delta.reasoning_delta.push_str(&self.buffer);
+                        self.buffer.clear();
+                    }
+                    self.phase = StreamPhase::Content;
+                } else if !text.is_empty() {
+                    if !self.buffer.is_empty() {
+                        delta.reasoning_delta.push_str(&self.buffer);
+                        self.buffer.clear();
+                    }
+                    delta.reasoning_delta.push_str(text);
+                }
+            }
+            StreamPhase::Content => {
+                if id == TOOL_CALL_START_ID {
+                    if !self.buffer.is_empty() {
+                        delta.content_delta.push_str(&self.buffer);
+                        self.buffer.clear();
+                    }
+                    self.buffer.push_str(TOOL_CALL_OPEN);
+                    self.phase = StreamPhase::ToolCalls;
+                } else if !text.is_empty() {
+                    if !self.buffer.is_empty() {
+                        delta.content_delta.push_str(&self.buffer);
+                        self.buffer.clear();
+                    }
+                    delta.content_delta.push_str(text);
+                }
+            }
+            StreamPhase::ToolCalls => {
+                if id == TOOL_CALL_END_ID {
+                    self.buffer.push_str(TOOL_CALL_CLOSE);
+                    let block = std::mem::take(&mut self.buffer);
+                    if let Some(tc) = parse_single_tool_call_block(&block, &self.tools) {
+                        delta.tool_calls.push(tc);
+                    } else {
+                        delta.content_delta.push_str(&block);
+                    }
+                    self.phase = StreamPhase::Content;
+                } else if !text.is_empty() {
+                    self.buffer.push_str(text);
+                }
+            }
+        }
+        delta
     }
 
     pub fn push(&mut self, chunk: &str) -> StreamingDelta {
@@ -1118,29 +1453,17 @@ impl StreamingResponseParser {
                     break;
                 }
                 StreamPhase::ToolCalls => {
-                    let all: Vec<ParsedToolCall> = tool_call_find_regex()
-                        .captures_iter(&self.buffer)
-                        .filter_map(|cap| {
-                            let name = cap.name("name")?.as_str().trim().to_string();
-                            if name.is_empty() {
-                                return None;
-                            }
-                            let body = cap
-                                .name("body")
-                                .map(|m| m.as_str())
-                                .unwrap_or("")
-                                .replace("\r\n", "\n");
-                            Some(ParsedToolCall {
-                                name,
-                                arguments: parse_tool_parameters(&body),
-                            })
-                        })
-                        .collect();
-                    if all.len() > self.emitted_tool_calls {
-                        delta
-                            .tool_calls
-                            .extend(all[self.emitted_tool_calls..].iter().cloned());
-                        self.emitted_tool_calls = all.len();
+                    if let Some(close_idx) = self.buffer.find(TOOL_CALL_CLOSE) {
+                        let block_end = close_idx + TOOL_CALL_CLOSE.len();
+                        let block = self.buffer[..block_end].to_string();
+                        self.buffer.drain(..block_end);
+                        if let Some(tc) = parse_single_tool_call_block(&block, &self.tools) {
+                            delta.tool_calls.push(tc);
+                        } else {
+                            delta.content_delta.push_str(&block);
+                        }
+                        self.phase = StreamPhase::Content;
+                        continue;
                     }
                     break;
                 }
@@ -1164,7 +1487,18 @@ impl StreamingResponseParser {
                     self.buffer.clear();
                 }
             }
-            StreamPhase::ToolCalls => {}
+            StreamPhase::ToolCalls => {
+                if !self.buffer.is_empty() {
+                    // Best-effort parse if model forgot closing `</tool_call>` after `</function>`.
+                    let candidate = format!("{}{TOOL_CALL_CLOSE}", self.buffer);
+                    if let Some(tc) = parse_single_tool_call_block(&candidate, &self.tools) {
+                        delta.tool_calls.push(tc);
+                    } else {
+                        delta.content_delta.push_str(&self.buffer);
+                    }
+                    self.buffer.clear();
+                }
+            }
         }
         delta
     }

@@ -5,6 +5,10 @@
 //!   are pre-shifted (`1 + w`) in Float32 by `convert.py`, so they MUST be instantiated with
 //!   `RmsNormConfig::fish_drama3_f32(eps)` (`zero_centered_unshifted: false, compute_f32: true`).
 //! - Every `GatedDeltaNetLayer` uses 1-centered `RmsNormGated(OutputGateAct::Silu)`.
+//! - Full-attention Q/K/V projections are fused at load time via `concat_out_features`.
+//! - Every `MoeLayer` invokes `fuse_gate_up()` (and `prepare_one_expert_views()`) at load time to
+//!   engage 2-launch `moe_routed_decode_verify` during decode and `moe_weighted_sum_tiled` during prefill.
+//! - Residual additions + pre-shifted F32 RMSNorms are fused across all 40 layers.
 
 use rumlx_core::TraceRegistry;
 use rumlx_mlx::nn::{
@@ -12,9 +16,32 @@ use rumlx_mlx::nn::{
     MaybeQuantizedEmbedding, MaybeQuantizedLinear, MoeLayer, OutputGateAct, RmsNorm,
     RmsNormConfig, RmsNormGated, SharedMlp, SwitchGlu,
 };
-use rumlx_mlx::{Dtype, MlxArray, MlxError, SafetensorsLoader, fast, ops};
+use rumlx_mlx::{Dtype, MlxArray, MlxError, SafetensorsLoader, eval, fast, ops};
 
 use crate::config::BackboneConfig;
+use crate::fused::{compiled_attn_sigmoid_gate, fused_residual_rmsnorm_preshifted};
+
+fn eval_linear_weights(lin: &MaybeQuantizedLinear) -> Result<(), MlxError> {
+    match lin {
+        MaybeQuantizedLinear::Dense(l) => {
+            let mut arrs: Vec<&MlxArray> = vec![&l.weight];
+            if let Some(b) = &l.bias {
+                arrs.push(b);
+            }
+            eval(&arrs)
+        }
+        MaybeQuantizedLinear::Quantized(ql) => {
+            let mut arrs: Vec<&MlxArray> = vec![&ql.weight, &ql.scales];
+            if let Some(b) = &ql.biases {
+                arrs.push(b);
+            }
+            if let Some(b) = &ql.bias {
+                arrs.push(b);
+            }
+            eval(&arrs)
+        }
+    }
+}
 
 /// Per-layer stateful cache for [`FishBackbone`] (either DeltaNet recurrent state or FullAttn KV).
 #[derive(Debug, Clone)]
@@ -48,26 +75,55 @@ impl BackboneLayerCache {
         }
     }
 
-    /// Appends owned handles to all live MLX arrays inside this cache for batched `eval()`.
-    pub fn collect_eval_arrays(&self, out: &mut Vec<MlxArray>) -> Result<(), MlxError> {
+    /// Appends borrowed handles to all backing MLX arrays inside this cache for batched `eval()`.
+    ///
+    /// Directly materializes `KvCache`'s underlying `(keys, values)` buffers via
+    /// [`KvCache::collect_eval_arrays`] without creating intermediate `Slice` nodes.
+    pub fn collect_eval_arrays<'a>(&'a self, out: &mut Vec<&'a MlxArray>) {
         match self {
             Self::DeltaNet(c) => {
                 if let Some(s) = &c.state {
-                    out.push(s.clone());
+                    out.push(s);
                 }
                 if let Some(conv) = &c.conv_state {
-                    out.push(conv.clone());
+                    out.push(conv);
                 }
             }
             Self::Kv(c) => {
-                if let Some((k, v)) = c.fetch()? {
-                    out.push(k);
-                    out.push(v);
-                }
+                c.collect_eval_arrays(out);
             }
+        }
+    }
+
+    /// Pre-allocates backing KV buffer capacity when this layer uses [`KvCache`].
+    pub fn reserve_capacity(
+        &mut self,
+        min_capacity: usize,
+        batch: i32,
+        n_kv_heads: i32,
+        head_dim: i32,
+        dtype: Dtype,
+    ) -> Result<(), MlxError> {
+        if let Self::Kv(kv) = self {
+            kv.reserve_capacity(min_capacity, batch, n_kv_heads, head_dim, head_dim, dtype)?;
         }
         Ok(())
     }
+}
+
+/// Fused or split Q/K/V projection storage for [`BackboneFullAttention`].
+#[derive(Debug, Clone)]
+pub enum BackboneQkvProj {
+    Fused {
+        qkv_proj: MaybeQuantizedLinear,
+        q_out: i32,
+        k_out: i32,
+    },
+    Split {
+        q_proj: MaybeQuantizedLinear,
+        k_proj: MaybeQuantizedLinear,
+        v_proj: MaybeQuantizedLinear,
+    },
 }
 
 /// Gated GQA full-attention block used every 4th layer in Drama 3's Qwen3.5-MoE backbone.
@@ -82,33 +138,92 @@ pub struct BackboneFullAttention {
     pub rotary_dims: i32,
     pub rope_theta: f32,
     pub scale: f32,
-    pub q_proj: MaybeQuantizedLinear,
-    pub k_proj: MaybeQuantizedLinear,
-    pub v_proj: MaybeQuantizedLinear,
+    pub qkv: BackboneQkvProj,
     pub o_proj: MaybeQuantizedLinear,
     pub q_norm: RmsNorm,
     pub k_norm: RmsNorm,
 }
 
 impl BackboneFullAttention {
-    pub fn new_synthetic(cfg: &BackboneConfig) -> Result<Self, MlxError> {
-        let norm_cfg = RmsNormConfig::fish_drama3_f32(cfg.rms_norm_eps);
-        let q_width = cfg.num_attention_heads * cfg.head_dim;
-        let kv_width = cfg.num_key_value_heads * cfg.head_dim;
-        Ok(Self {
+    /// Constructs a [`BackboneFullAttention`] from separate Q/K/V projections (unfused).
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_split_parts(
+        cfg: &BackboneConfig,
+        q_proj: MaybeQuantizedLinear,
+        k_proj: MaybeQuantizedLinear,
+        v_proj: MaybeQuantizedLinear,
+        o_proj: MaybeQuantizedLinear,
+        q_norm: RmsNorm,
+        k_norm: RmsNorm,
+    ) -> Self {
+        Self {
             num_heads: cfg.num_attention_heads,
             num_kv_heads: cfg.num_key_value_heads,
             head_dim: cfg.head_dim,
             rotary_dims: cfg.rotary_dims(),
             rope_theta: cfg.rope_parameters.rope_theta,
             scale: (cfg.head_dim as f32).powf(-0.5),
-            q_proj: MaybeQuantizedLinear::Dense(Linear::new(cfg.hidden_size, q_width * 2, false)?),
-            k_proj: MaybeQuantizedLinear::Dense(Linear::new(cfg.hidden_size, kv_width, false)?),
-            v_proj: MaybeQuantizedLinear::Dense(Linear::new(cfg.hidden_size, kv_width, false)?),
-            o_proj: MaybeQuantizedLinear::Dense(Linear::new(q_width, cfg.hidden_size, false)?),
-            q_norm: RmsNorm::new(cfg.head_dim as usize, norm_cfg)?,
-            k_norm: RmsNorm::new(cfg.head_dim as usize, norm_cfg)?,
-        })
+            qkv: BackboneQkvProj::Split {
+                q_proj,
+                k_proj,
+                v_proj,
+            },
+            o_proj,
+            q_norm,
+            k_norm,
+        }
+    }
+
+    /// Returns `true` if `q_proj`, `k_proj`, and `v_proj` have been fused into one projection.
+    pub fn is_qkv_fused(&self) -> bool {
+        matches!(self.qkv, BackboneQkvProj::Fused { .. })
+    }
+
+    /// Fuses separate `q_proj`, `k_proj`, and `v_proj` along `axis=0` via `concat_out_features`
+    /// and immediately evaluates the merged weight buffer so separate copies can be freed.
+    pub fn fuse_qkv(&mut self) -> Result<bool, MlxError> {
+        if self.is_qkv_fused() {
+            return Ok(true);
+        }
+        let BackboneQkvProj::Split {
+            q_proj,
+            k_proj,
+            v_proj,
+        } = &self.qkv
+        else {
+            return Ok(true);
+        };
+        let q_out = q_proj.out_features();
+        let k_out = k_proj.out_features();
+        match MaybeQuantizedLinear::concat_out_features(&[q_proj, k_proj, v_proj]) {
+            Ok(fused) => {
+                eval_linear_weights(&fused)?;
+                self.qkv = BackboneQkvProj::Fused {
+                    qkv_proj: fused,
+                    q_out,
+                    k_out,
+                };
+                Ok(true)
+            }
+            Err(_) => Ok(false),
+        }
+    }
+
+    pub fn new_synthetic(cfg: &BackboneConfig) -> Result<Self, MlxError> {
+        let norm_cfg = RmsNormConfig::fish_drama3_f32(cfg.rms_norm_eps);
+        let q_width = cfg.num_attention_heads * cfg.head_dim;
+        let kv_width = cfg.num_key_value_heads * cfg.head_dim;
+        let mut attn = Self::from_split_parts(
+            cfg,
+            MaybeQuantizedLinear::Dense(Linear::new(cfg.hidden_size, q_width * 2, false)?),
+            MaybeQuantizedLinear::Dense(Linear::new(cfg.hidden_size, kv_width, false)?),
+            MaybeQuantizedLinear::Dense(Linear::new(cfg.hidden_size, kv_width, false)?),
+            MaybeQuantizedLinear::Dense(Linear::new(q_width, cfg.hidden_size, false)?),
+            RmsNorm::new(cfg.head_dim as usize, norm_cfg)?,
+            RmsNorm::new(cfg.head_dim as usize, norm_cfg)?,
+        );
+        let _ = attn.fuse_qkv()?;
+        Ok(attn)
     }
 
     pub fn load(
@@ -129,20 +244,9 @@ impl BackboneFullAttention {
             loader.load_tensor(&format!("{prefix}.k_norm.weight"))?,
             norm_cfg,
         )?;
-        Ok(Self {
-            num_heads: cfg.num_attention_heads,
-            num_kv_heads: cfg.num_key_value_heads,
-            head_dim: cfg.head_dim,
-            rotary_dims: cfg.rotary_dims(),
-            rope_theta: cfg.rope_parameters.rope_theta,
-            scale: (cfg.head_dim as f32).powf(-0.5),
-            q_proj,
-            k_proj,
-            v_proj,
-            o_proj,
-            q_norm,
-            k_norm,
-        })
+        let mut attn = Self::from_split_parts(cfg, q_proj, k_proj, v_proj, o_proj, q_norm, k_norm);
+        let _ = attn.fuse_qkv()?;
+        Ok(attn)
     }
 
     #[allow(non_snake_case)]
@@ -155,7 +259,26 @@ impl BackboneFullAttention {
         }
         let (B, L) = (shape[0], shape[1]);
 
-        let q_proj_out = self.q_proj.forward(x)?;
+        let (q_proj_out, k_proj_out, v_proj_out) = match &self.qkv {
+            BackboneQkvProj::Fused {
+                qkv_proj,
+                q_out,
+                k_out,
+            } => {
+                let qkv = qkv_proj.forward(x)?;
+                let mut parts = ops::split_sections(&qkv, &[*q_out, *q_out + *k_out], -1)?;
+                let v = parts.pop().unwrap();
+                let k = parts.pop().unwrap();
+                let q = parts.pop().unwrap();
+                (q, k, v)
+            }
+            BackboneQkvProj::Split {
+                q_proj,
+                k_proj,
+                v_proj,
+            } => (q_proj.forward(x)?, k_proj.forward(x)?, v_proj.forward(x)?),
+        };
+
         let q_reshaped = q_proj_out.reshape(&[B, L, self.num_heads, self.head_dim * 2])?;
         let mut q_parts = ops::split(&q_reshaped, 2, -1)?;
         let gate = q_parts
@@ -164,13 +287,8 @@ impl BackboneFullAttention {
             .reshape(&[B, L, self.num_heads * self.head_dim])?;
         let queries = q_parts.pop().unwrap();
 
-        let keys = self
-            .k_proj
-            .forward(x)?
-            .reshape(&[B, L, self.num_kv_heads, self.head_dim])?;
-        let values = self
-            .v_proj
-            .forward(x)?
+        let keys = k_proj_out.reshape(&[B, L, self.num_kv_heads, self.head_dim])?;
+        let values = v_proj_out
             .reshape(&[B, L, self.num_kv_heads, self.head_dim])?
             .transpose_axes(&[0, 2, 1, 3])?;
 
@@ -211,7 +329,7 @@ impl BackboneFullAttention {
         let attn_flat = attn_out
             .transpose_axes(&[0, 2, 1, 3])?
             .reshape(&[B, L, self.num_heads * self.head_dim])?;
-        let gated = attn_flat.mul(&ops::sigmoid(&gate)?)?;
+        let gated = compiled_attn_sigmoid_gate(&attn_flat, &gate)?;
         self.o_proj.forward(&gated)
     }
 }
@@ -259,7 +377,7 @@ impl BackboneLayer {
         } else {
             None
         };
-        let mlp = MoeLayer::new_dense(
+        let mut mlp = MoeLayer::new_dense(
             cfg.hidden_size,
             cfg.num_experts,
             cfg.num_experts_per_tok,
@@ -267,6 +385,7 @@ impl BackboneLayer {
             shared_inter,
             cfg.norm_topk_prob,
         )?;
+        let _ = mlp.fuse_gate_up()?;
 
         Ok(Self {
             layer_idx,
@@ -363,7 +482,7 @@ impl BackboneLayer {
         } else {
             None
         };
-        let mlp = MoeLayer::from_parts(
+        let mut mlp = MoeLayer::from_parts(
             cfg.num_experts,
             cfg.num_experts_per_tok,
             cfg.norm_topk_prob,
@@ -372,6 +491,11 @@ impl BackboneLayer {
             shared_expert,
             shared_expert_gate,
         );
+        // Load-time MoE fusion: merges `switch_mlp.{gate_proj, up_proj}` and prepares verified
+        // 1-expert views (`weight[0:1]`) for 2-launch `moe_routed_decode_verify`.
+        if !mlp.fuse_gate_up()? {
+            let _ = mlp.switch_mlp.down_proj.prepare_one_expert_views()?;
+        }
 
         Ok(Self {
             layer_idx,
@@ -383,19 +507,22 @@ impl BackboneLayer {
         })
     }
 
-    pub fn forward(
+    /// Runs the layer given pre-normalized `normed_x = input_layernorm(x)`, returning
+    /// `(post_attn_h, mlp_out, optional_topk_indices)` so callers can fuse `post_attn_h + mlp_out`
+    /// with the next layer's `input_layernorm` (or final `norm`) in a single Metal dispatch.
+    fn forward_with_normed(
         &self,
         x: &MlxArray,
+        normed_x: &MlxArray,
         cache: &mut BackboneLayerCache,
         capture_experts: bool,
-    ) -> Result<(MlxArray, Option<MlxArray>), MlxError> {
-        let normed = self.input_layernorm.forward(x)?;
+    ) -> Result<(MlxArray, MlxArray, Option<MlxArray>), MlxError> {
         let r = match (&self.attn, cache) {
             (BackboneAttn::Linear(dn), BackboneLayerCache::DeltaNet(dn_cache)) => {
-                dn.forward(&normed, dn_cache)?
+                dn.forward(normed_x, dn_cache)?
             }
             (BackboneAttn::Full(fa), BackboneLayerCache::Kv(kv_cache)) => {
-                fa.forward(&normed, kv_cache)?
+                fa.forward(normed_x, kv_cache)?
             }
             _ => {
                 return Err(MlxError::InvalidArg(format!(
@@ -404,15 +531,26 @@ impl BackboneLayer {
                 )));
             }
         };
-        let h = x.add(&r)?;
-        let mlp_in = self.post_attention_layernorm.forward(&h)?;
+        let (mlp_in, h) =
+            fused_residual_rmsnorm_preshifted(x, &r, &self.post_attention_layernorm)?;
         if capture_experts {
             let moe_out = self.mlp.forward_with_indices(&mlp_in)?;
-            Ok((h.add(&moe_out.hidden)?, Some(moe_out.topk_indices)))
+            Ok((h, moe_out.hidden, Some(moe_out.topk_indices)))
         } else {
             let mlp_out = self.mlp.forward(&mlp_in)?;
-            Ok((h.add(&mlp_out)?, None))
+            Ok((h, mlp_out, None))
         }
+    }
+
+    pub fn forward(
+        &self,
+        x: &MlxArray,
+        cache: &mut BackboneLayerCache,
+        capture_experts: bool,
+    ) -> Result<(MlxArray, Option<MlxArray>), MlxError> {
+        let normed = self.input_layernorm.forward(x)?;
+        let (h, mlp_out, topk) = self.forward_with_normed(x, &normed, cache, capture_experts)?;
+        Ok((h.add(&mlp_out)?, topk))
     }
 }
 
@@ -473,7 +611,15 @@ impl FishBackbone {
         })
     }
 
-    /// Allocates fresh empty caches for every backbone layer (DeltaNet or KvCache).
+    /// Returns the activation dtype produced by `embed_tokens`.
+    pub fn activation_dtype(&self) -> Dtype {
+        match &self.embed_tokens {
+            MaybeQuantizedEmbedding::Dense(e) => e.weight.dtype(),
+            MaybeQuantizedEmbedding::Quantized(qe) => qe.scales.dtype(),
+        }
+    }
+
+    /// Allocates fresh empty caches for every backbone layer (DeltaNet or ladder-growth KvCache).
     pub fn make_cache(&self) -> Vec<BackboneLayerCache> {
         self.layers
             .iter()
@@ -481,10 +627,34 @@ impl FishBackbone {
                 if layer.is_linear {
                     BackboneLayerCache::DeltaNet(DeltaNetCache::new())
                 } else {
-                    BackboneLayerCache::Kv(KvCache::new())
+                    BackboneLayerCache::Kv(KvCache::new().with_geometric_growth(true))
                 }
             })
             .collect()
+    }
+
+    /// Pre-allocates backing KV buffers for all FullAttn layers in `caches` to hold at least
+    /// `min_capacity` tokens, preventing repeated reallocations during prefill and decode.
+    pub fn reserve_cache_capacity(
+        &self,
+        caches: &mut [BackboneLayerCache],
+        min_capacity: usize,
+        batch: i32,
+        dtype: Dtype,
+    ) -> Result<(), MlxError> {
+        if min_capacity == 0 {
+            return Ok(());
+        }
+        for c in caches.iter_mut() {
+            c.reserve_capacity(
+                min_capacity,
+                batch,
+                self.config.num_key_value_heads,
+                self.config.head_dim,
+                dtype,
+            )?;
+        }
+        Ok(())
     }
 
     /// Runs the backbone forward over frame embeddings `[B, L, hidden_size]`.
@@ -508,22 +678,42 @@ impl FishBackbone {
                 self.layers.len()
             )));
         }
+        if self.layers.is_empty() {
+            return self.norm.forward(input_embeddings);
+        }
+
         let capture_experts = trace.is_some_and(TraceRegistry::expert_tracing_enabled);
-        let mut h = input_embeddings.clone();
-        for (idx, (layer, cache)) in self.layers.iter().zip(caches.iter_mut()).enumerate() {
+        let mut x = input_embeddings.clone();
+        let mut normed = self.layers[0].input_layernorm.forward(&x)?;
+        let last_idx = self.layers.len() - 1;
+
+        for idx in 0..self.layers.len() {
             if let Some(t) = trace
                 && let Some(&node_id) = layer_node_ids.get(idx)
             {
                 t.inc_node(node_id);
             }
-            let (next_h, topk) = layer.forward(&h, cache, capture_experts)?;
-            h = next_h;
+            let (h, mlp_out, topk) =
+                self.layers[idx].forward_with_normed(&x, &normed, &mut caches[idx], capture_experts)?;
             if let Some(indices) = topk
                 && let Some(&node_id) = layer_node_ids.get(idx)
             {
                 expert_indices_out.push((node_id, indices));
             }
+            if idx < last_idx {
+                let (next_normed, next_x) = fused_residual_rmsnorm_preshifted(
+                    &h,
+                    &mlp_out,
+                    &self.layers[idx + 1].input_layernorm,
+                )?;
+                x = next_x;
+                normed = next_normed;
+            } else {
+                let (final_normed, _) =
+                    fused_residual_rmsnorm_preshifted(&h, &mlp_out, &self.norm)?;
+                return Ok(final_normed);
+            }
         }
-        self.norm.forward(&h)
+        unreachable!("layers is non-empty")
     }
 }

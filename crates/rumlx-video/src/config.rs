@@ -28,10 +28,37 @@ pub const FASTH3_AUDIO_LATENT_FPS: f64 = 40.0;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DitComputePrecision {
-    /// M5/M6 Metal 4 NAX W8A8 dynamic row-wise INT8 + Hadamard-256 (~20.5 GiB core DiT).
+    /// M5/M6 Metal 4 NAX W8A8 dynamic row-wise INT8 + Hadamard-256 (~19.75 GiB core DiT).
     Metal4NaxInt8,
+    /// M5/M6 Metal 4 NAX hybrid INT8 Attention + group-128 INT4 MLP (`gemm_w4a8_nax_typed`, ~14.7 GiB core DiT).
+    Metal4NaxInt4Mlp,
+    /// M5/M6 Metal 4 NAX full group-128 W4A8 (`gemm_w4a8_nax_typed`, ~10.8 GiB core DiT).
+    Metal4NaxW4A8,
     /// M1–M4 MPS FP16/BF16 fallback (~41.05 GiB core DiT).
     MpsFp16,
+}
+
+impl DitComputePrecision {
+    /// Returns `true` for any Metal 4 NAX quantized DiT precision (`INT8`, `INT4-MLP`, or `W4A8`).
+    pub fn is_nax_quantized(self) -> bool {
+        matches!(
+            self,
+            Self::Metal4NaxInt8 | Self::Metal4NaxInt4Mlp | Self::Metal4NaxW4A8
+        )
+    }
+
+    /// Parses an optional user override string (`"int8"`, `"int4_mlp"`, `"w4a8"`, `"fp16"`).
+    pub fn parse_override(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "int8" | "w8a8" | "metal4_nax_int8" => Some(Self::Metal4NaxInt8),
+            "int4_mlp" | "hybrid_int4" | "w4a8_mlp" | "metal4_nax_int4_mlp" => {
+                Some(Self::Metal4NaxInt4Mlp)
+            }
+            "int4" | "w4a8" | "metal4_nax_w4a8" => Some(Self::Metal4NaxW4A8),
+            "fp16" | "mps" | "mps_fp16" => Some(Self::MpsFp16),
+            _ => None,
+        }
+    }
 }
 
 /// Decoupled memory residency policy for the 50-layer MiniMax-H3 DiT core.
@@ -329,7 +356,18 @@ pub fn video_latent_frames(aligned_frames: u32) -> usize {
     (((aligned_frames - 5) / 17) * 5 + 2) as usize
 }
 
-/// Computes the corresponding audio latent frame count at 40 Hz (`32 kHz / 800 hop`).
+/// Computes the corresponding audio latent frame count at 40 Hz (`32 kHz / 800 hop`) for a
+/// specific target video frame count and output `fps` (P2-2: eliminates non-24fps A/V drift and
+/// avoids decoding ~14% excess padding frames when `aligned_frames > target_frames`).
+pub fn audio_latent_frames_for_fps(target_frames: u32, fps: u32) -> usize {
+    let fps_f = fps.max(1) as f64;
+    ((target_frames.max(1) as f64) * FASTH3_AUDIO_LATENT_FPS / fps_f)
+        .ceil()
+        .max(1.0) as usize
+}
+
+/// Computes the corresponding audio latent frame count at 40 Hz (`32 kHz / 800 hop`) assuming
+/// the default 24 fps timeline (backward-compatible helper; prefer [`audio_latent_frames_for_fps`]).
 pub fn audio_latent_frames(aligned_frames: u32) -> usize {
     ((aligned_frames as f64) * FASTH3_AUDIO_LATENT_FPS / (FASTH3_DEFAULT_FPS as f64))
         .round()
@@ -348,6 +386,13 @@ pub fn align_spatial_dim(dim: u32) -> u32 {
 const DIT_INT8_BLOCK_BYTES: u64 = 424_195_840;
 /// Exact 50-block INT8 DiT core weights (`~19.75 GiB`).
 const DIT_50_INT8_WEIGHTS_BYTES: u64 = DIT_INT8_BLOCK_BYTES * (FASTH3_DIT_LAYERS as u64);
+/// Exact per-block hybrid INT8-Attn + group-128 INT4-MLP footprint (~301.0 MiB/block,
+/// 50 blocks = ~14.70 GiB, P1-1).
+const DIT_INT4_MLP_BLOCK_BYTES: u64 = 315_642_880;
+const DIT_50_INT4_MLP_WEIGHTS_BYTES: u64 = DIT_INT4_MLP_BLOCK_BYTES * (FASTH3_DIT_LAYERS as u64);
+/// Exact per-block full group-128 W4A8 footprint (~213.6 MiB/block, 50 blocks = ~10.43 GiB, P1-1).
+const DIT_W4A8_BLOCK_BYTES: u64 = 223_985_664;
+const DIT_50_W4A8_WEIGHTS_BYTES: u64 = DIT_W4A8_BLOCK_BYTES * (FASTH3_DIT_LAYERS as u64);
 /// Exact per-block BF16/FP16 DiT core weight footprint (~808.8 MiB/block, 50 blocks = ~39.5 GiB).
 const DIT_FP16_BLOCK_BYTES: u64 = 821 * MIB;
 /// Precomputed folded AdaLN modulation table footprint per denoising step across all 50 blocks
@@ -486,15 +531,25 @@ impl VideoFactory {
             TextEncoderPolicy::StreamedSingleLayer
         };
 
-        let dit_precision = if hw.has_metal4_nax {
-            DitComputePrecision::Metal4NaxInt8
-        } else {
-            DitComputePrecision::MpsFp16
+        let requested_precision = params
+            .get("dit_precision")
+            .and_then(Value::as_str)
+            .and_then(DitComputePrecision::parse_override);
+
+        let dit_precision = match (hw.has_metal4_nax, requested_precision) {
+            (true, Some(p)) => p,
+            // 24 GiB M5/M6 NAX tier (22..28 GiB): automatically select hybrid INT8-Attn + INT4-MLP
+            // (~14.7 GiB) when no explicit precision override is set so full/high-residency NAX works!
+            (true, None) if (22 * GIB..28 * GIB).contains(&total_ram) => {
+                DitComputePrecision::Metal4NaxInt4Mlp
+            }
+            (true, None) => DitComputePrecision::Metal4NaxInt8,
+            (false, _) => DitComputePrecision::MpsFp16,
         };
 
         // Residency & VAE precision strictly decoupled from compute precision.
-        if total_ram < 28 * GIB {
-            // 16–24 GiB any chip (M1–M6): TwoBlockStream DiT + low-memory non-resident FP16 VAE.
+        if total_ram < 22 * GIB || (!hw.has_metal4_nax && total_ram < 28 * GIB) {
+            // 16 GiB any chip (or 24 GiB M1–M4 without NAX): TwoBlockStream DiT + low-memory FP16 VAE.
             return VideoExecutionPlan {
                 text_encoder,
                 dit_precision,
@@ -507,9 +562,19 @@ impl VideoFactory {
             };
         }
 
-        if hw.has_metal4_nax {
+        if hw.has_metal4_nax && dit_precision.is_nax_quantized() {
+            let (block_bytes, all_50_bytes) = match dit_precision {
+                DitComputePrecision::Metal4NaxInt4Mlp => {
+                    (DIT_INT4_MLP_BLOCK_BYTES, DIT_50_INT4_MLP_WEIGHTS_BYTES)
+                }
+                DitComputePrecision::Metal4NaxW4A8 => {
+                    (DIT_W4A8_BLOCK_BYTES, DIT_50_W4A8_WEIGHTS_BYTES)
+                }
+                _ => (DIT_INT8_BLOCK_BYTES, DIT_50_INT8_WEIGHTS_BYTES),
+            };
+
             if total_ram >= 48 * GIB && wired_cap >= 34 * GIB {
-                // 48+ GiB M5/M6 NAX (e.g. 128 GiB M5 Max): Resident INT8 DiT + hot BF16 VideoVAE
+                // 48+ GiB M5/M6 NAX (e.g. 128 GiB M5 Max): Resident quantized DiT + hot BF16 VideoVAE
                 // + resident Token Refiner + pre-folded AudioVAE (~38 GiB hard RAM cap).
                 VideoExecutionPlan {
                     text_encoder,
@@ -522,23 +587,20 @@ impl VideoFactory {
                     default_num_frames: 49,
                 }
             } else {
-                // 28–48 GiB M5/M6 NAX (e.g. 32 GiB / 36 GiB M5 Pro):
-                // Honestly evaluate whether full 50-block Staged INT8 DiT (~19.75 GiB weights +
-                // modulation tables + live GPU activation buffers) fits within `wired_cap` (0.90 * limit)
-                // and `total_ram - safety_margin`. On 32 GiB Macs (`wired_cap = 21.6 GiB`), full
-                // 50-block Staged exceeds 21.6 GiB, so automatically switch to `AdaptiveBlockStream`
-                // keeping as many INT8 blocks resident as fit honestly within the wired & RAM caps!
+                // 24–48 GiB M5/M6 NAX (e.g. 24 GiB M5, 32 GiB / 36 GiB M5 Pro):
+                // Honestly evaluate whether full 50-block Staged DiT (weights + modulation + live
+                // GPU activation buffers) fits within `wired_cap` (0.90 * limit) and `total_ram - margin`.
                 let live = compute_request_live_footprint(
                     eff.width.max(64),
                     eff.height.max(64),
                     eff.num_frames.max(5),
                     eff.steps,
                 );
-                let staged_wired = DIT_50_INT8_WEIGHTS_BYTES
+                let staged_wired = all_50_bytes
                     .saturating_add(live.mod_io_bytes)
                     .saturating_add(live.nax_int8_act_wired_bytes);
                 let margin = rumlx_core::safety_margin_bytes(total_ram);
-                let staged_ram = DIT_50_INT8_WEIGHTS_BYTES
+                let staged_ram = all_50_bytes
                     .saturating_add(live.mod_io_bytes)
                     .saturating_add(live.nax_int8_act_wired_bytes)
                     .saturating_add(live.host_frame_staging_bytes)
@@ -549,7 +611,7 @@ impl VideoFactory {
                 {
                     DitResidencyPolicy::Staged
                 } else {
-                    // Two BF16 streaming slots (~1.58 GiB) + modulation + hybrid activations + headroom.
+                    // Three BF16 streaming slots (~2.37 GiB) or two slots + modulation + hybrid activations.
                     let streaming_overhead_wired = (2 * 809 * MIB)
                         .saturating_add(live.mod_io_bytes)
                         .saturating_add(live.hybrid_act_wired_bytes)
@@ -562,20 +624,21 @@ impl VideoFactory {
                         .saturating_sub(margin)
                         .saturating_sub(streaming_overhead_ram);
                     let budget_for_blocks = wired_for_blocks.min(ram_for_blocks);
-                    let resident_blocks = ((budget_for_blocks / DIT_INT8_BLOCK_BYTES) as usize)
+                    let resident_blocks = ((budget_for_blocks / block_bytes) as usize)
                         .clamp(4, FASTH3_DIT_LAYERS - 4);
                     DitResidencyPolicy::AdaptiveBlockStream { resident_blocks }
                 };
 
+                let low_ram_24 = total_ram < 28 * GIB;
                 VideoExecutionPlan {
                     text_encoder,
                     dit_precision,
                     dit_residency,
                     vae_precision: VideoVaePrecision::Fp16,
                     vae_resident: false,
-                    default_width: 768,
-                    default_height: 448,
-                    default_num_frames: 49,
+                    default_width: if low_ram_24 { 640 } else { 768 },
+                    default_height: if low_ram_24 { 384 } else { 448 },
+                    default_num_frames: if low_ram_24 { 33 } else { 49 },
                 }
             }
         } else {
@@ -643,23 +706,37 @@ impl VideoFactory {
             TextEncoderPolicy::Resident => 46 * GIB,
         };
 
+        let (nax_block_bytes, nax_50_bytes) = match plan.dit_precision {
+            DitComputePrecision::Metal4NaxInt4Mlp => {
+                (DIT_INT4_MLP_BLOCK_BYTES, DIT_50_INT4_MLP_WEIGHTS_BYTES)
+            }
+            DitComputePrecision::Metal4NaxW4A8 => (DIT_W4A8_BLOCK_BYTES, DIT_50_W4A8_WEIGHTS_BYTES),
+            _ => (DIT_INT8_BLOCK_BYTES, DIT_50_INT8_WEIGHTS_BYTES),
+        };
+
         let (resident_weights_bytes, runtime_workspace_bytes, metal_wired_bytes) =
             match (plan.dit_precision, plan.dit_residency) {
-                (DitComputePrecision::Metal4NaxInt8, DitResidencyPolicy::Resident) => {
-                    // ~19.75 GiB INT8 DiT + ~4.50 GiB BF16 VideoVAE + ~1.58 GiB Refiner
-                    // + ~0.25 GiB AudioVAE + ~1.82 GiB TextEnc 2-slot + modulation (~0.15 GiB) = ~28.05 GiB
-                    let weights = DIT_50_INT8_WEIGHTS_BYTES
+                (
+                    DitComputePrecision::Metal4NaxInt8
+                    | DitComputePrecision::Metal4NaxInt4Mlp
+                    | DitComputePrecision::Metal4NaxW4A8,
+                    DitResidencyPolicy::Resident,
+                ) => {
+                    // ~19.75 GiB (INT8) / ~14.70 GiB (INT4-MLP) / ~10.43 GiB (W4A8) DiT
+                    // + ~4.50 GiB BF16 VideoVAE + ~1.58 GiB Refiner
+                    // + ~0.25 GiB AudioVAE + ~1.82 GiB TextEnc streaming + modulation (~0.15 GiB)
+                    let weights = nax_50_bytes
                         .saturating_add(4 * GIB + 512 * MIB)
                         .saturating_add(GIB + 594 * MIB)
                         .saturating_add(256 * MIB)
                         .saturating_add(GIB + 840 * MIB)
                         .saturating_add(live.mod_io_bytes)
                         .saturating_add(text_extra_resident);
-                    // At 768x448x49 (4 steps): workspace ~9.6 GiB -> hard_ram_cap ~= 37.7 GiB (in 35..40 GiB)
+                    // At 768x448x49 (4 steps): workspace ~9.6 GiB -> INT8 hard_ram_cap ~= 37.7 GiB
                     let workspace = (3 * GIB + 600 * MIB)
                         .saturating_add(((6.0 * GIB as f64) * live.scale_std) as u64);
                     // Wired GPU working set: all resident weights + live DiT/VAE activations
-                    let wired = DIT_50_INT8_WEIGHTS_BYTES
+                    let wired = nax_50_bytes
                         .saturating_add(4 * GIB + 512 * MIB)
                         .saturating_add(GIB + 594 * MIB)
                         .saturating_add(256 * MIB)
@@ -669,29 +746,34 @@ impl VideoFactory {
                         .saturating_add(((3.5 * GIB as f64) * live.scale_std) as u64);
                     (weights, workspace, wired)
                 }
-                (DitComputePrecision::Metal4NaxInt8, DitResidencyPolicy::Staged) => {
-                    // Honest Staged INT8 accounting: 19.75 GiB (50 INT8 blocks) + modulation tables
-                    // + live GPU activation buffers (no undercounting!).
-                    let weights = DIT_50_INT8_WEIGHTS_BYTES
+                (
+                    DitComputePrecision::Metal4NaxInt8
+                    | DitComputePrecision::Metal4NaxInt4Mlp
+                    | DitComputePrecision::Metal4NaxW4A8,
+                    DitResidencyPolicy::Staged,
+                ) => {
+                    // Honest Staged accounting: 50 quantized blocks + modulation + live GPU activations.
+                    let weights = nax_50_bytes
                         .saturating_add(live.mod_io_bytes)
                         .saturating_add(text_extra_resident);
                     let workspace = live
                         .nax_int8_act_wired_bytes
                         .saturating_add(live.host_frame_staging_bytes)
                         .saturating_add(GIB + 512 * MIB);
-                    let wired = DIT_50_INT8_WEIGHTS_BYTES
+                    let wired = nax_50_bytes
                         .saturating_add(live.mod_io_bytes)
                         .saturating_add(text_extra_resident)
                         .saturating_add(live.nax_int8_act_wired_bytes);
                     (weights, workspace, wired)
                 }
                 (
-                    DitComputePrecision::Metal4NaxInt8,
+                    DitComputePrecision::Metal4NaxInt8
+                    | DitComputePrecision::Metal4NaxInt4Mlp
+                    | DitComputePrecision::Metal4NaxW4A8,
                     DitResidencyPolicy::AdaptiveBlockStream { resident_blocks },
                 ) => {
-                    // Resident INT8 blocks + 2 BF16 streaming slots (~1.58 GiB) + modulation tables
-                    // + live hybrid GPU activation buffers.
-                    let blocks_bytes = (resident_blocks as u64).saturating_mul(DIT_INT8_BLOCK_BYTES);
+                    // Resident quantized blocks + streaming slots + modulation + live hybrid activations.
+                    let blocks_bytes = (resident_blocks as u64).saturating_mul(nax_block_bytes);
                     let streaming_slots = 2 * 809 * MIB;
                     let weights = blocks_bytes
                         .saturating_add(streaming_slots)
@@ -744,9 +826,9 @@ impl VideoFactory {
                     (weights, workspace, wired)
                 }
                 (_, DitResidencyPolicy::TwoBlockStream) => {
-                    // 16–24 GiB Macs: StreamedTextEnc (1 layer x 2 slots) + TwoBlockStream DiT + non-resident FP16 VAE.
+                    // 16–24 GiB Macs: StreamedTextEnc + TwoBlockStream DiT + non-resident single-layer FP16 VAE.
                     // Peak stage weights: ~5.6 GiB (NAX) or ~6.0 GiB (MPS FP16) + extra modulation steps.
-                    let base_weights = if plan.dit_precision == DitComputePrecision::Metal4NaxInt8 {
+                    let base_weights = if plan.dit_precision.is_nax_quantized() {
                         5 * GIB + 614 * MIB
                     } else {
                         6 * GIB

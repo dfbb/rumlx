@@ -10,7 +10,7 @@ use std::path::Path;
 use half::{bf16, f16};
 use rumlx_metal::{
     GemmEpilogue, MetalBuffer, MetalCommandStream, MetalContext, MetalError, SafetensorsIndex,
-    TensorDtype, gemm_bf16_nax, gemm_fp16_mps,
+    TensorDtype, cast_bf16_to_f16, gemm_bf16_nax, gemm_fp16_to_f32_mps,
 };
 
 use crate::config::{DitModelConfig, FASTH3_AUDIO_SHIFT, FASTH3_DMD_STEPS, FASTH3_VIDEO_SHIFT};
@@ -320,13 +320,15 @@ impl PrecomputedModulation {
             ctx.buffer_from_slice(&t_emb_f16_vec)?
         };
 
-        // Single reusable weight + output buffer (520 MiB) freed immediately after this function returns!
-        let mut adaln_w_buf = ctx.alloc_shared(block_out * time_dim * 2)?;
-        let out_raw_buf = if use_nax {
-            ctx.alloc_shared(time_rows * block_out * std::mem::size_of::<f32>())?
+        // Reusable weight, bias, and FP32 output staging buffers (uninit avoids CPU zero-fill faults).
+        let mut adaln_w_buf = ctx.alloc_shared_uninit(block_out * time_dim * 2)?;
+        let mps_w_f16_buf = if !use_nax {
+            Some(ctx.alloc_private(block_out * time_dim * 2)?)
         } else {
-            ctx.alloc_shared(time_rows * block_out * std::mem::size_of::<f16>())?
+            None
         };
+        let mut bias_gpu = ctx.alloc_shared_uninit(block_out * std::mem::size_of::<f32>())?;
+        let out_raw_buf = ctx.alloc_shared_uninit(time_rows * block_out * std::mem::size_of::<f32>())?;
         let mut raw_host = vec![0.0f32; time_rows * block_out];
 
         let mut blocks = Vec::with_capacity(dit_cfg.num_layers);
@@ -341,10 +343,10 @@ impl PrecomputedModulation {
             let bias_f32 = read_tensor_as_f32(index, &b_name)?;
             let norm1_f32 = read_tensor_as_f32(index, &n1_name)?;
             let norm2_f32 = read_tensor_as_f32(index, &n2_name)?;
+            bias_gpu.copy_from_slice(&bias_f32)?;
 
             if use_nax {
                 index.read_tensor_into(&w_name, adaln_w_buf.as_mut_bytes()?)?;
-                let bias_gpu = ctx.buffer_from_slice(&bias_f32)?;
                 gemm_bf16_nax(
                     &mut stream,
                     &t_emb_gpu,
@@ -361,26 +363,41 @@ impl PrecomputedModulation {
                 stream.sync()?;
                 raw_host.copy_from_slice(out_raw_buf.as_slice::<f32>()?);
             } else {
-                // M1–M4 fallback: read BF16 weight, convert to FP16 in reusable buffer, run MPS FP16 GEMM.
-                let w_f16 = read_tensor_as_f16(index, &w_name)?;
-                adaln_w_buf.copy_from_slice(&w_f16)?;
-                let b_f16: Vec<f16> = bias_f32.iter().map(|&v| f16::from_f32(v)).collect();
-                let bias_gpu = ctx.buffer_from_slice(&b_f16)?;
-                gemm_fp16_mps(
-                    &mut stream,
-                    &t_emb_gpu,
-                    &adaln_w_buf,
-                    &out_raw_buf,
-                    time_rows,
-                    block_out,
-                    time_dim,
-                    Some(&bias_gpu),
-                )?;
-                stream.sync()?;
-                let out_f16 = out_raw_buf.as_slice::<f16>()?;
-                for (dst, &src) in raw_host.iter_mut().zip(out_f16.iter()) {
-                    *dst = src.to_f32();
+                // M1–M4 fallback (P1-7): GPU BF16->F16 cast + FP16->FP32 accumulating MPS GEMM
+                // avoids both CPU 24 GiB conversion and FP16 output overflow on high AdaLN shifts.
+                let entry = index
+                    .get(&w_name)
+                    .ok_or_else(|| MetalError::Streaming(format!("missing tensor '{w_name}'")))?;
+                let w_f16_dst = mps_w_f16_buf.as_ref().expect("mps_w_f16_buf");
+                if entry.dtype == TensorDtype::Bf16 {
+                    index.read_tensor_into(&w_name, adaln_w_buf.as_mut_bytes()?)?;
+                    cast_bf16_to_f16(&mut stream, &adaln_w_buf, w_f16_dst, block_out * time_dim)?;
+                    gemm_fp16_to_f32_mps(
+                        &mut stream,
+                        &t_emb_gpu,
+                        w_f16_dst,
+                        &out_raw_buf,
+                        time_rows,
+                        block_out,
+                        time_dim,
+                        Some(&bias_gpu),
+                    )?;
+                } else {
+                    let w_f16 = read_tensor_as_f16(index, &w_name)?;
+                    adaln_w_buf.copy_from_slice(&w_f16)?;
+                    gemm_fp16_to_f32_mps(
+                        &mut stream,
+                        &t_emb_gpu,
+                        &adaln_w_buf,
+                        &out_raw_buf,
+                        time_rows,
+                        block_out,
+                        time_dim,
+                        Some(&bias_gpu),
+                    )?;
                 }
+                stream.sync()?;
+                raw_host.copy_from_slice(out_raw_buf.as_slice::<f32>()?);
             }
 
             let folded_steps = fold_block_modulation_host(
@@ -678,10 +695,36 @@ pub(crate) fn gemm_bf16_nax_with_weight_offset_typed(
         lora_b_stride: lora_rank,
         lora_scale,
     };
-    let kernel_name = match out_dtype {
-        rumlx_metal::GemmOutputDtype::F32 => "gemm_bf16_nax_f32",
-        rumlx_metal::GemmOutputDtype::F16 => "gemm_bf16_nax_f16",
-        rumlx_metal::GemmOutputDtype::Bf16 => "gemm_bf16_nax_bf16",
+    let plain = epilogue.bias.is_none()
+        && !epilogue.residual_add
+        && epilogue.gate.is_none()
+        && epilogue.lora.is_none();
+    let (kernel_name, tm, tn, tpg): (&str, u32, u32, u32) = if m >= 128 && n >= 128 {
+        let name = match (out_dtype, plain) {
+            (rumlx_metal::GemmOutputDtype::F32, true) => "gemm_bf16_nax_t128x128_plain_f32",
+            (rumlx_metal::GemmOutputDtype::F32, false) => "gemm_bf16_nax_t128x128_gen_f32",
+            (rumlx_metal::GemmOutputDtype::Bf16, true) => "gemm_bf16_nax_t128x128_plain_bf16",
+            (rumlx_metal::GemmOutputDtype::Bf16, false) => "gemm_bf16_nax_t128x128_gen_bf16",
+            (rumlx_metal::GemmOutputDtype::F16, true) => "gemm_bf16_nax_t128x128_plain_f16",
+            (rumlx_metal::GemmOutputDtype::F16, false) => "gemm_bf16_nax_t128x128_gen_f16",
+        };
+        (name, 128, 128, 256)
+    } else if m <= 96 && n >= 256 && out_dtype != rumlx_metal::GemmOutputDtype::F16 {
+        let name = match (out_dtype, plain) {
+            (rumlx_metal::GemmOutputDtype::F32, true) => "gemm_bf16_nax_t64x256_plain_f32",
+            (rumlx_metal::GemmOutputDtype::F32, false) => "gemm_bf16_nax_t64x256_gen_f32",
+            (rumlx_metal::GemmOutputDtype::Bf16, true) => "gemm_bf16_nax_t64x256_plain_bf16",
+            (rumlx_metal::GemmOutputDtype::Bf16, false) => "gemm_bf16_nax_t64x256_gen_bf16",
+            _ => unreachable!(),
+        };
+        (name, 64, 256, 256)
+    } else {
+        let name = match out_dtype {
+            rumlx_metal::GemmOutputDtype::F32 => "gemm_bf16_nax_f32",
+            rumlx_metal::GemmOutputDtype::F16 => "gemm_bf16_nax_f16",
+            rumlx_metal::GemmOutputDtype::Bf16 => "gemm_bf16_nax_bf16",
+        };
+        (name, 64, 128, 128)
     };
     let bindings = [
         rumlx_metal::KernelBinding::Buffer {
@@ -729,19 +772,19 @@ pub(crate) fn gemm_bf16_nax_with_weight_offset_typed(
             index: 8,
         },
     ];
-    let grid_x = (n as u32).div_ceil(128);
-    let grid_y = (m as u32).div_ceil(64);
+    let grid_x = (n as u32).div_ceil(tn);
+    let grid_y = (m as u32).div_ceil(tm);
     stream.dispatch_threadgroups(
         kernel_name,
         true,
         &bindings,
         None,
         (grid_x, grid_y, 1),
-        (128, 1, 1),
+        (tpg, 1, 1),
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(dead_code, clippy::too_many_arguments)]
 pub(crate) fn gemm_bf16_nax_with_weight_offset(
     stream: &mut MetalCommandStream,
     a_bf16: &MetalBuffer,
@@ -772,4 +815,73 @@ pub(crate) fn view_map(
     views: &[rumlx_metal::StreamedTensorView],
 ) -> HashMap<&str, &rumlx_metal::StreamedTensorView> {
     views.iter().map(|v| (v.name.as_str(), v)).collect()
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default, bytemuck::Pod, bytemuck::Zeroable)]
+struct RawElemParams {
+    count: u32,
+    rows: u32,
+    cols: u32,
+    stride: u32,
+    alpha: f32,
+    beta: f32,
+    pad0: u32,
+    pad1: u32,
+}
+
+/// GPU-side zero-sync cast of a tensor slice at `byte_offset` inside a streamed slot buffer
+/// (`BF16` or `F32`) directly into a destination FP16 `MetalBuffer` (P0-4/P0-6: eliminates
+/// multi-gigabyte CPU `bytes_to_f16` loops & per-layer `stream.sync()` on M1–M4 MPS).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn cast_slot_slice_to_f16_gpu(
+    stream: &mut MetalCommandStream,
+    slot_buf: &MetalBuffer,
+    byte_offset: usize,
+    byte_len: usize,
+    dtype: TensorDtype,
+    dst_f16: &mut MetalBuffer,
+    count: usize,
+    name: &str,
+) -> Result<(), MetalError> {
+    if count == 0 {
+        return Ok(());
+    }
+    let kernel_name = match dtype {
+        TensorDtype::Bf16 => "cast_bf16_to_f16",
+        TensorDtype::F32 => "cast_f32_to_f16",
+        TensorDtype::F16 => {
+            // Rare F16 checkpoint fallback: synchronize before host copy into shared buffer.
+            stream.sync()?;
+            let raw = &slot_buf.as_bytes()?[byte_offset..byte_offset + byte_len];
+            dst_f16.copy_from_slice(bytemuck::cast_slice::<u8, f16>(raw))?;
+            return Ok(());
+        }
+        other => {
+            return Err(MetalError::Streaming(format!(
+                "unsupported dtype {other:?} for streamed tensor '{name}'"
+            )));
+        }
+    };
+    let p = RawElemParams {
+        count: count as u32,
+        ..Default::default()
+    };
+    let bindings = [
+        rumlx_metal::KernelBinding::Buffer {
+            buffer: slot_buf,
+            offset: byte_offset,
+            index: 0,
+        },
+        rumlx_metal::KernelBinding::Buffer {
+            buffer: dst_f16,
+            offset: 0,
+            index: 1,
+        },
+        rumlx_metal::KernelBinding::Bytes {
+            data: bytemuck::bytes_of(&p),
+            index: 2,
+        },
+    ];
+    stream.dispatch_threads(kernel_name, false, &bindings, None, (count as u32, 1, 1), (256, 1, 1))
 }

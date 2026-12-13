@@ -1,35 +1,80 @@
 //! Qwen Sparse Attention (QSA) and MQA Lightning Indexer (`Qwen4MoeTextAttention`).
 //!
-//! Features:
-//! - 16 query heads, 2 KV heads (`head_dim = 256`, GQA 8×)
-//! - Double-width `q_proj` producing `[query | output_gate]` (`out * sigmoid(gate)`)
-//! - Per-head zero-centered Q/K RMSNorm (`q_norm`, `k_norm`)
-//! - Partial NeoX RoPE (`partial_rotary_factor = 0.25`, `rotary_dim = 64`, `rope_theta = 1e7`)
-//!   + 3D interleaved M-RoPE for multimodal inputs
-//! - Optional 4-bit / 8-bit affine quantized KV cache (`QuantizedKvCache`) alongside BF16 `KvCache`
-//! - MQA Lightning Indexer (`4Q / 1K`, `indexer_head_dim = 128`, `compress_ratio = 4`, `budget = 2048`)
-//! - Exact transactional rollback across `compress_ratio = 4` boundaries via
-//!   [`QsaIndexerSpeculativeSnapshot`] (Review Focus #3).
+//! Wave B optimizations:
+//! - Direct-index 2-launch Metal [`sparse_gqa_attention`] + fused [`qsa_indexer_score_topk`]
+//!   (4-pass GPU Radix Top-K, zero `take_axis` KV gather copies, zero dense `[B,1,S,kv_len]` masks)
+//! - 2-Pass fused quantized SDPA (`QuantizedKvCache::update_and_attend`) with optional asymmetric
+//!   K/V bit-widths (`k_bits`, `v_bits`) and orthogonal RHT rotation — eliminating full-history
+//!   BF16 dequantization on every decode step
+//! - Geometric ratio-ladder growth (`ladder_capacity`) + `reserve_capacity` on KV & Indexer caches
+//! - Vectorized `rope_pos_delta != 0` block RoPE and full `tail_mrope` snapshot preservation (P2-5)
+//! - Batched `B > 1` decode support backed by [`rumlx_mlx::BatchKvCache`]
+//! - Shapeless `CompiledFn` output gating.
+
+use std::sync::OnceLock;
 
 use rumlx_mlx::{
-    Dtype, KvCache, Linear, MaybeQuantizedLinear, MlxArray, MlxError, QuantizedKvCache, RmsNorm,
-    RmsNormConfig, SafetensorsLoader, fast, ops,
+    BatchKvCache, CompiledFn, Dtype, KvCache, Linear, MaybeQuantizedLinear, MlxArray, MlxError,
+    QuantizedKvCache, QuantizedTensor, RmsNorm, RmsNormConfig, SafetensorsLoader, fast,
+    ladder_capacity, ops, qsa_indexer_score_topk, rht_rotate_forward, rht_rotate_inverse,
+    rht_sign_vector, sparse_gqa_attention,
 };
 
 use crate::config::Qwen4TextConfig;
 use crate::qwen4::vision::apply_partial_mrope;
 
-/// Threshold above which `B == 1` sparse prefill gathers KV in query blocks instead of
-/// materializing a dense `[B, 1, S, kv_len]` boolean mask.
+/// Threshold kept for backward-compatible struct fields (fused `sparse_gqa_attention`
+/// now handles all sparse lengths directly with zero dense mask materialization).
 const DEFAULT_SPARSE_PREFILL_MIN_CONTEXT: i32 = 32_768;
-const SPARSE_PREFILL_QUERY_BLOCK: i32 = 128;
+
+fn compiled_output_gate_fn() -> Result<&'static CompiledFn, MlxError> {
+    static FN: OnceLock<Result<CompiledFn, String>> = OnceLock::new();
+    let res = FN.get_or_init(|| {
+        CompiledFn::compile_shapeless(|inputs| {
+            // inputs[0]: out [B, S, Hq*D], inputs[1]: gate [B, S, Hq*D]
+            Ok(vec![inputs[0].mul(&ops::sigmoid(&inputs[1])?)?])
+        })
+        .map_err(|e| e.to_string())
+    });
+    res.as_ref().map_err(|msg| MlxError::CApi(msg.clone()))
+}
+
+/// Computes batched 1D NeoX RoPE `(cos, sin)` of shape `[B, S, rotary_dim]` on GPU for
+/// heterogeneous per-batch starting positions `offsets` and constant per-step stride `stride`.
+#[allow(non_snake_case)]
+fn compute_batched_rope_cos_sin(
+    offsets: &[i32],
+    seq_len: i32,
+    stride: i32,
+    rotary_dim: i32,
+    rope_theta: f32,
+) -> Result<(MlxArray, MlxArray), MlxError> {
+    let B = offsets.len() as i32;
+    let half_dim = rotary_dim / 2;
+    let inv_freq_vals: Vec<f32> = (0..half_dim)
+        .map(|i| {
+            let exp = (2 * i) as f64 / (rotary_dim as f64);
+            (1.0 / (rope_theta as f64).powf(exp)) as f32
+        })
+        .collect();
+    let inv_freq = MlxArray::from_slice_f32(&inv_freq_vals, &[1, 1, half_dim])?;
+    let base_offs = MlxArray::from_slice_i32(offsets, &[B, 1, 1])?.astype(Dtype::Float32)?;
+    let steps = MlxArray::arange(0.0, seq_len as f64, 1.0, Dtype::Float32)?
+        .mul(&MlxArray::from_f32(stride as f32))?
+        .reshape(&[1, seq_len, 1])?;
+    let pos = base_offs.add(&steps)?; // [B, S, 1]
+    let half_angles = pos.mul(&inv_freq)?; // [B, S, half_dim]
+    let angles = ops::concatenate(&[&half_angles, &half_angles], -1)?; // [B, S, rotary_dim]
+    Ok((ops::cos(&angles)?, ops::sin(&angles)?))
+}
 
 // ============================================================================
-// KV Storage (Full Precision BF16/F32 or Affine 4/8-bit Quantized)
+// KV Storage (Full Precision BF16/F32 or Affine Asymmetric/RHT Quantized)
 // ============================================================================
 
 /// Polymorphic KV storage supporting standard BF16/F32 [`KvCache`] and optional
-/// 4-bit or 8-bit [`QuantizedKvCache`] for long-context memory governance.
+/// affine-quantized [`QuantizedKvCache`] (with asymmetric K/V bit-widths, RHT rotation,
+/// ratio-ladder growth, and 2-pass fused quantized SDPA).
 #[derive(Debug, Clone)]
 pub enum QsaKvStorage {
     Full(KvCache),
@@ -44,9 +89,34 @@ impl Default for QsaKvStorage {
 
 impl QsaKvStorage {
     pub fn new(kv_bits: Option<i32>) -> Self {
-        match kv_bits {
-            Some(bits @ (4 | 8)) => Self::Quantized(QuantizedKvCache::new(64, bits)),
-            _ => Self::Full(KvCache::new()),
+        Self::new_with_options(kv_bits, kv_bits, false, 0)
+    }
+
+    /// Creates a [`QsaKvStorage`] with independent `(k_bits, v_bits)` bit-widths,
+    /// optional orthogonal RHT rotation (`use_rht`), and ratio-ladder geometric growth.
+    pub fn new_with_options(
+        k_bits: Option<i32>,
+        v_bits: Option<i32>,
+        use_rht: bool,
+        rht_seed: u64,
+    ) -> Self {
+        let valid = |b: Option<i32>| b.filter(|v| matches!(v, 2 | 3 | 4 | 5 | 6 | 8));
+        match (valid(k_bits), valid(v_bits)) {
+            (Some(kb), Some(vb)) => {
+                let mut q = QuantizedKvCache::new_asymmetric(64, kb, vb).with_geometric_growth(true);
+                if use_rht {
+                    q = q.with_rht(rht_seed);
+                }
+                Self::Quantized(q)
+            }
+            (Some(b), None) | (None, Some(b)) => {
+                let mut q = QuantizedKvCache::new_asymmetric(64, b, b).with_geometric_growth(true);
+                if use_rht {
+                    q = q.with_rht(rht_seed);
+                }
+                Self::Quantized(q)
+            }
+            (None, None) => Self::Full(KvCache::new().with_geometric_growth(true)),
         }
     }
 
@@ -71,11 +141,38 @@ impl QsaKvStorage {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn reserve_capacity(
+        &mut self,
+        min_capacity: usize,
+        batch: i32,
+        n_kv_heads: i32,
+        head_dim: i32,
+        dtype: Dtype,
+    ) -> Result<(), MlxError> {
+        match self {
+            Self::Full(c) => {
+                c.reserve_capacity(min_capacity, batch, n_kv_heads, head_dim, head_dim, dtype)
+            }
+            Self::Quantized(c) => {
+                c.reserve_capacity(min_capacity, batch, n_kv_heads, head_dim, dtype)
+            }
+        }
+    }
+
     /// Appends all backing MLX arrays for this layer's KV cache into `out` for batched `eval()`.
     pub fn collect_eval_arrays<'a>(&'a self, out: &mut Vec<&'a MlxArray>) {
         match self {
             Self::Full(c) => c.collect_eval_arrays(out),
             Self::Quantized(c) => c.collect_eval_arrays(out),
+        }
+    }
+
+    /// Returns the active `(keys, values)` views when backed by full-precision [`KvCache`].
+    pub fn fetch_full(&self) -> Result<Option<(MlxArray, MlxArray)>, MlxError> {
+        match self {
+            Self::Full(c) => c.fetch(),
+            Self::Quantized(_) => Ok(None),
         }
     }
 
@@ -122,18 +219,25 @@ impl QsaKvStorage {
         }
     }
 
+    pub fn reset_keep_capacity(&mut self) {
+        match self {
+            Self::Full(c) => c.reset_keep_capacity(),
+            Self::Quantized(c) => c.reset_keep_capacity(),
+        }
+    }
+
     /// Estimates byte footprint of active KV tokens in this layer.
     pub fn estimated_nbytes(&self, n_kv_heads: i32, head_dim: i32) -> u64 {
         let toks = self.offset() as u64;
-        let elems_per_tok = 2u64 * (n_kv_heads as u64) * (head_dim as u64);
+        let per_tensor_elems = (n_kv_heads as u64) * (head_dim as u64);
         match self {
-            Self::Full(_) => toks * elems_per_tok * 2, // BF16
+            Self::Full(_) => toks * per_tensor_elems * 4, // K + V in BF16 (2 bytes each)
             Self::Quantized(q) => {
-                let bits = q.bits as u64;
                 let gs = q.group_size.max(1) as u64;
-                let packed_bytes = (elems_per_tok * bits).div_ceil(8);
-                let meta_bytes = (elems_per_tok / gs) * 4; // BF16 scale + bias
-                toks * (packed_bytes + meta_bytes)
+                let k_packed = (per_tensor_elems * (q.k_bits as u64)).div_ceil(8);
+                let v_packed = (per_tensor_elems * (q.v_bits as u64)).div_ceil(8);
+                let meta_per_tensor = (per_tensor_elems / gs) * 4; // BF16 scale + bias
+                toks * (k_packed + v_packed + meta_per_tensor * 2)
             }
         }
     }
@@ -149,17 +253,19 @@ impl QsaKvStorage {
 pub struct QsaIndexerSpeculativeSnapshot {
     pub prev_block_count: i32,
     pub prev_tail: Option<MlxArray>,
+    pub prev_tail_mrope: Option<(MlxArray, MlxArray)>,
     pub prev_total_len: i32,
     /// Raw pre-norm, pre-RoPE indexer keys `[B, W, indexer_head_dim]` from the verify window.
     pub raw_k_window: MlxArray,
 }
 
-/// Step-allocated compressed block-key cache for a QSA MQA Lightning Indexer.
+/// Ratio-ladder allocated compressed block-key cache for a QSA MQA Lightning Indexer.
 #[derive(Debug, Clone)]
 pub struct QsaIndexerCache {
     pub block_keys_buf: Option<MlxArray>,
     pub block_count: i32,
     pub step: i32,
+    pub geometric_growth: bool,
     /// Incomplete trailing raw keys `[B, tail_len (< compress_ratio), indexer_head_dim]`.
     pub tail: Option<MlxArray>,
     /// Optional trailing 3D M-RoPE `(cos, sin)` (`[B, tail_len, rotary_dim]`) aligned with
@@ -185,11 +291,59 @@ impl QsaIndexerCache {
             block_keys_buf: None,
             block_count: 0,
             step: step.max(1),
+            geometric_growth: true,
             tail: None,
             tail_mrope: None,
             total_len: 0,
             speculative_snapshot: None,
         }
+    }
+
+    pub fn with_geometric_growth(mut self, enabled: bool) -> Self {
+        self.geometric_growth = enabled;
+        self
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.block_keys_buf
+            .as_ref()
+            .map(|b| b.dim(1) as usize)
+            .unwrap_or(0)
+    }
+
+    fn plan_capacity(&self, needed: usize) -> i32 {
+        let step = self.step.max(1) as usize;
+        if self.geometric_growth {
+            ladder_capacity(needed, step, 8, None) as i32
+        } else {
+            (needed.div_ceil(step).max(1) * step) as i32
+        }
+    }
+
+    /// Pre-allocates block-key storage for at least `min_blocks` compressed blocks.
+    #[allow(clippy::too_many_arguments)]
+    pub fn reserve_capacity(
+        &mut self,
+        min_blocks: usize,
+        batch: i32,
+        head_dim: i32,
+        dtype: Dtype,
+    ) -> Result<(), MlxError> {
+        if min_blocks == 0 || self.capacity() >= min_blocks {
+            return Ok(());
+        }
+        let target_cap = self.plan_capacity(min_blocks);
+        let new_buf = MlxArray::zeros(&[batch, target_cap, head_dim], dtype)?;
+        let buf = if self.block_count > 0
+            && let Some(old_buf) = &self.block_keys_buf
+        {
+            let old = old_buf.slice_axis(1, 0, self.block_count)?;
+            ops::slice_update_axis(&new_buf, &old, 1, 0, self.block_count)?
+        } else {
+            new_buf
+        };
+        self.block_keys_buf = Some(buf);
+        Ok(())
     }
 
     pub fn collect_eval_arrays<'a>(&'a self, out: &mut Vec<&'a MlxArray>) {
@@ -215,9 +369,19 @@ impl QsaIndexerCache {
         prev_tail: Option<MlxArray>,
         prev_total_len: i32,
     ) {
+        self.restore_pre_verify_with_mrope(prev_block_count, prev_tail, None, prev_total_len);
+    }
+
+    pub fn restore_pre_verify_with_mrope(
+        &mut self,
+        prev_block_count: i32,
+        prev_tail: Option<MlxArray>,
+        prev_tail_mrope: Option<(MlxArray, MlxArray)>,
+        prev_total_len: i32,
+    ) {
         self.block_count = prev_block_count.min(self.block_count);
         self.tail = prev_tail;
-        self.tail_mrope = None;
+        self.tail_mrope = prev_tail_mrope;
         self.total_len = prev_total_len;
     }
 
@@ -239,8 +403,7 @@ impl QsaIndexerCache {
         };
 
         if needs_grow {
-            let n_steps = (next + self.step - 1) / self.step;
-            let new_cap = (n_steps * self.step).max(1);
+            let new_cap = self.plan_capacity(next as usize);
             let new_buf = MlxArray::zeros(&[b, new_cap, d], new_blocks.dtype())?;
             let buf = if prev > 0 {
                 let old = self
@@ -299,6 +462,7 @@ impl QsaIndexerCache {
             block_keys_buf,
             block_count: self.block_count,
             step: self.step,
+            geometric_growth: self.geometric_growth,
             tail,
             tail_mrope,
             total_len: self.total_len,
@@ -315,17 +479,35 @@ impl QsaIndexerCache {
         self.speculative_snapshot = None;
     }
 
+    pub fn reset_keep_capacity(&mut self) {
+        self.block_count = 0;
+        self.tail = None;
+        self.tail_mrope = None;
+        self.total_len = 0;
+        self.speculative_snapshot = None;
+    }
+
     pub fn estimated_nbytes(&self) -> u64 {
         let blocks_b = if self.block_count > 0 {
             self.block_keys_buf
                 .as_ref()
-                .map(|b| (self.block_count as u64) * (b.dim(0) as u64) * (b.dim(2) as u64) * b.itemsize() as u64)
+                .map(|b| {
+                    (self.block_count as u64)
+                        * (b.dim(0) as u64)
+                        * (b.dim(2) as u64)
+                        * b.itemsize() as u64
+                })
                 .unwrap_or(0)
         } else {
             0
         };
         let tail_b = self.tail.as_ref().map(|t| t.nbytes() as u64).unwrap_or(0);
-        blocks_b + tail_b
+        let mrope_b = self
+            .tail_mrope
+            .as_ref()
+            .map(|(c, s)| (c.nbytes() + s.nbytes()) as u64)
+            .unwrap_or(0);
+        blocks_b + tail_b + mrope_b
     }
 }
 
@@ -338,14 +520,44 @@ pub struct QsaCache {
 
 impl QsaCache {
     pub fn new(kv_bits: Option<i32>) -> Self {
+        Self::new_with_options(kv_bits, kv_bits, false, 0)
+    }
+
+    pub fn new_with_options(
+        k_bits: Option<i32>,
+        v_bits: Option<i32>,
+        use_rht: bool,
+        rht_seed: u64,
+    ) -> Self {
         Self {
-            kv: QsaKvStorage::new(kv_bits),
-            indexer: QsaIndexerCache::new(),
+            kv: QsaKvStorage::new_with_options(k_bits, v_bits, use_rht, rht_seed),
+            indexer: QsaIndexerCache::new().with_geometric_growth(true),
         }
     }
 
     pub fn offset(&self) -> usize {
         self.kv.offset()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn reserve_capacity(
+        &mut self,
+        min_tokens: usize,
+        batch: i32,
+        n_kv_heads: i32,
+        head_dim: i32,
+        indexer_head_dim: i32,
+        compress_ratio: i32,
+        dtype: Dtype,
+    ) -> Result<(), MlxError> {
+        self.kv
+            .reserve_capacity(min_tokens, batch, n_kv_heads, head_dim, dtype)?;
+        let min_blocks = min_tokens / (compress_ratio.max(1) as usize);
+        if min_blocks > 0 {
+            self.indexer
+                .reserve_capacity(min_blocks, batch, indexer_head_dim, dtype)?;
+        }
+        Ok(())
     }
 
     pub fn collect_eval_arrays<'a>(&'a self, out: &mut Vec<&'a MlxArray>) {
@@ -381,10 +593,12 @@ pub enum QsaRopeInput<'a> {
 
 #[derive(Debug, Clone)]
 pub struct QsaSelection {
-    /// Physical KV positions selected for each query: `[B, S, (k + 1) * compress_ratio]` (Int32).
+    /// Physical KV positions selected for each query: `[B, S, max_selected]` (Int32).
     pub token_indices: MlxArray,
-    /// Validity mask: `[B, S, (k + 1) * compress_ratio]` (Bool).
+    /// Validity mask: `[B, S, max_selected]` (Bool).
     pub valid_mask: MlxArray,
+    /// Valid selected token count per query row: `[B, S]` (Int32) for direct-index [`sparse_gqa_attention`].
+    pub token_counts: Option<MlxArray>,
 }
 
 /// MQA Lightning Indexer (`self_attn.indexer`).
@@ -527,7 +741,8 @@ impl QsaIndexer {
             let normed_4d = normed.reshape(&[B, 1, num_new_blocks, self.head_dim])?;
 
             let roped = if let Some((ref comb_cos, ref comb_sin)) = combined_mrope {
-                let starts = MlxArray::arange(0.0, (num_new_blocks * r) as f64, r as f64, Dtype::Int32)?;
+                let starts =
+                    MlxArray::arange(0.0, (num_new_blocks * r) as f64, r as f64, Dtype::Int32)?;
                 let b_cos = ops::take_axis(comb_cos, &starts, 1)?;
                 let b_sin = ops::take_axis(comb_sin, &starts, 1)?;
                 let (rot, _) = apply_partial_mrope(&normed_4d, None, &b_cos, &b_sin)?;
@@ -557,24 +772,28 @@ impl QsaIndexer {
                 )?
                 .reshape(&[B, num_new_blocks, self.head_dim])?
             } else {
-                let mut parts = Vec::with_capacity(num_new_blocks as usize);
-                for bi in 0..num_new_blocks {
-                    let b_slice = normed_4d.slice_axis(2, bi, bi + 1)?;
-                    let start_pos = (prev_blocks + bi) * r + rope_pos_delta;
-                    let r_b = fast::rope(
-                        &b_slice,
-                        self.rotary_dim,
-                        false,
-                        Some(self.rope_theta),
-                        1.0,
-                        start_pos,
-                        None,
-                    )?
-                    .reshape(&[B, 1, self.head_dim])?;
-                    parts.push(r_b);
-                }
-                let refs: Vec<&MlxArray> = parts.iter().collect();
-                ops::concatenate(&refs, 1)?
+                // P2-5 fix: fully vectorized GPU RoPE for arbitrary `rope_pos_delta != 0`
+                // and `num_new_blocks > 1` (eliminates Rust per-block loop & graph bloat!).
+                let start_pos = prev_blocks * r + rope_pos_delta;
+                let (b_cos, b_sin) = compute_batched_rope_cos_sin(
+                    &[start_pos],
+                    num_new_blocks,
+                    r,
+                    self.rotary_dim,
+                    self.rope_theta,
+                )?;
+                let b_cos = if B > 1 {
+                    ops::broadcast_to(&b_cos, &[B, num_new_blocks, self.rotary_dim])?
+                } else {
+                    b_cos
+                };
+                let b_sin = if B > 1 {
+                    ops::broadcast_to(&b_sin, &[B, num_new_blocks, self.rotary_dim])?
+                } else {
+                    b_sin
+                };
+                let (rot, _) = apply_partial_mrope(&normed_4d, None, &b_cos, &b_sin)?;
+                rot.reshape(&[B, num_new_blocks, self.head_dim])?
             };
             cache.append_blocks(&roped)?;
         }
@@ -613,7 +832,12 @@ impl QsaIndexer {
                 "QsaIndexer::rollback_cache accepted ({accepted}) >= verify window ({window})"
             )));
         }
-        cache.restore_pre_verify(snap.prev_block_count, snap.prev_tail, snap.prev_total_len);
+        cache.restore_pre_verify_with_mrope(
+            snap.prev_block_count,
+            snap.prev_tail,
+            snap.prev_tail_mrope,
+            snap.prev_total_len,
+        );
         let retained = (accepted + 1) as i32;
         let retained_k = snap.raw_k_window.slice_axis(1, 0, retained)?;
         self.ingest_raw_keys(&retained_k, cache, None, rope_pos_delta)
@@ -630,7 +854,6 @@ impl QsaIndexer {
     ) -> Result<Option<QsaSelection>, MlxError> {
         let shape = x.shape();
         let (B, S) = (shape[0], shape[1]);
-        let r = self.compress_ratio;
         cache.speculative_snapshot = None;
 
         // 1. Project fused indexer Q and K
@@ -649,6 +872,7 @@ impl QsaIndexer {
             cache.speculative_snapshot = Some(QsaIndexerSpeculativeSnapshot {
                 prev_block_count: cache.num_blocks(),
                 prev_tail: cache.tail.clone(),
+                prev_tail_mrope: cache.tail_mrope.clone(),
                 prev_total_len: cache.total_len,
                 raw_k_window: raw_k.clone(),
             });
@@ -665,11 +889,10 @@ impl QsaIndexer {
             return Ok(None);
         }
 
-        // 4. Score complete compressed blocks with Lightning Indexer queries
+        // 4. Score complete compressed blocks + GPU 4-pass Radix Top-K (`qsa_indexer_score_topk`)
         let block_keys = cache.active_blocks()?.ok_or_else(|| {
             MlxError::InvalidArg("QsaIndexer expected compressed blocks when kv_len > budget".into())
         })?;
-        let n_blocks = block_keys.dim(1);
 
         let q_normed = self
             .q_layernorm
@@ -684,74 +907,32 @@ impl QsaIndexer {
                 1.0,
                 pos_offset,
                 None,
-            )?
-            .astype(Dtype::Float32)?,
+            )?,
             QsaRopeInput::MRope { cos, sin } => {
                 let (q_rot, _) = apply_partial_mrope(&q_normed, None, cos, sin)?;
-                q_rot.astype(Dtype::Float32)?
+                q_rot
             }
         };
 
-        let k_t = block_keys
-            .astype(Dtype::Float32)?
-            .expand_dims(1)?
-            .transpose_axes(&[0, 1, 3, 2])?; // [B, 1, D, n_blocks]
+        let q_offsets = vec![offset; B as usize];
+        let topk = qsa_indexer_score_topk(
+            &q,
+            &block_keys,
+            &q_offsets,
+            self.compress_ratio,
+            self.block_topk,
+            kv_len,
+        )?;
 
-        // scores: sum_h(relu(q_h @ k_b^T)) / sqrt(head_dim) -> [B, S, n_blocks]
-        let raw_scores = q.matmul(&k_t)?;
-        let zero = MlxArray::from_f32(0.0);
-        let inv_sqrt_d = MlxArray::from_f32(1.0 / (self.head_dim as f32).sqrt());
-        let scores = ops::maximum(&raw_scores, &zero)?
-            .sum_axis(1, false)?
-            .mul(&inv_sqrt_d)?;
-
-        // 5. Causal block mask: query at pos p sees complete blocks b < (p + 1) / r
-        let q_pos = MlxArray::arange(offset as f64, (offset + S) as f64, 1.0, Dtype::Int32)?;
-        let n_complete_1d = ops::floor_divide(&q_pos.add(&MlxArray::from_i32(1))?, &MlxArray::from_i32(r))?;
-        let n_complete = ops::broadcast_to(&n_complete_1d.reshape(&[1, S])?, &[B, S])?;
-        let cols = MlxArray::arange(0.0, n_blocks as f64, 1.0, Dtype::Int32)?;
-
-        let visible = ops::less(&cols.reshape(&[1, 1, n_blocks])?, &n_complete.reshape(&[B, S, 1])?)?;
-        let neg_inf = MlxArray::from_f32(f32::NEG_INFINITY);
-        let masked_scores = ops::where_cond(&visible, &scores, &neg_inf)?;
-
-        // 6. Top-k block selection
-        let k = self.block_topk.min(n_blocks);
-        let (top_ids, best_scores) = if k < n_blocks {
-            let neg_scores = masked_scores.neg()?;
-            let part = ops::argpartition_axis(&neg_scores, k - 1, -1)?;
-            let ids = part.slice_axis(2, 0, k)?.astype(Dtype::Int32)?;
-            let top_s = ops::take_along_axis(&masked_scores, &ids, -1)?;
-            (ids, top_s)
-        } else {
-            let ids = ops::broadcast_to(&cols.reshape(&[1, 1, n_blocks])?, &[B, S, n_blocks])?;
-            (ids, masked_scores)
-        };
-
-        let picked_blocks = ops::greater(&best_scores, &neg_inf)?; // [B, S, k]
-
-        // 7. Append each query's incomplete trailing block `n_complete`
-        let n_comp_3d = n_complete.reshape(&[B, S, 1])?;
-        let all_ids = ops::concatenate(&[&top_ids, &n_comp_3d], -1)?; // [B, S, k+1]
-        let r_offs = MlxArray::arange(0.0, r as f64, 1.0, Dtype::Int32)?.reshape(&[1, 1, 1, r])?;
-        let tok = all_ids
-            .reshape(&[B, S, k + 1, 1])?
-            .mul(&MlxArray::from_i32(r))?
-            .add(&r_offs)?
-            .reshape(&[B, S, (k + 1) * r])?;
-
-        let ones_bool = ops::broadcast_to(&MlxArray::from_bool(true), &[B, S, 1])?;
-        let picked_all = ops::concatenate(&[&picked_blocks, &ones_bool], -1)?;
-        let picked_tok = ops::broadcast_to(&picked_all.reshape(&[B, S, k + 1, 1])?, &[B, S, k + 1, r])?
-            .reshape(&[B, S, (k + 1) * r])?;
-
-        let q_pos_3d = q_pos.reshape(&[1, S, 1])?;
-        let valid_mask = ops::logical_and(&picked_tok, &ops::less_equal(&tok, &q_pos_3d)?)?;
-        let token_indices = ops::minimum(&tok, &MlxArray::from_i32(kv_len - 1))?;
+        let max_sel = topk.token_indices.dim(2);
+        let pos_grid =
+            MlxArray::arange(0.0, max_sel as f64, 1.0, Dtype::Int32)?.reshape(&[1, 1, max_sel])?;
+        let valid_mask = ops::less(&pos_grid, &topk.token_counts.expand_dims(-1)?)?;
 
         Ok(Some(QsaSelection {
-            token_indices,
+            token_indices: topk.token_indices,
             valid_mask,
+            token_counts: Some(topk.token_counts),
         }))
     }
 }
@@ -968,11 +1149,8 @@ impl QsaAttention {
             }
         };
 
-        // 4. Update KV cache
-        let (keys, values) = cache.kv.update_and_fetch(&k, &v)?;
-        let kv_len = keys.dim(2);
-
-        // 5. Run MQA Lightning Indexer (if present)
+        // 4. Run MQA Lightning Indexer first (depends only on `x`, lets Quantized KV avoid
+        //    full-history BF16 dequantization via 2-pass `update_and_attend`!)
         let selection = match &self.indexer {
             Some(indexer) => indexer.forward_with_options(
                 x,
@@ -984,11 +1162,28 @@ impl QsaAttention {
             None => None,
         };
 
-        // 6. Execute dense causal or sparse QSA SDPA
-        let attn_out = match selection {
-            None => {
+        // 5. Update KV cache & execute optimal dense / 2-pass quantized / direct-index sparse SDPA
+        let attn_out = match (&mut cache.kv, selection) {
+            // Fast Path 1 (P0-9): Quantized KV without sparse masking -> 2-Pass Fused Quantized SDPA!
+            // Reads packed codes directly in Metal; NEVER dequantizes historical KV back to BF16!
+            (QsaKvStorage::Quantized(q_kv), None) => {
+                q_kv.update_and_attend(&q, &k, &v, self.scale, S > 1)?
+            }
+            // Fast Path 2 (P0-9 + P0-5): Quantized KV WITH sparse QSA selection ->
+            // gather & dequantize ONLY selected packed tokens when sparse set is smaller than `kv_len`.
+            (QsaKvStorage::Quantized(q_kv), Some(sel)) => {
+                let (qk, qv) = q_kv.update_and_fetch_quantized(&k, &v)?;
+                let kv_len = qk.weight.dim(2);
+                self.sparse_quantized_sdpa(&q, &qk, &qv, q_kv, &sel, kv_len)?
+            }
+            // Fast Path 3: Full-precision KV without sparse masking -> stock Metal SDPA
+            (QsaKvStorage::Full(kv), None) => {
+                let (keys, values) = kv.update_and_fetch(&k, &v)?;
+                let kv_len = keys.dim(2);
                 if S == 1 {
-                    fast::scaled_dot_product_attention(&q, &keys, &values, self.scale, "", None, None)?
+                    fast::scaled_dot_product_attention(
+                        &q, &keys, &values, self.scale, "", None, None,
+                    )?
                 } else if offset == 0 {
                     fast::scaled_dot_product_attention(
                         &q, &keys, &values, self.scale, "causal", None, None,
@@ -1006,138 +1201,254 @@ impl QsaAttention {
                     )?
                 }
             }
-            Some(sel) => {
-                if S == 1 {
-                    self.sparse_decode_sdpa(&q, &keys, &values, &sel)?
-                } else if B == 1 && kv_len >= self.sparse_prefill_min_context {
-                    self.sparse_prefill_gather_sdpa(&q, &keys, &values, &sel)?
-                } else {
-                    let mask = build_selection_mask(&sel, kv_len)?;
-                    fast::scaled_dot_product_attention(
-                        &q,
-                        &keys,
-                        &values,
-                        self.scale,
-                        "array",
-                        Some(&mask),
-                        None,
-                    )?
-                }
+            // Fast Path 4 (P0-5): Full-precision KV WITH sparse selection ->
+            // Direct-index 2-launch Metal `sparse_gqa_attention` (ZERO gather copies, ZERO dense mask!)
+            (QsaKvStorage::Full(kv), Some(sel)) => {
+                let (keys, values) = kv.update_and_fetch(&k, &v)?;
+                sparse_gqa_attention(
+                    &q,
+                    &keys,
+                    &values,
+                    &sel.token_indices,
+                    sel.token_counts.as_ref(),
+                    self.scale,
+                    None,
+                )?
             }
         };
 
-        // 7. Output gate & projection
+        // 6. Output gate (shapeless-compiled `out * sigmoid(gate)`) & projection
         let out = attn_out
             .transpose_axes(&[0, 2, 1, 3])?
             .reshape(&[B, S, self.n_heads * self.head_dim])?;
-        let gated = out.mul(&ops::sigmoid(&gate)?)?;
+        let gated = compiled_output_gate_fn()?.call_one(&[&out, &gate])?;
         self.o_proj.forward(&gated)
     }
 
+    /// Batched `B >= 1` decode forward backed by [`rumlx_mlx::BatchKvCache`] (Continuous Batching, P0-13).
+    ///
+    /// Supports heterogeneous per-row sequence lengths via `BatchKvCache::left_padding`,
+    /// per-row GPU RoPE offsets (`rope_offsets[b]`), and masked causal+padding SDPA.
     #[allow(non_snake_case)]
-    fn sparse_decode_sdpa(
+    pub fn forward_batched(
         &self,
-        q: &MlxArray,
-        keys: &MlxArray,
-        values: &MlxArray,
-        sel: &QsaSelection,
+        x: &MlxArray,
+        batch_kv: &mut BatchKvCache,
+        rope_offsets: &[i32],
     ) -> Result<MlxArray, MlxError> {
-        let B = q.dim(0);
-        let kv_len = keys.dim(2);
-        let M = sel.token_indices.dim(2);
-
-        let first = MlxArray::arange(
-            0.0,
-            (B * self.n_kv_heads * kv_len) as f64,
-            kv_len as f64,
-            Dtype::Int32,
-        )?
-        .reshape(&[B, self.n_kv_heads, 1])?;
-        let rows = first.add(&sel.token_indices)?; // [B, n_kv_heads, M]
-
-        let keys_flat = keys.reshape(&[-1, self.head_dim])?;
-        let values_flat = values.reshape(&[-1, self.head_dim])?;
-        let k_sel = ops::take_axis(&keys_flat, &rows, 0)?;
-        let v_sel = ops::take_axis(&values_flat, &rows, 0)?;
-
-        let mask = sel.valid_mask.reshape(&[B, 1, 1, M])?;
-        fast::scaled_dot_product_attention(q, &k_sel, &v_sel, self.scale, "array", Some(&mask), None)
-    }
-
-    #[allow(non_snake_case)]
-    fn sparse_prefill_gather_sdpa(
-        &self,
-        q: &MlxArray,
-        keys: &MlxArray,
-        values: &MlxArray,
-        sel: &QsaSelection,
-    ) -> Result<MlxArray, MlxError> {
-        let S = q.dim(2);
-        let G = self.n_heads / self.n_kv_heads;
-        let mut chunk_outs = Vec::new();
-
-        let mut s0 = 0;
-        while s0 < S {
-            let s1 = (s0 + SPARSE_PREFILL_QUERY_BLOCK).min(S);
-            let chunk_s = s1 - s0;
-            let idx = sel
-                .token_indices
-                .slice_axis(0, 0, 1)?
-                .squeeze_axis(0)?
-                .slice_axis(0, s0, s1)?; // [chunk_s, M]
-            let M = idx.dim(1);
-            let mask = sel
-                .valid_mask
-                .slice_axis(0, 0, 1)?
-                .squeeze_axis(0)?
-                .slice_axis(0, s0, s1)?
-                .reshape(&[chunk_s, 1, 1, M])?;
-
-            let mut kv_group_outs = Vec::with_capacity(self.n_kv_heads as usize);
-            for g in 0..self.n_kv_heads {
-                let kg_src = keys
-                    .slice_axis(0, 0, 1)?
-                    .squeeze_axis(0)?
-                    .slice_axis(0, g, g + 1)?
-                    .squeeze_axis(0)?; // [kv_len, D]
-                let vg_src = values
-                    .slice_axis(0, 0, 1)?
-                    .squeeze_axis(0)?
-                    .slice_axis(0, g, g + 1)?
-                    .squeeze_axis(0)?;
-                let k_g = ops::take_axis(&kg_src, &idx, 0)?
-                    .reshape(&[chunk_s, 1, M, self.head_dim])?;
-                let v_g = ops::take_axis(&vg_src, &idx, 0)?
-                    .reshape(&[chunk_s, 1, M, self.head_dim])?;
-                let q_g = q
-                    .slice_axis(0, 0, 1)?
-                    .squeeze_axis(0)?
-                    .slice_axis(0, g * G, (g + 1) * G)?
-                    .slice_axis(1, s0, s1)?
-                    .transpose_axes(&[1, 0, 2])?
-                    .reshape(&[chunk_s, 1, G, self.head_dim])?;
-                let o_g = fast::scaled_dot_product_attention(
-                    &q_g,
-                    &k_g,
-                    &v_g,
-                    self.scale,
-                    "array",
-                    Some(&mask),
-                    None,
-                )?;
-                kv_group_outs.push(o_g);
-            }
-            let refs: Vec<&MlxArray> = kv_group_outs.iter().collect();
-            let chunk_out =
-                ops::concatenate(&refs, 2)?.reshape(&[chunk_s, self.n_heads, self.head_dim])?;
-            chunk_outs.push(chunk_out);
-            s0 = s1;
+        let shape = x.shape();
+        let (B, S) = (shape[0], shape[1]);
+        if rope_offsets.len() != B as usize {
+            return Err(MlxError::ShapeMismatch(format!(
+                "QsaAttention::forward_batched rope_offsets len ({}) != B ({B})",
+                rope_offsets.len()
+            )));
         }
 
-        let refs: Vec<&MlxArray> = chunk_outs.iter().collect();
-        ops::concatenate(&refs, 0)?
-            .transpose_axes(&[1, 0, 2])?
-            .reshape(&[1, self.n_heads, S, self.head_dim])
+        let q_and_gate = self
+            .q_proj
+            .forward(x)?
+            .reshape(&[B, S, self.n_heads, self.head_dim * 2])?;
+        let q_raw = q_and_gate.slice_axis(3, 0, self.head_dim)?;
+        let gate = q_and_gate
+            .slice_axis(3, self.head_dim, self.head_dim * 2)?
+            .reshape(&[B, S, self.n_heads * self.head_dim])?;
+        let k_raw = self
+            .k_proj
+            .forward(x)?
+            .reshape(&[B, S, self.n_kv_heads, self.head_dim])?;
+        let v = self
+            .v_proj
+            .forward(x)?
+            .reshape(&[B, S, self.n_kv_heads, self.head_dim])?
+            .transpose_axes(&[0, 2, 1, 3])?;
+
+        let q = self.q_norm.forward(&q_raw)?.transpose_axes(&[0, 2, 1, 3])?;
+        let k = self.k_norm.forward(&k_raw)?.transpose_axes(&[0, 2, 1, 3])?;
+
+        // Exact heterogeneous per-row RoPE (falls back to fast::rope when all rows share an offset)
+        let all_equal = rope_offsets.windows(2).all(|w| w[0] == w[1]);
+        let (q, k) = if all_equal {
+            let off = rope_offsets[0];
+            (
+                fast::rope(
+                    &q,
+                    self.rotary_dim,
+                    false,
+                    Some(self.rope_theta),
+                    1.0,
+                    off,
+                    None,
+                )?,
+                fast::rope(
+                    &k,
+                    self.rotary_dim,
+                    false,
+                    Some(self.rope_theta),
+                    1.0,
+                    off,
+                    None,
+                )?,
+            )
+        } else {
+            let (cos, sin) = compute_batched_rope_cos_sin(
+                rope_offsets,
+                S,
+                1,
+                self.rotary_dim,
+                self.rope_theta,
+            )?;
+            let (qr, kr) = apply_partial_mrope(&q, Some(&k), &cos, &sin)?;
+            (qr, kr.unwrap())
+        };
+
+        let (keys, values) = batch_kv.update_and_fetch(&k, &v)?;
+        let mask = batch_kv.make_attention_mask(S as usize)?;
+        let attn_out = fast::scaled_dot_product_attention(
+            &q,
+            &keys,
+            &values,
+            self.scale,
+            "array",
+            Some(&mask),
+            None,
+        )?;
+
+        let out = attn_out
+            .transpose_axes(&[0, 2, 1, 3])?
+            .reshape(&[B, S, self.n_heads * self.head_dim])?;
+        let gated = compiled_output_gate_fn()?.call_one(&[&out, &gate])?;
+        self.o_proj.forward(&gated)
+    }
+
+    /// Sparse attention over quantized KV storage:
+    /// - For decode / short MTP verify (`S <= 8` and `S * M < kv_len`), gathers ONLY the
+    ///   `M` selected packed tokens (avoiding full-history BF16 dequantization at 32K-128K!).
+    /// - When RHT is enabled, rotates only `Q` (and inverse-rotates output) instead of
+    ///   rotating all `M` K/V rows (exact orthogonal invariance).
+    #[allow(non_snake_case)]
+    fn sparse_quantized_sdpa(
+        &self,
+        q: &MlxArray,
+        qk: &QuantizedTensor,
+        qv: &QuantizedTensor,
+        q_kv: &QuantizedKvCache,
+        sel: &QsaSelection,
+        kv_len: i32,
+    ) -> Result<MlxArray, MlxError> {
+        let dtype = q.dtype();
+        let B = q.dim(0);
+        let S = q.dim(2);
+        let M = sel.token_indices.dim(2);
+        let signs = if q_kv.use_rht {
+            Some(rht_sign_vector(self.head_dim, q_kv.rht_seed)?)
+        } else {
+            None
+        };
+        let q_eff = match &signs {
+            Some(s) => rht_rotate_forward(q, s)?,
+            None => q.clone(),
+        };
+
+        let out_rot = if B == 1 && S <= 8 && (S * M) < kv_len {
+            let mut row_outs = Vec::with_capacity(S as usize);
+            for l in 0..S {
+                let idx_l = sel
+                    .token_indices
+                    .slice_axis(0, 0, 1)?
+                    .squeeze_axis(0)?
+                    .slice_axis(0, l, l + 1)?
+                    .squeeze_axis(0)?; // [M]
+                let mask_l = sel
+                    .valid_mask
+                    .slice_axis(0, 0, 1)?
+                    .squeeze_axis(0)?
+                    .slice_axis(0, l, l + 1)?
+                    .reshape(&[1, 1, 1, M])?;
+                let kw = ops::take_axis(&qk.weight, &idx_l, 2)?;
+                let ks = ops::take_axis(&qk.scales, &idx_l, 2)?;
+                let kb = qk
+                    .biases
+                    .as_ref()
+                    .map(|b| ops::take_axis(b, &idx_l, 2))
+                    .transpose()?;
+                let vw = ops::take_axis(&qv.weight, &idx_l, 2)?;
+                let vs = ops::take_axis(&qv.scales, &idx_l, 2)?;
+                let vb = qv
+                    .biases
+                    .as_ref()
+                    .map(|b| ops::take_axis(b, &idx_l, 2))
+                    .transpose()?;
+                let k_sel = ops::dequantize(
+                    &kw,
+                    &ks,
+                    kb.as_ref(),
+                    Some(q_kv.group_size),
+                    Some(q_kv.k_bits),
+                    q_kv.mode.as_str(),
+                    Some(dtype),
+                )?;
+                let v_sel = ops::dequantize(
+                    &vw,
+                    &vs,
+                    vb.as_ref(),
+                    Some(q_kv.group_size),
+                    Some(q_kv.v_bits),
+                    q_kv.mode.as_str(),
+                    Some(dtype),
+                )?;
+                let q_l = q_eff.slice_axis(2, l, l + 1)?;
+                let o_l = fast::scaled_dot_product_attention(
+                    &q_l,
+                    &k_sel,
+                    &v_sel,
+                    self.scale,
+                    "array",
+                    Some(&mask_l),
+                    None,
+                )?;
+                row_outs.push(o_l);
+            }
+            if row_outs.len() == 1 {
+                row_outs.pop().unwrap()
+            } else {
+                let refs: Vec<&MlxArray> = row_outs.iter().collect();
+                ops::concatenate(&refs, 2)?
+            }
+        } else {
+            let k_deq = ops::dequantize(
+                &qk.weight,
+                &qk.scales,
+                qk.biases.as_ref(),
+                Some(q_kv.group_size),
+                Some(q_kv.k_bits),
+                q_kv.mode.as_str(),
+                Some(dtype),
+            )?;
+            let v_deq = ops::dequantize(
+                &qv.weight,
+                &qv.scales,
+                qv.biases.as_ref(),
+                Some(q_kv.group_size),
+                Some(q_kv.v_bits),
+                q_kv.mode.as_str(),
+                Some(dtype),
+            )?;
+            sparse_gqa_attention(
+                &q_eff,
+                &k_deq,
+                &v_deq,
+                &sel.token_indices,
+                sel.token_counts.as_ref(),
+                self.scale,
+                None,
+            )?
+        };
+
+        match &signs {
+            Some(s) => rht_rotate_inverse(&out_rot, s),
+            None => Ok(out_rot),
+        }
     }
 }
 
@@ -1151,7 +1462,8 @@ pub fn create_causal_bool_mask(seq_len: i32, offset: i32, kv_len: i32) -> Result
     ops::less_equal(&k_pos, &q_pos)
 }
 
-/// Converts sparse [`QsaSelection`] into a dense causal boolean mask `[B, 1, S, kv_len]`.
+/// Converts sparse [`QsaSelection`] into a dense causal boolean mask `[B, 1, S, kv_len]`
+/// (retained for backward compatibility & reference testing).
 #[allow(non_snake_case)]
 pub fn build_selection_mask(sel: &QsaSelection, kv_len: i32) -> Result<MlxArray, MlxError> {
     let shape = sel.token_indices.shape();

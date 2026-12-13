@@ -7,11 +7,18 @@
 //!   `hc_count * hidden_size` (`8192`, `group_size = None` — NOT grouped!)
 //! - `mtp.layers.0.{attn,mlp}_hyper_connection.hc_norm` and `mtp.hyper_connection_mixer.hc_norm`:
 //!   grouped zero-centered F32 RMSNorm (`group_size = Some(hidden_size)`).
+//!
+//! Wave B upgrades:
+//! - Load-time `MoeLayer::fuse_gate_up()` + `prepare_one_expert_views()` (P0-1)
+//! - Community checkpoint `experts.gate_up_proj` (quantized + dense) & `experts.0.*` support (P1-12)
+//! - Fused `LastTokenOnly` mode on `Qwen4MtpModule::forward_with_logits_mode` for single-pass
+//!   rollback-replay + step-0 draft (P0-7)
+//! - `defer_write` HC fusion in `Qwen4MtpLayer` (P0-3) and `tail_mrope` preservation (P2-5).
 
 use rumlx_core::TraceRegistry;
 use rumlx_mlx::{
     Linear, MaybeQuantizedLinear, MlxArray, MlxError, MoeLayer, RmsNorm, RmsNormConfig,
-    SafetensorsLoader, SharedMlp, SwitchGlu,
+    SafetensorsLoader, SharedMlp, SwitchGlu, SwitchLinear, ops,
 };
 
 use crate::config::Qwen4TextConfig;
@@ -24,15 +31,12 @@ use crate::qwen4::qsa::{QsaAttention, QsaCache, QsaRopeInput};
 
 /// Captures each MTP layer's exact KV offset and QSA indexer state immediately after
 /// draft step 0 (`mtp_offset_before + 1`, which holds exact target `(last_h, last_tok)`).
-///
-/// Allows rolling back MTP cache after verifying `num_drafts` tokens with zero drift
-/// even across `compress_ratio = 4` QSA indexer boundaries, before replaying exact
-/// target `verify_out.hc_hidden[:, 0..accepted]` + `embed(draft_tokens[0..accepted])`.
 #[derive(Debug, Clone)]
 pub struct MtpLayerStep0Snap {
     pub offset_after_step0: usize,
     pub indexer_block_count: i32,
     pub indexer_tail: Option<MlxArray>,
+    pub indexer_tail_mrope: Option<(MlxArray, MlxArray)>,
     pub indexer_total_len: i32,
 }
 
@@ -49,19 +53,21 @@ impl MtpStep0Snapshot {
                 offset_after_step0: c.kv.offset(),
                 indexer_block_count: c.indexer.block_count,
                 indexer_tail: c.indexer.tail.clone(),
+                indexer_tail_mrope: c.indexer.tail_mrope.clone(),
                 indexer_total_len: c.indexer.total_len,
             })
             .collect();
         Self { layers }
     }
 
-    /// Restores `mtp_cache` back to `mtp_offset_before + 1` (KV + QSA Indexer).
+    /// Restores `mtp_cache` back to `mtp_offset_before + 1` (KV + QSA Indexer + `tail_mrope`).
     pub fn rollback_mtp_cache(&self, mtp_cache: &mut [QsaCache]) {
         for (cache, snap) in mtp_cache.iter_mut().zip(self.layers.iter()) {
             cache.kv.truncate(snap.offset_after_step0);
-            cache.indexer.restore_pre_verify(
+            cache.indexer.restore_pre_verify_with_mrope(
                 snap.indexer_block_count,
                 snap.indexer_tail.clone(),
+                snap.indexer_tail_mrope.clone(),
                 snap.indexer_total_len,
             );
             cache.indexer.speculative_snapshot = None;
@@ -162,9 +168,10 @@ impl Qwen4MtpLayer {
             mrope_pos_delta,
             false,
         )?;
-        let h_after_attn = inject_residual(hidden_states, &attn_out, &attn_inject)?;
-
-        let (mlp_in, mlp_inject) = self.mlp_hyper_connection.forward_branch(&h_after_attn)?;
+        // Fuse attn residual injection directly into `mlp_hyper_connection` norm kernel (`defer_write`)!
+        let (mlp_in, mlp_inject, h_after_attn) = self
+            .mlp_hyper_connection
+            .forward_branch_with_deferred(hidden_states, Some(&attn_out), Some(&attn_inject))?;
         let moe_out = self.mlp.forward_with_indices(&mlp_in)?;
         let h_out = inject_residual(&h_after_attn, &moe_out.hidden, &mlp_inject)?;
         Ok((h_out, moe_out.topk_indices))
@@ -291,9 +298,35 @@ impl Qwen4MtpModule {
         }))
     }
 
+    /// Fuses `gate_up` and prepares 1-expert views on all MTP MoE layers.
+    pub fn fuse_moe_layers(&mut self) -> Result<usize, MlxError> {
+        let mut fused = 0usize;
+        for layer in &mut self.layers {
+            if layer.mlp.fuse_gate_up()? {
+                fused += 1;
+            } else {
+                let _ = layer.mlp.switch_mlp.gate_proj.prepare_one_expert_views()?;
+                let _ = layer.mlp.switch_mlp.up_proj.prepare_one_expert_views()?;
+                let _ = layer.mlp.switch_mlp.down_proj.prepare_one_expert_views()?;
+            }
+        }
+        Ok(fused)
+    }
+
     pub fn make_cache(&self, kv_bits: Option<i32>) -> Vec<QsaCache> {
+        self.make_cache_with_options(kv_bits, kv_bits, false)
+    }
+
+    pub fn make_cache_with_options(
+        &self,
+        k_bits: Option<i32>,
+        v_bits: Option<i32>,
+        use_rht: bool,
+    ) -> Vec<QsaCache> {
         (0..self.layers.len())
-            .map(|_| QsaCache::new(kv_bits))
+            .map(|i| {
+                QsaCache::new_with_options(k_bits, v_bits, use_rht, 0xA5A5_1000u64 + i as u64)
+            })
             .collect()
     }
 
@@ -335,7 +368,7 @@ impl Qwen4MtpModule {
             .reshape(&[B, L, expected_width])
     }
 
-    /// Forward pass through the MTP head.
+    /// Forward pass through the MTP head computing `hyper_connection_mixer` for all positions.
     ///
     /// Returns `(mixed_hidden [B, L, H], hc_hidden [B, L, HC*H], optional lazy topk_indices)`.
     pub fn forward(
@@ -344,6 +377,32 @@ impl Qwen4MtpModule {
         token_embeddings: &MlxArray,
         cache: &mut [QsaCache],
         mrope_pos_delta: i32,
+        trace: Option<&TraceRegistry>,
+        mtp_node_id: Option<usize>,
+    ) -> Result<(MlxArray, MlxArray, Option<MlxArray>), MlxError> {
+        self.forward_with_last_only(
+            hc_hidden,
+            token_embeddings,
+            cache,
+            mrope_pos_delta,
+            false,
+            trace,
+            mtp_node_id,
+        )
+    }
+
+    /// Forward pass through the MTP head with optional `last_token_only` mixing:
+    /// when `last_token_only == true` and `L > 1` (e.g., fused `0..accepted` replay +
+    /// next-round step-0 draft in a SINGLE forward!), runs `hyper_connection_mixer` ONLY
+    /// on `h[:, -1:, :]` and returns `(mixed_last [B, 1, H], hc_last [B, 1, HC*H], topk)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_with_last_only(
+        &self,
+        hc_hidden: &MlxArray,
+        token_embeddings: &MlxArray,
+        cache: &mut [QsaCache],
+        mrope_pos_delta: i32,
+        last_token_only: bool,
         trace: Option<&TraceRegistry>,
         mtp_node_id: Option<usize>,
     ) -> Result<(MlxArray, MlxArray, Option<MlxArray>), MlxError> {
@@ -366,12 +425,26 @@ impl Qwen4MtpModule {
                 last_topk = Some(topk);
             }
         }
-        let mixed = self.hyper_connection_mixer.forward_mix(&h)?;
-        Ok((mixed, h, last_topk))
+        let seq_len = h.dim(1);
+        let h_for_mix = if last_token_only && seq_len > 1 {
+            h.slice_axis(1, seq_len - 1, seq_len)?
+        } else {
+            h
+        };
+        let mixed = self.hyper_connection_mixer.forward_mix(&h_for_mix)?;
+        Ok((mixed, h_for_mix, last_topk))
     }
 }
 
 /// Shared MoE loader for both main decoder layers and MTP layer.
+///
+/// Supports:
+/// - Standard MLX `switch_mlp.{gate_proj, up_proj, down_proj}` (quantized or dense)
+/// - Stacked `experts.gate_up_proj` (both quantized `{weight, scales, biases}` and dense)
+/// - Per-expert `experts.0.{gate_proj, up_proj, down_proj}.weight` stacking (P1-12)
+///
+/// Automatically fuses `gate_proj` + `up_proj` along `axis=1` and prepares verified
+/// 1-expert Metal views (`weight[0:1]`) at load time (P0-1)!
 pub(crate) fn load_moe_layer(
     loader: &SafetensorsLoader,
     prefix: &str,
@@ -387,6 +460,47 @@ pub(crate) fn load_moe_layer(
             up_proj: loader.load_switch_linear(&format!("{prefix}.switch_mlp.up_proj"))?,
             down_proj: loader.load_switch_linear(&format!("{prefix}.switch_mlp.down_proj"))?,
         }
+    } else if loader.contains(&format!("{prefix}.experts.gate_up_proj.weight"))
+        && loader.contains(&format!("{prefix}.experts.gate_up_proj.scales"))
+    {
+        // Quantized stacked `experts.gate_up_proj.{weight, scales, biases}` layout
+        let gu_prefix = format!("{prefix}.experts.gate_up_proj");
+        let down_prefix = format!("{prefix}.experts.down_proj");
+        let gu_sw = loader.load_switch_linear(&gu_prefix)?;
+        let down_sw = loader.load_switch_linear(&down_prefix)?;
+        match gu_sw {
+            SwitchLinear::Quantized {
+                weight,
+                scales,
+                biases,
+                group_size,
+                bits,
+                mode,
+            } => {
+                let mid = weight.dim(1) / 2;
+                let gw = weight.slice_axis(1, 0, mid)?.contiguous()?;
+                let uw = weight.slice_axis(1, mid, weight.dim(1))?.contiguous()?;
+                let gs = scales.slice_axis(1, 0, mid)?.contiguous()?;
+                let us = scales.slice_axis(1, mid, scales.dim(1))?.contiguous()?;
+                let (gb, ub) = match biases {
+                    Some(b) => (
+                        Some(b.slice_axis(1, 0, mid)?.contiguous()?),
+                        Some(b.slice_axis(1, mid, b.dim(1))?.contiguous()?),
+                    ),
+                    None => (None, None),
+                };
+                SwitchGlu {
+                    gate_proj: SwitchLinear::from_quantized(gw, gs, gb, group_size, bits, mode),
+                    up_proj: SwitchLinear::from_quantized(uw, us, ub, group_size, bits, mode),
+                    down_proj: down_sw,
+                }
+            }
+            other => {
+                return Err(MlxError::Safetensors(format!(
+                    "unexpected quantized experts.gate_up_proj variant at '{prefix}': {other:?}"
+                )));
+            }
+        }
     } else if loader.contains(&format!("{prefix}.experts.gate_up_proj")) {
         let gate_up = loader.load_tensor(&format!("{prefix}.experts.gate_up_proj"))?;
         let mid = gate_up.dim(1) / 2;
@@ -394,9 +508,59 @@ pub(crate) fn load_moe_layer(
         let up_w = gate_up.slice_axis(1, mid, gate_up.dim(1))?;
         let down_w = loader.load_tensor(&format!("{prefix}.experts.down_proj"))?;
         SwitchGlu {
-            gate_proj: rumlx_mlx::SwitchLinear::from_dense_weight(gate_w)?,
-            up_proj: rumlx_mlx::SwitchLinear::from_dense_weight(up_w)?,
-            down_proj: rumlx_mlx::SwitchLinear::from_dense_weight(down_w)?,
+            gate_proj: SwitchLinear::from_dense_weight(gate_w)?,
+            up_proj: SwitchLinear::from_dense_weight(up_w)?,
+            down_proj: SwitchLinear::from_dense_weight(down_w)?,
+        }
+    } else if loader.contains(&format!("{prefix}.experts.0.gate_proj.weight")) {
+        // Per-expert HF layout (`experts.{e}.{gate_proj, up_proj, down_proj}`) -> stack along axis 0
+        let load_stacked_experts = |proj: &str| -> Result<SwitchLinear, MlxError> {
+            let p0 = format!("{prefix}.experts.0.{proj}");
+            match loader.inspect_linear(&p0)? {
+                rumlx_mlx::LinearWeightKind::Quantized {
+                    bits,
+                    group_size,
+                    mode,
+                    has_biases,
+                    ..
+                } => {
+                    let mut ws = Vec::with_capacity(num_experts as usize);
+                    let mut ss = Vec::with_capacity(num_experts as usize);
+                    let mut bs = Vec::with_capacity(num_experts as usize);
+                    for e in 0..num_experts {
+                        let pe = format!("{prefix}.experts.{e}.{proj}");
+                        ws.push(loader.load_tensor(&format!("{pe}.weight"))?);
+                        ss.push(loader.load_tensor(&format!("{pe}.scales"))?);
+                        if has_biases {
+                            bs.push(loader.load_tensor(&format!("{pe}.biases"))?);
+                        }
+                    }
+                    let w_refs: Vec<&MlxArray> = ws.iter().collect();
+                    let s_refs: Vec<&MlxArray> = ss.iter().collect();
+                    let w = ops::stack(&w_refs, 0)?;
+                    let s = ops::stack(&s_refs, 0)?;
+                    let b = if has_biases {
+                        let b_refs: Vec<&MlxArray> = bs.iter().collect();
+                        Some(ops::stack(&b_refs, 0)?)
+                    } else {
+                        None
+                    };
+                    Ok(SwitchLinear::from_quantized(w, s, b, group_size, bits, mode))
+                }
+                rumlx_mlx::LinearWeightKind::Dense { .. } => {
+                    let mut ws = Vec::with_capacity(num_experts as usize);
+                    for e in 0..num_experts {
+                        ws.push(loader.load_tensor(&format!("{prefix}.experts.{e}.{proj}.weight"))?);
+                    }
+                    let refs: Vec<&MlxArray> = ws.iter().collect();
+                    SwitchLinear::from_dense_weight(ops::stack(&refs, 0)?)
+                }
+            }
+        };
+        SwitchGlu {
+            gate_proj: load_stacked_experts("gate_proj")?,
+            up_proj: load_stacked_experts("up_proj")?,
+            down_proj: load_stacked_experts("down_proj")?,
         }
     } else {
         return Err(MlxError::Safetensors(format!(
@@ -421,7 +585,7 @@ pub(crate) fn load_moe_layer(
         None
     };
 
-    Ok(MoeLayer::from_parts(
+    let mut moe = MoeLayer::from_parts(
         num_experts,
         top_k,
         norm_topk_prob,
@@ -429,5 +593,15 @@ pub(crate) fn load_moe_layer(
         switch_mlp,
         shared_expert,
         shared_expert_gate,
-    ))
+    );
+
+    // Load-time MoE optimization (P0-1): concatenate `gate_proj` + `up_proj` and prepare
+    // verified 1-expert views (`weight[0:1]`) to unlock 2-launch Decode/Verify & bypass 50MB flush!
+    if !moe.fuse_gate_up()? {
+        let _ = moe.switch_mlp.gate_proj.prepare_one_expert_views()?;
+        let _ = moe.switch_mlp.up_proj.prepare_one_expert_views()?;
+        let _ = moe.switch_mlp.down_proj.prepare_one_expert_views()?;
+    }
+
+    Ok(moe)
 }

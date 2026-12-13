@@ -1,17 +1,91 @@
 //! Conformer/RoPE encoder with 8× Conv2D subsampling, QK-Norm, Macaron SwiGLU FFN,
 //! and GLU + depthwise Conv1D + BatchNorm convolution modules.
+//!
+//! Includes load-time optimizations:
+//! - QKV (`q/k/v`) and FFN (`gate/up`) projection weight concatenation (`concat_out_features`)
+//! - `k=1` pointwise Conv1D / Conv2D lowered to `addmm` / `matmul`
+//! - `BatchNorm1dInference` folded directly into predecessor `depthwise_conv` weight & bias
+//! - Fused `fused_swiglu`, `fused_residual_rmsnorm`, and `fused_qk_norm_rope_ex` Metal kernels
+//! - Load-time `eval()` of all transposed/fused/folded derived weights & RoPE tables
+//! - Asynchronous `async_eval` every 8 encoder layers to overlap graph construction & GPU execution
 
 use std::collections::HashMap;
 
 use rumlx_core::TraceRegistry;
 use rumlx_mlx::{
     Dtype, Linear, MaybeQuantizedLinear, MlxArray, RmsNorm, RmsNormConfig, SafetensorsLoader,
-    fast, ops,
+    async_eval, eval, fast, fused_qk_norm_rope_ex, fused_residual_rmsnorm, fused_swiglu, ops,
 };
 
 use crate::config::{AsrError, AsrGraphNodes, EncoderConfig};
 
+/// Default precomputed encoder RoPE table length (covers >80s chunks at 80ms/frame).
+const DEFAULT_ENCODER_ROPE_CACHE_LEN: i32 = 1024;
+
+/// Collects underlying MLX arrays of a [`MaybeQuantizedLinear`] for batched load-time `eval()`.
+pub(crate) fn collect_linear_eval_arrays<'a>(
+    linear: &'a MaybeQuantizedLinear,
+    out: &mut Vec<&'a MlxArray>,
+) {
+    match linear {
+        MaybeQuantizedLinear::Dense(l) => {
+            out.push(&l.weight);
+            if let Some(b) = &l.bias {
+                out.push(b);
+            }
+        }
+        MaybeQuantizedLinear::Quantized(ql) => {
+            out.push(&ql.weight);
+            out.push(&ql.scales);
+            if let Some(b) = &ql.biases {
+                out.push(b);
+            }
+            if let Some(b) = &ql.bias {
+                out.push(b);
+            }
+        }
+    }
+}
+
+/// Builds `[seq_len, head_dim / 2]` Float32 RoPE `(cos, sin)` tables matching
+/// `fast::rope(..., traditional=false, base=Some(rope_theta), scale=1.0, offset)`.
+pub(crate) fn build_rope_cos_sin(
+    seq_len: i32,
+    offset: i32,
+    head_dim: i32,
+    rope_theta: f32,
+) -> Result<(MlxArray, MlxArray), AsrError> {
+    let half = (head_dim / 2).max(1);
+    let len = seq_len.max(0) as usize;
+    let half_usize = half as usize;
+    let theta_f64 = f64::from(rope_theta);
+    let hd_f64 = f64::from(head_dim);
+
+    let mut inv_freq = Vec::with_capacity(half_usize);
+    for p in 0..half_usize {
+        inv_freq.push(theta_f64.powf(-(2.0 * (p as f64)) / hd_f64));
+    }
+
+    let mut cos_data = Vec::with_capacity(len * half_usize);
+    let mut sin_data = Vec::with_capacity(len * half_usize);
+    for l in 0..len {
+        let pos = f64::from(offset + l as i32);
+        for &freq in &inv_freq {
+            let (s, c) = (pos * freq).sin_cos();
+            cos_data.push(c as f32);
+            sin_data.push(s as f32);
+        }
+    }
+
+    let cos = MlxArray::from_slice_f32(&cos_data, &[seq_len, half])?;
+    let sin = MlxArray::from_slice_f32(&sin_data, &[seq_len, half])?;
+    Ok((cos, sin))
+}
+
 /// 2D convolution layer in MLX NHWC channels-last layout (`weight: [C_out, KH, KW, C_in/groups]`).
+///
+/// For `1x1` ungrouped pointwise convolutions (`k=1, stride=(1,1), padding=(0,0), groups=1`),
+/// caches the squeezed transposed 2D matrix `[C_in, C_out]` and lowers `forward` to `addmm`/`matmul`.
 #[derive(Debug, Clone)]
 pub(crate) struct Conv2dLayer {
     pub weight: MlxArray,
@@ -19,9 +93,31 @@ pub(crate) struct Conv2dLayer {
     pub stride: (i32, i32),
     pub padding: (i32, i32),
     pub groups: i32,
+    pointwise_wt: Option<MlxArray>,
 }
 
 impl Conv2dLayer {
+    fn maybe_pointwise_wt(
+        weight: &MlxArray,
+        stride: (i32, i32),
+        padding: (i32, i32),
+        groups: i32,
+    ) -> Result<Option<MlxArray>, AsrError> {
+        let shape = weight.shape();
+        if shape.len() == 4
+            && shape[1] == 1
+            && shape[2] == 1
+            && stride == (1, 1)
+            && padding == (0, 0)
+            && groups == 1
+        {
+            let w_2d = weight.reshape(&[shape[0], shape[3]])?;
+            Ok(Some(w_2d.transpose()?))
+        } else {
+            Ok(None)
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn load(
         loader: &SafetensorsLoader,
@@ -44,7 +140,7 @@ impl Conv2dLayer {
         if shape != [expected_out, expected_k, expected_k, expected_in_per_group]
             && shape == [expected_out, expected_in_per_group, expected_k, expected_k]
         {
-            weight = weight.transpose_axes(&[0, 2, 3, 1])?;
+            weight = weight.transpose_axes(&[0, 2, 3, 1])?.contiguous()?;
         }
         let final_shape = weight.shape();
         if final_shape != [expected_out, expected_k, expected_k, expected_in_per_group] {
@@ -53,12 +149,14 @@ impl Conv2dLayer {
             )));
         }
         let bias = loader.load_tensor_opt(&format!("{prefix}.bias"))?;
+        let pointwise_wt = Self::maybe_pointwise_wt(&weight, stride, padding, groups)?;
         Ok(Self {
             weight,
             bias,
             stride,
             padding,
             groups,
+            pointwise_wt,
         })
     }
 
@@ -86,16 +184,48 @@ impl Conv2dLayer {
         } else {
             None
         };
+        let pointwise_wt = Self::maybe_pointwise_wt(&weight, stride, padding, groups)?;
         Ok(Self {
             weight,
             bias,
             stride,
             padding,
             groups,
+            pointwise_wt,
         })
     }
 
+    pub fn collect_eval_arrays<'a>(&'a self, out: &mut Vec<&'a MlxArray>) {
+        out.push(&self.weight);
+        if let Some(b) = &self.bias {
+            out.push(b);
+        }
+        if let Some(pw) = &self.pointwise_wt {
+            out.push(pw);
+        }
+    }
+
     pub fn forward(&self, x: &MlxArray) -> Result<MlxArray, AsrError> {
+        if let Some(pw_wt) = &self.pointwise_wt {
+            let x_dtype = x.dtype();
+            let wt = if pw_wt.dtype() == x_dtype {
+                pw_wt.clone()
+            } else {
+                pw_wt.astype(x_dtype)?
+            };
+            return match &self.bias {
+                Some(b) => {
+                    if b.dtype() == x_dtype {
+                        Ok(ops::addmm(b, x, &wt, 1.0, 1.0)?)
+                    } else {
+                        let b_cast = b.astype(x_dtype)?;
+                        Ok(ops::addmm(&b_cast, x, &wt, 1.0, 1.0)?)
+                    }
+                }
+                None => Ok(x.matmul(&wt)?),
+            };
+        }
+
         let w = if self.weight.dtype() == x.dtype() {
             self.weight.clone()
         } else {
@@ -151,7 +281,7 @@ impl Conv1dLayer {
         if shape != [expected_out, expected_k, expected_in_per_group]
             && shape == [expected_out, expected_in_per_group, expected_k]
         {
-            weight = weight.transpose_axes(&[0, 2, 1])?;
+            weight = weight.transpose_axes(&[0, 2, 1])?.contiguous()?;
         }
         let final_shape = weight.shape();
         if final_shape != [expected_out, expected_k, expected_in_per_group] {
@@ -205,6 +335,13 @@ impl Conv1dLayer {
         })
     }
 
+    pub fn collect_eval_arrays<'a>(&'a self, out: &mut Vec<&'a MlxArray>) {
+        out.push(&self.weight);
+        if let Some(b) = &self.bias {
+            out.push(b);
+        }
+    }
+
     pub fn forward(&self, x: &MlxArray) -> Result<MlxArray, AsrError> {
         let w = if self.weight.dtype() == x.dtype() {
             self.weight.clone()
@@ -226,52 +363,203 @@ impl Conv1dLayer {
     }
 }
 
-/// Inference-mode BatchNorm1d (`y = (x - running_mean) * rsqrt(running_var + eps) * weight + bias`).
+/// Pointwise (`k=1, stride=1, padding=0, groups=1`) dense Conv1D lowered directly to
+/// `ops::addmm` / `matmul` (eliminates generic `conv1d` kernel dispatch overhead across
+/// 96 Conformer pointwise convolutions and alignment heads).
+#[derive(Debug, Clone)]
+pub(crate) struct PointwiseConv1d {
+    /// Pre-transposed 2D weight `[C_in, C_out]` (transpose view over row-contiguous `[C_out, C_in]`).
+    pub weight_t: MlxArray,
+    /// Optional 1D bias `[C_out]`.
+    pub bias: Option<MlxArray>,
+}
+
+impl PointwiseConv1d {
+    pub fn from_conv1d(conv: Conv1dLayer) -> Result<Self, AsrError> {
+        let shape = conv.weight.shape();
+        if shape.len() != 3
+            || shape[1] != 1
+            || conv.stride != 1
+            || conv.padding != 0
+            || conv.dilation != 1
+            || conv.groups != 1
+        {
+            return Err(AsrError::Config(format!(
+                "PointwiseConv1d requires k=1 ungrouped unit-stride conv1d, got weight={shape:?}, stride={}, pad={}, dilation={}, groups={}",
+                conv.stride, conv.padding, conv.dilation, conv.groups
+            )));
+        }
+        let weight_2d = conv.weight.squeeze_axis(1)?.contiguous()?;
+        let weight_t = weight_2d.transpose()?;
+        Ok(Self {
+            weight_t,
+            bias: conv.bias,
+        })
+    }
+
+    pub fn load(
+        loader: &SafetensorsLoader,
+        prefix: &str,
+        expected_out: i32,
+        expected_in: i32,
+    ) -> Result<Self, AsrError> {
+        let conv = Conv1dLayer::load(loader, prefix, expected_out, 1, expected_in, 1, 0, 1, 1)?;
+        Self::from_conv1d(conv)
+    }
+
+    pub fn load_f32(
+        loader: &SafetensorsLoader,
+        prefix: &str,
+        expected_out: i32,
+        expected_in: i32,
+    ) -> Result<Self, AsrError> {
+        let mut conv = Conv1dLayer::load(loader, prefix, expected_out, 1, expected_in, 1, 0, 1, 1)?;
+        conv.weight = conv.weight.astype(Dtype::Float32)?;
+        if let Some(b) = conv.bias.take() {
+            conv.bias = Some(b.astype(Dtype::Float32)?);
+        }
+        Self::from_conv1d(conv)
+    }
+
+    pub fn new_synthetic(
+        out_channels: i32,
+        in_channels: i32,
+        has_bias: bool,
+        dtype: Dtype,
+    ) -> Result<Self, AsrError> {
+        let conv = Conv1dLayer::new_synthetic(
+            out_channels,
+            1,
+            in_channels,
+            1,
+            0,
+            1,
+            1,
+            has_bias,
+            dtype,
+        )?;
+        Self::from_conv1d(conv)
+    }
+
+    pub fn collect_eval_arrays<'a>(&'a self, out: &mut Vec<&'a MlxArray>) {
+        out.push(&self.weight_t);
+        if let Some(b) = &self.bias {
+            out.push(b);
+        }
+    }
+
+    pub fn forward(&self, x: &MlxArray) -> Result<MlxArray, AsrError> {
+        let x_dtype = x.dtype();
+        let wt = if self.weight_t.dtype() == x_dtype {
+            self.weight_t.clone()
+        } else {
+            self.weight_t.astype(x_dtype)?
+        };
+        match &self.bias {
+            Some(b) => {
+                if b.dtype() == x_dtype {
+                    Ok(ops::addmm(b, x, &wt, 1.0, 1.0)?)
+                } else {
+                    let b_cast = b.astype(x_dtype)?;
+                    Ok(ops::addmm(&b_cast, x, &wt, 1.0, 1.0)?)
+                }
+            }
+            None => Ok(x.matmul(&wt)?),
+        }
+    }
+}
+
+/// Inference-mode BatchNorm1d (`y = x * scale + fused_bias`), with exact load-time
+/// folding into a predecessor depthwise [`Conv1dLayer`].
 #[derive(Debug, Clone)]
 pub(crate) struct BatchNorm1dInference {
-    running_mean_f32: MlxArray,
-    inv_std_weight_f32: MlxArray,
-    bias_f32: MlxArray,
+    scale_f32: MlxArray,
+    fused_bias_f32: MlxArray,
 }
 
 impl BatchNorm1dInference {
-    pub fn load(loader: &SafetensorsLoader, prefix: &str, eps: f32) -> Result<Self, AsrError> {
-        let weight = loader
-            .load_tensor(&format!("{prefix}.weight"))?
-            .astype(Dtype::Float32)?;
-        let bias_f32 = loader
-            .load_tensor(&format!("{prefix}.bias"))?
-            .astype(Dtype::Float32)?;
-        let running_mean_f32 = loader
-            .load_tensor(&format!("{prefix}.running_mean"))?
-            .astype(Dtype::Float32)?;
-        let running_var = loader
-            .load_tensor(&format!("{prefix}.running_var"))?
-            .astype(Dtype::Float32)?;
-        let inv_std = running_var.add(&MlxArray::from_f32(eps))?.rsqrt()?;
-        let inv_std_weight_f32 = inv_std.mul(&weight)?;
+    pub fn from_params(
+        weight: &MlxArray,
+        bias: &MlxArray,
+        running_mean: &MlxArray,
+        running_var: &MlxArray,
+        eps: f32,
+    ) -> Result<Self, AsrError> {
+        let w = weight.astype(Dtype::Float32)?;
+        let b = bias.astype(Dtype::Float32)?;
+        let rm = running_mean.astype(Dtype::Float32)?;
+        let rv = running_var.astype(Dtype::Float32)?;
+        let inv_std = rv.add(&MlxArray::from_f32(eps))?.rsqrt()?;
+        let scale_f32 = inv_std.mul(&w)?;
+        let fused_bias_f32 = b.sub(&rm.mul(&scale_f32)?)?;
         Ok(Self {
-            running_mean_f32,
-            inv_std_weight_f32,
-            bias_f32,
+            scale_f32,
+            fused_bias_f32,
         })
+    }
+
+    pub fn load(loader: &SafetensorsLoader, prefix: &str, eps: f32) -> Result<Self, AsrError> {
+        let weight = loader.load_tensor(&format!("{prefix}.weight"))?;
+        let bias = loader.load_tensor(&format!("{prefix}.bias"))?;
+        let running_mean = loader.load_tensor(&format!("{prefix}.running_mean"))?;
+        let running_var = loader.load_tensor(&format!("{prefix}.running_var"))?;
+        Self::from_params(&weight, &bias, &running_mean, &running_var, eps)
     }
 
     pub fn new_identity(dim: i32) -> Result<Self, AsrError> {
         Ok(Self {
-            running_mean_f32: MlxArray::zeros(&[dim], Dtype::Float32)?,
-            inv_std_weight_f32: MlxArray::ones(&[dim], Dtype::Float32)?,
-            bias_f32: MlxArray::zeros(&[dim], Dtype::Float32)?,
+            scale_f32: MlxArray::ones(&[dim], Dtype::Float32)?,
+            fused_bias_f32: MlxArray::zeros(&[dim], Dtype::Float32)?,
         })
+    }
+
+    /// Folds `y = depthwise_conv(x) * scale + fused_bias` directly into `dw`'s weight and bias
+    /// in Float32, then casts back to `dw.weight.dtype()`, eliminating runtime BN and BF16↔F32 casts.
+    pub fn fold_into_depthwise_conv1d(&self, dw: &Conv1dLayer) -> Result<Conv1dLayer, AsrError> {
+        let orig_dtype = dw.weight.dtype();
+        let d = dw.weight.dim(0);
+        let scale_3d = self.scale_f32.reshape(&[d, 1, 1])?;
+        let w_folded_f32 = dw.weight.astype(Dtype::Float32)?.mul(&scale_3d)?;
+        let b_folded_f32 = match &dw.bias {
+            Some(b) => b
+                .astype(Dtype::Float32)?
+                .mul(&self.scale_f32)?
+                .add(&self.fused_bias_f32)?,
+            None => self.fused_bias_f32.clone(),
+        };
+        let weight = if orig_dtype == Dtype::Float32 {
+            w_folded_f32
+        } else {
+            w_folded_f32.astype(orig_dtype)?
+        };
+        let bias = if orig_dtype == Dtype::Float32 {
+            b_folded_f32
+        } else {
+            b_folded_f32.astype(orig_dtype)?
+        };
+        Ok(Conv1dLayer {
+            weight,
+            bias: Some(bias),
+            stride: dw.stride,
+            padding: dw.padding,
+            dilation: dw.dilation,
+            groups: dw.groups,
+        })
+    }
+
+    pub fn collect_eval_arrays<'a>(&'a self, out: &mut Vec<&'a MlxArray>) {
+        out.push(&self.scale_f32);
+        out.push(&self.fused_bias_f32);
     }
 
     pub fn forward(&self, x: &MlxArray) -> Result<MlxArray, AsrError> {
         let dtype = x.dtype();
-        let xf = x.astype(Dtype::Float32)?;
-        let y = xf
-            .sub(&self.running_mean_f32)?
-            .mul(&self.inv_std_weight_f32)?
-            .add(&self.bias_f32)?;
+        let xf = if dtype == Dtype::Float32 {
+            x.clone()
+        } else {
+            x.astype(Dtype::Float32)?
+        };
+        let y = xf.mul(&self.scale_f32)?.add(&self.fused_bias_f32)?;
         if dtype == Dtype::Float32 {
             Ok(y)
         } else {
@@ -280,22 +568,82 @@ impl BatchNorm1dInference {
     }
 }
 
-/// SwiGLU feed-forward block (`down_proj(silu(gate_proj(x)) * up_proj(x))`),
-/// shared by Conformer encoder layers and Transformer decoder layers.
+/// Gate + Up projection storage inside [`SwiGluFeedForward`].
+#[derive(Debug, Clone)]
+enum GateUpProj {
+    /// Load-time concatenated `[2 * inter, hidden]` projection (1 QMM/GEMM instead of 2).
+    Fused {
+        proj: MaybeQuantizedLinear,
+        gate_dim: i32,
+    },
+    /// Fallback when `gate_proj` and `up_proj` have incompatible quantization configs or unfused testing.
+    Separate {
+        gate_proj: MaybeQuantizedLinear,
+        up_proj: MaybeQuantizedLinear,
+    },
+}
+
+/// SwiGLU feed-forward block (`down_proj(fused_swiglu(gate_proj(x), up_proj(x)))`),
+/// shared by Conformer encoder layers (96 instances) and Transformer decoder layers (8 instances).
 #[derive(Debug, Clone)]
 pub struct SwiGluFeedForward {
-    pub gate_proj: MaybeQuantizedLinear,
-    pub up_proj: MaybeQuantizedLinear,
+    gate_up: GateUpProj,
     pub down_proj: MaybeQuantizedLinear,
 }
 
 impl SwiGluFeedForward {
+    /// Constructs a [`SwiGluFeedForward`] from separate `gate_proj`, `up_proj`, `down_proj`
+    /// without fusing (primarily for fused-vs-unfused numerical parity testing).
+    pub fn from_separate(
+        gate_proj: MaybeQuantizedLinear,
+        up_proj: MaybeQuantizedLinear,
+        down_proj: MaybeQuantizedLinear,
+    ) -> Self {
+        Self {
+            gate_up: GateUpProj::Separate { gate_proj, up_proj },
+            down_proj,
+        }
+    }
+
+    /// Concatenates `gate_proj` and `up_proj` along `axis=0` via
+    /// [`MaybeQuantizedLinear::concat_out_features`] if not already fused.
+    pub fn fuse(&mut self) -> Result<bool, AsrError> {
+        let next = match &self.gate_up {
+            GateUpProj::Fused { .. } => return Ok(true),
+            GateUpProj::Separate { gate_proj, up_proj } => {
+                let gate_dim = gate_proj.out_features();
+                match MaybeQuantizedLinear::concat_out_features(&[gate_proj, up_proj]) {
+                    Ok(proj) => Some(GateUpProj::Fused { proj, gate_dim }),
+                    Err(_) => None,
+                }
+            }
+        };
+        if let Some(fused) = next {
+            self.gate_up = fused;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    pub fn is_fused(&self) -> bool {
+        matches!(self.gate_up, GateUpProj::Fused { .. })
+    }
+
+    pub fn intermediate_size(&self) -> i32 {
+        match &self.gate_up {
+            GateUpProj::Fused { gate_dim, .. } => *gate_dim,
+            GateUpProj::Separate { gate_proj, .. } => gate_proj.out_features(),
+        }
+    }
+
     pub fn load(loader: &SafetensorsLoader, prefix: &str) -> Result<Self, AsrError> {
-        Ok(Self {
-            gate_proj: loader.load_linear(&format!("{prefix}.gate_proj"))?,
-            up_proj: loader.load_linear(&format!("{prefix}.up_proj"))?,
-            down_proj: loader.load_linear(&format!("{prefix}.down_proj"))?,
-        })
+        let gate_proj = loader.load_linear(&format!("{prefix}.gate_proj"))?;
+        let up_proj = loader.load_linear(&format!("{prefix}.up_proj"))?;
+        let down_proj = loader.load_linear(&format!("{prefix}.down_proj"))?;
+        let mut ff = Self::from_separate(gate_proj, up_proj, down_proj);
+        ff.fuse()?;
+        Ok(ff)
     }
 
     pub fn new_synthetic(
@@ -303,29 +651,49 @@ impl SwiGluFeedForward {
         intermediate_size: i32,
         has_bias: bool,
     ) -> Result<Self, AsrError> {
-        Ok(Self {
-            gate_proj: MaybeQuantizedLinear::Dense(Linear::new(
-                hidden_size,
-                intermediate_size,
-                has_bias,
-            )?),
-            up_proj: MaybeQuantizedLinear::Dense(Linear::new(
-                hidden_size,
-                intermediate_size,
-                has_bias,
-            )?),
-            down_proj: MaybeQuantizedLinear::Dense(Linear::new(
-                intermediate_size,
-                hidden_size,
-                has_bias,
-            )?),
-        })
+        let mut ff = Self::new_synthetic_unfused(hidden_size, intermediate_size, has_bias)?;
+        ff.fuse()?;
+        Ok(ff)
+    }
+
+    pub fn new_synthetic_unfused(
+        hidden_size: i32,
+        intermediate_size: i32,
+        has_bias: bool,
+    ) -> Result<Self, AsrError> {
+        Ok(Self::from_separate(
+            MaybeQuantizedLinear::Dense(Linear::new(hidden_size, intermediate_size, has_bias)?),
+            MaybeQuantizedLinear::Dense(Linear::new(hidden_size, intermediate_size, has_bias)?),
+            MaybeQuantizedLinear::Dense(Linear::new(intermediate_size, hidden_size, has_bias)?),
+        ))
+    }
+
+    pub(crate) fn collect_eval_arrays<'a>(&'a self, out: &mut Vec<&'a MlxArray>) {
+        match &self.gate_up {
+            GateUpProj::Fused { proj, .. } => collect_linear_eval_arrays(proj, out),
+            GateUpProj::Separate { gate_proj, up_proj } => {
+                collect_linear_eval_arrays(gate_proj, out);
+                collect_linear_eval_arrays(up_proj, out);
+            }
+        }
+        collect_linear_eval_arrays(&self.down_proj, out);
     }
 
     pub fn forward(&self, x: &MlxArray) -> Result<MlxArray, AsrError> {
-        let gate = ops::silu(&self.gate_proj.forward(x)?)?;
-        let up = self.up_proj.forward(x)?;
-        Ok(self.down_proj.forward(&gate.mul(&up)?)?)
+        let act = match &self.gate_up {
+            GateUpProj::Fused { proj, gate_dim } => {
+                let gate_up = proj.forward(x)?;
+                let gate = gate_up.slice_axis(-1, 0, *gate_dim)?;
+                let up = gate_up.slice_axis(-1, *gate_dim, 2 * *gate_dim)?;
+                fused_swiglu(&gate, &up)?
+            }
+            GateUpProj::Separate { gate_proj, up_proj } => {
+                let gate = gate_proj.forward(x)?;
+                let up = up_proj.forward(x)?;
+                fused_swiglu(&gate, &up)?
+            }
+        };
+        Ok(self.down_proj.forward(&act)?)
     }
 }
 
@@ -408,11 +776,13 @@ impl Subsampler {
             )));
         }
 
-        Ok(Self {
+        let sub = Self {
             initial_conv,
             stages,
             linear,
-        })
+        };
+        sub.eval_weights()?;
+        Ok(sub)
     }
 
     pub fn new_synthetic(cfg: &EncoderConfig, dtype: Dtype) -> Result<Self, AsrError> {
@@ -443,6 +813,20 @@ impl Subsampler {
             stages,
             linear,
         })
+    }
+
+    pub fn eval_weights(&self) -> Result<(), AsrError> {
+        let mut to_eval = Vec::new();
+        self.initial_conv.collect_eval_arrays(&mut to_eval);
+        for st in &self.stages {
+            st.depthwise.collect_eval_arrays(&mut to_eval);
+            st.pointwise.collect_eval_arrays(&mut to_eval);
+        }
+        collect_linear_eval_arrays(&self.linear, &mut to_eval);
+        if !to_eval.is_empty() {
+            eval(&to_eval)?;
+        }
+        Ok(())
     }
 
     /// Returns the weight dtype of the initial Conv2D layer (`BF16` for real checkpoints).
@@ -532,12 +916,25 @@ fn apply_time_mask_4d(x: &MlxArray, lengths: &[i32]) -> Result<MlxArray, AsrErro
     Ok(x.mul(&valid)?)
 }
 
+/// QKV projection storage for [`ConformerSelfAttention`].
+#[derive(Debug, Clone)]
+enum EncoderQkvProj {
+    /// Load-time concatenated `[3 * proj_dim, hidden]` QKV projection (1 QMM instead of 3).
+    Fused {
+        qkv_proj: MaybeQuantizedLinear,
+        proj_dim: i32,
+    },
+    Separate {
+        q_proj: MaybeQuantizedLinear,
+        k_proj: MaybeQuantizedLinear,
+        v_proj: MaybeQuantizedLinear,
+    },
+}
+
 /// Conformer RoPE self-attention with QK-RMSNorm (`8Q / 8KV`, `head_dim = 160`).
 #[derive(Debug, Clone)]
 pub struct ConformerSelfAttention {
-    q_proj: MaybeQuantizedLinear,
-    k_proj: MaybeQuantizedLinear,
-    v_proj: MaybeQuantizedLinear,
+    proj: EncoderQkvProj,
     o_proj: MaybeQuantizedLinear,
     q_norm: Option<RmsNorm>,
     k_norm: Option<RmsNorm>,
@@ -548,6 +945,67 @@ pub struct ConformerSelfAttention {
 }
 
 impl ConformerSelfAttention {
+    /// Constructs an unfused [`ConformerSelfAttention`] from explicit projections (for tests).
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_separate(
+        q_proj: MaybeQuantizedLinear,
+        k_proj: MaybeQuantizedLinear,
+        v_proj: MaybeQuantizedLinear,
+        o_proj: MaybeQuantizedLinear,
+        q_norm: Option<RmsNorm>,
+        k_norm: Option<RmsNorm>,
+        num_heads: i32,
+        head_dim: i32,
+        rope_theta: f32,
+    ) -> Self {
+        Self {
+            proj: EncoderQkvProj::Separate {
+                q_proj,
+                k_proj,
+                v_proj,
+            },
+            o_proj,
+            q_norm,
+            k_norm,
+            num_heads,
+            head_dim,
+            scale: (head_dim as f32).powf(-0.5),
+            rope_theta,
+        }
+    }
+
+    /// Concatenates `q_proj`, `k_proj`, `v_proj` along `axis=0` via `concat_out_features`.
+    pub fn fuse(&mut self) -> Result<bool, AsrError> {
+        let next = match &self.proj {
+            EncoderQkvProj::Fused { .. } => return Ok(true),
+            EncoderQkvProj::Separate {
+                q_proj,
+                k_proj,
+                v_proj,
+            } => {
+                let proj_dim = q_proj.out_features();
+                if k_proj.out_features() == proj_dim && v_proj.out_features() == proj_dim {
+                    match MaybeQuantizedLinear::concat_out_features(&[q_proj, k_proj, v_proj]) {
+                        Ok(qkv_proj) => Some(EncoderQkvProj::Fused { qkv_proj, proj_dim }),
+                        Err(_) => None,
+                    }
+                } else {
+                    None
+                }
+            }
+        };
+        if let Some(fused) = next {
+            self.proj = fused;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    pub fn is_fused(&self) -> bool {
+        matches!(self.proj, EncoderQkvProj::Fused { .. })
+    }
+
     pub fn load(
         loader: &SafetensorsLoader,
         cfg: &EncoderConfig,
@@ -576,7 +1034,7 @@ impl ConformerSelfAttention {
             (None, None)
         };
 
-        Ok(Self {
+        let mut attn = Self::from_separate(
             q_proj,
             k_proj,
             v_proj,
@@ -585,12 +1043,19 @@ impl ConformerSelfAttention {
             k_norm,
             num_heads,
             head_dim,
-            scale: (head_dim as f32).powf(-0.5),
-            rope_theta: cfg.rope_parameters.rope_theta,
-        })
+            cfg.rope_parameters.rope_theta,
+        );
+        attn.fuse()?;
+        Ok(attn)
     }
 
     pub fn new_synthetic(cfg: &EncoderConfig) -> Result<Self, AsrError> {
+        let mut attn = Self::new_synthetic_unfused(cfg)?;
+        attn.fuse()?;
+        Ok(attn)
+    }
+
+    pub fn new_synthetic_unfused(cfg: &EncoderConfig) -> Result<Self, AsrError> {
         let h = cfg.hidden_size as i32;
         let num_heads = cfg.num_attention_heads as i32;
         let head_dim = cfg.head_dim() as i32;
@@ -606,11 +1071,11 @@ impl ConformerSelfAttention {
             (None, None)
         };
 
-        Ok(Self {
-            q_proj: MaybeQuantizedLinear::Dense(Linear::new(h, proj_dim, cfg.attention_bias)?),
-            k_proj: MaybeQuantizedLinear::Dense(Linear::new(h, proj_dim, cfg.attention_bias)?),
-            v_proj: MaybeQuantizedLinear::Dense(Linear::new(h, proj_dim, cfg.attention_bias)?),
-            o_proj: MaybeQuantizedLinear::Dense(Linear::new(
+        Ok(Self::from_separate(
+            MaybeQuantizedLinear::Dense(Linear::new(h, proj_dim, cfg.attention_bias)?),
+            MaybeQuantizedLinear::Dense(Linear::new(h, proj_dim, cfg.attention_bias)?),
+            MaybeQuantizedLinear::Dense(Linear::new(h, proj_dim, cfg.attention_bias)?),
+            MaybeQuantizedLinear::Dense(Linear::new(
                 proj_dim,
                 h,
                 cfg.attention_output_bias || cfg.attention_bias,
@@ -619,41 +1084,89 @@ impl ConformerSelfAttention {
             k_norm,
             num_heads,
             head_dim,
-            scale: (head_dim as f32).powf(-0.5),
-            rope_theta: cfg.rope_parameters.rope_theta,
-        })
+            cfg.rope_parameters.rope_theta,
+        ))
+    }
+
+    pub(crate) fn collect_eval_arrays<'a>(&'a self, out: &mut Vec<&'a MlxArray>) {
+        match &self.proj {
+            EncoderQkvProj::Fused { qkv_proj, .. } => collect_linear_eval_arrays(qkv_proj, out),
+            EncoderQkvProj::Separate {
+                q_proj,
+                k_proj,
+                v_proj,
+            } => {
+                collect_linear_eval_arrays(q_proj, out);
+                collect_linear_eval_arrays(k_proj, out);
+                collect_linear_eval_arrays(v_proj, out);
+            }
+        }
+        collect_linear_eval_arrays(&self.o_proj, out);
     }
 
     pub fn forward(&self, x: &MlxArray, attn_mask: Option<&MlxArray>) -> Result<MlxArray, AsrError> {
+        self.forward_with_rope(x, attn_mask, None)
+    }
+
+    pub(crate) fn forward_with_rope(
+        &self,
+        x: &MlxArray,
+        attn_mask: Option<&MlxArray>,
+        rope_cos_sin: Option<(&MlxArray, &MlxArray)>,
+    ) -> Result<MlxArray, AsrError> {
         let b = x.dim(0);
         let t = x.dim(1);
 
-        let mut q = self
-            .q_proj
-            .forward(x)?
-            .reshape(&[b, t, self.num_heads, self.head_dim])?;
-        let mut k = self
-            .k_proj
-            .forward(x)?
-            .reshape(&[b, t, self.num_heads, self.head_dim])?;
-        let v = self
-            .v_proj
-            .forward(x)?
+        let (q3, k3, v3) = match &self.proj {
+            EncoderQkvProj::Fused { qkv_proj, proj_dim } => {
+                let qkv = qkv_proj.forward(x)?;
+                let p = *proj_dim;
+                (
+                    qkv.slice_axis(-1, 0, p)?,
+                    qkv.slice_axis(-1, p, 2 * p)?,
+                    qkv.slice_axis(-1, 2 * p, 3 * p)?,
+                )
+            }
+            EncoderQkvProj::Separate {
+                q_proj,
+                k_proj,
+                v_proj,
+            } => (q_proj.forward(x)?, k_proj.forward(x)?, v_proj.forward(x)?),
+        };
+
+        let (q, k) = if let (Some(qn), Some(kn), Some((cos, sin))) =
+            (&self.q_norm, &self.k_norm, rope_cos_sin)
+        {
+            fused_qk_norm_rope_ex(
+                &q3,
+                &k3,
+                &qn.weight,
+                &kn.weight,
+                cos,
+                sin,
+                qn.config.eps,
+                false,
+                false,
+            )?
+        } else {
+            let mut q = q3.reshape(&[b, t, self.num_heads, self.head_dim])?;
+            let mut k = k3.reshape(&[b, t, self.num_heads, self.head_dim])?;
+            if let Some(qn) = &self.q_norm {
+                q = qn.forward(&q)?;
+            }
+            if let Some(kn) = &self.k_norm {
+                k = kn.forward(&k)?;
+            }
+            let q = q.transpose_axes(&[0, 2, 1, 3])?;
+            let k = k.transpose_axes(&[0, 2, 1, 3])?;
+            let q = fast::rope(&q, self.head_dim, false, Some(self.rope_theta), 1.0, 0, None)?;
+            let k = fast::rope(&k, self.head_dim, false, Some(self.rope_theta), 1.0, 0, None)?;
+            (q, k)
+        };
+
+        let v = v3
             .reshape(&[b, t, self.num_heads, self.head_dim])?
             .transpose_axes(&[0, 2, 1, 3])?;
-
-        if let Some(qn) = &self.q_norm {
-            q = qn.forward(&q)?;
-        }
-        if let Some(kn) = &self.k_norm {
-            k = kn.forward(&k)?;
-        }
-
-        let q = q.transpose_axes(&[0, 2, 1, 3])?;
-        let k = k.transpose_axes(&[0, 2, 1, 3])?;
-
-        let q = fast::rope(&q, self.head_dim, false, Some(self.rope_theta), 1.0, 0, None)?;
-        let k = fast::rope(&k, self.head_dim, false, Some(self.rope_theta), 1.0, 0, None)?;
 
         let y = match attn_mask {
             Some(mask) => fast::scaled_dot_product_attention(
@@ -673,13 +1186,15 @@ impl ConformerSelfAttention {
     }
 }
 
-/// Conformer convolution module: Pointwise Conv1D + GLU + Depthwise Conv1D + BatchNorm + SiLU + Pointwise Conv1D.
+/// Conformer convolution module: Pointwise Matmul + GLU + Depthwise Conv1D (with BN folded) +
+/// SiLU + Pointwise Matmul.
 #[derive(Debug, Clone)]
 pub struct ConformerConvolution {
-    pointwise_conv1: Conv1dLayer,
+    pointwise_conv1: PointwiseConv1d,
     depthwise_conv: Conv1dLayer,
-    norm: BatchNorm1dInference,
-    pointwise_conv2: Conv1dLayer,
+    /// `None` after load-time folding into `depthwise_conv`; retained only when constructed unfolded for tests.
+    norm: Option<BatchNorm1dInference>,
+    pointwise_conv2: PointwiseConv1d,
 }
 
 impl ConformerConvolution {
@@ -690,17 +1205,8 @@ impl ConformerConvolution {
     ) -> Result<Self, AsrError> {
         let d = cfg.hidden_size as i32;
         let k = cfg.conv_kernel_size as i32;
-        let pointwise_conv1 = Conv1dLayer::load(
-            loader,
-            &format!("{prefix}.pointwise_conv1"),
-            2 * d,
-            1,
-            d,
-            1,
-            0,
-            1,
-            1,
-        )?;
+        let pointwise_conv1 =
+            PointwiseConv1d::load(loader, &format!("{prefix}.pointwise_conv1"), 2 * d, d)?;
         let depthwise_conv = Conv1dLayer::load(
             loader,
             &format!("{prefix}.depthwise_conv"),
@@ -713,37 +1219,26 @@ impl ConformerConvolution {
             d,
         )?;
         let norm = BatchNorm1dInference::load(loader, &format!("{prefix}.norm"), 1e-5)?;
-        let pointwise_conv2 = Conv1dLayer::load(
-            loader,
-            &format!("{prefix}.pointwise_conv2"),
-            d,
-            1,
-            d,
-            1,
-            0,
-            1,
-            1,
-        )?;
-        Ok(Self {
+        let pointwise_conv2 =
+            PointwiseConv1d::load(loader, &format!("{prefix}.pointwise_conv2"), d, d)?;
+
+        let mut conv = Self {
             pointwise_conv1,
             depthwise_conv,
-            norm,
+            norm: Some(norm),
             pointwise_conv2,
-        })
+        };
+        conv.fold_batch_norm()?;
+        Ok(conv)
     }
 
     pub fn new_synthetic(cfg: &EncoderConfig, dtype: Dtype) -> Result<Self, AsrError> {
         let d = cfg.hidden_size as i32;
         let k = cfg.conv_kernel_size as i32;
-        Ok(Self {
-            pointwise_conv1: Conv1dLayer::new_synthetic(
+        let mut conv = Self {
+            pointwise_conv1: PointwiseConv1d::new_synthetic(
                 2 * d,
-                1,
                 d,
-                1,
-                0,
-                1,
-                1,
                 cfg.convolution_bias,
                 dtype,
             )?,
@@ -758,19 +1253,74 @@ impl ConformerConvolution {
                 cfg.convolution_bias,
                 dtype,
             )?,
-            norm: BatchNorm1dInference::new_identity(d)?,
-            pointwise_conv2: Conv1dLayer::new_synthetic(
+            norm: Some(BatchNorm1dInference::new_identity(d)?),
+            pointwise_conv2: PointwiseConv1d::new_synthetic(d, d, cfg.convolution_bias, dtype)?,
+        };
+        conv.fold_batch_norm()?;
+        Ok(conv)
+    }
+
+    /// Constructs a synthetic [`ConformerConvolution`] with non-trivial unfolded BatchNorm
+    /// parameters (for verifying BN-folding numerical parity in unit tests).
+    pub fn new_synthetic_with_bn(
+        cfg: &EncoderConfig,
+        dtype: Dtype,
+        bn_weight: &MlxArray,
+        bn_bias: &MlxArray,
+        bn_running_mean: &MlxArray,
+        bn_running_var: &MlxArray,
+    ) -> Result<Self, AsrError> {
+        let d = cfg.hidden_size as i32;
+        let k = cfg.conv_kernel_size as i32;
+        let norm = BatchNorm1dInference::from_params(
+            bn_weight,
+            bn_bias,
+            bn_running_mean,
+            bn_running_var,
+            1e-5,
+        )?;
+        Ok(Self {
+            pointwise_conv1: PointwiseConv1d::new_synthetic(
+                2 * d,
                 d,
-                1,
-                d,
-                1,
-                0,
-                1,
-                1,
                 cfg.convolution_bias,
                 dtype,
             )?,
+            depthwise_conv: Conv1dLayer::new_synthetic(
+                d,
+                k,
+                1,
+                1,
+                k / 2,
+                1,
+                d,
+                cfg.convolution_bias,
+                dtype,
+            )?,
+            norm: Some(norm),
+            pointwise_conv2: PointwiseConv1d::new_synthetic(d, d, cfg.convolution_bias, dtype)?,
         })
+    }
+
+    /// Folds `BatchNorm1dInference` into `depthwise_conv` weight & bias (no-op if already folded).
+    pub fn fold_batch_norm(&mut self) -> Result<(), AsrError> {
+        if let Some(norm) = self.norm.take() {
+            self.depthwise_conv = norm.fold_into_depthwise_conv1d(&self.depthwise_conv)?;
+        }
+        Ok(())
+    }
+
+    pub fn is_bn_folded(&self) -> bool {
+        self.norm.is_none()
+    }
+
+    pub(crate) fn collect_eval_arrays<'a>(&'a self, out: &mut Vec<&'a MlxArray>) {
+        self.pointwise_conv1.collect_eval_arrays(out);
+        self.depthwise_conv.collect_eval_arrays(out);
+        if let Some(norm) = &self.norm {
+            norm.collect_eval_arrays(out);
+        }
+        self.pointwise_conv2.collect_eval_arrays(out);
     }
 
     pub fn forward(&self, x: &MlxArray, valid_mask_3d: Option<&MlxArray>) -> Result<MlxArray, AsrError> {
@@ -785,8 +1335,10 @@ impl ConformerConvolution {
             };
             h = h.mul(&m)?;
         }
-        let h = self.depthwise_conv.forward(&h)?;
-        let h = self.norm.forward(&h)?;
+        let mut h = self.depthwise_conv.forward(&h)?;
+        if let Some(norm) = &self.norm {
+            h = norm.forward(&h)?;
+        }
         let h = ops::silu(&h)?;
         self.pointwise_conv2.forward(&h)
     }
@@ -855,34 +1407,107 @@ impl ConformerEncoderLayer {
         })
     }
 
+    pub(crate) fn collect_eval_arrays<'a>(&'a self, out: &mut Vec<&'a MlxArray>) {
+        self.feed_forward1.collect_eval_arrays(out);
+        self.self_attn.collect_eval_arrays(out);
+        self.conv.collect_eval_arrays(out);
+        self.feed_forward2.collect_eval_arrays(out);
+    }
+
+    /// Standalone layer forward fusing all 3 internal residual+RMSNorm transitions.
     pub fn forward(
         &self,
         x: &MlxArray,
         attn_mask: Option<&MlxArray>,
         valid_mask_3d: Option<&MlxArray>,
     ) -> Result<MlxArray, AsrError> {
-        // Cast residual scalar to x.dtype() so BF16 activations are never promoted to F32.
         let ff_scale = MlxArray::from_f32(self.ff_residual_scale).astype(x.dtype())?;
+        let normed_ff1 = self.norm_feed_forward1.forward(x)?;
+        let ff1_scaled = self.feed_forward1.forward(&normed_ff1)?.mul(&ff_scale)?;
 
-        let ff1_out = self
-            .feed_forward1
-            .forward(&self.norm_feed_forward1.forward(x)?)?;
-        let x = x.add(&ff1_out.mul(&ff_scale)?)?;
+        let (normed_sa, x) = fused_residual_rmsnorm(
+            x,
+            &ff1_scaled,
+            &self.norm_self_att.weight,
+            self.norm_self_att.config.eps,
+            false,
+        )?;
+        let attn_out = self.self_attn.forward(&normed_sa, attn_mask)?;
 
+        let (normed_conv, x) = fused_residual_rmsnorm(
+            &x,
+            &attn_out,
+            &self.norm_conv.weight,
+            self.norm_conv.config.eps,
+            false,
+        )?;
+        let conv_out = self.conv.forward(&normed_conv, valid_mask_3d)?;
+
+        let (normed_ff2, x) = fused_residual_rmsnorm(
+            &x,
+            &conv_out,
+            &self.norm_feed_forward2.weight,
+            self.norm_feed_forward2.config.eps,
+            false,
+        )?;
+        let ff2_scaled = self.feed_forward2.forward(&normed_ff2)?.mul(&ff_scale)?;
+        Ok(x.add(&ff2_scaled)?)
+    }
+
+    /// Chained fused layer forward fusing ALL 4 residual+RMSNorm transitions (including the
+    /// trailing transition into `next_norm`, i.e. next layer's `norm_feed_forward1` or `out_norm`).
+    ///
+    /// Returns `(next_normed, layer_output)` where `layer_output` is the exact post-FF2 residual
+    /// hidden state prior to `next_norm` (used for intermediate alignment layer taps L8/L24).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn forward_fused_chained(
+        &self,
+        x: &MlxArray,
+        normed_ff1: &MlxArray,
+        ff_scale: &MlxArray,
+        next_norm: &RmsNorm,
+        attn_mask: Option<&MlxArray>,
+        valid_mask_3d: Option<&MlxArray>,
+        rope_cos_sin: Option<(&MlxArray, &MlxArray)>,
+    ) -> Result<(MlxArray, MlxArray), AsrError> {
+        let ff1_scaled = self.feed_forward1.forward(normed_ff1)?.mul(ff_scale)?;
+
+        let (normed_sa, x) = fused_residual_rmsnorm(
+            x,
+            &ff1_scaled,
+            &self.norm_self_att.weight,
+            self.norm_self_att.config.eps,
+            false,
+        )?;
         let attn_out = self
             .self_attn
-            .forward(&self.norm_self_att.forward(&x)?, attn_mask)?;
-        let x = x.add(&attn_out)?;
+            .forward_with_rope(&normed_sa, attn_mask, rope_cos_sin)?;
 
-        let conv_out = self
-            .conv
-            .forward(&self.norm_conv.forward(&x)?, valid_mask_3d)?;
-        let x = x.add(&conv_out)?;
+        let (normed_conv, x) = fused_residual_rmsnorm(
+            &x,
+            &attn_out,
+            &self.norm_conv.weight,
+            self.norm_conv.config.eps,
+            false,
+        )?;
+        let conv_out = self.conv.forward(&normed_conv, valid_mask_3d)?;
 
-        let ff2_out = self
-            .feed_forward2
-            .forward(&self.norm_feed_forward2.forward(&x)?)?;
-        Ok(x.add(&ff2_out.mul(&ff_scale)?)?)
+        let (normed_ff2, x) = fused_residual_rmsnorm(
+            &x,
+            &conv_out,
+            &self.norm_feed_forward2.weight,
+            self.norm_feed_forward2.config.eps,
+            false,
+        )?;
+        let ff2_scaled = self.feed_forward2.forward(&normed_ff2)?.mul(ff_scale)?;
+
+        Ok(fused_residual_rmsnorm(
+            &x,
+            &ff2_scaled,
+            &next_norm.weight,
+            next_norm.config.eps,
+            false,
+        )?)
     }
 }
 
@@ -905,9 +1530,32 @@ pub struct ConformerEncoder {
     pub subsampler: Subsampler,
     pub layers: Vec<ConformerEncoderLayer>,
     pub out_norm: RmsNorm,
+    rope_cos: Option<MlxArray>,
+    rope_sin: Option<MlxArray>,
+    head_dim: i32,
+    rope_theta: f32,
+    qk_norm: bool,
 }
 
 impl ConformerEncoder {
+    fn build_cached_rope(cfg: &EncoderConfig) -> Result<(Option<MlxArray>, Option<MlxArray>), AsrError> {
+        if !cfg.qk_norm {
+            return Ok((None, None));
+        }
+        let head_dim = cfg.head_dim() as i32;
+        if head_dim <= 0 || head_dim % 2 != 0 || head_dim > 512 {
+            return Ok((None, None));
+        }
+        let (cos, sin) = build_rope_cos_sin(
+            DEFAULT_ENCODER_ROPE_CACHE_LEN,
+            0,
+            head_dim,
+            cfg.rope_parameters.rope_theta,
+        )?;
+        eval(&[&cos, &sin])?;
+        Ok((Some(cos), Some(sin)))
+    }
+
     pub fn load(
         loader: &SafetensorsLoader,
         cfg: &EncoderConfig,
@@ -921,15 +1569,33 @@ impl ConformerEncoder {
                 cfg,
                 &format!("{prefix}.layers.{i}"),
             )?);
+            // Materialize transposed/fused/BN-folded weights in 8-layer batches at load time
+            // to release temporary pre-fusion tensors and keep peak load RAM bounded.
+            if (i + 1) % 8 == 0 || i + 1 == cfg.num_hidden_layers {
+                let start = (i / 8) * 8;
+                let mut to_eval = Vec::new();
+                for layer in &layers[start..=i] {
+                    layer.collect_eval_arrays(&mut to_eval);
+                }
+                if !to_eval.is_empty() {
+                    eval(&to_eval)?;
+                }
+            }
         }
         let out_norm = RmsNorm::from_weight(
             loader.load_tensor(&format!("{prefix}.out_norm.weight"))?,
             RmsNormConfig::standard(cfg.rms_norm_eps),
         )?;
+        let (rope_cos, rope_sin) = Self::build_cached_rope(cfg)?;
         Ok(Self {
             subsampler,
             layers,
             out_norm,
+            rope_cos,
+            rope_sin,
+            head_dim: cfg.head_dim() as i32,
+            rope_theta: cfg.rope_parameters.rope_theta,
+            qk_norm: cfg.qk_norm,
         })
     }
 
@@ -940,15 +1606,41 @@ impl ConformerEncoder {
             layers.push(ConformerEncoderLayer::new_synthetic(cfg, conv_dtype)?);
         }
         let out_norm = RmsNorm::new(cfg.hidden_size, RmsNormConfig::standard(cfg.rms_norm_eps))?;
+        let (rope_cos, rope_sin) = Self::build_cached_rope(cfg)?;
         Ok(Self {
             subsampler,
             layers,
             out_norm,
+            rope_cos,
+            rope_sin,
+            head_dim: cfg.head_dim() as i32,
+            rope_theta: cfg.rope_parameters.rope_theta,
+            qk_norm: cfg.qk_norm,
         })
     }
 
     pub fn input_dtype(&self) -> Dtype {
         self.subsampler.input_dtype()
+    }
+
+    fn rope_slice(&self, t_enc: i32) -> Result<Option<(MlxArray, MlxArray)>, AsrError> {
+        if !self.qk_norm || self.head_dim <= 0 || self.head_dim % 2 != 0 || self.head_dim > 512 {
+            return Ok(None);
+        }
+        if let (Some(cos), Some(sin)) = (&self.rope_cos, &self.rope_sin)
+            && t_enc <= cos.dim(0)
+        {
+            return Ok(Some((
+                cos.slice_axis(0, 0, t_enc)?,
+                sin.slice_axis(0, 0, t_enc)?,
+            )));
+        }
+        Ok(Some(build_rope_cos_sin(
+            t_enc,
+            0,
+            self.head_dim,
+            self.rope_theta,
+        )?))
     }
 
     /// Encodes `[B, T_mel, 128]` log-Mel features, optionally capturing intermediate
@@ -980,27 +1672,70 @@ impl ConformerEncoder {
         };
 
         let mut captured_states = HashMap::with_capacity(capture_layers.len());
+        if self.layers.is_empty() {
+            let hidden = self.out_norm.forward(&x)?;
+            return Ok(EncoderOutput {
+                hidden,
+                lengths: sub_lengths,
+                attn_mask,
+                captured_states,
+            });
+        }
+
+        let rope_pair = self.rope_slice(t_enc)?;
+        let rope_ref = rope_pair.as_ref().map(|(c, s)| (c, s));
+        let ff_scale_scalar = self.layers[0].ff_residual_scale;
+        let ff_scale = MlxArray::from_f32(ff_scale_scalar).astype(x.dtype())?;
+
+        let mut normed = self.layers[0].norm_feed_forward1.forward(&x)?;
+        let num_layers = self.layers.len();
+
         for (i, layer) in self.layers.iter().enumerate() {
             if let Some((reg, nodes)) = trace
                 && let Some(&node_id) = nodes.encoder_layers.get(i)
             {
                 reg.inc_node(node_id);
             }
-            x = layer.forward(&x, attn_mask.as_ref(), valid_mask_3d.as_ref())?;
+            let next_norm = if i + 1 < num_layers {
+                &self.layers[i + 1].norm_feed_forward1
+            } else {
+                &self.out_norm
+            };
+            let layer_ff_scale;
+            let scale_ref = if (layer.ff_residual_scale - ff_scale_scalar).abs() == 0.0 {
+                &ff_scale
+            } else {
+                layer_ff_scale = MlxArray::from_f32(layer.ff_residual_scale).astype(x.dtype())?;
+                &layer_ff_scale
+            };
+
+            let (next_normed, layer_out) = layer.forward_fused_chained(
+                &x,
+                &normed,
+                scale_ref,
+                next_norm,
+                attn_mask.as_ref(),
+                valid_mask_3d.as_ref(),
+                rope_ref,
+            )?;
+
             if capture_layers.contains(&i) {
-                captured_states.insert(i, x.clone());
+                captured_states.insert(i, layer_out.clone());
             }
-            // Periodically materialize the lazy graph every 8 layers to bound peak
-            // Metal intermediate memory on 48-layer Conformer chunks without adding
-            // per-layer synchronization overhead.
-            if (i + 1) % 8 == 0 {
-                x.eval()?;
+            x = layer_out;
+            normed = next_normed;
+
+            // Asynchronously flush the lazy graph every 8 layers to bound peak Metal
+            // intermediate memory while overlapping CPU graph construction of the next
+            // 8 layers with GPU execution of the current 8 layers.
+            if (i + 1) % 8 == 0 && i + 1 < num_layers {
+                async_eval(&[&x, &normed])?;
             }
         }
 
-        let hidden = self.out_norm.forward(&x)?;
+        // `normed` after the final layer is already `out_norm(x)` computed by fused_residual_rmsnorm!
         Ok(EncoderOutput {
-            hidden,
+            hidden: normed,
             lengths: sub_lengths,
             attn_mask,
             captured_states,

@@ -290,6 +290,42 @@ pub fn view(a: &MlxArray, dtype: Dtype) -> Result<MlxArray, MlxError> {
     Ok(unsafe { MlxArray::from_raw(res) })
 }
 
+/// Creates a strided view into `a` with the given `shape`, element `strides`,
+/// and starting element `offset` (`mlx_as_strided`).
+pub fn as_strided(
+    a: &MlxArray,
+    shape: &[i32],
+    strides: &[i64],
+    offset: usize,
+) -> Result<MlxArray, MlxError> {
+    if shape.len() != strides.len() {
+        return Err(MlxError::InvalidArg(format!(
+            "as_strided shape len ({}) != strides len ({})",
+            shape.len(),
+            strides.len()
+        )));
+    }
+    let mut res = MlxArray::new_empty_raw();
+    clear_last_error();
+    let rc = unsafe {
+        mlx_sys::mlx_as_strided(
+            &mut res,
+            a.raw(),
+            shape.as_ptr(),
+            shape.len(),
+            strides.as_ptr(),
+            strides.len(),
+            offset,
+            default_gpu_stream(),
+        )
+    };
+    if let Err(e) = check_status(rc, "mlx_as_strided") {
+        unsafe { mlx_sys::mlx_array_free(res) };
+        return Err(e);
+    }
+    Ok(unsafe { MlxArray::from_raw(res) })
+}
+
 pub fn contiguous(a: &MlxArray, allow_col_major: bool) -> Result<MlxArray, MlxError> {
     let mut res = MlxArray::new_empty_raw();
     clear_last_error();
@@ -2063,6 +2099,15 @@ impl MlxArray {
 
     pub fn reshape(&self, shape: &[i32]) -> Result<Self, MlxError> {
         reshape(self, shape)
+    }
+
+    pub fn as_strided(
+        &self,
+        shape: &[i32],
+        strides: &[i64],
+        offset: usize,
+    ) -> Result<Self, MlxError> {
+        as_strided(self, shape, strides, offset)
     }
 
     pub fn flatten(&self, start_axis: i32, end_axis: i32) -> Result<Self, MlxError> {

@@ -3,9 +3,55 @@ use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+#[cfg(target_os = "macos")]
+use std::os::unix::io::AsRawFd;
+
 use memmap2::Mmap;
 use safetensors::SafeTensors;
 use serde::{Deserialize, Serialize};
+
+#[cfg(target_os = "macos")]
+unsafe extern "C" {
+    fn fcntl(fd: std::ffi::c_int, cmd: std::ffi::c_int, ...) -> std::ffi::c_int;
+    fn madvise(
+        addr: *mut std::ffi::c_void,
+        len: usize,
+        advice: std::ffi::c_int,
+    ) -> std::ffi::c_int;
+}
+
+/// macOS `F_NOCACHE` (`<sys/fcntl.h>`): bypass unified buffer cache on cold model reads
+/// so multi-GB weight shards do not evict hot memory or cause 2x UBC+wired RSS peaks.
+#[cfg(target_os = "macos")]
+const MACOS_F_NOCACHE: std::ffi::c_int = 48;
+
+/// macOS `MADV_SEQUENTIAL` (`<sys/mman.h>`).
+#[cfg(target_os = "macos")]
+const MACOS_MADV_SEQUENTIAL: std::ffi::c_int = 2;
+
+/// macOS `MADV_DONTNEED` (`<sys/mman.h>`).
+#[cfg(target_os = "macos")]
+const MACOS_MADV_DONTNEED: std::ffi::c_int = 4;
+
+#[cfg(target_os = "macos")]
+fn set_fd_nocache(file: &File) {
+    // Best-effort hint; ignore non-fatal errors (e.g. virtual filesystems).
+    unsafe {
+        let _ = fcntl(file.as_raw_fd(), MACOS_F_NOCACHE, 1 as std::ffi::c_int);
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn set_fd_nocache(_file: &File) {}
+
+#[cfg(target_os = "macos")]
+fn advise_mmap(mmap: &Mmap, advice: std::ffi::c_int) {
+    if !mmap.is_empty() {
+        unsafe {
+            let _ = madvise(mmap.as_ptr() as *mut std::ffi::c_void, mmap.len(), advice);
+        }
+    }
+}
 
 use crate::array::{Dtype, MlxArray};
 use crate::error::MlxError;
@@ -151,8 +197,11 @@ impl SafetensorsLoader {
 
         for (shard_idx, shard_path) in shard_paths.into_iter().enumerate() {
             let file = File::open(&shard_path)?;
+            set_fd_nocache(&file);
             // SAFETY: File is opened read-only and immutable during model loading.
             let mmap = unsafe { Mmap::map(&file)? };
+            #[cfg(target_os = "macos")]
+            advise_mmap(&mmap, MACOS_MADV_SEQUENTIAL);
             let (header_len, metadata) = SafeTensors::read_metadata(&mmap).map_err(|e| {
                 MlxError::Safetensors(format!(
                     "failed to read safetensors header {}: {e}",
@@ -221,6 +270,24 @@ impl SafetensorsLoader {
     /// Returns paths of all memory-mapped shard files.
     pub fn shard_files(&self) -> Vec<&Path> {
         self.shards.iter().map(|s| s.path.as_path()).collect()
+    }
+
+    /// Advises the OS to release file-backed page cache for a single shard after
+    /// its tensors have been copied to GPU memory (`MADV_DONTNEED` on macOS).
+    pub fn advise_shard_dontneed(&self, shard_idx: usize) {
+        #[cfg(target_os = "macos")]
+        if let Some(shard) = self.shards.get(shard_idx) {
+            advise_mmap(&shard.mmap, MACOS_MADV_DONTNEED);
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = shard_idx;
+    }
+
+    /// Advises the OS to release file-backed page cache for all mapped shards.
+    pub fn advise_dontneed(&self) {
+        for idx in 0..self.shards.len() {
+            self.advise_shard_dontneed(idx);
+        }
     }
 
     /// Returns the number of tensors indexed across all shards.
@@ -457,17 +524,10 @@ impl SafetensorsLoader {
         }
         let bits_per_group = total_bits / groups_last;
 
-        // 1. Exact per-module override in config.json (or stripped prefix match).
+        // 1. Exact per-module override in config.json (with bidirectional prefix aliases:
+        //    `language_model.*`, `model.language_model.*` <-> `language_model.model.*`, `model.*`).
         let cfg_hint = self
-            .per_module_quant
-            .get(prefix)
-            .copied()
-            .or_else(|| {
-                // Some checkpoints key per-module quant with/without `language_model.`
-                prefix
-                    .strip_prefix("language_model.")
-                    .and_then(|stripped| self.per_module_quant.get(stripped).copied())
-            })
+            .lookup_per_module_quant(prefix)
             .or(self.default_quant);
 
         if let Some(hint) = cfg_hint {
@@ -475,10 +535,11 @@ impl SafetensorsLoader {
             if expected == bits_per_group {
                 return Ok(hint);
             }
-            // Group size matches, infer exact bit width for mixed-precision layer.
+            // Group size matches, infer exact bit width for mixed-precision layer
+            // (including 5-bit used extensively by oQ4e / oQ6e checkpoints).
             if hint.group_size > 0 && bits_per_group % (hint.group_size as i64) == 0 {
                 let inferred_bits = (bits_per_group / (hint.group_size as i64)) as i32;
-                if matches!(inferred_bits, 2 | 3 | 4 | 6 | 8) {
+                if matches!(inferred_bits, 2 | 3 | 4 | 5 | 6 | 8) {
                     return Ok(QuantConfig {
                         bits: inferred_bits,
                         group_size: hint.group_size,
@@ -497,7 +558,7 @@ impl SafetensorsLoader {
         for gs in [64i64, 32, 128] {
             if bits_per_group % gs == 0 {
                 let b = (bits_per_group / gs) as i32;
-                if matches!(b, 2 | 3 | 4 | 6 | 8) {
+                if matches!(b, 2 | 3 | 4 | 5 | 6 | 8) {
                     return Ok(QuantConfig {
                         bits: b,
                         group_size: gs as i32,
@@ -510,6 +571,51 @@ impl SafetensorsLoader {
         Err(MlxError::Safetensors(format!(
             "unable to deduce (bits, group_size) for '{prefix}' with bits_per_group={bits_per_group}"
         )))
+    }
+
+    fn lookup_per_module_quant(&self, prefix: &str) -> Option<QuantConfig> {
+        if let Some(&cfg) = self.per_module_quant.get(prefix) {
+            return Some(cfg);
+        }
+        if let Some(stripped) = prefix.strip_prefix("language_model.")
+            && let Some(&cfg) = self.per_module_quant.get(stripped)
+        {
+            return Some(cfg);
+        }
+        if let Some(rest) = prefix.strip_prefix("model.language_model.") {
+            let alt = format!("language_model.model.{rest}");
+            if let Some(&cfg) = self.per_module_quant.get(&alt) {
+                return Some(cfg);
+            }
+            if let Some(&cfg) = self.per_module_quant.get(&format!("model.{rest}")) {
+                return Some(cfg);
+            }
+            if let Some(&cfg) = self.per_module_quant.get(rest) {
+                return Some(cfg);
+            }
+        }
+        if let Some(rest) = prefix.strip_prefix("language_model.model.") {
+            let alt = format!("model.language_model.{rest}");
+            if let Some(&cfg) = self.per_module_quant.get(&alt) {
+                return Some(cfg);
+            }
+            if let Some(&cfg) = self.per_module_quant.get(&format!("model.{rest}")) {
+                return Some(cfg);
+            }
+            if let Some(&cfg) = self.per_module_quant.get(rest) {
+                return Some(cfg);
+            }
+        }
+        if let Some(rest) = prefix.strip_prefix("model.") {
+            if let Some(&cfg) = self.per_module_quant.get(rest) {
+                return Some(cfg);
+            }
+            if let Some(&cfg) = self.per_module_quant.get(&format!("language_model.model.{rest}")) {
+                return Some(cfg);
+            }
+        }
+        let with_lm = format!("language_model.{prefix}");
+        self.per_module_quant.get(&with_lm).copied()
     }
 }
 

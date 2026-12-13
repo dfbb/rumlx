@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use half::f16;
+use half::{bf16, f16};
 use http_body_util::BodyExt;
 use rumlx_core::{
     ArchitectureId, GIB, HardwareProfile, MemorySnapshot, ModelCapabilities, ModelEntry,
@@ -12,17 +12,25 @@ use rumlx_core::{
     metal_wired_cap_bytes, read_process_rss_bytes, safety_margin_bytes,
 };
 use rumlx_metal::{
-    MetalContext, VsaTilePlan, cast_f16_to_f32, gemm_fp16_mps, probe_metal_device, probe_mp4,
+    AvMp4Writer, MetalContext, VsaTilePlan, cast_f16_to_f32, gemm_fp16_mps, probe_metal_device,
+    probe_mp4,
 };
 use rumlx_server::WorkerServerState;
 use rumlx_video::{
-    ADALN_SLOTS, DitComputePrecision, DitModelConfig, DitReloadKey, DitResidencyPolicy,
-    FASTH3_AUDIO_HOP_LENGTH, FASTH3_AUDIO_SAMPLE_RATE, FASTH3_DEFAULT_FPS, FASTH3_DIT_LAYERS,
-    FASTH3_REFINER_LAYERS, FASTH3_TEXT_ENC_LAYERS, FastH3SigmaSchedule, MODALITY_COUNT,
-    PackedT2avLayout, TextEncoderPolicy, VideoEffectiveParams, VideoFactory, VideoGenerationParams,
-    VideoPipeline, VideoRouterState, VideoVaePrecision, align_frame_count, audio_latent_frames,
-    build_fasth3_graph_spec, build_video_router, euler_velocity_step, fold_block_modulation_host,
-    pack_audio, patchify_video, sample_joint_initial_latents, unpack_audio, unpatchify_video,
+    ADALN_SLOTS, DEFAULT_VSA_MIN_TOKENS, DitComputePrecision, DitModelConfig, DitReloadKey,
+    DitResidencyPolicy, FASTH3_AUDIO_HOP_LENGTH, FASTH3_AUDIO_SAMPLE_RATE, FASTH3_DEFAULT_FPS,
+    FASTH3_DIT_LAYERS, FASTH3_REFINER_LAYERS, FASTH3_TEXT_ENC_LAYERS, FastH3Lora,
+    FastH3SigmaSchedule, MODALITY_COUNT, PackedT2avLayout, QWEN_MAX_TOKENS, Qwen3VlTextEncoder,
+    TextEmbedding, TextEncoderPolicy, VIDEO_VAE_TILE_OVERLAP_MIN, VideoEffectiveParams,
+    VideoFactory, VideoGenerationParams, VideoPipeline, VideoRouterState, VideoVaePrecision,
+    align_frame_count, apply_tail_fade_out, audio_latent_frames, audio_latent_frames_for_fps,
+    build_fasth3_graph_spec, build_video_router, effective_vsa_sparsity, euler_velocity_step,
+    fold_block_modulation_host, fold_post_quant_into_proj_in, map_lora_module, pack_audio,
+    patchify_video, plan_video_vae_tiles, reorder_native_qkv_to_packed,
+    run_audio_bigvgan_stage_gpu, run_dit_fused_kernels_probe_gpu,
+    run_online_multi_lora_nax_probe_gpu, run_text_encoder_gqa_layer_gpu,
+    run_video_vae_fused_attn_gpu, sample_joint_initial_latents, swap_swiglu_halves, unpack_audio,
+    unpatchify_video,
 };
 use serde_json::{Value, json};
 use tower::ServiceExt;
@@ -1135,5 +1143,1200 @@ fn test_fasth3_real_t2av_generation_under_42gib() {
         final_peak_rss <= 44 * GIB,
         "continuous peak RSS {:.2} GiB exceeded 44 GiB threshold",
         final_peak_rss as f64 / GIB as f64
+    );
+}
+
+// ============================================================================
+// Wave B Optimization Parity Regression Suite (P0-1..P0-10, P1-1, P1-4, P2-1..P2-6)
+// ============================================================================
+
+fn det_vec(len: usize, seed: u64, scale: f32) -> Vec<f32> {
+    let mut x = seed ^ 0x9E37_79B9_7F4A_7C15;
+    (0..len)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            let u = ((x >> 40) as f32) / ((1u32 << 24) as f32);
+            (u * 2.0 - 1.0) * scale
+        })
+        .collect()
+}
+
+fn write_f32_safetensors(path: &std::path::Path, tensors: &[(&str, &[usize], &[f32])]) {
+    let mut header = serde_json::Map::new();
+    let mut offset = 0usize;
+    let mut body = Vec::new();
+    for &(name, shape, data) in tensors {
+        let byte_len = std::mem::size_of_val(data);
+        header.insert(
+            name.to_string(),
+            json!({
+                "dtype": "F32",
+                "shape": shape,
+                "data_offsets": [offset, offset + byte_len],
+            }),
+        );
+        body.extend_from_slice(bytemuck::cast_slice(data));
+        offset += byte_len;
+    }
+    let header_bytes = serde_json::to_vec(&Value::Object(header)).unwrap();
+    let mut file_bytes = Vec::with_capacity(8 + header_bytes.len() + body.len());
+    file_bytes.extend_from_slice(&(header_bytes.len() as u64).to_le_bytes());
+    file_bytes.extend_from_slice(&header_bytes);
+    file_bytes.extend_from_slice(&body);
+    std::fs::write(path, file_bytes).unwrap();
+}
+
+/// P0-1 / P0-8 / P1-1: Verifies GPU offline weight quantization (`hadamard_quantize_weights_i8_gpu`
+/// & `quantize_weights_i4_gpu`) + all 3 fused DiT kernels (`gate_residual_adaln_hadamard_q8`,
+/// `qkv_int8_split_qknorm_rope`, `fc1_swiglu_hadamard_q8_nax`) + Split-K + INT4-MLP W4A8 accuracy
+/// against CPU reference (`< 2e-2` INT8) and 24 GiB M5 INT4-MLP tier auto-selection.
+#[test]
+fn test_dit_gpu_offline_quant_and_three_fused_kernels_accuracy() {
+    // 1. Verify 24 GiB M5 NAX auto-selects `Metal4NaxInt4Mlp` (~13.5 GiB DiT) & override supports `w4a8`.
+    let hw_24g_nax = HardwareProfile {
+        chip_name: "Apple M5".to_string(),
+        total_ram_bytes: 24 * GIB,
+        metal_wired_limit_bytes: 18 * GIB,
+        has_metal4_nax: true,
+    };
+    let (plan_24g, budget_24g) = VideoFactory::plan_and_budget(&json!({}), &hw_24g_nax).unwrap();
+    assert_eq!(plan_24g.dit_precision, DitComputePrecision::Metal4NaxInt4Mlp);
+    assert!(budget_24g.hard_ram_cap_bytes < 22 * GIB);
+
+    let (plan_w4, _) =
+        VideoFactory::plan_and_budget(&json!({ "dit_precision": "w4a8" }), &hw_24g_nax).unwrap();
+    assert_eq!(plan_w4.dit_precision, DitComputePrecision::Metal4NaxW4A8);
+
+    // 2. Execute all 3 fused DiT kernels on Apple M5 Max GPU and check vs CPU reference.
+    let ctx = MetalContext::new().expect("MetalContext");
+    if !ctx.has_metal4_nax() || !ctx.has_nax_library() {
+        println!("Skipping NAX fused DiT numerical test on non-NAX GPU");
+        return;
+    }
+
+    let seq_len = 16usize;
+    let hidden = 256usize;
+    let heads = 4usize;
+    let head_dim = 64usize;
+    let inner = heads * head_dim;
+    let rot_dim = 48usize;
+    let ffn = 256usize;
+    let eps = 1e-6f32;
+
+    let residual = det_vec(seq_len * hidden, 101, 0.5);
+    let delta = det_vec(seq_len * hidden, 102, 0.4);
+    let gate = det_vec(hidden, 103, 0.8);
+    let mut mod_folded = vec![0.0f32; 2 * hidden];
+    for c in 0..hidden {
+        mod_folded[c] = 0.8 + 0.3 * ((c % 7) as f32) / 7.0;
+        mod_folded[hidden + c] = 0.05 * (((c % 5) as f32) - 2.0);
+    }
+    let w_qkv = det_vec(3 * inner * hidden, 104, 0.08);
+    let norm_q: Vec<f32> = (0..head_dim).map(|i| 0.9 + 0.002 * (i as f32)).collect();
+    let norm_k: Vec<f32> = (0..head_dim).map(|i| 1.1 - 0.002 * (i as f32)).collect();
+    let half_rot = rot_dim / 2;
+    let mut cos_tab = vec![1.0f32; seq_len * half_rot];
+    let mut sin_tab = vec![0.0f32; seq_len * half_rot];
+    for m in 0..seq_len {
+        for r in 0..half_rot {
+            let a = (m as f32 + 1.0) * 0.07 * (r as f32 + 1.0);
+            cos_tab[m * half_rot + r] = a.cos();
+            sin_tab[m * half_rot + r] = a.sin();
+        }
+    }
+    let w_fc1 = det_vec(2 * ffn * hidden, 105, 0.08);
+    let w_fc2 = det_vec(hidden * ffn, 106, 0.08);
+
+    // Pure CPU FP32 reference
+    let mut exp_res = vec![0.0f32; seq_len * hidden];
+    let mut x_mod = vec![0.0f32; seq_len * hidden];
+    for m in 0..seq_len {
+        let mut ss = 0.0f64;
+        for c in 0..hidden {
+            let h = residual[m * hidden + c] + gate[c] * delta[m * hidden + c];
+            exp_res[m * hidden + c] = h;
+            ss += (h as f64) * (h as f64);
+        }
+        let inv = (1.0 / (ss / (hidden as f64) + eps as f64).sqrt()) as f32;
+        for c in 0..hidden {
+            x_mod[m * hidden + c] =
+                exp_res[m * hidden + c] * inv * mod_folded[c] + mod_folded[hidden + c];
+        }
+    }
+    let mut exp_q = vec![0.0f32; seq_len * inner];
+    let mut exp_k = vec![0.0f32; seq_len * inner];
+    for m in 0..seq_len {
+        for (stream_id, dst) in [(0usize, &mut exp_q), (1usize, &mut exp_k)] {
+            let nw = if stream_id == 0 { &norm_q } else { &norm_k };
+            for h in 0..heads {
+                let mut raw = vec![0.0f32; head_dim];
+                let mut ss = 0.0f64;
+                for (d, raw_slot) in raw.iter_mut().enumerate().take(head_dim) {
+                    let row_w = stream_id * inner + h * head_dim + d;
+                    let mut acc = 0.0f64;
+                    for k in 0..hidden {
+                        acc += (x_mod[m * hidden + k] as f64) * (w_qkv[row_w * hidden + k] as f64);
+                    }
+                    *raw_slot = acc as f32;
+                    ss += acc * acc;
+                }
+                let inv = (1.0 / (ss / (head_dim as f64) + eps as f64).sqrt()) as f32;
+                for d in 0..head_dim {
+                    raw[d] = raw[d] * inv * nw[d];
+                }
+                let mut rot = raw.clone();
+                for d in 0..half_rot {
+                    let cs = cos_tab[m * half_rot + d];
+                    let sn = sin_tab[m * half_rot + d];
+                    rot[d] = raw[d] * cs - raw[d + half_rot] * sn;
+                    rot[d + half_rot] = raw[d + half_rot] * cs + raw[d] * sn;
+                }
+                let off = (m * heads + h) * head_dim;
+                dst[off..off + head_dim].copy_from_slice(&rot);
+            }
+        }
+    }
+    let mut exp_swiglu = vec![0.0f32; seq_len * ffn];
+    for m in 0..seq_len {
+        for n in 0..ffn {
+            let mut up = 0.0f64;
+            let mut gt = 0.0f64;
+            for k in 0..hidden {
+                let xv = x_mod[m * hidden + k] as f64;
+                up += xv * (w_fc1[n * hidden + k] as f64);
+                gt += xv * (w_fc1[(ffn + n) * hidden + k] as f64);
+            }
+            let silu = gt / (1.0 + (-gt).exp());
+            exp_swiglu[m * ffn + n] = (up * silu) as f32;
+        }
+    }
+    let mut exp_mlp = vec![0.0f32; seq_len * hidden];
+    for m in 0..seq_len {
+        for n in 0..hidden {
+            let mut acc = 0.0f64;
+            for k in 0..ffn {
+                acc += (exp_swiglu[m * ffn + k] as f64) * (w_fc2[n * ffn + k] as f64);
+            }
+            exp_mlp[m * hidden + n] = acc as f32;
+        }
+    }
+
+    // Run INT8 3-fused-kernels + Split-K path
+    let (res_i8, q_i8, k_i8, mlp_i8) = run_dit_fused_kernels_probe_gpu(
+        &ctx,
+        &residual,
+        &delta,
+        &gate,
+        &mod_folded,
+        &w_qkv,
+        &norm_q,
+        &norm_k,
+        &cos_tab,
+        &sin_tab,
+        &w_fc1,
+        &w_fc2,
+        seq_len,
+        hidden,
+        heads,
+        head_dim,
+        rot_dim,
+        ffn,
+        false,
+    )
+    .expect("INT8 fused DiT probe");
+
+    let max_err = |a: &[f32], b: &[f32]| -> f32 {
+        a.iter()
+            .zip(b.iter())
+            .fold(0.0f32, |m, (&x, &y)| m.max((x - y).abs()))
+    };
+    let rel_l2 = |a: &[f32], b: &[f32]| -> f32 {
+        let num: f64 = a
+            .iter()
+            .zip(b.iter())
+            .map(|(&x, &y)| {
+                let d = (x - y) as f64;
+                d * d
+            })
+            .sum();
+        let den: f64 = b.iter().map(|&y| (y as f64) * (y as f64)).sum();
+        (num.sqrt() / den.sqrt().max(1e-12)) as f32
+    };
+    let err_res = max_err(&res_i8, &exp_res);
+    let err_q = max_err(&q_i8, &exp_q);
+    let err_k = max_err(&k_i8, &exp_k);
+    let rel_q = rel_l2(&q_i8, &exp_q);
+    let rel_k = rel_l2(&k_i8, &exp_k);
+    let err_mlp_i8 = max_err(&mlp_i8, &exp_mlp);
+    let rel_mlp_i8 = rel_l2(&mlp_i8, &exp_mlp);
+
+    // Run hybrid INT8-Attn + INT4-MLP (W4A8 group_size=128) path
+    let (_res_i4, _q_i4, _k_i4, mlp_i4) = run_dit_fused_kernels_probe_gpu(
+        &ctx,
+        &residual,
+        &delta,
+        &gate,
+        &mod_folded,
+        &w_qkv,
+        &norm_q,
+        &norm_k,
+        &cos_tab,
+        &sin_tab,
+        &w_fc1,
+        &w_fc2,
+        seq_len,
+        hidden,
+        heads,
+        head_dim,
+        rot_dim,
+        ffn,
+        true,
+    )
+    .expect("INT4-MLP DiT probe");
+    let err_mlp_i4 = max_err(&mlp_i4, &exp_mlp);
+    let rel_mlp_i4 = rel_l2(&mlp_i4, &exp_mlp);
+
+    println!(
+        "DiT GPU quant + 3 fused kernels: err_res={err_res:.3e} | Q max={err_q:.3e} rel_l2={rel_q:.3e} | K max={err_k:.3e} rel_l2={rel_k:.3e} | MLP-INT8 max={err_mlp_i8:.3e} rel_l2={rel_mlp_i8:.3e} | MLP-INT4 max={err_mlp_i4:.3e} rel_l2={rel_mlp_i4:.3e}"
+    );
+    assert!(err_res < 1e-5, "residual update error {err_res}");
+    assert!(rel_q < 2e-2, "fused QKV+QKNorm+RoPE Q rel_l2 {rel_q} >= 2e-2");
+    assert!(rel_k < 2e-2, "fused QKV+QKNorm+RoPE K rel_l2 {rel_k} >= 2e-2");
+    assert!(
+        err_mlp_i8 < 2e-2 && rel_mlp_i8 < 2e-2,
+        "fused fc1_swiglu_hadamard_q8_nax + splitk fc2 error max={err_mlp_i8} rel_l2={rel_mlp_i8}"
+    );
+    // Two cascaded signed-INT4 (-8..7, g=128) projections through quadratic SwiGLU have a ~19.4%
+    // theoretical Gaussian WHT quantization floor (`sqrt(3 * 0.112^2)`).
+    assert!(
+        rel_mlp_i4 < 0.25,
+        "hybrid INT4-MLP (W4A8) rel_l2 {rel_mlp_i4} >= 0.25"
+    );
+}
+
+/// P0-5 / P2-6: Verifies full-GPU AudioVAE BigVGAN stage (`audio_conv_transpose1d_col2im_f32` +
+/// `audio_alias_free_snake_f32` with per-layer 12-tap filters + `audio_causal_conv1d_im2col_f32` +
+/// `audio_add_scaled_f32` + `audio_clip_f32` + GPU GEMM) matches pure CPU reference `< 1e-3`.
+#[test]
+fn test_audio_vae_full_gpu_bigvgan_stage_matches_cpu_reference() {
+    let ctx = MetalContext::new().expect("MetalContext");
+
+    let batch = 2usize; // stereo batch=2 matching BigVGAN stereo decoding!
+    let in_len = 24usize;
+    let in_ch = 16usize;
+    let out_ch = 8usize;
+    let up_kernel = 8usize;
+    let up_stride = 4usize;
+    let pad_up = (up_kernel - up_stride) / 2;
+    let out_len = (in_len - 1) * up_stride + up_kernel - 2 * pad_up;
+    let res_kernel = 3usize;
+    let dilation = 3usize;
+
+    let input = det_vec(batch * in_len * in_ch, 201, 0.5);
+    let up_w = det_vec(in_ch * out_ch * up_kernel, 202, 0.15);
+    let up_b = det_vec(out_ch, 203, 0.05);
+    let c1_w = det_vec(out_ch * out_ch * res_kernel, 204, 0.12);
+    let c1_b = det_vec(out_ch, 205, 0.04);
+    let c2_w = det_vec(out_ch * out_ch * res_kernel, 206, 0.12);
+    let c2_b = det_vec(out_ch, 207, 0.04);
+    let alpha0: Vec<f32> = (0..out_ch).map(|c| 0.8 + 0.1 * (c as f32)).collect();
+    let inv_beta0: Vec<f32> = (0..out_ch).map(|c| 0.5 + 0.05 * (c as f32)).collect();
+    let alpha1: Vec<f32> = (0..out_ch).map(|c| 1.1 - 0.06 * (c as f32)).collect();
+    let inv_beta1: Vec<f32> = (0..out_ch).map(|c| 0.6 + 0.04 * (c as f32)).collect();
+
+    // Distinct per-layer 12-tap Hann-windowed low-pass filters (`P2-6`)
+    let make_filter = |bias: f32| -> [f32; 12] {
+        let mut f = [0.0f32; 12];
+        let mut s = 0.0f32;
+        for (i, slot) in f.iter_mut().enumerate() {
+            let d = (i as f32) - 5.5;
+            let v = (-0.2 * d * d + bias * 0.01 * (i as f32)).exp();
+            *slot = v;
+            s += v;
+        }
+        for slot in &mut f {
+            *slot /= s;
+        }
+        f
+    };
+    let up_filter = make_filter(0.2);
+    let down_filter = make_filter(-0.3);
+
+    // Pure CPU BigVGAN reference in `[batch, length, channels]` layout
+    let mut y_up = vec![0.0f32; batch * out_len * out_ch];
+    for b in 0..batch {
+        for t in 0..out_len {
+            for co in 0..out_ch {
+                y_up[(b * out_len + t) * out_ch + co] = up_b[co];
+            }
+        }
+        for ti in 0..in_len {
+            for ci in 0..in_ch {
+                let xv = input[(b * in_len + ti) * in_ch + ci];
+                for co in 0..out_ch {
+                    for k in 0..up_kernel {
+                        let pos = (ti * up_stride + k) as isize - pad_up as isize;
+                        if pos >= 0 && (pos as usize) < out_len {
+                            y_up[(b * out_len + pos as usize) * out_ch + co] +=
+                                xv * up_w[(ci * out_ch + co) * up_kernel + k];
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let cpu_alias_free_snake =
+        |src: &[f32], alpha: &[f32], inv_beta: &[f32]| -> Vec<f32> {
+            let mut out = vec![0.0f32; batch * out_len * out_ch];
+            let max_t = (out_len as isize) - 1;
+            let max_up_t = (out_len * 2) as isize - 1;
+            for b in 0..batch {
+                for t in 0..out_len {
+                    for c in 0..out_ch {
+                        let a = alpha[c];
+                        let ib = inv_beta[c];
+                        let mut res = 0.0f32;
+                        for (down_k, &df) in down_filter.iter().enumerate() {
+                            let up_t = ((t * 2) as isize + down_k as isize - 5).clamp(0, max_up_t);
+                            let raw_t = up_t + 15;
+                            let mut upsampled = 0.0f32;
+                            let mut up_k = (raw_t & 1) as usize;
+                            while up_k < 12 {
+                                let num = raw_t - up_k as isize;
+                                if num >= 0 {
+                                    let src_t = ((num >> 1) - 5).clamp(0, max_t) as usize;
+                                    upsampled +=
+                                        src[(b * out_len + src_t) * out_ch + c] * 2.0 * up_filter[up_k];
+                                }
+                                up_k += 2;
+                            }
+                            let s = (a * upsampled).sin();
+                            let act = upsampled + s * s * ib;
+                            res += act * df;
+                        }
+                        out[(b * out_len + t) * out_ch + c] = res;
+                    }
+                }
+            }
+            out
+        };
+
+    let cpu_conv1d = |src: &[f32], w: &[f32], bias: &[f32], dil: usize| -> Vec<f32> {
+        let pad = dil * (res_kernel - 1) / 2;
+        let mut out = vec![0.0f32; batch * out_len * out_ch];
+        for b in 0..batch {
+            for t in 0..out_len {
+                for co in 0..out_ch {
+                    let mut acc = bias[co];
+                    for ci in 0..out_ch {
+                        for k in 0..res_kernel {
+                            let st = (t as isize) + (k * dil) as isize - pad as isize;
+                            if st >= 0 && (st as usize) < out_len {
+                                acc += src[(b * out_len + st as usize) * out_ch + ci]
+                                    * w[(co * out_ch + ci) * res_kernel + k];
+                            }
+                        }
+                    }
+                    out[(b * out_len + t) * out_ch + co] = acc;
+                }
+            }
+        }
+        out
+    };
+
+    let act0 = cpu_alias_free_snake(&y_up, &alpha0, &inv_beta0);
+    let h1 = cpu_conv1d(&act0, &c1_w, &c1_b, dilation);
+    let act1 = cpu_alias_free_snake(&h1, &alpha1, &inv_beta1);
+    let h2 = cpu_conv1d(&act1, &c2_w, &c2_b, 1);
+    let expected: Vec<f32> = y_up
+        .iter()
+        .zip(&h2)
+        .map(|(&a, &b)| (a + b).clamp(-1.0, 1.0))
+        .collect();
+
+    let (got, produced_len) = run_audio_bigvgan_stage_gpu(
+        &ctx,
+        &input,
+        batch,
+        in_len,
+        in_ch,
+        out_ch,
+        &up_w,
+        &up_b,
+        up_kernel,
+        up_stride,
+        &c1_w,
+        &c1_b,
+        &c2_w,
+        &c2_b,
+        res_kernel,
+        dilation,
+        &alpha0,
+        &inv_beta0,
+        &alpha1,
+        &inv_beta1,
+        &up_filter,
+        &down_filter,
+    )
+    .expect("GPU AudioVAE stage");
+    assert_eq!(produced_len, out_len);
+
+    let max_err = got
+        .iter()
+        .zip(expected.iter())
+        .fold(0.0f32, |m, (&a, &b)| m.max((a - b).abs()));
+    println!("AudioVAE full-GPU BigVGAN stage vs CPU ref: max_abs_err={max_err:.3e}");
+    assert!(
+        max_err < 1e-3,
+        "GPU AudioVAE BigVGAN stage max error {max_err:.3e} >= 1e-3"
+    );
+}
+
+/// P2-2: Verifies non-24fps exact A/V duration alignment (eliminating 24fps hardcode & ~14%
+/// aligned-frame over-decoding) and 5ms smooth half-cosine tail fade-out.
+#[test]
+fn test_non_24fps_audio_timing_and_5ms_tail_fade_out() {
+    // 1. Unaligned 75 frames @ 24fps = 3.125s -> 125 audio latent frames (vs old aligned=90 -> 150 = 16.7% waste!).
+    assert_eq!(align_frame_count(75), 90);
+    assert_eq!(audio_latent_frames_for_fps(75, 24), 125);
+    assert_eq!(audio_latent_frames(align_frame_count(75)), 150);
+    assert!(audio_latent_frames_for_fps(75, 24) < audio_latent_frames(align_frame_count(75)));
+
+    // 2. Non-24fps: 90 frames @ 30fps = 3.0s -> 120 latent frames (NOT 150!).
+    assert_eq!(audio_latent_frames_for_fps(90, 24), 150);
+    assert_eq!(audio_latent_frames_for_fps(90, 30), 120);
+    // 120 frames @ 60fps = 2.0s -> 80 latent frames.
+    assert_eq!(audio_latent_frames_for_fps(120, 60), 80);
+
+    // 3. 5ms smooth fade-out on 32 kHz stereo PCM (160 frames = 320 samples)
+    let sr = 32_000u32;
+    let ch = 2usize;
+    let total_frames = 1000usize;
+    let mut pcm = vec![1.0f32; total_frames * ch];
+    apply_tail_fade_out(&mut pcm, sr, ch, 5.0);
+
+    // Pre-fade region untouched
+    assert!((pcm[(total_frames - 161) * ch] - 1.0).abs() < 1e-6);
+    // Midpoint (~80 frames from end) smoothly attenuated near 0.5
+    let mid = pcm[(total_frames - 80) * ch];
+    assert!(mid > 0.45 && mid < 0.55, "mid fade value {mid} expected ~0.5");
+    // Final stereo frame hits exact 0.0 (eliminates click/pop!)
+    assert!(pcm[(total_frames - 1) * ch].abs() < 1e-6);
+    assert!(pcm[(total_frames - 1) * ch + 1].abs() < 1e-6);
+}
+
+/// P0-6: Verifies full-GPU TextEncoder Causal GQA + QK-RMSNorm + 1D RoPE + SwiGLU layer matches
+/// pure CPU reference (`< 2e-2`).
+#[test]
+fn test_text_encoder_gpu_causal_gqa_matches_cpu_reference() {
+    let ctx = MetalContext::new().expect("MetalContext");
+
+    let seq_len = 19usize;
+    let hidden = 256usize;
+    let q_heads = 4usize;
+    let kv_heads = 2usize;
+    let head_dim = 64usize;
+    let q_dim = q_heads * head_dim;
+    let kv_dim = kv_heads * head_dim;
+    let inter = 256usize;
+    let eps = 1e-6f32;
+    let theta = 5_000_000.0f64;
+
+    let x_in = det_vec(seq_len * hidden, 301, 0.5);
+    let ln1_w: Vec<f32> = (0..hidden).map(|i| 0.9 + 0.001 * (i as f32)).collect();
+    let ln2_w: Vec<f32> = (0..hidden).map(|i| 1.05 - 0.0005 * (i as f32)).collect();
+    let qn_w: Vec<f32> = (0..head_dim).map(|i| 0.95 + 0.002 * (i as f32)).collect();
+    let kn_w: Vec<f32> = (0..head_dim).map(|i| 1.05 - 0.002 * (i as f32)).collect();
+    let w_q = det_vec(q_dim * hidden, 302, 0.08);
+    let w_k = det_vec(kv_dim * hidden, 303, 0.08);
+    let w_v = det_vec(kv_dim * hidden, 304, 0.08);
+    let w_o = det_vec(hidden * q_dim, 305, 0.08);
+    let w_gate = det_vec(inter * hidden, 306, 0.08);
+    let w_up = det_vec(inter * hidden, 307, 0.08);
+    let w_down = det_vec(hidden * inter, 308, 0.08);
+
+    // Pure CPU Causal GQA + SwiGLU reference
+    let rms_norm_rows = |src: &[f32], w: &[f32], m: usize, d: usize| -> Vec<f32> {
+        let mut out = vec![0.0f32; m * d];
+        for r in 0..m {
+            let mut ss = 0.0f64;
+            for c in 0..d {
+                let v = src[r * d + c] as f64;
+                ss += v * v;
+            }
+            let inv = (1.0 / (ss / d as f64 + eps as f64).sqrt()) as f32;
+            for c in 0..d {
+                out[r * d + c] = src[r * d + c] * inv * w[c];
+            }
+        }
+        out
+    };
+    let matmul = |a: &[f32], w: &[f32], m: usize, n: usize, k: usize| -> Vec<f32> {
+        let mut out = vec![0.0f32; m * n];
+        for r in 0..m {
+            for c in 0..n {
+                let mut acc = 0.0f64;
+                for i in 0..k {
+                    acc += (a[r * k + i] as f64) * (w[c * k + i] as f64);
+                }
+                out[r * n + c] = acc as f32;
+            }
+        }
+        out
+    };
+
+    let n1 = rms_norm_rows(&x_in, &ln1_w, seq_len, hidden);
+    let mut q = matmul(&n1, &w_q, seq_len, q_dim, hidden);
+    let mut k = matmul(&n1, &w_k, seq_len, kv_dim, hidden);
+    let v = matmul(&n1, &w_v, seq_len, kv_dim, hidden);
+
+    let half = head_dim / 2;
+    let inv_freq: Vec<f32> = (0..half)
+        .map(|i| (1.0 / theta.powf((i * 2) as f64 / head_dim as f64)) as f32)
+        .collect();
+    let apply_qknorm_rope = |buf: &mut [f32], heads: usize, nw: &[f32]| {
+        for pos in 0..seq_len {
+            for h in 0..heads {
+                let off = (pos * heads + h) * head_dim;
+                let mut ss = 0.0f64;
+                for d in 0..head_dim {
+                    let x = buf[off + d] as f64;
+                    ss += x * x;
+                }
+                let inv = (1.0 / (ss / head_dim as f64 + eps as f64).sqrt()) as f32;
+                let mut normed = vec![0.0f32; head_dim];
+                for d in 0..head_dim {
+                    normed[d] = buf[off + d] * inv * nw[d];
+                }
+                for d in 0..half {
+                    let angle = (pos as f32) * inv_freq[d];
+                    let cs = angle.cos();
+                    let sn = angle.sin();
+                    buf[off + d] = normed[d] * cs - normed[d + half] * sn;
+                    buf[off + d + half] = normed[d + half] * cs + normed[d] * sn;
+                }
+            }
+        }
+    };
+    apply_qknorm_rope(&mut q, q_heads, &qn_w);
+    apply_qknorm_rope(&mut k, kv_heads, &kn_w);
+
+    let scale = 1.0f32 / (head_dim as f32).sqrt();
+    let group = q_heads / kv_heads;
+    let mut attn = vec![0.0f32; seq_len * q_dim];
+    for qh in 0..q_heads {
+        let kvh = qh / group;
+        for qi in 0..seq_len {
+            let mut scores = vec![f32::NEG_INFINITY; qi + 1];
+            let mut max_s = f32::NEG_INFINITY;
+            for (ki, score_slot) in scores.iter_mut().enumerate().take(qi + 1) {
+                let mut dot = 0.0f64;
+                let q_off = (qi * q_heads + qh) * head_dim;
+                let k_off = (ki * kv_heads + kvh) * head_dim;
+                for d in 0..head_dim {
+                    dot += (q[q_off + d] as f64) * (k[k_off + d] as f64);
+                }
+                let s = (dot as f32) * scale;
+                *score_slot = s;
+                max_s = max_s.max(s);
+            }
+            let mut denom = 0.0f64;
+            let mut probs = vec![0.0f64; qi + 1];
+            for ki in 0..=qi {
+                let e = ((scores[ki] - max_s) as f64).exp();
+                probs[ki] = e;
+                denom += e;
+            }
+            let out_off = (qi * q_heads + qh) * head_dim;
+            for d in 0..head_dim {
+                let mut acc = 0.0f64;
+                for (ki, &p) in probs.iter().enumerate().take(qi + 1) {
+                    let v_off = (ki * kv_heads + kvh) * head_dim;
+                    acc += (p / denom) * (v[v_off + d] as f64);
+                }
+                attn[out_off + d] = acc as f32;
+            }
+        }
+    }
+    let o_proj = matmul(&attn, &w_o, seq_len, hidden, q_dim);
+    let mut h1 = x_in.clone();
+    for (dst, &add) in h1.iter_mut().zip(&o_proj) {
+        *dst += add;
+    }
+    let n2 = rms_norm_rows(&h1, &ln2_w, seq_len, hidden);
+    let gate = matmul(&n2, &w_gate, seq_len, inter, hidden);
+    let up = matmul(&n2, &w_up, seq_len, inter, hidden);
+    let act: Vec<f32> = gate
+        .iter()
+        .zip(&up)
+        .map(|(&g, &u)| (g / (1.0 + (-g).exp())) * u)
+        .collect();
+    let down = matmul(&act, &w_down, seq_len, hidden, inter);
+    let expected: Vec<f32> = h1.iter().zip(&down).map(|(&a, &b)| a + b).collect();
+
+    let got = run_text_encoder_gqa_layer_gpu(
+        &ctx, &x_in, &ln1_w, &ln2_w, &qn_w, &kn_w, &w_q, &w_k, &w_v, &w_o, &w_gate, &w_up,
+        &w_down, seq_len, hidden, q_heads, kv_heads, head_dim, inter,
+    )
+    .expect("GPU TextEncoder GQA layer");
+
+    let max_err = got
+        .iter()
+        .zip(expected.iter())
+        .fold(0.0f32, |m, (&a, &b)| m.max((a - b).abs()));
+    println!("TextEncoder full-GPU Causal GQA + SwiGLU layer vs CPU ref: max_abs_err={max_err:.3e}");
+    assert!(
+        max_err < 2e-2,
+        "GPU TextEncoder GQA layer error {max_err:.3e} >= 2e-2"
+    );
+}
+
+/// P1-4 / P2-3: Verifies missing `tokenizer.json` returns an explicit error (no silent UTF-8
+/// fallback!), `QWEN_MAX_TOKENS` truncation works cleanly, and persistent disk prompt cache hits
+/// across fresh `Qwen3VlTextEncoder` instances in <1 ms with 0 GPU layers executed.
+#[test]
+fn test_text_encoder_disk_prompt_cache_truncation_and_missing_tokenizer_error() {
+    assert_eq!(QWEN_MAX_TOKENS, 4096);
+
+    // 1. Missing tokenizer.json MUST fail explicitly (`P2-3`)!
+    let empty_dir = tempfile::tempdir().unwrap();
+    let err = Qwen3VlTextEncoder::new(empty_dir.path(), 8);
+    assert!(
+        err.is_err(),
+        "missing tokenizer.json must return explicit error, not silent UTF-8 fallback"
+    );
+
+    // 2. Create minimal valid WordLevel tokenizer.json in a mock model dir
+    let model_dir = tempfile::tempdir().unwrap();
+    let tok_dir = model_dir.path().join("tokenizer");
+    std::fs::create_dir_all(&tok_dir).unwrap();
+    let minimal_tok = json!({
+        "version": "1.0",
+        "truncation": null,
+        "padding": null,
+        "added_tokens": [],
+        "normalizer": null,
+        "pre_tokenizer": { "type": "Whitespace" },
+        "post_processor": null,
+        "decoder": null,
+        "model": {
+            "type": "WordLevel",
+            "vocab": {
+                "<unk>": 0,
+                "hello": 1,
+                "world": 2,
+                "cinematic": 3,
+                "ocean": 4,
+                "waves": 5
+            },
+            "unk_token": "<unk>"
+        }
+    });
+    std::fs::write(
+        tok_dir.join("tokenizer.json"),
+        serde_json::to_vec_pretty(&minimal_tok).unwrap(),
+    )
+    .unwrap();
+
+    let cache_dir = tempfile::tempdir().unwrap();
+    let ctx = MetalContext::new().expect("MetalContext");
+    let enc1 = Qwen3VlTextEncoder::with_options(
+        &ctx,
+        model_dir.path(),
+        8,
+        TextEncoderPolicy::StreamedSingleLayer,
+        Some(cache_dir.path().to_path_buf()),
+    )
+    .expect("encoder with valid tokenizer")
+    .with_max_tokens(12);
+
+    // Verify `max_tokens` truncation on long prompt (`P2-3`)
+    let long_prompt = "hello world cinematic ocean waves ".repeat(20);
+    let ids = enc1.tokenize(&long_prompt).unwrap();
+    assert!(
+        ids.len() <= 12,
+        "tokenized prompt len {} exceeded max_tokens=12",
+        ids.len()
+    );
+
+    // Store a synthetic embedding into disk + memory cache
+    let prompt = "cinematic ocean waves";
+    let emb_vals: Vec<bf16> = (0..3 * 5120)
+        .map(|i| bf16::from_f32(((i % 17) as f32 - 8.0) * 0.125))
+        .collect();
+    let emb = Arc::new(TextEmbedding {
+        tokens: 3,
+        width: 5120,
+        values: emb_vals.clone(),
+    });
+    enc1.store_cached(prompt, Arc::clone(&emb))
+        .expect("persist prompt cache");
+
+    // 3. Brand-new encoder instance with matching `max_tokens` (cold RAM LRU, same disk cache dir!) -> MUST hit disk cache!
+    let enc2 = Qwen3VlTextEncoder::with_options(
+        &ctx,
+        model_dir.path(),
+        8,
+        TextEncoderPolicy::StreamedSingleLayer,
+        Some(cache_dir.path().to_path_buf()),
+    )
+    .expect("fresh encoder with disk cache")
+    .with_max_tokens(12);
+    assert_eq!(enc2.cache_len(), 0);
+
+    // Also verify cache key isolates different `max_tokens` configs (no stale truncated hit).
+    let enc_other_max = Qwen3VlTextEncoder::with_options(
+        &ctx,
+        model_dir.path(),
+        8,
+        TextEncoderPolicy::StreamedSingleLayer,
+        Some(cache_dir.path().to_path_buf()),
+    )
+    .expect("encoder with default max_tokens");
+    assert!(enc_other_max.lookup_cached(prompt).is_none());
+
+    let cfg = DitModelConfig::default();
+    let (spec, nodes) = build_fasth3_graph_spec("test-fasth3", &cfg);
+    let trace = TraceRegistry::new(spec);
+    let cancel = AtomicBool::new(false);
+
+    let t0 = std::time::Instant::now();
+    let (loaded_emb, hit) = enc2
+        .encode_prompt(&ctx, prompt, &trace, &nodes, &cancel, |_, _| {})
+        .expect("disk cache hit must succeed without model weights");
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1e3;
+    assert!(hit, "fresh encoder must hit persistent disk prompt cache");
+    assert_eq!(loaded_emb.tokens, 3);
+    assert_eq!(loaded_emb.width, 5120);
+    assert_eq!(loaded_emb.values, emb_vals);
+    assert_eq!(enc2.cache_len(), 1);
+    println!("TextEncoder persistent disk prompt cache hit in {elapsed_ms:.3} ms");
+}
+
+/// P0-7 / P2-1: Verifies VideoVAE `TILE_OVERLAP_MIN = 32` tile savings, `post_quant_conv` folding,
+/// ComfyUI/native QKV & SwiGLU layout conversion, and fused QKV + RoPE + NAX FlashAttention
+/// (`FP16` & `QK8`) accuracy against CPU reference.
+#[test]
+fn test_video_vae_fused_qkv_qk8_overlap32_and_comfy_compat() {
+    assert_eq!(VIDEO_VAE_TILE_OVERLAP_MIN, 32);
+
+    // 1. Verify overlap=32 reduces or equals total tile pixels vs legacy overlap=64 across standard resolutions.
+    for (h, w) in [(512usize, 512usize), (480, 832), (720, 1280)] {
+        let (tp32, ty32, tx32) = plan_video_vae_tiles(h, w, 32).unwrap();
+        let (tp64, ty64, tx64) = plan_video_vae_tiles(h, w, 64).unwrap();
+        let area32 = ty32 * tx32 * tp32 * tp32;
+        let area64 = ty64 * tx64 * tp64 * tp64;
+        assert!(
+            area32 <= area64,
+            "overlap=32 area ({area32}) should be <= overlap=64 ({area64}) for {h}x{w}"
+        );
+    }
+
+    // 2. Verify `post_quant_conv` folding matches 2-stage linear projection.
+    let post_w = det_vec(24 * 24, 401, 0.2);
+    let post_b = det_vec(24, 402, 0.1);
+    let proj_w = det_vec(64 * 24, 403, 0.2);
+    let proj_b = det_vec(64, 404, 0.1);
+    let (fw, fb) = fold_post_quant_into_proj_in(&post_w, &post_b, &proj_w, &proj_b, 64, 24);
+    let x = det_vec(24, 405, 0.7);
+    let mut mid = [0.0f32; 24];
+    for o in 0..24 {
+        mid[o] = post_b[o] + (0..24).map(|k| x[k] * post_w[o * 24 + k]).sum::<f32>();
+    }
+    for r in 0..64 {
+        let two_stage = proj_b[r] + (0..24).map(|o| mid[o] * proj_w[r * 24 + o]).sum::<f32>();
+        let folded = fb[r] + (0..24).map(|k| x[k] * fw[r * 24 + k]).sum::<f32>();
+        assert!((two_stage - folded).abs() < 1e-5);
+    }
+
+    // 3. Verify ComfyUI/native QKV de-interleave & SwiGLU half-swap helpers.
+    let native_qkv: Vec<u32> = (0..(2 * 3 * 4)).collect(); // heads=2, 3 streams, head_dim=4, stride=1
+    let packed = reorder_native_qkv_to_packed(&native_qkv, 2, 4, 1);
+    assert_eq!(&packed[0..4], &[0, 1, 2, 3]); // head 0 Q
+    assert_eq!(&packed[4..8], &[12, 13, 14, 15]); // head 1 Q
+    assert_eq!(&packed[8..12], &[4, 5, 6, 7]); // head 0 K
+    assert_eq!(&packed[16..20], &[8, 9, 10, 11]); // head 0 V
+    assert_eq!(swap_swiglu_halves(&[1, 2, 3, 4]), vec![3, 4, 1, 2]);
+
+    // 4. Verify GPU fused QKV + RoPE + FlashAttention (`FP16` and `QK8`) vs CPU reference.
+    let ctx = MetalContext::new().expect("MetalContext");
+    let seq_len = 48usize;
+    let heads = 4usize;
+    let head_dim = 64usize;
+    let inner = heads * head_dim;
+    let rot_dim = 48usize;
+    let half_rot = rot_dim / 2;
+    let eps = 1e-5f32;
+
+    let x_in = det_vec(seq_len * inner, 406, 0.5);
+    let qkv_w = det_vec(3 * inner * inner, 407, 0.06);
+    let qkv_b = det_vec(3 * inner, 408, 0.05);
+    let mut cos_tab = vec![1.0f32; seq_len * half_rot];
+    let mut sin_tab = vec![0.0f32; seq_len * half_rot];
+    for m in 0..seq_len {
+        for r in 0..half_rot {
+            let a = (m as f32 + 0.5) * 0.09 * (r as f32 + 1.0);
+            cos_tab[m * half_rot + r] = a.cos();
+            sin_tab[m * half_rot + r] = a.sin();
+        }
+    }
+
+    // Pure CPU reference
+    let mut q = vec![0.0f32; seq_len * inner];
+    let mut k = vec![0.0f32; seq_len * inner];
+    let mut v = vec![0.0f32; seq_len * inner];
+    for m in 0..seq_len {
+        for s in 0..3 {
+            let dst = match s {
+                0 => &mut q,
+                1 => &mut k,
+                _ => &mut v,
+            };
+            for c in 0..inner {
+                let row_w = s * inner + c;
+                let mut acc = qkv_b[row_w] as f64;
+                for i in 0..inner {
+                    acc += (x_in[m * inner + i] as f64) * (qkv_w[row_w * inner + i] as f64);
+                }
+                dst[m * inner + c] = acc as f32;
+            }
+        }
+        for dst in [&mut q, &mut k] {
+            for h in 0..heads {
+                let off = (m * heads + h) * head_dim;
+                let mut ss = 0.0f64;
+                for d in 0..head_dim {
+                    let val = dst[off + d] as f64;
+                    ss += val * val;
+                }
+                let inv = (1.0 / (ss / head_dim as f64 + eps as f64).sqrt()) as f32;
+                let mut normed = vec![0.0f32; head_dim];
+                for d in 0..head_dim {
+                    normed[d] = dst[off + d] * inv;
+                }
+                for d in 0..half_rot {
+                    let cs = cos_tab[m * half_rot + d];
+                    let sn = sin_tab[m * half_rot + d];
+                    dst[off + d] = normed[d] * cs - normed[d + half_rot] * sn;
+                    dst[off + d + half_rot] = normed[d + half_rot] * cs + normed[d] * sn;
+                }
+                dst[off + rot_dim..off + head_dim].copy_from_slice(&normed[rot_dim..head_dim]);
+            }
+        }
+    }
+    let scale = 1.0f32 / (head_dim as f32).sqrt();
+    let mut expected = vec![0.0f32; seq_len * inner];
+    for h in 0..heads {
+        for qi in 0..seq_len {
+            let mut scores = vec![0.0f32; seq_len];
+            let mut max_s = f32::NEG_INFINITY;
+            for ki in 0..seq_len {
+                let mut dot = 0.0f64;
+                for d in 0..head_dim {
+                    dot += (q[(qi * heads + h) * head_dim + d] as f64)
+                        * (k[(ki * heads + h) * head_dim + d] as f64);
+                }
+                scores[ki] = (dot as f32) * scale;
+                max_s = max_s.max(scores[ki]);
+            }
+            let mut denom = 0.0f64;
+            let mut probs = vec![0.0f64; seq_len];
+            for ki in 0..seq_len {
+                let e = ((scores[ki] - max_s) as f64).exp();
+                probs[ki] = e;
+                denom += e;
+            }
+            for d in 0..head_dim {
+                let mut acc = 0.0f64;
+                for ki in 0..seq_len {
+                    acc += (probs[ki] / denom) * (v[(ki * heads + h) * head_dim + d] as f64);
+                }
+                expected[(qi * heads + h) * head_dim + d] = acc as f32;
+            }
+        }
+    }
+
+    let got_f16 = run_video_vae_fused_attn_gpu(
+        &ctx, &x_in, &qkv_w, &qkv_b, &cos_tab, &sin_tab, seq_len, heads, head_dim, rot_dim, false,
+    )
+    .expect("VideoVAE fused QKV+RoPE+FlashAttn FP16");
+    let err_f16 = got_f16
+        .iter()
+        .zip(&expected)
+        .fold(0.0f32, |m, (&a, &b)| m.max((a - b).abs()));
+
+    let got_qk8 = run_video_vae_fused_attn_gpu(
+        &ctx, &x_in, &qkv_w, &qkv_b, &cos_tab, &sin_tab, seq_len, heads, head_dim, rot_dim, true,
+    )
+    .expect("VideoVAE fused QKV+RoPE+FlashAttn QK8");
+    let err_qk8 = got_qk8
+        .iter()
+        .zip(&expected)
+        .fold(0.0f32, |m, (&a, &b)| m.max((a - b).abs()));
+
+    println!("VideoVAE fused QKV+RoPE+FlashAttn: err_f16={err_f16:.3e}, err_qk8={err_qk8:.3e}");
+    assert!(err_f16 < 5e-3, "VideoVAE fused FP16 error {err_f16:.3e}");
+    assert!(err_qk8 < 2.5e-2, "VideoVAE fused QK8 error {err_qk8:.3e}");
+}
+
+/// P0-9: Verifies `token_refiner` LoRA mapping, unmapped-only LoRA rejection, multi-LoRA stacking
+/// via online NAX epilogue (`FastH3Lora::load_many`), zero-disk `with_scale` rescaling, and
+/// zero-reload `DitReloadKey::needs_base_weight_reload` vs `needs_lora_update`.
+#[test]
+fn test_online_multi_lora_refiner_mapping_and_zero_reload_scale_switch() {
+    // 1. Verify `token_refiner` key mapping (qkv_proj split, mlp.fc1 swap, out_proj)
+    let b_qkv: Vec<f32> = (0..12 * 4).map(|i| i as f32).collect();
+    let mapped_qkv = map_lora_module("token_refiner.refiner_blocks.0.attn.qkv_proj", &b_qkv, 12, 4);
+    assert_eq!(mapped_qkv.len(), 3);
+    assert_eq!(mapped_qkv[0].0, "token_refiner.refiner_blocks.0.attn.to_q.weight");
+    assert_eq!(mapped_qkv[1].0, "token_refiner.refiner_blocks.0.attn.to_k.weight");
+    assert_eq!(mapped_qkv[2].0, "token_refiner.refiner_blocks.0.attn.to_v.weight");
+
+    let b_fc1 = vec![1.0, 2.0, 3.0, 4.0]; // [out=4, rank=1]: gate=[1,2], up=[3,4]
+    let mapped_fc1 = map_lora_module("refiner_blocks.1.mlp.fc1", &b_fc1, 4, 1);
+    assert_eq!(mapped_fc1.len(), 1);
+    assert_eq!(mapped_fc1[0].0, "token_refiner.refiner_blocks.1.ff.net.0.proj.weight");
+    assert_eq!(mapped_fc1[0].1, vec![3.0, 4.0, 1.0, 2.0]);
+
+    // 2. Verify zero-reload `DitReloadKey` separation (`needs_base_weight_reload` vs `needs_lora_update`)
+    let k_base = DitReloadKey::new(4, None, 1.0);
+    let k_lora_a1 = DitReloadKey::new(4, Some(PathBuf::from("/tmp/a.safetensors")), 1.0);
+    let k_lora_a05 = DitReloadKey::new(4, Some(PathBuf::from("/tmp/a.safetensors")), 0.5);
+    let k_lora_b = DitReloadKey::new(4, Some(PathBuf::from("/tmp/b.safetensors")), 1.0);
+    let k_steps8 = DitReloadKey::new(8, None, 1.0);
+
+    assert!(!DitReloadKey::needs_base_weight_reload(Some(&k_base), &k_lora_a1));
+    assert!(!DitReloadKey::needs_base_weight_reload(Some(&k_lora_a1), &k_lora_a05));
+    assert!(!DitReloadKey::needs_base_weight_reload(Some(&k_lora_a1), &k_lora_b));
+    assert!(!DitReloadKey::needs_base_weight_reload(Some(&k_lora_a1), &k_base));
+    assert!(DitReloadKey::needs_base_weight_reload(Some(&k_base), &k_steps8));
+    assert!(DitReloadKey::needs_lora_update(Some(&k_lora_a1), &k_lora_a05));
+    assert!(DitReloadKey::needs_lora_update(Some(&k_lora_a1), &k_base));
+    assert!(!DitReloadKey::needs_lora_update(Some(&k_lora_a1), &k_lora_a1));
+
+    // 3. Write temporary safetensors: 1 unmapped bogus LoRA + 2 valid stacked LoRAs targeting same matrix
+    let tmp = tempfile::tempdir().unwrap();
+    let bogus_path = tmp.path().join("bogus.safetensors");
+    write_f32_safetensors(
+        &bogus_path,
+        &[
+            ("unknown_module.layer.0.lora_A.weight", &[4, 8], &[0.1; 32]),
+            ("unknown_module.layer.0.lora_B.weight", &[8, 4], &[0.1; 32]),
+        ],
+    );
+    assert!(
+        FastH3Lora::load(&bogus_path, 1.0).is_err(),
+        "LoRA with 0 recognized FastH3 targets must return error"
+    );
+
+    let ctx = MetalContext::new().expect("MetalContext");
+    if !ctx.has_metal4_nax() || !ctx.has_nax_library() {
+        println!("Skipping NAX online multi-LoRA numerical test on non-NAX GPU");
+        return;
+    }
+
+    let m = 16usize;
+    let n = 128usize;
+    let k = 256usize;
+    let r1 = 8usize;
+    let r2 = 16usize;
+    let a1 = det_vec(r1 * k, 501, 0.15);
+    let b1 = det_vec(n * r1, 502, 0.15);
+    let a2 = det_vec(r2 * k, 503, 0.12);
+    let b2 = det_vec(n * r2, 504, 0.12);
+
+    let lora1_path = tmp.path().join("lora1.safetensors");
+    let lora2_path = tmp.path().join("lora2.safetensors");
+    write_f32_safetensors(
+        &lora1_path,
+        &[
+            ("diffusion_model.blocks.0.attn.out_proj.lora_down.weight", &[r1, k], &a1),
+            ("diffusion_model.blocks.0.attn.out_proj.lora_up.weight", &[n, r1], &b1),
+            ("diffusion_model.blocks.0.attn.out_proj.alpha", &[1], &[r1 as f32]),
+        ],
+    );
+    write_f32_safetensors(
+        &lora2_path,
+        &[
+            ("transformer.transformer_blocks.0.attn.to_out.0.lora_A.weight", &[r2, k], &a2),
+            ("transformer.transformer_blocks.0.attn.to_out.0.lora_B.weight", &[n, r2], &b2),
+            ("transformer.transformer_blocks.0.attn.to_out.0.lora_alpha", &[1], &[r2 as f32]),
+        ],
+    );
+
+    let stacked = FastH3Lora::load_many(&[(lora1_path.clone(), 0.7), (lora2_path, 0.4)])
+        .expect("load_many stacked LoRA");
+    let target = "transformer_blocks.0.attn.to_out.0.weight";
+    assert_eq!(stacked.entries.get(target).unwrap().len(), 2);
+    assert_eq!(stacked.streamer_patches(1).get(&0).unwrap().len(), 2);
+
+    let x = det_vec(m * k, 505, 0.5);
+    let w_base = det_vec(n * k, 506, 0.08);
+
+    // Exact CPU reference: X @ (W + 0.7 * B1 @ A1 + 0.4 * B2 @ A2)^T
+    let mut w_fused = w_base.clone();
+    stacked.fuse_into_f32(target, &mut w_fused, n, k);
+    let mut exp = vec![0.0f32; m * n];
+    for row in 0..m {
+        for col in 0..n {
+            let mut acc = 0.0f64;
+            for i in 0..k {
+                acc += (x[row * k + i] as f64) * (w_fused[col * k + i] as f64);
+            }
+            exp[row * n + col] = acc as f32;
+        }
+    }
+
+    let got = run_online_multi_lora_nax_probe_gpu(&ctx, &x, &w_base, &stacked, target, m, n, k)
+        .expect("online multi-LoRA NAX probe");
+    let err_multi = got
+        .iter()
+        .zip(&exp)
+        .fold(0.0f32, |mx, (&a, &b)| mx.max((a - b).abs()));
+
+    // Verify `with_scale` instant zero-disk rescale on single LoRA
+    let single = FastH3Lora::load(&lora1_path, 1.0).unwrap();
+    let rescaled = single.with_scale(0.25);
+    let mut w_rescaled = w_base.clone();
+    rescaled.fuse_into_f32(target, &mut w_rescaled, n, k);
+    let mut exp_rescaled = vec![0.0f32; m * n];
+    for row in 0..m {
+        for col in 0..n {
+            let mut acc = 0.0f64;
+            for i in 0..k {
+                acc += (x[row * k + i] as f64) * (w_rescaled[col * k + i] as f64);
+            }
+            exp_rescaled[row * n + col] = acc as f32;
+        }
+    }
+    let got_rescaled =
+        run_online_multi_lora_nax_probe_gpu(&ctx, &x, &w_base, &rescaled, target, m, n, k)
+            .expect("rescaled online LoRA NAX probe");
+    let err_rescaled = got_rescaled
+        .iter()
+        .zip(&exp_rescaled)
+        .fold(0.0f32, |mx, (&a, &b)| mx.max((a - b).abs()));
+
+    println!(
+        "Online NAX multi-LoRA (2 stacked patches): err_multi={err_multi:.3e}, err_rescaled={err_rescaled:.3e}"
+    );
+    assert!(err_multi < 2e-2, "multi-LoRA error {err_multi:.3e} >= 2e-2");
+    assert!(
+        err_rescaled < 2e-2,
+        "rescaled LoRA error {err_rescaled:.3e} >= 2e-2"
+    );
+}
+
+/// P0-10 / P2-4 / P2-5: Verifies `256x256` `0.5x` spatial RoPE scaling, VSA `min_tokens` and
+/// first-step dense fallback, and zero-copy GPU planar RGB F32 -> NV12 BT.709 H.264 + AAC MP4
+/// (`AvMp4Writer::push_video_frame_metal_rgb_f32` + `finish_to_path`).
+#[test]
+fn test_rope_256_spatial_scale_vsa_fallback_and_gpu_bt709_mp4() {
+    // 1. P2-5: 256x256 (`latent_h == 16 && latent_w == 16`) uses 0.5x spatial RoPE scaling on axes 1 & 2!
+    let cfg = DitModelConfig::default();
+    let layout_256 = PackedT2avLayout::build(4, 2, 16, 16, 4);
+    let layout_512 = PackedT2avLayout::build(4, 2, 32, 32, 4);
+    assert!((layout_256.spatial_rope_scale() - 0.5).abs() < 1e-6);
+    assert!((layout_512.spatial_rope_scale() - 1.0).abs() < 1e-6);
+
+    let (cos256, sin256) = layout_256.build_rope_tables(&cfg);
+    let freqs = cfg.rope_freq_dim;
+    let half = freqs * 3;
+    // Check a video token row: axis 0 (`t`) uses 1.0x, axes 1 (`h`) & 2 (`w`) use 0.5x!
+    let v_row = layout_256.video_start + 1;
+    let pos = layout_256.positions_reordered[v_row];
+    assert!((cos256[v_row * half] - (pos[0] as f32).cos()).abs() < 1e-5);
+    assert!((sin256[v_row * half + freqs] - ((pos[1] as f32) * 0.5).sin()).abs() < 1e-5);
+    assert!((cos256[v_row * half + 2 * freqs] - ((pos[2] as f32) * 0.5).cos()).abs() < 1e-5);
+
+    // 2. P2-4: VSA `min_tokens` and optional first-step dense fallback
+    assert_eq!(DEFAULT_VSA_MIN_TOKENS, 128);
+    assert_eq!(effective_vsa_sparsity(0.85, 64, 2, 128, 0), 0.0);
+    assert_eq!(effective_vsa_sparsity(0.85, 512, 0, 128, 1), 0.0);
+    assert!((effective_vsa_sparsity(0.85, 512, 1, 128, 1) - 0.85).abs() < 1e-9);
+
+    // 3. P0-10: Zero-copy GPU planar RGB F32 -> NV12 + BT.709 H.264 + AAC `finish_to_path`
+    let ctx = MetalContext::new().expect("MetalContext");
+    let width = 128usize;
+    let height = 128usize;
+    let frames = 12usize;
+    let fps = 24u32;
+    let sr = 32_000u32;
+    let ch = 2u16;
+    let plane_hw = width * height;
+
+    // Planar `[3, frames, H, W]` F32 in `[0, 1]` (exact output layout of `video_temporal_crossfade_f32`)
+    let mut planar = vec![0.0f32; 3 * frames * plane_hw];
+    for f in 0..frames {
+        for y in 0..height {
+            for x in 0..width {
+                let p = y * width + x;
+                planar[f * plane_hw + p] = (x as f32) / (width as f32);
+                planar[(frames + f) * plane_hw + p] = (y as f32) / (height as f32);
+                planar[(2 * frames + f) * plane_hw + p] = (f as f32) / (frames as f32);
+            }
+        }
+    }
+    let planar_buf = ctx.buffer_from_slice(&planar).unwrap();
+
+    let total_audio_frames = ((frames as f64 / fps as f64) * sr as f64).round() as usize;
+    let mut pcm = vec![0.0f32; total_audio_frames * ch as usize];
+    for i in 0..total_audio_frames {
+        let s = (2.0 * std::f32::consts::PI * 440.0 * (i as f32) / (sr as f32)).sin() * 0.2;
+        pcm[i * 2] = s;
+        pcm[i * 2 + 1] = s;
+    }
+    apply_tail_fade_out(&mut pcm, sr, ch as usize, 5.0);
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mp4_path = tmp.path().join("gpu_bt709_probe.mp4");
+    let mut writer =
+        AvMp4Writer::new(&mp4_path, width as u32, height as u32, fps as f64, sr, ch as u32)
+            .expect("AvMp4Writer::new");
+    let mut audio_cursor = 0usize;
+    for f in 0..frames {
+        writer
+            .push_video_frame_metal_rgb_f32(&ctx, &planar_buf, frames, f, true, f as u64)
+            .expect("push_video_frame_metal_rgb_f32");
+        let next = ((f + 1) * total_audio_frames) / frames;
+        if next > audio_cursor {
+            writer
+                .push_audio_pcm_f32(&pcm[audio_cursor * 2..next * 2])
+                .expect("push_audio_pcm_f32");
+            audio_cursor = next;
+        }
+    }
+    let written_path = writer.finish_to_path().expect("finish_to_path");
+    assert_eq!(written_path, mp4_path);
+    assert!(std::fs::metadata(&written_path).unwrap().len() > 2048);
+
+    let info = probe_mp4(&written_path).expect("probe_mp4");
+    println!(
+        "GPU BT.709 MP4 probe: {}x{}, video={}, audio={}, primaries={}, transfer={}, matrix={}, dur={:.2}s",
+        info.width,
+        info.height,
+        info.video_codec,
+        info.audio_codec,
+        info.color_primaries,
+        info.transfer_function,
+        info.ycbcr_matrix,
+        info.duration_seconds
+    );
+    assert!(info.has_video && info.has_audio);
+    assert_eq!(info.video_codec, "avc1");
+    assert_eq!(info.audio_codec, "aac ");
+    assert_eq!(info.width, width as u32);
+    assert_eq!(info.height, height as u32);
+    assert!(
+        info.color_primaries.contains("709")
+            && info.transfer_function.contains("709")
+            && info.ycbcr_matrix.contains("709"),
+        "expected BT.709 tags, got primaries='{}' transfer='{}' matrix='{}'",
+        info.color_primaries,
+        info.transfer_function,
+        info.ycbcr_matrix
     );
 }

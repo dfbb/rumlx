@@ -1,17 +1,27 @@
-//! Fish S1 Causal Descript Audio Codec (DAC) in pure Rust + MLX.
+//! Fish S1 Causal Descript Audio Codec (DAC) in pure Rust + MLX (native NLC layout).
 //!
 //! Aligned with `3rd/mlx-audio/mlx_audio/codec/models/fish_s1_dac/fish_s1_dac.py`:
 //! - Sample rate: `44100 Hz`, `hop_length = 512`, `downsample_factor = (2, 2)` -> `frame_length = 2048` (~21.53 fps).
-//! - Weight-normalized convolutions are folded once at load time (`g * v / ||v||`) and pre-transposed to MLX layout.
-//! - Supports offline reference audio encoding (`encode`) AND causal chunked streaming decode (`streaming_step`,
-//!   driven in `DECODE_FRAMES = 64` chunks to cap peak codec working set at ~4 GiB instead of ~20 GiB).
+//! - Weight-normalized convolutions are folded once at load time (`g * v / ||v||`) and pre-transposed to MLX NLC layout.
+//! - Runs natively in MLX NLC `[B, L, C]` end-to-end (eliminating ~60+ `swapaxes(1, 2)` transposes per chunk).
+//! - `PointwiseConv1d` and `k=1` `ResidualUnit` convolutions execute via direct GEMM (`matmul`/`addmm`).
+//! - All `Snake1d` activations run in a single Metal dispatch via [`rumlx_mlx::kernels::fused_snake1d`].
+//! - All streaming state slices (`CausalConv1d::buffer`, `CausalConvTranspose1d::overlap`,
+//!   `WindowLimitedTransformer::cache`) are materialized contiguously (`.contiguous()?`) and evaluated
+//!   jointly with each decoded audio chunk so previous 64-frame activations are released immediately.
 
 use std::path::Path;
 
+use rumlx_mlx::kernels::{fused_snake1d, fused_swiglu};
 use rumlx_mlx::nn::{LayerNorm, Linear, RmsNorm, RmsNormConfig};
-use rumlx_mlx::{Dtype, MlxArray, MlxError, SafetensorsLoader, eval, fast, ops};
+use rumlx_mlx::{
+    Dtype, MlxArray, MlxError, SafetensorsLoader, async_eval, eval, fast, ops, safe_clear_cache,
+};
 
 use crate::config::{DECODE_FRAMES, MAX_REF_AUDIO_SAMPLES, MAX_REF_AUDIO_SECS};
+use crate::fused::{
+    compiled_apply_rotary_emb, compiled_layer_scale_add, fused_residual_rmsnorm_preshifted,
+};
 
 /// Canonical Fish S1 DAC sample rate in Hz.
 pub const FISH_S1_DAC_SAMPLE_RATE: u32 = 44_100;
@@ -113,65 +123,106 @@ fn get_extra_padding_for_conv1d(
     (ideal_length - length).max(0)
 }
 
-/// Pointwise 1x1 weight-normalized convolution (used in VectorQuantize `in_proj` / `out_proj`).
+/// Pointwise 1x1 weight-normalized convolution executed directly via GEMM (`matmul`/`addmm`)
+/// in native NLC `[B, L, C]` layout (used in `VectorQuantize` `in_proj` / `out_proj`).
 #[derive(Debug, Clone)]
 struct PointwiseConv1d {
-    weight_mlx: MlxArray, // [out, 1, in]
+    /// Pre-folded and pre-transposed `[C_in, C_out]` contiguous weight for direct GEMM.
+    weight_t: MlxArray,
     bias: Option<MlxArray>,
 }
 
 impl PointwiseConv1d {
-    fn load(loader: &SafetensorsLoader, prefix: &str) -> Result<Self, MlxError> {
-        let (weight_mlx, bias) = load_conv1d_folded(loader, prefix)?;
-        Ok(Self { weight_mlx, bias })
+    fn from_folded_conv_weight(
+        weight_mlx: MlxArray, // [C_out, 1, C_in]
+        bias: Option<MlxArray>,
+    ) -> Result<Self, MlxError> {
+        let out_c = weight_mlx.dim(0);
+        let in_c = weight_mlx.dim(2);
+        let weight_t = weight_mlx
+            .reshape(&[out_c, in_c])?
+            .transpose()?
+            .contiguous()?;
+        Ok(Self { weight_t, bias })
     }
 
-    /// Expects NCL `[B, C_in, L]` -> `[B, C_out, L]`.
-    fn forward(&self, x: &MlxArray) -> Result<MlxArray, MlxError> {
-        let x_nlc = x.swapaxes(1, 2)?;
-        let w = self.weight_mlx.astype(x_nlc.dtype())?;
-        let mut y = ops::conv1d(&x_nlc, &w, 1, 0, 1, 1)?;
-        if let Some(b) = &self.bias {
-            y = y.add(&b.astype(y.dtype())?)?;
+    fn load(loader: &SafetensorsLoader, prefix: &str) -> Result<Self, MlxError> {
+        let (weight_mlx, bias) = load_conv1d_folded(loader, prefix)?;
+        Self::from_folded_conv_weight(weight_mlx, bias)
+    }
+
+    /// Native NLC `[B, L, C_in]` -> `[B, L, C_out]` via direct GEMM (zero transposes).
+    fn forward(&self, x_nlc: &MlxArray) -> Result<MlxArray, MlxError> {
+        let x_dtype = x_nlc.dtype();
+        let wt = if self.weight_t.dtype() == x_dtype {
+            self.weight_t.clone()
+        } else {
+            self.weight_t.astype(x_dtype)?
+        };
+        match &self.bias {
+            Some(b) => {
+                if b.dtype() == x_dtype {
+                    ops::addmm(b, x_nlc, &wt, 1.0, 1.0)
+                } else {
+                    let b_cast = b.astype(x_dtype)?;
+                    ops::addmm(&b_cast, x_nlc, &wt, 1.0, 1.0)
+                }
+            }
+            None => x_nlc.matmul(&wt),
         }
-        y.swapaxes(1, 2)
     }
 
     fn collect_weights<'a>(&'a self, out: &mut Vec<&'a MlxArray>) {
-        out.push(&self.weight_mlx);
+        out.push(&self.weight_t);
         if let Some(b) = &self.bias {
             out.push(b);
         }
     }
 }
 
-/// Causal 1D convolution with pre-folded MLX weight and streaming left-context buffer.
+/// Causal 1D convolution in native NLC `[B, L, C]` layout with pre-folded MLX weight,
+/// `k=1` GEMM fast path, and contiguous streaming left-context buffer.
 #[derive(Debug, Clone)]
 struct CausalConv1d {
     weight_mlx: MlxArray, // [out, k, in/groups]
+    /// Pre-transposed `[C_in, C_out]` GEMM weight when `k == 1 && stride == 1 && dilation == 1 && groups == 1`.
+    weight_k1_t: Option<MlxArray>,
     bias: Option<MlxArray>,
     stride: i32,
     dilation: i32,
     groups: i32,
     eff_kernel: i32,
     padding: i32,
+    /// Contiguous NLC `[B, padding, C]` streaming left-context state.
     buffer: Option<MlxArray>,
 }
 
 impl CausalConv1d {
-    fn load(
-        loader: &SafetensorsLoader,
-        prefix: &str,
+    fn from_folded(
+        weight_mlx: MlxArray,
+        bias: Option<MlxArray>,
         kernel_size: i32,
         stride: i32,
         dilation: i32,
         groups: i32,
     ) -> Result<Self, MlxError> {
-        let (weight_mlx, bias) = load_conv1d_folded(loader, prefix)?;
         let eff_kernel = (kernel_size - 1) * dilation + 1;
         let padding = eff_kernel - stride;
+        let weight_k1_t = if kernel_size == 1 && stride == 1 && dilation == 1 && groups == 1 {
+            let out_c = weight_mlx.dim(0);
+            let in_c = weight_mlx.dim(2);
+            Some(
+                weight_mlx
+                    .reshape(&[out_c, in_c])?
+                    .transpose()?
+                    .contiguous()?,
+            )
+        } else {
+            None
+        };
         Ok(Self {
             weight_mlx,
+            weight_k1_t,
             bias,
             stride,
             dilation,
@@ -182,31 +233,71 @@ impl CausalConv1d {
         })
     }
 
-    fn run_conv(&self, x_ncl: &MlxArray) -> Result<MlxArray, MlxError> {
-        let x_nlc = x_ncl.swapaxes(1, 2)?;
-        let w = self.weight_mlx.astype(x_nlc.dtype())?;
-        let mut y = ops::conv1d(&x_nlc, &w, self.stride, 0, self.dilation, self.groups)?;
-        if let Some(b) = &self.bias {
-            y = y.add(&b.astype(y.dtype())?)?;
-        }
-        y.swapaxes(1, 2)
+    fn load(
+        loader: &SafetensorsLoader,
+        prefix: &str,
+        kernel_size: i32,
+        stride: i32,
+        dilation: i32,
+        groups: i32,
+    ) -> Result<Self, MlxError> {
+        let (weight_mlx, bias) = load_conv1d_folded(loader, prefix)?;
+        Self::from_folded(weight_mlx, bias, kernel_size, stride, dilation, groups)
     }
 
-    /// Offline causal forward over a complete sequence `[B, C, L]`.
-    fn forward(&self, x: &MlxArray) -> Result<MlxArray, MlxError> {
-        let length = x.dim(2);
+    fn run_conv(&self, x_nlc: &MlxArray) -> Result<MlxArray, MlxError> {
+        let x_dtype = x_nlc.dtype();
+        if let Some(wt) = &self.weight_k1_t {
+            let wt_cast = if wt.dtype() == x_dtype {
+                wt.clone()
+            } else {
+                wt.astype(x_dtype)?
+            };
+            return match &self.bias {
+                Some(b) => {
+                    if b.dtype() == x_dtype {
+                        ops::addmm(b, x_nlc, &wt_cast, 1.0, 1.0)
+                    } else {
+                        let b_cast = b.astype(x_dtype)?;
+                        ops::addmm(&b_cast, x_nlc, &wt_cast, 1.0, 1.0)
+                    }
+                }
+                None => x_nlc.matmul(&wt_cast),
+            };
+        }
+
+        let w = if self.weight_mlx.dtype() == x_dtype {
+            self.weight_mlx.clone()
+        } else {
+            self.weight_mlx.astype(x_dtype)?
+        };
+        let mut y = ops::conv1d(x_nlc, &w, self.stride, 0, self.dilation, self.groups)?;
+        if let Some(b) = &self.bias {
+            if b.dtype() == y.dtype() {
+                y = y.add(b)?;
+            } else {
+                y = y.add(&b.astype(y.dtype())?)?;
+            }
+        }
+        Ok(y)
+    }
+
+    /// Offline causal forward over a complete NLC sequence `[B, L, C]`.
+    fn forward(&self, x_nlc: &MlxArray) -> Result<MlxArray, MlxError> {
+        let length = x_nlc.dim(1);
         let extra = get_extra_padding_for_conv1d(length, self.eff_kernel, self.stride, self.padding);
         let x_padded = if self.padding > 0 || extra > 0 {
-            let zero = MlxArray::from_f32(0.0).astype(x.dtype())?;
-            ops::pad(x, &[2], &[self.padding], &[extra], &zero, "constant")?
+            let zero = MlxArray::from_f32(0.0).astype(x_nlc.dtype())?;
+            ops::pad(x_nlc, &[1], &[self.padding], &[extra], &zero, "constant")?
         } else {
-            x.clone()
+            x_nlc.clone()
         };
         self.run_conv(&x_padded)
     }
 
-    /// Streaming causal forward (stride == 1), carrying `padding` left samples across calls.
-    fn step(&mut self, x: &MlxArray) -> Result<MlxArray, MlxError> {
+    /// Streaming causal forward (stride == 1) on NLC `[B, L, C]`, carrying a contiguous
+    /// `[B, padding, C]` left-context buffer across calls so parent activations can be freed.
+    fn step(&mut self, x_nlc: &MlxArray) -> Result<MlxArray, MlxError> {
         if self.stride != 1 {
             return Err(MlxError::InvalidArg(format!(
                 "CausalConv1d::step requires stride == 1, got {}",
@@ -216,16 +307,22 @@ impl CausalConv1d {
         let x_in = if self.padding > 0 {
             let combined = match &self.buffer {
                 None => {
-                    let zero = MlxArray::from_f32(0.0).astype(x.dtype())?;
-                    ops::pad(x, &[2], &[self.padding], &[0], &zero, "constant")?
+                    let zero = MlxArray::from_f32(0.0).astype(x_nlc.dtype())?;
+                    ops::pad(x_nlc, &[1], &[self.padding], &[0], &zero, "constant")?
                 }
-                Some(buf) => ops::concatenate(&[buf, x], 2)?,
+                Some(buf) => ops::concatenate(&[buf, x_nlc], 1)?,
             };
-            let total = combined.dim(2);
-            self.buffer = Some(combined.slice_axis(2, total - self.padding, total)?);
+            let total = combined.dim(1);
+            // P0 #2 fix: materialize a compact contiguous slice so the full chunk activation
+            // buffer (~4 GiB across decoder stages) is released immediately after eval().
+            self.buffer = Some(
+                combined
+                    .slice_axis(1, total - self.padding, total)?
+                    .contiguous()?,
+            );
             combined
         } else {
-            x.clone()
+            x_nlc.clone()
         };
         self.run_conv(&x_in)
     }
@@ -234,15 +331,25 @@ impl CausalConv1d {
         self.buffer = None;
     }
 
+    fn collect_streaming_states<'a>(&'a self, out: &mut Vec<&'a MlxArray>) {
+        if let Some(buf) = &self.buffer {
+            out.push(buf);
+        }
+    }
+
     fn collect_weights<'a>(&'a self, out: &mut Vec<&'a MlxArray>) {
         out.push(&self.weight_mlx);
+        if let Some(wt) = &self.weight_k1_t {
+            out.push(wt);
+        }
         if let Some(b) = &self.bias {
             out.push(b);
         }
     }
 }
 
-/// Causal 1D transposed convolution with pre-folded MLX weight and streaming overlap-add tail.
+/// Causal 1D transposed convolution in native NLC `[B, L, C]` layout with pre-folded MLX weight
+/// and contiguous streaming overlap-add tail.
 #[derive(Debug, Clone)]
 struct CausalConvTranspose1d {
     weight_mlx: MlxArray, // [out/groups, k, in]
@@ -251,6 +358,7 @@ struct CausalConvTranspose1d {
     stride: i32,
     dilation: i32,
     groups: i32,
+    /// Contiguous NLC `[B, kernel_size - stride, C_out]` streaming overlap-add carry.
     overlap: Option<MlxArray>,
 }
 
@@ -273,11 +381,15 @@ impl CausalConvTranspose1d {
         })
     }
 
-    fn run_conv_t(&self, x_ncl: &MlxArray) -> Result<MlxArray, MlxError> {
-        let x_nlc = x_ncl.swapaxes(1, 2)?;
-        let w = self.weight_mlx.astype(x_nlc.dtype())?;
+    fn run_conv_t(&self, x_nlc: &MlxArray) -> Result<MlxArray, MlxError> {
+        let x_dtype = x_nlc.dtype();
+        let w = if self.weight_mlx.dtype() == x_dtype {
+            self.weight_mlx.clone()
+        } else {
+            self.weight_mlx.astype(x_dtype)?
+        };
         let mut y = ops::conv_transpose1d(
-            &x_nlc,
+            x_nlc,
             &w,
             self.stride,
             0,
@@ -286,47 +398,62 @@ impl CausalConvTranspose1d {
             self.groups,
         )?;
         if let Some(b) = &self.bias {
-            y = y.add(&b.astype(y.dtype())?)?;
+            if b.dtype() == y.dtype() {
+                y = y.add(b)?;
+            } else {
+                y = y.add(&b.astype(y.dtype())?)?;
+            }
         }
-        y.swapaxes(1, 2)
+        Ok(y)
     }
 
-    /// Offline causal transposed convolution (trims trailing `kernel_size - stride` samples).
-    fn forward(&self, x: &MlxArray) -> Result<MlxArray, MlxError> {
-        let y = self.run_conv_t(x)?;
+    /// Offline causal transposed convolution on NLC `[B, L, C]` (trims trailing `kernel_size - stride`).
+    fn forward(&self, x_nlc: &MlxArray) -> Result<MlxArray, MlxError> {
+        let y = self.run_conv_t(x_nlc)?;
         let pad_right = self.kernel_size - self.stride;
         if pad_right > 0 {
-            y.slice_axis(2, 0, y.dim(2) - pad_right)
+            y.slice_axis(1, 0, y.dim(1) - pad_right)
         } else {
             Ok(y)
         }
     }
 
-    /// Streaming causal transposed convolution with exact overlap-add tail carry.
-    fn step(&mut self, x: &MlxArray) -> Result<MlxArray, MlxError> {
-        let mut y = self.run_conv_t(x)?;
-        let valid = x.dim(2) * self.stride;
+    /// Streaming causal transposed convolution on NLC `[B, L, C]` with contiguous overlap-add carry.
+    fn step(&mut self, x_nlc: &MlxArray) -> Result<MlxArray, MlxError> {
+        let mut y = self.run_conv_t(x_nlc)?;
+        let valid = x_nlc.dim(1) * self.stride;
         if let Some(mut carry) = self.overlap.take() {
             if let Some(b) = &self.bias {
-                let b_col = b.reshape(&[1, b.dim(0), 1])?.astype(carry.dtype())?;
-                carry = carry.sub(&b_col)?;
+                let b_cast = if b.dtype() == carry.dtype() {
+                    b.clone()
+                } else {
+                    b.astype(carry.dtype())?
+                };
+                carry = carry.sub(&b_cast)?;
             }
-            let n = carry.dim(2);
-            let head = y.slice_axis(2, 0, n)?.add(&carry)?;
-            let tail = y.slice_axis(2, n, y.dim(2))?;
-            y = ops::concatenate(&[&head, &tail], 2)?;
+            let n = carry.dim(1);
+            let head = y.slice_axis(1, 0, n)?.add(&carry)?;
+            let tail = y.slice_axis(1, n, y.dim(1))?;
+            y = ops::concatenate(&[&head, &tail], 1)?;
         }
-        let total = y.dim(2);
+        let total = y.dim(1);
+        // P0 #2 fix: contiguous overlap tail releases the full upsampled chunk buffer after eval().
         self.overlap = if total > valid {
-            Some(y.slice_axis(2, valid, total)?)
+            Some(y.slice_axis(1, valid, total)?.contiguous()?)
         } else {
             None
         };
-        y.slice_axis(2, 0, valid)
+        y.slice_axis(1, 0, valid)
     }
 
     fn reset_state(&mut self) {
         self.overlap = None;
+    }
+
+    fn collect_streaming_states<'a>(&'a self, out: &mut Vec<&'a MlxArray>) {
+        if let Some(ov) = &self.overlap {
+            out.push(ov);
+        }
     }
 
     fn collect_weights<'a>(&'a self, out: &mut Vec<&'a MlxArray>) {
@@ -337,35 +464,34 @@ impl CausalConvTranspose1d {
     }
 }
 
-/// Periodic Snake1d activation: `x + (1 / (alpha + 1e-9)) * sin(alpha * x)^2`.
+/// Periodic Snake1d activation in native NLC `[B, L, C]` layout:
+/// `x + (1 / (alpha + 1e-9)) * sin(alpha * x)^2` fused in a single Metal kernel via [`fused_snake1d`].
 #[derive(Debug, Clone)]
 struct Snake1d {
-    alpha: MlxArray,     // [1, C, 1]
-    inv_alpha: MlxArray, // [1, C, 1]
+    alpha: MlxArray, // flattened [C], contiguous
 }
 
 impl Snake1d {
-    fn load(loader: &SafetensorsLoader, prefix: &str) -> Result<Self, MlxError> {
-        let alpha = loader.load_tensor(&format!("{prefix}.alpha"))?;
-        let eps = MlxArray::from_f32(1e-9).astype(alpha.dtype())?;
-        let inv_alpha = ops::reciprocal(&alpha.add(&eps)?)?;
-        Ok(Self { alpha, inv_alpha })
+    fn from_alpha(alpha: MlxArray) -> Result<Self, MlxError> {
+        let alpha_flat = alpha.flatten(0, -1)?.contiguous()?;
+        Ok(Self { alpha: alpha_flat })
     }
 
-    fn forward(&self, x: &MlxArray) -> Result<MlxArray, MlxError> {
-        let a = self.alpha.astype(x.dtype())?;
-        let inv = self.inv_alpha.astype(x.dtype())?;
-        let s = ops::sin(&a.mul(x)?)?.square()?;
-        x.add(&inv.mul(&s)?)
+    fn load(loader: &SafetensorsLoader, prefix: &str) -> Result<Self, MlxError> {
+        let alpha = loader.load_tensor(&format!("{prefix}.alpha"))?;
+        Self::from_alpha(alpha)
+    }
+
+    fn forward(&self, x_nlc: &MlxArray) -> Result<MlxArray, MlxError> {
+        fused_snake1d(x_nlc, &self.alpha, None)
     }
 
     fn collect_weights<'a>(&'a self, out: &mut Vec<&'a MlxArray>) {
         out.push(&self.alpha);
-        out.push(&self.inv_alpha);
     }
 }
 
-/// Causal ConvNeXt block used in `quantizer.downsample` and `quantizer.upsample`.
+/// Causal ConvNeXt block in native NLC `[B, L, C]` layout (zero `swapaxes` transposes).
 #[derive(Debug, Clone)]
 struct ConvNeXtBlock {
     dwconv: CausalConv1d,
@@ -401,31 +527,34 @@ impl ConvNeXtBlock {
         })
     }
 
-    fn pointwise(&self, inp: &MlxArray, dw_out: &MlxArray) -> Result<MlxArray, MlxError> {
-        let mut x = dw_out.swapaxes(1, 2)?;
-        x = self.norm.forward(&x)?;
+    fn pointwise(&self, inp_nlc: &MlxArray, dw_out_nlc: &MlxArray) -> Result<MlxArray, MlxError> {
+        let mut x = self.norm.forward(dw_out_nlc)?;
         x = self.pwconv1.forward(&x)?;
         x = ops::gelu(&x)?;
         x = self.pwconv2.forward(&x)?;
         if let Some(g) = &self.gamma {
-            x = x.mul(&g.astype(x.dtype())?)?;
+            compiled_layer_scale_add(inp_nlc, &x, g)
+        } else {
+            inp_nlc.add(&x)
         }
-        let x_ncl = x.swapaxes(1, 2)?;
-        inp.add(&x_ncl)
     }
 
-    fn forward(&self, x: &MlxArray) -> Result<MlxArray, MlxError> {
-        let dw = self.dwconv.forward(x)?;
-        self.pointwise(x, &dw)
+    fn forward(&self, x_nlc: &MlxArray) -> Result<MlxArray, MlxError> {
+        let dw = self.dwconv.forward(x_nlc)?;
+        self.pointwise(x_nlc, &dw)
     }
 
-    fn step(&mut self, x: &MlxArray) -> Result<MlxArray, MlxError> {
-        let dw = self.dwconv.step(x)?;
-        self.pointwise(x, &dw)
+    fn step(&mut self, x_nlc: &MlxArray) -> Result<MlxArray, MlxError> {
+        let dw = self.dwconv.step(x_nlc)?;
+        self.pointwise(x_nlc, &dw)
     }
 
     fn reset_state(&mut self) {
         self.dwconv.reset_state();
+    }
+
+    fn collect_streaming_states<'a>(&'a self, out: &mut Vec<&'a MlxArray>) {
+        self.dwconv.collect_streaming_states(out);
     }
 
     fn collect_weights<'a>(&'a self, out: &mut Vec<&'a MlxArray>) {
@@ -433,8 +562,12 @@ impl ConvNeXtBlock {
     }
 }
 
-/// Precomputes paired RoPE `(cos, sin)` table `[seq_len, head_dim / 2, 2]` in Float32.
-fn precompute_freqs_cis(seq_len: i32, head_dim: i32, base: f32) -> Result<MlxArray, MlxError> {
+/// Precomputes paired RoPE `(cos, sin)` tables `[seq_len, head_dim / 2]` in Float32.
+fn precompute_freqs_cos_sin(
+    seq_len: i32,
+    head_dim: i32,
+    base: f32,
+) -> Result<(MlxArray, MlxArray), MlxError> {
     let half = head_dim / 2;
     let idx = MlxArray::arange(0.0, head_dim as f64, 2.0, Dtype::Float32)?
         .div(&MlxArray::from_f32(head_dim as f32))?;
@@ -444,36 +577,29 @@ fn precompute_freqs_cis(seq_len: i32, head_dim: i32, base: f32) -> Result<MlxArr
     let freqs = t
         .reshape(&[seq_len, 1])?
         .mul(&inv_freq.reshape(&[1, half])?)?; // [seq_len, half]
-    let cos = ops::cos(&freqs)?;
-    let sin = ops::sin(&freqs)?;
-    ops::stack(&[&cos, &sin], -1)
+    let cos = ops::cos(&freqs)?.contiguous()?;
+    let sin = ops::sin(&freqs)?.contiguous()?;
+    Ok((cos, sin))
 }
 
-/// Applies paired complex RoPE (`freqs_cis: [T, Dh/2, 2]`) to `x: [B, T, H, Dh]`.
-fn apply_rotary_emb(x: &MlxArray, freqs_cis: &MlxArray) -> Result<MlxArray, MlxError> {
-    let orig_dtype = x.dtype();
-    let shape = x.shape();
-    let (b, t, h, d) = (shape[0], shape[1], shape[2], shape[3]);
-    let half = d / 2;
-    let x_f32 = x.astype(Dtype::Float32)?.reshape(&[b, t, h, half, 2])?;
-    let x0 = x_f32.slice_axis(-1, 0, 1)?.squeeze_axis(-1)?;
-    let x1 = x_f32.slice_axis(-1, 1, 2)?.squeeze_axis(-1)?;
-
-    let f_f32 = freqs_cis.astype(Dtype::Float32)?;
+/// Pre-splits a checkpoint `freqs_cis: [L, head_dim / 2, 2]` into contiguous F32 `(cos, sin)`
+/// tables `[L, head_dim / 2]` once at load time (preserving exact checkpoint values even when
+/// converted from BF16).
+fn split_freqs_cis(freqs_cis: &MlxArray) -> Result<(MlxArray, MlxArray), MlxError> {
+    let f_f32 = if freqs_cis.dtype() == Dtype::Float32 {
+        freqs_cis.clone()
+    } else {
+        freqs_cis.astype(Dtype::Float32)?
+    };
     let f_cos = f_f32
         .slice_axis(-1, 0, 1)?
         .squeeze_axis(-1)?
-        .reshape(&[1, t, 1, half])?;
+        .contiguous()?;
     let f_sin = f_f32
         .slice_axis(-1, 1, 2)?
         .squeeze_axis(-1)?
-        .reshape(&[1, t, 1, half])?;
-
-    let out0 = x0.mul(&f_cos)?.sub(&x1.mul(&f_sin)?)?;
-    let out1 = x1.mul(&f_cos)?.add(&x0.mul(&f_sin)?)?;
-    ops::stack(&[&out0, &out1], -1)?
-        .reshape(&[b, t, h, d])?
-        .astype(orig_dtype)
+        .contiguous()?;
+    Ok((f_cos, f_sin))
 }
 
 #[derive(Debug, Clone)]
@@ -552,19 +678,24 @@ impl DacAttention {
     fn forward(
         &self,
         x: &MlxArray,
-        freqs_cis: &MlxArray,
+        f_cos: &MlxArray,
+        f_sin: &MlxArray,
         mask: &MlxArray,
     ) -> Result<MlxArray, MlxError> {
         let (q, k, v) = self.project(x)?;
-        let q_rot = apply_rotary_emb(&q, freqs_cis)?;
-        let k_rot = apply_rotary_emb(&k, freqs_cis)?;
+        let q_rot = compiled_apply_rotary_emb(&q, f_cos, f_sin)?;
+        let k_rot = compiled_apply_rotary_emb(&k, f_cos, f_sin)?;
         self.attend(&q_rot, &k_rot, &v, mask)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn step(
         &self,
         x: &MlxArray,
-        freqs_cis: &MlxArray,
+        q_cos: &MlxArray,
+        q_sin: &MlxArray,
+        k_cos: &MlxArray,
+        k_sin: &MlxArray,
         mask: &MlxArray,
         cache: Option<(MlxArray, MlxArray)>,
     ) -> Result<(MlxArray, (MlxArray, MlxArray)), MlxError> {
@@ -574,35 +705,44 @@ impl DacAttention {
             v = ops::concatenate(&[&prev_v, &v], 1)?;
         }
         let next_cache = (k.clone(), v.clone());
-        let total = freqs_cis.dim(0);
-        let q_len = q.dim(1);
-        let q_freqs = freqs_cis.slice_axis(0, total - q_len, total)?;
-        let q_rot = apply_rotary_emb(&q, &q_freqs)?;
-        let k_rot = apply_rotary_emb(&k, freqs_cis)?;
+        let q_rot = compiled_apply_rotary_emb(&q, q_cos, q_sin)?;
+        let k_rot = compiled_apply_rotary_emb(&k, k_cos, k_sin)?;
         let out = self.attend(&q_rot, &k_rot, &v, mask)?;
         Ok((out, next_cache))
     }
 }
 
+/// DAC SwiGLU FFN with load-time fused `w13 = concat(w1, w3)` and `fused_swiglu`.
 #[derive(Debug, Clone)]
 struct DacFeedForward {
-    w1: Linear,
+    w13: Linear,
     w2: Linear,
-    w3: Linear,
 }
 
 impl DacFeedForward {
+    fn from_split(w1: Linear, w2: Linear, w3: Linear) -> Result<Self, MlxError> {
+        let w13 = Linear::concat_out_features(&[&w1, &w3])?;
+        Ok(Self { w13, w2 })
+    }
+
     fn load(loader: &SafetensorsLoader, prefix: &str) -> Result<Self, MlxError> {
-        Ok(Self {
-            w1: Linear::from_weights(loader.load_tensor(&format!("{prefix}.w1.weight"))?, None),
-            w2: Linear::from_weights(loader.load_tensor(&format!("{prefix}.w2.weight"))?, None),
-            w3: Linear::from_weights(loader.load_tensor(&format!("{prefix}.w3.weight"))?, None),
-        })
+        let w1 = Linear::from_weights(loader.load_tensor(&format!("{prefix}.w1.weight"))?, None);
+        let w2 = Linear::from_weights(loader.load_tensor(&format!("{prefix}.w2.weight"))?, None);
+        let w3 = Linear::from_weights(loader.load_tensor(&format!("{prefix}.w3.weight"))?, None);
+        Self::from_split(w1, w2, w3)
     }
 
     fn forward(&self, x: &MlxArray) -> Result<MlxArray, MlxError> {
-        let h = ops::silu(&self.w1.forward(x)?)?.mul(&self.w3.forward(x)?)?;
+        let gu = self.w13.forward(x)?;
+        let mut parts = ops::split(&gu, 2, -1)?;
+        let up = parts.pop().unwrap();
+        let gate = parts.pop().unwrap();
+        let h = fused_swiglu(&gate, &up)?;
         self.w2.forward(&h)
+    }
+
+    fn collect_weights<'a>(&'a self, out: &mut Vec<&'a MlxArray>) {
+        out.push(&self.w13.weight);
     }
 }
 
@@ -644,31 +784,58 @@ impl DacTransformerBlock {
     fn forward(
         &self,
         x: &MlxArray,
-        freqs_cis: &MlxArray,
+        f_cos: &MlxArray,
+        f_sin: &MlxArray,
         mask: &MlxArray,
     ) -> Result<MlxArray, MlxError> {
         let attn = self
             .attention
-            .forward(&self.attention_norm.forward(x)?, freqs_cis, mask)?;
-        let h = x.add(&attn.mul(&self.attention_layer_scale.astype(attn.dtype())?)?)?;
-        let ffn = self.feed_forward.forward(&self.ffn_norm.forward(&h)?)?;
-        h.add(&ffn.mul(&self.ffn_layer_scale.astype(ffn.dtype())?)?)
+            .forward(&self.attention_norm.forward(x)?, f_cos, f_sin, mask)?;
+        let attn_scale = if self.attention_layer_scale.dtype() == attn.dtype() {
+            self.attention_layer_scale.clone()
+        } else {
+            self.attention_layer_scale.astype(attn.dtype())?
+        };
+        let scaled_attn = attn.mul(&attn_scale)?;
+        let (ffn_in, h) = fused_residual_rmsnorm_preshifted(x, &scaled_attn, &self.ffn_norm)?;
+        let ffn = self.feed_forward.forward(&ffn_in)?;
+        compiled_layer_scale_add(&h, &ffn, &self.ffn_layer_scale)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn step(
         &self,
         x: &MlxArray,
-        freqs_cis: &MlxArray,
+        q_cos: &MlxArray,
+        q_sin: &MlxArray,
+        k_cos: &MlxArray,
+        k_sin: &MlxArray,
         mask: &MlxArray,
         cache: Option<(MlxArray, MlxArray)>,
     ) -> Result<(MlxArray, (MlxArray, MlxArray)), MlxError> {
-        let (attn, next_cache) =
-            self.attention
-                .step(&self.attention_norm.forward(x)?, freqs_cis, mask, cache)?;
-        let h = x.add(&attn.mul(&self.attention_layer_scale.astype(attn.dtype())?)?)?;
-        let ffn = self.feed_forward.forward(&self.ffn_norm.forward(&h)?)?;
-        let out = h.add(&ffn.mul(&self.ffn_layer_scale.astype(ffn.dtype())?)?)?;
+        let (attn, next_cache) = self.attention.step(
+            &self.attention_norm.forward(x)?,
+            q_cos,
+            q_sin,
+            k_cos,
+            k_sin,
+            mask,
+            cache,
+        )?;
+        let attn_scale = if self.attention_layer_scale.dtype() == attn.dtype() {
+            self.attention_layer_scale.clone()
+        } else {
+            self.attention_layer_scale.astype(attn.dtype())?
+        };
+        let scaled_attn = attn.mul(&attn_scale)?;
+        let (ffn_in, h) = fused_residual_rmsnorm_preshifted(x, &scaled_attn, &self.ffn_norm)?;
+        let ffn = self.feed_forward.forward(&ffn_in)?;
+        let out = compiled_layer_scale_add(&h, &ffn, &self.ffn_layer_scale)?;
         Ok((out, next_cache))
+    }
+
+    fn collect_weights<'a>(&'a self, out: &mut Vec<&'a MlxArray>) {
+        self.feed_forward.collect_weights(out);
     }
 }
 
@@ -677,11 +844,14 @@ impl DacTransformerBlock {
 pub struct WindowLimitedTransformer {
     layers: Vec<DacTransformerBlock>,
     norm: RmsNorm,
-    freqs_cis: MlxArray,
+    /// Pre-split contiguous Float32 cosine table `[block_size, head_dim / 2]`.
+    freqs_cos: MlxArray,
+    /// Pre-split contiguous Float32 sine table `[block_size, head_dim / 2]`.
+    freqs_sin: MlxArray,
     window_size: i32,
     block_size: i32,
     head_dim: i32,
-    /// Per-layer pre-RoPE `(K, V)` cache keeping at most `window_size - 1` frames.
+    /// Per-layer contiguous pre-RoPE `(K, V)` cache keeping at most `window_size - 1` frames.
     cache: Option<Vec<(MlxArray, MlxArray)>>,
     position: usize,
 }
@@ -709,14 +879,15 @@ impl WindowLimitedTransformer {
             loader.load_tensor(&format!("{prefix}.norm.weight"))?,
             RmsNormConfig::fish_drama3_f32(1e-5),
         )?;
-        let freqs_cis = match loader.load_tensor_opt(&format!("{prefix}.freqs_cis"))? {
-            Some(f) => f,
-            None => precompute_freqs_cis(block_size, head_dim, 10_000.0)?,
+        let (freqs_cos, freqs_sin) = match loader.load_tensor_opt(&format!("{prefix}.freqs_cis"))? {
+            Some(f) => split_freqs_cis(&f)?,
+            None => precompute_freqs_cos_sin(block_size, head_dim, 10_000.0)?,
         };
         Ok(Self {
             layers,
             norm,
-            freqs_cis,
+            freqs_cos,
+            freqs_sin,
             window_size,
             block_size,
             head_dim,
@@ -745,25 +916,29 @@ impl WindowLimitedTransformer {
         ops::where_cond(&allowed, &zero, &neg_large)?.reshape(&[1, 1, new_len, total])
     }
 
-    /// Offline causal window-limited forward on NCL `[B, C, L]`.
-    pub fn forward(&self, x: &MlxArray) -> Result<MlxArray, MlxError> {
-        let mut h = x.swapaxes(1, 2)?; // [B, L, C]
+    /// Native NLC offline causal window-limited forward on `[B, L, C]` (zero transposes).
+    pub fn forward_nlc(&self, x_nlc: &MlxArray) -> Result<MlxArray, MlxError> {
+        let mut h = x_nlc.clone();
         let seq_len = h.dim(1);
-        let freqs = if seq_len <= self.freqs_cis.dim(0) {
-            self.freqs_cis.slice_axis(0, 0, seq_len)?
+        let (f_cos, f_sin) = if seq_len <= self.freqs_cos.dim(0) {
+            (
+                self.freqs_cos.slice_axis(0, 0, seq_len)?,
+                self.freqs_sin.slice_axis(0, 0, seq_len)?,
+            )
         } else {
-            precompute_freqs_cis(seq_len, self.head_dim, 10_000.0)?
+            precompute_freqs_cos_sin(seq_len, self.head_dim, 10_000.0)?
         };
         let mask = self.build_window_mask(0, seq_len, h.dtype())?;
         for layer in &self.layers {
-            h = layer.forward(&h, &freqs, &mask)?;
+            h = layer.forward(&h, &f_cos, &f_sin, &mask)?;
         }
-        self.norm.forward(&h)?.swapaxes(1, 2)
+        self.norm.forward(&h)
     }
 
-    /// Streaming window-limited forward on NCL `[B, C, L]` matching `fish_s1_dac.py:892-935`.
-    pub fn step(&mut self, x: &MlxArray) -> Result<MlxArray, MlxError> {
-        let mut h = x.swapaxes(1, 2)?; // [B, L, C]
+    /// Native NLC streaming window-limited forward on `[B, L, C]` (zero transposes),
+    /// storing contiguous trimmed `(K, V)` caches so previous chunk activations are freed.
+    pub fn step_nlc(&mut self, x_nlc: &MlxArray) -> Result<MlxArray, MlxError> {
+        let mut h = x_nlc.clone();
         let new_len = h.dim(1);
         let cached = self
             .cache
@@ -771,7 +946,7 @@ impl WindowLimitedTransformer {
             .map(|c| c[0].0.dim(1))
             .unwrap_or(0);
         let total = cached + new_len;
-        let max_len = self.freqs_cis.dim(0).min(self.block_size);
+        let max_len = self.freqs_cos.dim(0).min(self.block_size);
         let start = ((self.position as i32) - cached).min(max_len - total);
         if start < 0 {
             return Err(MlxError::InvalidArg(format!(
@@ -781,7 +956,10 @@ impl WindowLimitedTransformer {
         self.position += new_len as usize;
 
         let mask = self.build_window_mask(cached, total, h.dtype())?;
-        let freqs = self.freqs_cis.slice_axis(0, start, start + total)?;
+        let k_cos = self.freqs_cos.slice_axis(0, start, start + total)?;
+        let k_sin = self.freqs_sin.slice_axis(0, start, start + total)?;
+        let q_cos = k_cos.slice_axis(0, total - new_len, total)?;
+        let q_sin = k_sin.slice_axis(0, total - new_len, total)?;
 
         let prev_caches = self.cache.take();
         let mut next_caches = Vec::with_capacity(self.layers.len());
@@ -789,35 +967,97 @@ impl WindowLimitedTransformer {
 
         for (idx, layer) in self.layers.iter().enumerate() {
             let layer_cache = prev_caches.as_ref().map(|v| v[idx].clone());
-            let (next_h, (k_all, v_all)) = layer.step(&h, &freqs, &mask, layer_cache)?;
+            let (next_h, (k_all, v_all)) =
+                layer.step(&h, &q_cos, &q_sin, &k_cos, &k_sin, &mask, layer_cache)?;
             h = next_h;
             let k_len = k_all.dim(1);
             let trim_start = (k_len - keep).max(0);
-            let k_kept = k_all.slice_axis(1, trim_start, k_len)?;
-            let v_kept = v_all.slice_axis(1, trim_start, k_len)?;
+            // P0 #2 fix: materialize compact contiguous KV slices to detach prior chunk graph.
+            let k_kept = k_all.slice_axis(1, trim_start, k_len)?.contiguous()?;
+            let v_kept = v_all.slice_axis(1, trim_start, k_len)?.contiguous()?;
             next_caches.push((k_kept, v_kept));
         }
         self.cache = Some(next_caches);
 
-        self.norm.forward(&h)?.swapaxes(1, 2)
+        self.norm.forward(&h)
+    }
+
+    /// Backward-compatible offline causal window-limited forward on NCL `[B, C, L]`.
+    pub fn forward(&self, x: &MlxArray) -> Result<MlxArray, MlxError> {
+        let x_nlc = x.swapaxes(1, 2)?;
+        self.forward_nlc(&x_nlc)?.swapaxes(1, 2)
+    }
+
+    /// Backward-compatible streaming window-limited forward on NCL `[B, C, L]`.
+    pub fn step(&mut self, x: &MlxArray) -> Result<MlxArray, MlxError> {
+        let x_nlc = x.swapaxes(1, 2)?;
+        self.step_nlc(&x_nlc)?.swapaxes(1, 2)
     }
 
     pub fn reset_state(&mut self) {
         self.cache = None;
         self.position = 0;
     }
+
+    fn collect_streaming_states<'a>(&'a self, out: &mut Vec<&'a MlxArray>) {
+        if let Some(caches) = &self.cache {
+            for (k, v) in caches {
+                out.push(k);
+                out.push(v);
+            }
+        }
+    }
+
+    fn collect_weights<'a>(&'a self, out: &mut Vec<&'a MlxArray>) {
+        out.push(&self.freqs_cos);
+        out.push(&self.freqs_sin);
+        for layer in &self.layers {
+            layer.collect_weights(out);
+        }
+    }
 }
 
-/// Single codebook vector quantizer (`in_proj`, `out_proj`, `codebook`).
+/// Single codebook vector quantizer (`in_proj`, `out_proj`, `codebook`, pre-normalized encode tables)
+/// operating natively in NLC `[B, T, C]` layout.
 #[derive(Debug, Clone)]
 struct VectorQuantize {
     codebook_size: i32,
     in_proj: PointwiseConv1d,
     out_proj: PointwiseConv1d,
     codebook: MlxArray, // [codebook_size, codebook_dim]
+    /// Precomputed transposed L2-normalized codebook `[codebook_dim, codebook_size]` (Float32).
+    cb_norm_t: MlxArray,
+    /// Precomputed squared norms of `cb_norm` `[1, codebook_size]` (Float32).
+    cb_sq_t: MlxArray,
 }
 
 impl VectorQuantize {
+    fn from_parts(
+        codebook_size: i32,
+        in_proj: PointwiseConv1d,
+        out_proj: PointwiseConv1d,
+        codebook: MlxArray,
+    ) -> Result<Self, MlxError> {
+        let cb_f32 = if codebook.dtype() == Dtype::Float32 {
+            codebook.clone()
+        } else {
+            codebook.astype(Dtype::Float32)?
+        };
+        let eps = MlxArray::from_f32(1e-12);
+        let cb_norm_den = ops::maximum(&cb_f32.square()?.sum_axis(1, true)?.sqrt()?, &eps)?;
+        let cb_norm = cb_f32.div(&cb_norm_den)?;
+        let cb_norm_t = cb_norm.transpose()?.contiguous()?;
+        let cb_sq_t = cb_norm.square()?.sum_axis(1, true)?.transpose()?.contiguous()?;
+        Ok(Self {
+            codebook_size,
+            in_proj,
+            out_proj,
+            codebook,
+            cb_norm_t,
+            cb_sq_t,
+        })
+    }
+
     fn load(
         loader: &SafetensorsLoader,
         prefix: &str,
@@ -826,50 +1066,41 @@ impl VectorQuantize {
         let in_proj = PointwiseConv1d::load(loader, &format!("{prefix}.in_proj"))?;
         let out_proj = PointwiseConv1d::load(loader, &format!("{prefix}.out_proj"))?;
         let codebook = loader.load_tensor(&format!("{prefix}.codebook.weight"))?;
-        Ok(Self {
-            codebook_size,
-            in_proj,
-            out_proj,
-            codebook,
-        })
+        Self::from_parts(codebook_size, in_proj, out_proj, codebook)
     }
 
-    /// Looks up codes `[B, T]` -> `[B, codebook_dim, T]`.
+    /// Looks up codes `[B, T]` -> native NLC `[B, T, codebook_dim]` (zero transposes).
     fn decode_code(&self, embed_id: &MlxArray) -> Result<MlxArray, MlxError> {
-        ops::take_axis(&self.codebook, embed_id, 0)?.transpose_axes(&[0, 2, 1])
+        ops::take_axis(&self.codebook, embed_id, 0)
     }
 
-    /// Decodes codes `[B, T]` through codebook + `out_proj` -> `[B, input_dim, T]`.
+    /// Decodes codes `[B, T]` through codebook + GEMM `out_proj` -> native NLC `[B, T, input_dim]`.
     fn decode_and_project(&self, embed_id: &MlxArray) -> Result<MlxArray, MlxError> {
         let z_p = self.decode_code(embed_id)?;
         self.out_proj.forward(&z_p)
     }
 
-    /// Quantizes `z: [B, input_dim, T]` -> `(z_q: [B, input_dim, T], indices: [B, T])`.
-    fn encode(&self, z: &MlxArray) -> Result<(MlxArray, MlxArray), MlxError> {
-        let z_e = self.in_proj.forward(z)?; // [B, D, T]
+    /// Quantizes NLC `z: [B, T, input_dim]` -> `(z_q: [B, T, input_dim], indices: [B, T])`.
+    fn encode(&self, z_nlc: &MlxArray) -> Result<(MlxArray, MlxArray), MlxError> {
+        let z_e = self.in_proj.forward(z_nlc)?; // [B, T, D]
         let shape = z_e.shape();
-        let (b, d, t) = (shape[0], shape[1], shape[2]);
+        let (b, t, d) = (shape[0], shape[1], shape[2]);
 
-        let encodings = z_e
-            .transpose_axes(&[0, 2, 1])?
-            .reshape(&[b * t, d])?
-            .astype(Dtype::Float32)?;
-        let cb = self.codebook.astype(Dtype::Float32)?;
+        let encodings = if z_e.dtype() == Dtype::Float32 {
+            z_e.reshape(&[b * t, d])?
+        } else {
+            z_e.reshape(&[b * t, d])?.astype(Dtype::Float32)?
+        };
         let eps = MlxArray::from_f32(1e-12);
 
         let enc_norm_den = ops::maximum(&encodings.square()?.sum_axis(1, true)?.sqrt()?, &eps)?;
         let enc_norm = encodings.div(&enc_norm_den)?;
 
-        let cb_norm_den = ops::maximum(&cb.square()?.sum_axis(1, true)?.sqrt()?, &eps)?;
-        let cb_norm = cb.div(&cb_norm_den)?;
-
         let enc_sq = enc_norm.square()?.sum_axis(1, true)?;
-        let cb_sq_t = cb_norm.square()?.sum_axis(1, true)?.transpose()?;
         let cross = enc_norm
-            .matmul(&cb_norm.transpose()?)?
+            .matmul(&self.cb_norm_t)?
             .mul(&MlxArray::from_f32(2.0))?;
-        let dist = enc_sq.sub(&cross)?.add(&cb_sq_t)?;
+        let dist = enc_sq.sub(&cross)?.add(&self.cb_sq_t)?;
         let indices = ops::argmax_axis(&dist.neg()?, 1, false)?
             .reshape(&[b, t])?
             .astype(Dtype::Int32)?;
@@ -882,10 +1113,13 @@ impl VectorQuantize {
     fn collect_weights<'a>(&'a self, out: &mut Vec<&'a MlxArray>) {
         self.in_proj.collect_weights(out);
         self.out_proj.collect_weights(out);
+        out.push(&self.cb_norm_t);
+        out.push(&self.cb_sq_t);
     }
 }
 
-/// Downsample + 1 semantic VQ + 9 residual VQs + Upsample + pre/post windowed transformers.
+/// Downsample + 1 semantic VQ + 9 residual VQs + Upsample + pre/post windowed transformers
+/// operating natively in NLC `[B, L, C]` layout.
 #[derive(Debug, Clone)]
 struct DownsampleRvq {
     semantic_quantizer: VectorQuantize,
@@ -968,14 +1202,14 @@ impl DownsampleRvq {
         })
     }
 
-    /// Encodes encoder latents `[B, 1024, L]` -> discrete codes `[B, 10, L/4]`.
-    fn encode(&self, z_in: &MlxArray) -> Result<MlxArray, MlxError> {
-        let mut z = z_in.clone();
+    /// Encodes NLC encoder latents `[B, L, 1024]` -> discrete codes `[B, 10, L/4]`.
+    fn encode(&self, z_in_nlc: &MlxArray) -> Result<MlxArray, MlxError> {
+        let mut z = z_in_nlc.clone();
         for (conv, cnext) in &self.downsample {
             z = conv.forward(&z)?;
             z = cnext.forward(&z)?;
         }
-        z = self.pre_module.forward(&z)?;
+        z = self.pre_module.forward_nlc(&z)?;
 
         let (sem_z, sem_codes) = self.semantic_quantizer.encode(&z)?;
         let mut residual = z.sub(&sem_z)?;
@@ -992,7 +1226,7 @@ impl DownsampleRvq {
         ops::stack(&refs, 1) // [B, 10, T_frames]
     }
 
-    /// Converts discrete codes `[B, num_codebooks, L]` -> summed quantized latents `[B, 1024, L]`.
+    /// Converts discrete codes `[B, num_codebooks, L]` -> summed NLC latents `[B, L, 1024]`.
     fn codes_to_latents(&self, indices: &MlxArray) -> Result<MlxArray, MlxError> {
         let zero = MlxArray::from_i32(0);
         let sem_max = MlxArray::from_i32(self.semantic_quantizer.codebook_size - 1);
@@ -1022,10 +1256,10 @@ impl DownsampleRvq {
         Ok(z_q)
     }
 
-    /// Offline decode: `[B, 10, T]` -> `[B, 1024, T * 4]`.
+    /// Offline decode: `[B, 10, T]` -> native NLC `[B, T * 4, 1024]`.
     fn decode(&self, indices: &MlxArray) -> Result<MlxArray, MlxError> {
         let latents = self.codes_to_latents(indices)?;
-        let mut z = self.post_module.forward(&latents)?;
+        let mut z = self.post_module.forward_nlc(&latents)?;
         for (tconv, cnext) in &self.upsample {
             z = tconv.forward(&z)?;
             z = cnext.forward(&z)?;
@@ -1033,10 +1267,10 @@ impl DownsampleRvq {
         Ok(z)
     }
 
-    /// Streaming decode step: `[B, 10, new_frames]` -> `[B, 1024, new_frames * 4]`.
+    /// Streaming decode step: `[B, 10, new_frames]` -> native NLC `[B, new_frames * 4, 1024]`.
     fn decode_step(&mut self, indices: &MlxArray) -> Result<MlxArray, MlxError> {
         let latents = self.codes_to_latents(indices)?;
-        let mut z = self.post_module.step(&latents)?;
+        let mut z = self.post_module.step_nlc(&latents)?;
         for (tconv, cnext) in &mut self.upsample {
             z = tconv.step(&z)?;
             z = cnext.step(&z)?;
@@ -1049,6 +1283,14 @@ impl DownsampleRvq {
         for (tconv, cnext) in &mut self.upsample {
             tconv.reset_state();
             cnext.reset_state();
+        }
+    }
+
+    fn collect_streaming_states<'a>(&'a self, out: &mut Vec<&'a MlxArray>) {
+        self.post_module.collect_streaming_states(out);
+        for (tconv, cnext) in &self.upsample {
+            tconv.collect_streaming_states(out);
+            cnext.collect_streaming_states(out);
         }
     }
 
@@ -1065,10 +1307,13 @@ impl DownsampleRvq {
             tc.collect_weights(out);
             cn.collect_weights(out);
         }
+        self.pre_module.collect_weights(out);
+        self.post_module.collect_weights(out);
     }
 }
 
-/// Causal dilated residual unit (`Snake -> k=7 dilated conv -> Snake -> k=1 conv + skip`).
+/// Causal dilated residual unit in native NLC `[B, L, C]` layout:
+/// `fused_snake1d -> k=7 dilated conv -> fused_snake1d -> k=1 GEMM + skip`.
 #[derive(Debug, Clone)]
 struct ResidualUnit {
     snake1: Snake1d,
@@ -1087,31 +1332,36 @@ impl ResidualUnit {
         })
     }
 
-    fn forward(&self, x: &MlxArray) -> Result<MlxArray, MlxError> {
-        let mut y = self.snake1.forward(x)?;
+    fn forward(&self, x_nlc: &MlxArray) -> Result<MlxArray, MlxError> {
+        let mut y = self.snake1.forward(x_nlc)?;
         y = self.conv1.forward(&y)?;
         y = self.snake2.forward(&y)?;
         y = self.conv2.forward(&y)?;
-        let pad = x.dim(2) - y.dim(2);
+        let pad = x_nlc.dim(1) - y.dim(1);
         let skip = if pad > 0 {
-            x.slice_axis(2, 0, x.dim(2) - pad)?
+            x_nlc.slice_axis(1, 0, x_nlc.dim(1) - pad)?
         } else {
-            x.clone()
+            x_nlc.clone()
         };
         skip.add(&y)
     }
 
-    fn step(&mut self, x: &MlxArray) -> Result<MlxArray, MlxError> {
-        let mut y = self.snake1.forward(x)?;
+    fn step(&mut self, x_nlc: &MlxArray) -> Result<MlxArray, MlxError> {
+        let mut y = self.snake1.forward(x_nlc)?;
         y = self.conv1.step(&y)?;
         y = self.snake2.forward(&y)?;
         y = self.conv2.step(&y)?;
-        x.add(&y)
+        x_nlc.add(&y)
     }
 
     fn reset_state(&mut self) {
         self.conv1.reset_state();
         self.conv2.reset_state();
+    }
+
+    fn collect_streaming_states<'a>(&'a self, out: &mut Vec<&'a MlxArray>) {
+        self.conv1.collect_streaming_states(out);
+        self.conv2.collect_streaming_states(out);
     }
 
     fn collect_weights<'a>(&'a self, out: &mut Vec<&'a MlxArray>) {
@@ -1170,14 +1420,14 @@ impl EncoderBlock {
         })
     }
 
-    fn forward(&self, x: &MlxArray) -> Result<MlxArray, MlxError> {
-        let mut h = self.res1.forward(x)?;
+    fn forward(&self, x_nlc: &MlxArray) -> Result<MlxArray, MlxError> {
+        let mut h = self.res1.forward(x_nlc)?;
         h = self.res2.forward(&h)?;
         h = self.res3.forward(&h)?;
         h = self.snake.forward(&h)?;
         h = self.downsample.forward(&h)?;
         if let Some(tf) = &self.transformer {
-            h = tf.forward(&h)?;
+            h = tf.forward_nlc(&h)?;
         }
         Ok(h)
     }
@@ -1188,6 +1438,9 @@ impl EncoderBlock {
         self.res3.collect_weights(out);
         self.snake.collect_weights(out);
         self.downsample.collect_weights(out);
+        if let Some(tf) = &self.transformer {
+            tf.collect_weights(out);
+        }
     }
 }
 
@@ -1223,8 +1476,8 @@ impl DacEncoder {
         })
     }
 
-    fn forward(&self, x: &MlxArray) -> Result<MlxArray, MlxError> {
-        let mut h = self.in_conv.forward(x)?;
+    fn forward(&self, x_nlc: &MlxArray) -> Result<MlxArray, MlxError> {
+        let mut h = self.in_conv.forward(x_nlc)?;
         for b in &self.blocks {
             h = b.forward(&h)?;
         }
@@ -1267,16 +1520,16 @@ impl DecoderBlock {
         })
     }
 
-    fn forward(&self, x: &MlxArray) -> Result<MlxArray, MlxError> {
-        let mut h = self.snake.forward(x)?;
+    fn forward(&self, x_nlc: &MlxArray) -> Result<MlxArray, MlxError> {
+        let mut h = self.snake.forward(x_nlc)?;
         h = self.upsample.forward(&h)?;
         h = self.res1.forward(&h)?;
         h = self.res2.forward(&h)?;
         self.res3.forward(&h)
     }
 
-    fn step(&mut self, x: &MlxArray) -> Result<MlxArray, MlxError> {
-        let mut h = self.snake.forward(x)?;
+    fn step(&mut self, x_nlc: &MlxArray) -> Result<MlxArray, MlxError> {
+        let mut h = self.snake.forward(x_nlc)?;
         h = self.upsample.step(&h)?;
         h = self.res1.step(&h)?;
         h = self.res2.step(&h)?;
@@ -1288,6 +1541,13 @@ impl DecoderBlock {
         self.res1.reset_state();
         self.res2.reset_state();
         self.res3.reset_state();
+    }
+
+    fn collect_streaming_states<'a>(&'a self, out: &mut Vec<&'a MlxArray>) {
+        self.upsample.collect_streaming_states(out);
+        self.res1.collect_streaming_states(out);
+        self.res2.collect_streaming_states(out);
+        self.res3.collect_streaming_states(out);
     }
 
     fn collect_weights<'a>(&'a self, out: &mut Vec<&'a MlxArray>) {
@@ -1329,8 +1589,8 @@ impl DacDecoder {
         })
     }
 
-    fn forward(&self, x: &MlxArray) -> Result<MlxArray, MlxError> {
-        let mut h = self.in_conv.forward(x)?;
+    fn forward(&self, x_nlc: &MlxArray) -> Result<MlxArray, MlxError> {
+        let mut h = self.in_conv.forward(x_nlc)?;
         for b in &self.blocks {
             h = b.forward(&h)?;
         }
@@ -1339,8 +1599,8 @@ impl DacDecoder {
         ops::tanh(&h)
     }
 
-    fn step(&mut self, x: &MlxArray) -> Result<MlxArray, MlxError> {
-        let mut h = self.in_conv.step(x)?;
+    fn step(&mut self, x_nlc: &MlxArray) -> Result<MlxArray, MlxError> {
+        let mut h = self.in_conv.step(x_nlc)?;
         for b in &mut self.blocks {
             h = b.step(&h)?;
         }
@@ -1355,6 +1615,14 @@ impl DacDecoder {
             b.reset_state();
         }
         self.out_conv.reset_state();
+    }
+
+    fn collect_streaming_states<'a>(&'a self, out: &mut Vec<&'a MlxArray>) {
+        self.in_conv.collect_streaming_states(out);
+        for b in &self.blocks {
+            b.collect_streaming_states(out);
+        }
+        self.out_conv.collect_streaming_states(out);
     }
 
     fn collect_weights<'a>(&'a self, out: &mut Vec<&'a MlxArray>) {
@@ -1401,7 +1669,9 @@ impl FishS1Dac {
         } else {
             SafetensorsLoader::open(model_dir)?
         };
-        Self::load(&loader)
+        let dac = Self::load(&loader)?;
+        loader.advise_dontneed();
+        Ok(dac)
     }
 
     /// Loads Fish S1 DAC weights from an opened [`SafetensorsLoader`].
@@ -1432,6 +1702,11 @@ impl FishS1Dac {
         Ok(())
     }
 
+    fn collect_streaming_states<'a>(&'a self, out: &mut Vec<&'a MlxArray>) {
+        self.quantizer.collect_streaming_states(out);
+        self.decoder.collect_streaming_states(out);
+    }
+
     /// Encodes mono `f32` audio samples at `44100 Hz` into discrete codes `[10, frames]` (Int32).
     ///
     /// Enforces [`MAX_REF_AUDIO_SAMPLES`] (`<= 30 s @ 44.1 kHz`) so the first 64-channel F32
@@ -1446,15 +1721,16 @@ impl FishS1Dac {
         padded.extend_from_slice(mono_samples);
         padded.resize(padded_len, 0.0);
 
-        let audio = MlxArray::from_slice_f32(&padded, &[1, 1, padded_len as i32])?;
-        let z = self.encoder.forward(&audio)?;
+        // Native NLC `[1, padded_len, 1]` input directly into encoder (zero transpose).
+        let audio_nlc = MlxArray::from_slice_f32(&padded, &[1, padded_len as i32, 1])?;
+        let z = self.encoder.forward(&audio_nlc)?;
         let codes_3d = self.quantizer.encode(&z)?; // [1, 10, T_frames]
         let codes = codes_3d
             .squeeze_axis(0)?
             .slice_axis(1, 0, num_frames as i32)?
             .astype(Dtype::Int32)?;
         codes.eval()?;
-        let _ = rumlx_mlx::clear_cache();
+        let _ = safe_clear_cache();
         Ok(codes)
     }
 
@@ -1477,11 +1753,32 @@ impl FishS1Dac {
             }
         };
         let z = self.quantizer.decode_step(&indices_3d)?;
-        self.decoder.step(&z)
+        let wave_nlc = self.decoder.step(&z)?; // [B, L, 1]
+        let b = wave_nlc.dim(0);
+        let l = wave_nlc.dim(1);
+        wave_nlc.reshape(&[b, 1, l])
+    }
+
+    /// Submits a single bounded chunk of acoustic frames (`frames.len() <= DECODE_FRAMES`)
+    /// asynchronously via `async_eval`, jointly scheduling BOTH the flat waveform output AND all
+    /// contiguous streaming state slices so the GPU overlaps DAC decode with frame generation.
+    pub(crate) fn streaming_step_frames_async(
+        &mut self,
+        frames: &[MlxArray],
+    ) -> Result<MlxArray, MlxError> {
+        let refs: Vec<&MlxArray> = frames.iter().collect();
+        let stacked = ops::stack(&refs, 1)?.expand_dims(0)?; // [1, 10, L]
+        let wave = self.streaming_step(&stacked)?; // [1, 1, L * 2048]
+        let flat = wave.reshape(&[-1])?;
+        let mut to_eval: Vec<&MlxArray> = vec![&flat];
+        self.collect_streaming_states(&mut to_eval);
+        async_eval(&to_eval)?;
+        Ok(flat)
     }
 
     /// Decodes a sequence of per-frame code vectors (`[10]` Int32 each) in bounded `chunk_frames`
-    /// pieces (default `DECODE_FRAMES = 64`), evaluating piece-by-piece so peak working set stays ~4 GiB.
+    /// pieces (default `DECODE_FRAMES = 64`), jointly evaluating each chunk's audio output and
+    /// compact contiguous streaming states so peak working set stays ~4 GiB.
     pub fn decode_frames_chunked(
         &mut self,
         frames: &[MlxArray],
@@ -1497,7 +1794,11 @@ impl FishS1Dac {
             let stacked = ops::stack(&refs, 1)?.expand_dims(0)?; // [1, 10, L]
             let wave = self.streaming_step(&stacked)?; // [1, 1, L * 2048]
             let flat = wave.reshape(&[-1])?;
-            flat.eval()?;
+            // P0 #2 fix: evaluate `flat` + all contiguous streaming state buffers in ONE eval(),
+            // releasing the full 64-frame activation graph before the next chunk runs.
+            let mut to_eval: Vec<&MlxArray> = vec![&flat];
+            self.collect_streaming_states(&mut to_eval);
+            eval(&to_eval)?;
             let samples = flat.to_vec_f32()?;
             pcm.extend_from_slice(&samples);
         }
@@ -1516,7 +1817,10 @@ impl FishS1Dac {
             }
         };
         let z = self.quantizer.decode(&indices_3d)?;
-        self.decoder.forward(&z)
+        let wave_nlc = self.decoder.forward(&z)?; // [B, L, 1]
+        let b = wave_nlc.dim(0);
+        let l = wave_nlc.dim(1);
+        wave_nlc.reshape(&[b, 1, l])
     }
 
     /// Convenience helper decoding with the canonical `DECODE_FRAMES = 64` chunk size.
@@ -1550,34 +1854,35 @@ mod tests {
     fn test_causal_conv_and_transpose_streaming_matches_offline() {
         init_mlx();
 
-        // 1. CausalConv1d with dilation=3, k=7: chunked step() must match full forward()
+        // 1. CausalConv1d (NLC) with dilation=3, k=7: chunked step() must match full forward()
+        //    and keep contiguous compact buffer state (P0 #2).
         let w_conv = ops::random_normal(&[8, 7, 8], Dtype::Float32, 0.0, 0.2, None).unwrap();
         let b_conv = ops::random_normal(&[8], Dtype::Float32, 0.0, 0.1, None).unwrap();
-        let mut conv = CausalConv1d {
-            weight_mlx: w_conv,
-            bias: Some(b_conv),
-            stride: 1,
-            dilation: 3,
-            groups: 1,
-            eff_kernel: (7 - 1) * 3 + 1,
-            padding: (7 - 1) * 3,
-            buffer: None,
-        };
-        let x = ops::random_normal(&[1, 8, 25], Dtype::Float32, 0.0, 1.0, None).unwrap();
+        let mut conv = CausalConv1d::from_folded(w_conv, Some(b_conv), 7, 1, 3, 1).unwrap();
+        let x = ops::random_normal(&[1, 25, 8], Dtype::Float32, 0.0, 1.0, None).unwrap();
         let full = conv.forward(&x).unwrap();
         let mut streamed_chunks = Vec::new();
         for &(start, end) in &[(0, 5), (5, 13), (13, 25)] {
-            let chunk = x.slice_axis(2, start, end).unwrap();
-            streamed_chunks.push(conv.step(&chunk).unwrap());
+            let chunk = x.slice_axis(1, start, end).unwrap();
+            let out = conv.step(&chunk).unwrap();
+            let mut states = vec![&out];
+            conv.collect_streaming_states(&mut states);
+            eval(&states).unwrap();
+            let buf = conv.buffer.as_ref().unwrap();
+            assert!(buf.is_row_contiguous().unwrap());
+            assert_eq!(buf.shape(), vec![1, conv.padding, 8]);
+            assert_eq!(buf.nbytes(), (conv.padding as usize) * 8 * 4);
+            streamed_chunks.push(out);
         }
         let refs: Vec<&MlxArray> = streamed_chunks.iter().collect();
-        let streamed = ops::concatenate(&refs, 2).unwrap();
+        let streamed = ops::concatenate(&refs, 1).unwrap();
         assert!(
             max_diff(&full, &streamed) < 1e-4,
             "CausalConv1d streaming diverged from offline"
         );
 
-        // 2. CausalConvTranspose1d with stride=8, k=16, bias: overlap-add step() must match forward()
+        // 2. CausalConvTranspose1d (NLC) with stride=8, k=16, bias: overlap-add step() must match forward()
+        //    and keep contiguous compact overlap state (P0 #2).
         let w_t = ops::random_normal(&[4, 16, 8], Dtype::Float32, 0.0, 0.2, None).unwrap();
         let b_t = ops::random_normal(&[4], Dtype::Float32, 0.0, 0.5, None).unwrap();
         let mut tconv = CausalConvTranspose1d {
@@ -1589,15 +1894,23 @@ mod tests {
             groups: 1,
             overlap: None,
         };
-        let x_t = ops::random_normal(&[1, 8, 10], Dtype::Float32, 0.0, 1.0, None).unwrap();
+        let x_t = ops::random_normal(&[1, 10, 8], Dtype::Float32, 0.0, 1.0, None).unwrap();
         let full_t = tconv.forward(&x_t).unwrap();
         let mut t_chunks = Vec::new();
         for &(start, end) in &[(0, 3), (3, 7), (7, 10)] {
-            let chunk = x_t.slice_axis(2, start, end).unwrap();
-            t_chunks.push(tconv.step(&chunk).unwrap());
+            let chunk = x_t.slice_axis(1, start, end).unwrap();
+            let out = tconv.step(&chunk).unwrap();
+            let mut states = vec![&out];
+            tconv.collect_streaming_states(&mut states);
+            eval(&states).unwrap();
+            let ov = tconv.overlap.as_ref().unwrap();
+            assert!(ov.is_row_contiguous().unwrap());
+            assert_eq!(ov.shape(), vec![1, 8, 4]);
+            assert_eq!(ov.nbytes(), 8 * 4 * 4);
+            t_chunks.push(out);
         }
         let t_refs: Vec<&MlxArray> = t_chunks.iter().collect();
-        let streamed_t = ops::concatenate(&t_refs, 2).unwrap();
+        let streamed_t = ops::concatenate(&t_refs, 1).unwrap();
         assert!(
             max_diff(&full_t, &streamed_t) < 1e-4,
             "CausalConvTranspose1d streaming overlap-add diverged from offline"
@@ -1605,7 +1918,7 @@ mod tests {
     }
 
     #[test]
-    fn test_window_limited_transformer_streaming_matches_offline() {
+    fn test_window_limited_transformer_streaming_matches_offline_and_contiguous_cache() {
         init_mlx();
 
         let dim = 32;
@@ -1622,11 +1935,12 @@ mod tests {
                 head_dim,
                 scale: (head_dim as f32).powf(-0.5),
             },
-            feed_forward: DacFeedForward {
-                w1: Linear::new(dim, 64, false).unwrap(),
-                w2: Linear::new(64, dim, false).unwrap(),
-                w3: Linear::new(dim, 64, false).unwrap(),
-            },
+            feed_forward: DacFeedForward::from_split(
+                Linear::new(dim, 64, false).unwrap(),
+                Linear::new(64, dim, false).unwrap(),
+                Linear::new(dim, 64, false).unwrap(),
+            )
+            .unwrap(),
             attention_norm: RmsNorm::new(dim as usize, RmsNormConfig::fish_drama3_f32(1e-5))
                 .unwrap(),
             ffn_norm: RmsNorm::new(dim as usize, RmsNormConfig::fish_drama3_f32(1e-5)).unwrap(),
@@ -1634,10 +1948,12 @@ mod tests {
             ffn_layer_scale: MlxArray::full(&[dim], 0.1, Dtype::Float32).unwrap(),
         };
 
+        let (freqs_cos, freqs_sin) = precompute_freqs_cos_sin(block_size, head_dim, 10_000.0).unwrap();
         let mut tf = WindowLimitedTransformer {
             layers: vec![block],
             norm: RmsNorm::new(dim as usize, RmsNormConfig::fish_drama3_f32(1e-5)).unwrap(),
-            freqs_cis: precompute_freqs_cis(block_size, head_dim, 10_000.0).unwrap(),
+            freqs_cos,
+            freqs_sin,
             window_size,
             block_size,
             head_dim,
@@ -1646,13 +1962,23 @@ mod tests {
         };
 
         // Sequence length 15 > window_size (6) exercises cache eviction & window masking
-        let x = ops::random_normal(&[1, dim, 15], Dtype::Float32, 0.0, 0.5, None).unwrap();
-        let full = tf.forward(&x).unwrap();
+        let x_ncl = ops::random_normal(&[1, dim, 15], Dtype::Float32, 0.0, 0.5, None).unwrap();
+        let full = tf.forward(&x_ncl).unwrap();
 
         let mut chunks = Vec::new();
         for &(start, end) in &[(0, 4), (4, 9), (9, 15)] {
-            let c = x.slice_axis(2, start, end).unwrap();
-            chunks.push(tf.step(&c).unwrap());
+            let c = x_ncl.slice_axis(2, start, end).unwrap();
+            let out = tf.step(&c).unwrap();
+            let mut states = vec![&out];
+            tf.collect_streaming_states(&mut states);
+            eval(&states).unwrap();
+            for (k, v) in tf.cache.as_ref().unwrap() {
+                assert!(k.is_row_contiguous().unwrap());
+                assert!(v.is_row_contiguous().unwrap());
+                assert!(k.dim(1) < window_size);
+                assert!(v.dim(1) < window_size);
+            }
+            chunks.push(out);
         }
         let refs: Vec<&MlxArray> = chunks.iter().collect();
         let streamed = ops::concatenate(&refs, 2).unwrap();
@@ -1660,6 +1986,142 @@ mod tests {
             max_diff(&full, &streamed) < 1e-4,
             "WindowLimitedTransformer streaming diverged from offline"
         );
+    }
+
+    #[test]
+    fn test_nlc_fused_snake1d_and_pointwise_gemm_parity() {
+        init_mlx();
+
+        // 1. Snake1d NLC `fused_snake1d` vs reference NCL 5-op formula (< 1e-4)
+        let x_ncl = ops::random_normal(&[1, 32, 128], Dtype::Float32, 0.0, 2.0, None).unwrap();
+        let alpha_ncl = ops::random_normal(&[1, 32, 1], Dtype::Float32, 1.5, 0.4, None)
+            .unwrap()
+            .abs()
+            .unwrap()
+            .add(&MlxArray::from_f32(0.1))
+            .unwrap();
+        let ref_inv = ops::reciprocal(&alpha_ncl.add(&MlxArray::from_f32(1e-9)).unwrap()).unwrap();
+        let ref_sin2 = ops::sin(&alpha_ncl.mul(&x_ncl).unwrap())
+            .unwrap()
+            .square()
+            .unwrap();
+        let ref_ncl = x_ncl.add(&ref_inv.mul(&ref_sin2).unwrap()).unwrap();
+
+        let snake = Snake1d::from_alpha(alpha_ncl).unwrap();
+        let x_nlc = x_ncl.swapaxes(1, 2).unwrap().contiguous().unwrap();
+        let got_nlc = snake.forward(&x_nlc).unwrap();
+        let got_ncl = got_nlc.swapaxes(1, 2).unwrap();
+        let diff_snake = max_diff(&ref_ncl, &got_ncl);
+        assert!(
+            diff_snake < 1e-4,
+            "fused_snake1d NLC diverged from reference: max_diff={diff_snake}"
+        );
+
+        // 2. PointwiseConv1d GEMM vs conv1d(k=1) reference (< 1e-4)
+        let w_k1 = ops::random_normal(&[24, 1, 16], Dtype::Float32, 0.0, 0.3, None).unwrap();
+        let b_k1 = ops::random_normal(&[24], Dtype::Float32, 0.0, 0.2, None).unwrap();
+        let x_pw = ops::random_normal(&[2, 37, 16], Dtype::Float32, 0.0, 1.0, None).unwrap();
+        let ref_pw = ops::conv1d(&x_pw, &w_k1, 1, 0, 1, 1)
+            .unwrap()
+            .add(&b_k1)
+            .unwrap();
+        let pw = PointwiseConv1d::from_folded_conv_weight(w_k1.clone(), Some(b_k1.clone())).unwrap();
+        let got_pw = pw.forward(&x_pw).unwrap();
+        let diff_pw = max_diff(&ref_pw, &got_pw);
+        assert!(
+            diff_pw < 1e-4,
+            "PointwiseConv1d GEMM diverged from conv1d(k=1): max_diff={diff_pw}"
+        );
+
+        // 3. CausalConv1d k=1 GEMM fast path vs conv1d(k=1) reference (< 1e-4)
+        let c1 = CausalConv1d::from_folded(w_k1, Some(b_k1), 1, 1, 1, 1).unwrap();
+        assert!(c1.weight_k1_t.is_some());
+        let got_c1 = c1.forward(&x_pw).unwrap();
+        let diff_c1 = max_diff(&ref_pw, &got_c1);
+        assert!(
+            diff_c1 < 1e-4,
+            "CausalConv1d k=1 GEMM diverged from conv1d(k=1): max_diff={diff_c1}"
+        );
+
+        // 4. Streaming state slice isolation: dropping huge parent chunk leaves buffer small & detached
+        let w_big = ops::random_normal(&[16, 7, 16], Dtype::Float32, 0.0, 0.1, None).unwrap();
+        let mut big_conv = CausalConv1d::from_folded(w_big, None, 7, 1, 9, 1).unwrap();
+        let big_in = ops::random_normal(&[1, 16_384, 16], Dtype::Float32, 0.0, 1.0, None).unwrap();
+        big_in.eval().unwrap();
+        let big_ptr = big_in.data_ptr().unwrap();
+        let big_out = big_conv.step(&big_in).unwrap();
+        let mut states = vec![&big_out];
+        big_conv.collect_streaming_states(&mut states);
+        eval(&states).unwrap();
+        let buf = big_conv.buffer.as_ref().unwrap();
+        assert!(buf.is_row_contiguous().unwrap());
+        assert_eq!(buf.shape(), vec![1, 54, 16]);
+        assert_ne!(
+            buf.data_ptr().unwrap(),
+            big_ptr,
+            "contiguous streaming buffer must not alias parent chunk buffer"
+        );
+
+        // 5. DAC RoPE Metal kernel matches reference complex rotation on BF16-rounded freqs_cis
+        let x_rope = ops::random_normal(&[2, 11, 4, 16], Dtype::Float32, 0.0, 1.0, None).unwrap();
+        let (cos_raw, sin_raw) = precompute_freqs_cos_sin(16, 16, 10_000.0).unwrap();
+        // Simulate BF16-quantized checkpoint freqs_cis stored in F32
+        let freqs_cis_bf16_in_f32 = ops::stack(&[&cos_raw, &sin_raw], -1)
+            .unwrap()
+            .astype(Dtype::BFloat16)
+            .unwrap()
+            .astype(Dtype::Float32)
+            .unwrap();
+        let (f_cos, f_sin) = split_freqs_cis(&freqs_cis_bf16_in_f32).unwrap();
+        let f_cos_sl = f_cos.slice_axis(0, 3, 14).unwrap();
+        let f_sin_sl = f_sin.slice_axis(0, 3, 14).unwrap();
+        let got_rope = compiled_apply_rotary_emb(&x_rope, &f_cos_sl, &f_sin_sl).unwrap();
+
+        let x_p = x_rope.reshape(&[2, 11, 4, 8, 2]).unwrap();
+        let x0 = x_p.slice_axis(-1, 0, 1).unwrap().squeeze_axis(-1).unwrap();
+        let x1 = x_p.slice_axis(-1, 1, 2).unwrap().squeeze_axis(-1).unwrap();
+        let fc4 = f_cos_sl.reshape(&[1, 11, 1, 8]).unwrap();
+        let fs4 = f_sin_sl.reshape(&[1, 11, 1, 8]).unwrap();
+        let o0 = x0
+            .mul(&fc4)
+            .unwrap()
+            .sub(&x1.mul(&fs4).unwrap())
+            .unwrap();
+        let o1 = x1
+            .mul(&fc4)
+            .unwrap()
+            .add(&x0.mul(&fs4).unwrap())
+            .unwrap();
+        let ref_rope = ops::stack(&[&o0, &o1], -1)
+            .unwrap()
+            .reshape(&[2, 11, 4, 16])
+            .unwrap();
+        assert!(
+            max_diff(&ref_rope, &got_rope) < 1e-5,
+            "DAC RoPE kernel diverged from reference"
+        );
+
+        // 6. VectorQuantize precomputed cb_norm_t/cb_sq_t + NLC encode/decode parity
+        let in_w = ops::random_normal(&[8, 1, 16], Dtype::Float32, 0.0, 0.25, None).unwrap();
+        let out_w = ops::random_normal(&[16, 1, 8], Dtype::Float32, 0.0, 0.25, None).unwrap();
+        let cb = ops::random_normal(&[32, 8], Dtype::Float32, 0.0, 1.0, None).unwrap();
+        let vq = VectorQuantize::from_parts(
+            32,
+            PointwiseConv1d::from_folded_conv_weight(in_w, None).unwrap(),
+            PointwiseConv1d::from_folded_conv_weight(out_w, None).unwrap(),
+            cb,
+        )
+        .unwrap();
+        let mut w_list = Vec::new();
+        vq.collect_weights(&mut w_list);
+        assert!(w_list.len() >= 4, "VectorQuantize must collect precomputed cb_norm_t & cb_sq_t");
+        eval(&w_list).unwrap();
+        let z_nlc = ops::random_normal(&[1, 9, 16], Dtype::Float32, 0.0, 1.0, None).unwrap();
+        let (zq, idx) = vq.encode(&z_nlc).unwrap();
+        assert_eq!(zq.shape(), vec![1, 9, 16]);
+        assert_eq!(idx.shape(), vec![1, 9]);
+        let dec = vq.decode_and_project(&idx).unwrap();
+        assert!(max_diff(&zq, &dec) < 1e-5);
     }
 
     #[test]
@@ -1671,8 +2133,11 @@ mod tests {
         );
         // 10-minute reference audio (which previously exploded DAC conv1 to 6.31 GiB) must fail
         assert!(
-            validate_dac_encode_input(10 * 60 * FISH_S1_DAC_SAMPLE_RATE as usize, FISH_S1_DAC_SAMPLE_RATE)
-                .is_err()
+            validate_dac_encode_input(
+                10 * 60 * FISH_S1_DAC_SAMPLE_RATE as usize,
+                FISH_S1_DAC_SAMPLE_RATE
+            )
+            .is_err()
         );
     }
 }

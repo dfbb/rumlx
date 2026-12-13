@@ -9,6 +9,7 @@ pub mod alignment;
 pub mod config;
 pub mod conformer;
 pub mod decoder;
+pub mod mel_gpu;
 pub mod model;
 pub mod server;
 
@@ -24,28 +25,32 @@ use serde_json::Value;
 use tokio::sync::watch;
 
 pub use alignment::{
-    AlignmentHeads, WordAligner, WordBoundaryHead, WordTimestamp, WordTimestampHead, ctc_spans,
-    is_chinese_or_japanese_script, normalize_ctc_piece, normalize_ctc_text, place_word_boundaries,
+    AlignmentHeads, PreparedAlignmentPlan, WordAligner, WordBoundaryHead, WordTimestamp,
+    WordTimestampHead, ctc_spans, is_chinese_or_japanese_script, normalize_ctc_piece,
+    normalize_ctc_text, place_word_boundaries,
 };
 pub use config::{
     ASR_RUNTIME_WORKSPACE_BYTES, AlignmentHeadConfig, AsrError, AsrGraphNodes, CohereAsrConfig,
     DEFAULT_ASR_MAX_IN_FLIGHT, DEFAULT_MAX_AUDIO_MONO_SAMPLES, DEFAULT_MAX_AUDIO_SECS,
-    DecoderConfig, EncoderConfig, ProcessorSettings, SUPPORTED_LANGUAGES,
+    DEFAULT_TRANSCRIPT_MODE, DecoderConfig, EncoderConfig, ProcessorSettings, SUPPORTED_LANGUAGES,
     SUPPORTED_TRANSCRIPT_MODES, build_asr_graph_spec, estimate_cohere_asr_budget,
     max_mono_samples_for_workspace,
 };
 pub use conformer::{
     ConformerConvolution, ConformerEncoder, ConformerEncoderLayer, ConformerSelfAttention,
-    EncoderOutput, Subsampler,
+    EncoderOutput, Subsampler, SwiGluFeedForward,
 };
 pub use decoder::{
-    CohereDecoder, DecoderAttention, DecoderCache, DecoderLayer, DecoderLayerCache,
+    BatchDecoderCache, BatchDecoderLayerCache, CohereDecoder, DecoderAttention, DecoderCache,
+    DecoderLayer, DecoderLayerCache,
 };
+pub use mel_gpu::GpuMelFrontend;
 pub use model::{
-    CohereAsrModel, DEFAULT_ENERGY_WINDOW_SAMPLES, TranscribeOptions, TranscriptSegment,
-    TranscriptionOutput, build_prompt_tokens, decode_and_resample_asr_audio,
-    decode_and_resample_asr_audio_owned, format_prompt_string, join_segment_texts,
-    plan_audio_chunks, validate_language, validate_transcript_mode,
+    CohereAsrModel, DEFAULT_DECODE_SYNC_INTERVAL, DEFAULT_ENERGY_WINDOW_SAMPLES, TranscribeOptions,
+    TranscriptSegment, TranscriptionOutput, build_prompt_tokens, decode_and_resample_asr_audio,
+    decode_and_resample_asr_audio_owned, format_prompt_string, greedy_decode_batch,
+    greedy_decode_single, join_segment_texts, plan_audio_chunks, resolve_decode_batch_size,
+    validate_language, validate_transcript_mode,
 };
 pub use server::{
     AsrBackend, AsrRouterState, AsrServerDefaults, CohereAsrBackend, build_asr_router,

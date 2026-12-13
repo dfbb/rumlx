@@ -5,8 +5,9 @@
 //! - [`VoicePrefixSnapshot`] independently deep-copies **every** Backbone layer cache
 //!   (GatedDeltaNet recurrent+conv state and FullAttn KV cache, at offset `system_rows`) AND
 //!   **all 13** Tower cross-frame [`KvCache`]s (at offset `min(stop, T - 1)` per `drama3.py:271-382`).
-//! - Both capture and restore evaluate and materialize independent MLX buffers so live
-//!   generation mutations never corrupt cached snapshots.
+//! - Both capture and restore directly materialize underlying KV buffers via
+//!   [`KvCache::collect_eval_arrays`] (zero intermediate `Slice` nodes) so live generation
+//!   mutations never corrupt cached snapshots.
 
 use std::num::NonZeroUsize;
 
@@ -46,7 +47,8 @@ pub struct VoicePrefixSnapshot {
 }
 
 impl VoicePrefixSnapshot {
-    /// Captures an isolated deep copy of all Backbone caches and all 13 Tower [`KvCache`]s.
+    /// Captures an isolated deep copy of all Backbone caches and all 13 Tower [`KvCache`]s,
+    /// materializing the underlying KV buffers directly via `collect_eval_arrays`.
     pub fn capture(
         backbone_caches: &[BackboneLayerCache],
         tower_caches: &[KvCache],
@@ -82,26 +84,27 @@ impl VoicePrefixSnapshot {
         }
 
         let mut copied_backbone = Vec::with_capacity(backbone_caches.len());
-        let mut to_eval: Vec<MlxArray> = Vec::new();
         for c in backbone_caches {
-            let dc = c.deep_copy()?;
-            dc.collect_eval_arrays(&mut to_eval)?;
-            copied_backbone.push(dc);
+            copied_backbone.push(c.deep_copy()?);
         }
 
         let mut copied_tower_vec = Vec::with_capacity(TOWER_LAYER_COUNT);
         for c in tower_caches {
-            let dc = c.deep_copy()?;
-            if let Some((k, v)) = dc.fetch()? {
-                to_eval.push(k);
-                to_eval.push(v);
-            }
-            copied_tower_vec.push(dc);
+            copied_tower_vec.push(c.deep_copy()?);
         }
 
+        // P0 #3 fix: directly materialize underlying KV/DeltaNet backing buffers (no `fetch()` Slices).
+        let mut to_eval: Vec<&MlxArray> = Vec::with_capacity(
+            copied_backbone.len() * 2 + copied_tower_vec.len() * 2,
+        );
+        for dc in &copied_backbone {
+            dc.collect_eval_arrays(&mut to_eval);
+        }
+        for dc in &copied_tower_vec {
+            dc.collect_eval_arrays(&mut to_eval);
+        }
         if !to_eval.is_empty() {
-            let refs: Vec<&MlxArray> = to_eval.iter().collect();
-            eval(&refs)?;
+            eval(&to_eval)?;
         }
 
         let tower_kv_caches: [KvCache; TOWER_LAYER_COUNT] = copied_tower_vec
@@ -120,26 +123,25 @@ impl VoicePrefixSnapshot {
     /// this snapshot so subsequent decode steps cannot mutate cached tensors.
     pub fn restore(&self) -> Result<(Vec<BackboneLayerCache>, Vec<KvCache>), MlxError> {
         let mut live_backbone = Vec::with_capacity(self.backbone_caches.len());
-        let mut to_eval: Vec<MlxArray> = Vec::new();
         for c in &self.backbone_caches {
-            let dc = c.deep_copy()?;
-            dc.collect_eval_arrays(&mut to_eval)?;
-            live_backbone.push(dc);
+            live_backbone.push(c.deep_copy()?);
         }
 
         let mut live_tower = Vec::with_capacity(TOWER_LAYER_COUNT);
         for c in &self.tower_kv_caches {
-            let dc = c.deep_copy()?;
-            if let Some((k, v)) = dc.fetch()? {
-                to_eval.push(k);
-                to_eval.push(v);
-            }
-            live_tower.push(dc);
+            live_tower.push(c.deep_copy()?);
         }
 
+        let mut to_eval: Vec<&MlxArray> =
+            Vec::with_capacity(live_backbone.len() * 2 + live_tower.len() * 2);
+        for dc in &live_backbone {
+            dc.collect_eval_arrays(&mut to_eval);
+        }
+        for dc in &live_tower {
+            dc.collect_eval_arrays(&mut to_eval);
+        }
         if !to_eval.is_empty() {
-            let refs: Vec<&MlxArray> = to_eval.iter().collect();
-            eval(&refs)?;
+            eval(&to_eval)?;
         }
 
         Ok((live_backbone, live_tower))
@@ -222,6 +224,12 @@ impl VoicePrefixCache {
     /// Peeks without mutating LRU order or hit/miss stats.
     pub fn peek(&self, key: &str) -> Option<&CachedVoice> {
         self.lru.peek(key)
+    }
+
+    /// Mutably peeks an existing entry without altering LRU recency or hit/miss counters
+    /// (used to attach a freshly captured prefix snapshot on first miss without fabricating a hit).
+    pub fn peek_mut(&mut self, key: &str) -> Option<&mut CachedVoice> {
+        self.lru.peek_mut(key)
     }
 
     /// Inserts or updates a cached voice entry (evicting the LRU entry when full).

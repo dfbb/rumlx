@@ -1,7 +1,12 @@
 use rumlx_core::TraceRegistry;
 
-use crate::array::{Dtype, MlxArray};
+use crate::array::{Dtype, MlxArray, eval};
 use crate::error::MlxError;
+use crate::kernels::elementwise::fused_swiglu;
+use crate::kernels::moe::{
+    MoeQuantBankView, MoeSharedExpertBundle, make_one_expert_view, moe_routed_decode_verify,
+    moe_weighted_sum_tiled, router_gemv_topk, router_softmax_topk,
+};
 use crate::nn::linear::{Linear, MaybeQuantizedLinear};
 use crate::ops;
 use crate::quant::QuantMode;
@@ -42,13 +47,23 @@ impl SharedMlp {
     pub fn forward(&self, x: &MlxArray) -> Result<MlxArray, MlxError> {
         let gate = self.gate_proj.forward(x)?;
         let up = self.up_proj.forward(x)?;
-        let hidden = ops::silu(&gate)?.mul(&up)?;
+        let hidden = fused_swiglu(&gate, &up)?;
         self.down_proj.forward(&hidden)
     }
 }
 
+/// Cached verified 1-expert views (`arr[0:1]` aliasing `arr` at offset 0) to
+/// avoid MLX's 50MB Command Buffer auto-flush cap on 256-expert banks.
+#[derive(Debug, Clone)]
+pub struct OneExpertQuantViews {
+    pub weight_view1: MlxArray,
+    pub scales_view1: MlxArray,
+    pub biases_view1: Option<MlxArray>,
+}
+
 /// Stacked per-expert linear projection supporting both dense (`gather_mm`) and
-/// quantized affine/mxfp4 (`gather_qmm`).
+/// quantized affine/mxfp4 (`gather_qmm`), as well as load-time fused `gate_up_proj`
+/// and verified 1-expert view binding.
 #[derive(Debug, Clone)]
 pub enum SwitchLinear {
     /// Pre-transposed `[num_experts, in_dims, out_dims]` dense weight for `gather_mm`.
@@ -62,6 +77,23 @@ pub enum SwitchLinear {
         bits: i32,
         mode: QuantMode,
     },
+    /// Quantized expert bank with precomputed 1-expert views (used for `down_proj`
+    /// and fused `gate_up_proj` after [`SwitchGlu::fuse_gate_up`]).
+    QuantizedWithViews {
+        weight: MlxArray,
+        scales: MlxArray,
+        biases: Option<MlxArray>,
+        views: OneExpertQuantViews,
+        group_size: i32,
+        bits: i32,
+        mode: QuantMode,
+        is_gate_up: bool,
+    },
+    /// Fused dense `[num_experts, in_dims, 2 * intermediate]` `gate_up` weight.
+    FusedDenseGateUp { weight_t: MlxArray },
+    /// Placeholder placed in `SwitchGlu::up_proj` after [`SwitchGlu::fuse_gate_up`]
+    /// folds `up_proj` into `gate_proj`.
+    FusedIntoGate,
 }
 
 impl SwitchLinear {
@@ -101,16 +133,88 @@ impl SwitchLinear {
         }
     }
 
-    pub fn apply(
-        &self,
-        x: &MlxArray,
-        indices: &MlxArray,
-        sorted_indices: bool,
-    ) -> Result<MlxArray, MlxError> {
+    /// Evaluates the stacked quantized tensors and attaches verified 1-expert
+    /// views (`weight[0:1]`, `scales[0:1]`, `biases[0:1]`) for zero-flush Metal binding.
+    pub fn prepare_one_expert_views(&mut self) -> Result<bool, MlxError> {
+        let taken = match self {
+            Self::Quantized {
+                weight,
+                scales,
+                biases,
+                group_size,
+                bits,
+                mode,
+            } => Some((
+                weight.clone(),
+                scales.clone(),
+                biases.clone(),
+                *group_size,
+                *bits,
+                *mode,
+            )),
+            Self::QuantizedWithViews { .. } => return Ok(true),
+            _ => None,
+        };
+        let Some((weight, scales, biases, group_size, bits, mode)) = taken else {
+            return Ok(false);
+        };
+        let w_c = weight.contiguous()?;
+        let s_c = scales.contiguous()?;
+        let b_c = match biases {
+            Some(b) => Some(b.contiguous()?),
+            None => None,
+        };
+        let mut to_eval: Vec<&MlxArray> = vec![&w_c, &s_c];
+        if let Some(b) = &b_c {
+            to_eval.push(b);
+        }
+        eval(&to_eval)?;
+        let weight_view1 = make_one_expert_view(&w_c)?;
+        let scales_view1 = make_one_expert_view(&s_c)?;
+        let biases_view1 = match &b_c {
+            Some(b) => Some(make_one_expert_view(b)?),
+            None => None,
+        };
+        *self = Self::QuantizedWithViews {
+            weight: w_c,
+            scales: s_c,
+            biases: b_c,
+            views: OneExpertQuantViews {
+                weight_view1,
+                scales_view1,
+                biases_view1,
+            },
+            group_size,
+            bits,
+            mode,
+            is_gate_up: false,
+        };
+        Ok(true)
+    }
+
+    pub(crate) fn as_quant_bank_view(&self) -> Option<MoeQuantBankView<'_>> {
         match self {
-            Self::Dense { weight_t } => {
-                let w = weight_t.astype(x.dtype())?;
-                ops::gather_mm(x, &w, None, Some(indices), sorted_indices)
+            Self::QuantizedWithViews {
+                weight,
+                scales,
+                views,
+                group_size,
+                bits,
+                mode,
+                ..
+            } if *mode == QuantMode::Affine => {
+                let biases_view = views.biases_view1.as_ref()?;
+                let out_dims = weight.dim(1);
+                let in_dims = scales.dim(2) * *group_size;
+                Some(MoeQuantBankView {
+                    weight_view: &views.weight_view1,
+                    scales_view: &views.scales_view1,
+                    biases_view,
+                    group_size: *group_size,
+                    bits: *bits,
+                    out_dims,
+                    in_dims,
+                })
             }
             Self::Quantized {
                 weight,
@@ -119,6 +223,55 @@ impl SwitchLinear {
                 group_size,
                 bits,
                 mode,
+            } if *mode == QuantMode::Affine => {
+                let biases_view = biases.as_ref()?;
+                let out_dims = weight.dim(1);
+                let in_dims = scales.dim(2) * *group_size;
+                Some(MoeQuantBankView {
+                    weight_view: weight,
+                    scales_view: scales,
+                    biases_view,
+                    group_size: *group_size,
+                    bits: *bits,
+                    out_dims,
+                    in_dims,
+                })
+            }
+            _ => None,
+        }
+    }
+
+    pub fn apply(
+        &self,
+        x: &MlxArray,
+        indices: &MlxArray,
+        sorted_indices: bool,
+    ) -> Result<MlxArray, MlxError> {
+        match self {
+            Self::Dense { weight_t } | Self::FusedDenseGateUp { weight_t } => {
+                if weight_t.dtype() == x.dtype() {
+                    ops::gather_mm(x, weight_t, None, Some(indices), sorted_indices)
+                } else {
+                    let w = weight_t.astype(x.dtype())?;
+                    ops::gather_mm(x, &w, None, Some(indices), sorted_indices)
+                }
+            }
+            Self::Quantized {
+                weight,
+                scales,
+                biases,
+                group_size,
+                bits,
+                mode,
+            }
+            | Self::QuantizedWithViews {
+                weight,
+                scales,
+                biases,
+                group_size,
+                bits,
+                mode,
+                ..
             } => ops::gather_qmm(
                 x,
                 weight,
@@ -132,6 +285,9 @@ impl SwitchLinear {
                 mode.as_str(),
                 sorted_indices,
             ),
+            Self::FusedIntoGate => Err(MlxError::InvalidArg(
+                "SwitchLinear::apply called directly on FusedIntoGate placeholder".into(),
+            )),
         }
     }
 }
@@ -190,6 +346,123 @@ impl SwitchGlu {
         })
     }
 
+    /// Returns `true` if `gate_proj` and `up_proj` have been concatenated along
+    /// `axis=1` via [`Self::fuse_gate_up`].
+    pub fn is_gate_up_fused(&self) -> bool {
+        matches!(self.up_proj, SwitchLinear::FusedIntoGate)
+    }
+
+    /// Load-time optimization: concatenates `gate_proj` and `up_proj` along the
+    /// expert output axis (`axis=1` for quantized `[E, 2*NI, packed]`, `axis=2`
+    /// for transposed dense `[E, K, 2*NI]`), evaluates the fused tensors, and
+    /// attaches verified 1-expert views (`weight[0:1]`) to both `gate_up_proj`
+    /// and `down_proj` to bypass MLX's 50MB Command Buffer auto-flush cap.
+    ///
+    /// Compatible with 4/5/6/8-bit affine (GS 32/64/128), MXFP4, and dense weights.
+    /// Preserves non-fused fallback cleanly if `gate_proj` and `up_proj` have
+    /// mismatched quantization formats.
+    pub fn fuse_gate_up(&mut self) -> Result<bool, MlxError> {
+        if self.is_gate_up_fused() {
+            return Ok(true);
+        }
+        match (&self.gate_proj, &self.up_proj) {
+            (
+                SwitchLinear::Quantized {
+                    weight: gw,
+                    scales: gs,
+                    biases: gb,
+                    group_size: g_gs,
+                    bits: g_bits,
+                    mode: g_mode,
+                },
+                SwitchLinear::Quantized {
+                    weight: uw,
+                    scales: us,
+                    biases: ub,
+                    group_size: u_gs,
+                    bits: u_bits,
+                    mode: u_mode,
+                },
+            ) => {
+                if g_gs != u_gs
+                    || g_bits != u_bits
+                    || g_mode != u_mode
+                    || gb.is_some() != ub.is_some()
+                    || gw.shape() != uw.shape()
+                {
+                    return Ok(false);
+                }
+                let weight = ops::concatenate(&[gw, uw], 1)?.contiguous()?;
+                let scales = ops::concatenate(&[gs, us], 1)?.contiguous()?;
+                let biases = match (gb, ub) {
+                    (Some(b1), Some(b2)) => Some(ops::concatenate(&[b1, b2], 1)?.contiguous()?),
+                    _ => None,
+                };
+                let mut to_eval: Vec<&MlxArray> = vec![&weight, &scales];
+                if let Some(b) = &biases {
+                    to_eval.push(b);
+                }
+                eval(&to_eval)?;
+
+                let weight_view1 = make_one_expert_view(&weight)?;
+                let scales_view1 = make_one_expert_view(&scales)?;
+                let biases_view1 = match &biases {
+                    Some(b) => Some(make_one_expert_view(b)?),
+                    None => None,
+                };
+                let gs_val = *g_gs;
+                let bits_val = *g_bits;
+                let mode_val = *g_mode;
+
+                self.gate_proj = SwitchLinear::QuantizedWithViews {
+                    weight,
+                    scales,
+                    biases,
+                    views: OneExpertQuantViews {
+                        weight_view1,
+                        scales_view1,
+                        biases_view1,
+                    },
+                    group_size: gs_val,
+                    bits: bits_val,
+                    mode: mode_val,
+                    is_gate_up: true,
+                };
+                self.up_proj = SwitchLinear::FusedIntoGate;
+                let _ = self.down_proj.prepare_one_expert_views()?;
+                Ok(true)
+            }
+            (SwitchLinear::Dense { weight_t: gwt }, SwitchLinear::Dense { weight_t: uwt }) => {
+                if gwt.shape() != uwt.shape() {
+                    return Ok(false);
+                }
+                let fused = ops::concatenate(&[gwt, uwt], 2)?.contiguous()?;
+                eval(&[&fused])?;
+                self.gate_proj = SwitchLinear::FusedDenseGateUp { weight_t: fused };
+                self.up_proj = SwitchLinear::FusedIntoGate;
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    fn apply_gate_up_swiglu(
+        &self,
+        x: &MlxArray,
+        indices: &MlxArray,
+        sorted_indices: bool,
+    ) -> Result<MlxArray, MlxError> {
+        if self.is_gate_up_fused() {
+            let gu = self.gate_proj.apply(x, indices, sorted_indices)?;
+            let parts = ops::split(&gu, 2, -1)?;
+            fused_swiglu(&parts[0], &parts[1])
+        } else {
+            let gate = self.gate_proj.apply(x, indices, sorted_indices)?;
+            let up = self.up_proj.apply(x, indices, sorted_indices)?;
+            fused_swiglu(&gate, &up)
+        }
+    }
+
     /// Evaluates the `k` selected experts per token:
     /// `x: [B, L, D]`, `indices: [B, L, k]` -> `[B, L, k, D]`.
     #[allow(non_snake_case)]
@@ -205,17 +478,13 @@ impl SwitchGlu {
         let x_exp = x.expand_dims(-2)?.expand_dims(-2)?; // [B, L, 1, 1, D]
         if B * L * K >= SORT_THRESHOLD {
             let (x_sorted, idx_sorted, inv_order) = gather_sort(&x_exp, indices)?;
-            let gate = self.gate_proj.apply(&x_sorted, &idx_sorted, true)?;
-            let up = self.up_proj.apply(&x_sorted, &idx_sorted, true)?;
-            let hidden = ops::silu(&gate)?.mul(&up)?;
+            let hidden = self.apply_gate_up_swiglu(&x_sorted, &idx_sorted, true)?;
             let out_sorted = self.down_proj.apply(&hidden, &idx_sorted, true)?;
             let out_unsorted = scatter_unsort(&out_sorted, &inv_order, &[B, L, K])?;
             let d = *out_unsorted.shape().last().unwrap();
             out_unsorted.reshape(&[B, L, K, d])
         } else {
-            let gate = self.gate_proj.apply(&x_exp, indices, false)?;
-            let up = self.up_proj.apply(&x_exp, indices, false)?;
-            let hidden = ops::silu(&gate)?.mul(&up)?;
+            let hidden = self.apply_gate_up_swiglu(&x_exp, indices, false)?;
             let out = self.down_proj.apply(&hidden, indices, false)?;
             let shape = out.shape();
             if shape.len() == 5 {
@@ -224,6 +493,27 @@ impl SwitchGlu {
                 Ok(out)
             }
         }
+    }
+
+    /// Prefill fast path that consumes sorted `down_proj` output directly via
+    /// [`moe_weighted_sum_tiled`], skipping `scatter_unsort` and `[B, L, K, D]`
+    /// FP32 temporary allocations.
+    #[allow(non_snake_case)]
+    pub fn forward_weighted_prefill(
+        &self,
+        x: &MlxArray,
+        indices: &MlxArray,
+        scores: &MlxArray,
+    ) -> Result<MlxArray, MlxError> {
+        let idx_shape = indices.shape();
+        let (B, L, K) = (idx_shape[0], idx_shape[1], idx_shape[2]);
+        let d = x.dim(2);
+        let x_exp = x.expand_dims(-2)?.expand_dims(-2)?;
+        let (x_sorted, idx_sorted, inv_order) = gather_sort(&x_exp, indices)?;
+        let hidden = self.apply_gate_up_swiglu(&x_sorted, &idx_sorted, true)?;
+        let out_sorted = self.down_proj.apply(&hidden, &idx_sorted, true)?;
+        let summed = moe_weighted_sum_tiled(&out_sorted, &inv_order, scores, K)?;
+        summed.reshape(&[B, L, d])
     }
 }
 
@@ -305,6 +595,12 @@ impl MoeLayer {
         }
     }
 
+    /// Fuses `switch_mlp.{gate_proj, up_proj}` along `axis=1` and prepares
+    /// verified 1-expert views for 2-launch decode/verify execution.
+    pub fn fuse_gate_up(&mut self) -> Result<bool, MlxError> {
+        self.switch_mlp.fuse_gate_up()
+    }
+
     /// Standard forward returning only the output hidden states.
     pub fn forward(&self, x: &MlxArray) -> Result<MlxArray, MlxError> {
         self.forward_with_indices(x).map(|o| o.hidden)
@@ -326,48 +622,99 @@ impl MoeLayer {
             )));
         }
         let (B, L) = (shape[0], shape[1]);
+        let M = B * L;
         let input_dtype = x.dtype();
 
-        // 1. Router logits in Float32
-        let logits = match &self.gate {
-            MaybeQuantizedLinear::Dense(lin) => {
-                let x_f32 = x.astype(Dtype::Float32)?;
-                let w_f32 = lin.weight.astype(Dtype::Float32)?;
-                let out = x_f32.matmul(&w_f32.transpose()?)?;
-                match &lin.bias {
-                    Some(b) => out.add(&b.astype(Dtype::Float32)?)?,
-                    None => out,
-                }
+        // 1. Router projection + Softmax + Top-K selection (fused Metal fast path for short decode/verify)
+        let (indices, weights) = match &self.gate {
+            MaybeQuantizedLinear::Dense(lin) if lin.bias.is_none() && M <= 16 => {
+                router_gemv_topk(x, &lin.weight, self.top_k, self.norm_topk_prob)?
             }
-            MaybeQuantizedLinear::Quantized(ql) => ql.forward(x)?.astype(Dtype::Float32)?,
+            MaybeQuantizedLinear::Dense(lin) => {
+                let logits = lin.forward(x)?;
+                router_softmax_topk(&logits, self.top_k, self.norm_topk_prob)?
+            }
+            MaybeQuantizedLinear::Quantized(ql) => {
+                let logits = ql.forward(x)?;
+                router_softmax_topk(&logits, self.top_k, self.norm_topk_prob)?
+            }
         };
 
-        // 2. Top-k expert selection
-        let indices = if self.top_k < self.num_experts {
-            let neg_logits = logits.neg()?;
-            let part = ops::argpartition_axis(&neg_logits, self.top_k - 1, -1)?;
-            part.slice_axis(2, 0, self.top_k)?
-        } else {
-            let all = MlxArray::arange(0.0, self.num_experts as f64, 1.0, Dtype::Int32)?
-                .reshape(&[1, 1, self.num_experts])?;
-            ops::broadcast_to(&all, &[B, L, self.num_experts])?
-        };
+        // 2. Decode/Verify 2-Launch fused Metal fast path (when gate_up is fused quantized & M <= 16)
+        if M <= 16
+            && self.switch_mlp.is_gate_up_fused()
+            && let (Some(gu_view), Some(down_view)) = (
+                self.switch_mlp.gate_proj.as_quant_bank_view(),
+                self.switch_mlp.down_proj.as_quant_bank_view(),
+            )
+        {
+            let shared_bundle = match &self.shared_expert {
+                Some(SharedMlp {
+                    gate_proj: MaybeQuantizedLinear::Quantized(sg),
+                    up_proj: MaybeQuantizedLinear::Quantized(su),
+                    down_proj: MaybeQuantizedLinear::Quantized(sd),
+                }) => Some(MoeSharedExpertBundle {
+                    gate_proj: sg,
+                    up_proj: su,
+                    down_proj: sd,
+                    shared_gate: self.shared_expert_gate.as_ref(),
+                }),
+                _ => None,
+            };
 
-        let weights = if self.norm_topk_prob {
-            let top_logits = ops::take_along_axis(&logits, &indices, -1)?;
-            ops::softmax_axis(&top_logits, -1, true)?
-        } else {
-            let probs = ops::softmax_axis(&logits, -1, true)?;
-            ops::take_along_axis(&probs, &indices, -1)?
-        };
+            if self.shared_expert.is_none() || shared_bundle.is_some() {
+                if let Some(fused_out) = moe_routed_decode_verify(
+                    x,
+                    &indices,
+                    &weights,
+                    &gu_view,
+                    &down_view,
+                    shared_bundle.as_ref(),
+                )? {
+                    return Ok(MoeOutput {
+                        hidden: fused_out,
+                        topk_indices: indices,
+                    });
+                }
+            } else if let Some(routed) =
+                moe_routed_decode_verify(x, &indices, &weights, &gu_view, &down_view, None)?
+            {
+                // Routed experts ran fused; add non-quantized shared expert cleanly.
+                let hidden = match (&self.shared_expert, &self.shared_expert_gate) {
+                    (Some(shared), Some(gate_lin)) => {
+                        let shared_raw = shared.forward(x)?;
+                        let shared_gate = ops::sigmoid(&gate_lin.forward(x)?)?;
+                        routed.add(&shared_raw.mul(&shared_gate)?)?
+                    }
+                    (Some(shared), None) => routed.add(&shared.forward(x)?)?,
+                    _ => routed,
+                };
+                return Ok(MoeOutput {
+                    hidden,
+                    topk_indices: indices,
+                });
+            }
+        }
 
         // 3. Routed SwitchGLU experts weighted sum
-        let expert_out = self.switch_mlp.forward(x, &indices)?; // [B, L, k, D]
-        let routed = expert_out
-            .astype(Dtype::Float32)?
-            .mul(&weights.expand_dims(-1)?)?
-            .sum_axis(-2, false)?
-            .astype(input_dtype)?;
+        // Prefill (`B * L * top_k >= SORT_THRESHOLD`): use `moe_weighted_sum_tiled` to eliminate
+        // `scatter_unsort` and `[B, L, top_k, D]` FP32 allocations.
+        let routed = if M * self.top_k >= SORT_THRESHOLD {
+            self.switch_mlp
+                .forward_weighted_prefill(x, &indices, &weights)?
+        } else {
+            let expert_out = self.switch_mlp.forward(x, &indices)?; // [B, L, k, D]
+            let w_cast = if weights.dtype() == input_dtype {
+                weights.expand_dims(-1)?
+            } else {
+                weights.astype(input_dtype)?.expand_dims(-1)?
+            };
+            expert_out
+                .astype(Dtype::Float32)?
+                .mul(&w_cast.astype(Dtype::Float32)?)?
+                .sum_axis(-2, false)?
+                .astype(input_dtype)?
+        };
 
         // 4. Optional always-active shared expert (with optional sigmoid gate)
         let hidden = match (&self.shared_expert, &self.shared_expert_gate) {

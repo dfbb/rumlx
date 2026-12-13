@@ -124,10 +124,24 @@ impl RmsNorm {
         match self.config.group_size {
             None => {
                 if self.config.compute_f32 {
-                    let x_f32 = x.astype(Dtype::Float32)?;
-                    let w_f32 = self.weight.astype(Dtype::Float32)?;
+                    let x_f32 = if input_dtype == Dtype::Float32 {
+                        x.clone()
+                    } else {
+                        x.astype(Dtype::Float32)?
+                    };
+                    let w_f32 = if self.weight.dtype() == Dtype::Float32 {
+                        self.weight.clone()
+                    } else {
+                        self.weight.astype(Dtype::Float32)?
+                    };
                     let y = fast::rms_norm(&x_f32, Some(&w_f32), self.config.eps)?;
-                    y.astype(input_dtype)
+                    if input_dtype == Dtype::Float32 {
+                        Ok(y)
+                    } else {
+                        y.astype(input_dtype)
+                    }
+                } else if self.weight.dtype() == input_dtype {
+                    fast::rms_norm(x, Some(&self.weight), self.config.eps)
                 } else {
                     let w = self.weight.astype(input_dtype)?;
                     fast::rms_norm(x, Some(&w), self.config.eps)
@@ -150,12 +164,36 @@ impl RmsNorm {
                 grouped_shape.push(num_groups);
                 grouped_shape.push(g_i32);
 
-                let x_f32 = x.reshape(&grouped_shape)?.astype(Dtype::Float32)?;
-                let variance = x_f32.square()?.mean_axis(-1, true)?;
-                let inv_rms = variance.add(&MlxArray::from_f32(self.config.eps))?.rsqrt()?;
-                let normed = x_f32.mul(&inv_rms)?.reshape(&orig_shape)?;
-                let w_f32 = self.weight.astype(Dtype::Float32)?;
-                normed.mul(&w_f32)?.astype(input_dtype)
+                // Fused `fast::rms_norm` per group instead of 8 unfused ops
+                let x_grouped = x.reshape(&grouped_shape)?;
+                if self.config.compute_f32 {
+                    let x_f32 = if input_dtype == Dtype::Float32 {
+                        x_grouped
+                    } else {
+                        x_grouped.astype(Dtype::Float32)?
+                    };
+                    let normed = fast::rms_norm(&x_f32, None, self.config.eps)?.reshape(&orig_shape)?;
+                    let scaled = if self.weight.dtype() == Dtype::Float32 {
+                        normed.mul(&self.weight)?
+                    } else {
+                        let w_f32 = self.weight.astype(Dtype::Float32)?;
+                        normed.mul(&w_f32)?
+                    };
+                    if input_dtype == Dtype::Float32 {
+                        Ok(scaled)
+                    } else {
+                        scaled.astype(input_dtype)
+                    }
+                } else {
+                    let normed =
+                        fast::rms_norm(&x_grouped, None, self.config.eps)?.reshape(&orig_shape)?;
+                    if self.weight.dtype() == input_dtype {
+                        normed.mul(&self.weight)
+                    } else {
+                        let w = self.weight.astype(input_dtype)?;
+                        normed.mul(&w)
+                    }
+                }
             }
         }
     }
@@ -218,17 +256,32 @@ impl RmsNormGated {
     /// Computes `rms_norm(x, weight, eps) * act(gate)` preserving `x.dtype()`.
     pub fn forward(&self, x: &MlxArray, gate: &MlxArray) -> Result<MlxArray, MlxError> {
         let input_dtype = x.dtype();
-        let w = self.weight.astype(input_dtype)?;
-        let normed = fast::rms_norm(x, Some(&w), self.eps)?;
-        let gate_f32 = gate.astype(Dtype::Float32)?;
+        let normed = if self.weight.dtype() == input_dtype {
+            fast::rms_norm(x, Some(&self.weight), self.eps)?
+        } else {
+            let w = self.weight.astype(input_dtype)?;
+            fast::rms_norm(x, Some(&w), self.eps)?
+        };
+        let gate_f32 = if gate.dtype() == Dtype::Float32 {
+            gate.clone()
+        } else {
+            gate.astype(Dtype::Float32)?
+        };
         let act_gate = match self.gate_act {
             OutputGateAct::Sigmoid => ops::sigmoid(&gate_f32)?,
             OutputGateAct::Silu => ops::silu(&gate_f32)?,
         };
-        normed
-            .astype(Dtype::Float32)?
-            .mul(&act_gate)?
-            .astype(input_dtype)
+        let normed_f32 = if input_dtype == Dtype::Float32 {
+            normed
+        } else {
+            normed.astype(Dtype::Float32)?
+        };
+        let prod = normed_f32.mul(&act_gate)?;
+        if input_dtype == Dtype::Float32 {
+            Ok(prod)
+        } else {
+            prod.astype(input_dtype)
+        }
     }
 }
 
@@ -248,10 +301,12 @@ impl LayerNorm {
     pub fn forward(&self, x: &MlxArray) -> Result<MlxArray, MlxError> {
         let input_dtype = x.dtype();
         let w = match &self.weight {
+            Some(w) if w.dtype() == input_dtype => Some(w.clone()),
             Some(w) => Some(w.astype(input_dtype)?),
             None => None,
         };
         let b = match &self.bias {
+            Some(b) if b.dtype() == input_dtype => Some(b.clone()),
             Some(b) => Some(b.astype(input_dtype)?),
             None => None,
         };

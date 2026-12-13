@@ -3,6 +3,7 @@
 #import <CoreMedia/CoreMedia.h>
 #import <CoreVideo/CoreVideo.h>
 #import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
 #import <VideoToolbox/VideoToolbox.h>
 
 #include "media_bridge.h"
@@ -22,12 +23,111 @@ static void media_set_err(char *buf, size_t cap, const char *fmt, ...) {
     va_end(ap);
 }
 
+// ============================================================================
+// GPU BT.709 Limited-Range RGB -> NV12 Metal Shader (direct to IOSurface textures)
+// Matches `3rd/mmh3/crates/mmh3-output-videotoolbox/kernels/nv12.metal`.
+// ============================================================================
+
+static NSString *const kNv12MetalSource = @
+    "#include <metal_stdlib>\n"
+    "using namespace metal;\n"
+    "struct Nv12TexParams {\n"
+    "    uint width;\n"
+    "    uint height;\n"
+    "    uint frames;\n"
+    "    uint frame_idx;\n"
+    "    uint planar_rgb;\n"
+    "};\n"
+    "static inline float bt709_luma(float3 c) {\n"
+    "    return 0.2126f * c.r + (1.0f - 0.2126f - 0.0722f) * c.g + 0.0722f * c.b;\n"
+    "}\n"
+    "static inline float quant_unorm8(float v) {\n"
+    "    return clamp(floor(v + 0.5f), 0.0f, 255.0f) / 255.0f;\n"
+    "}\n"
+    "kernel void rgb_f32_to_nv12_tex(device const float *rgb [[buffer(0)]],\n"
+    "                                constant Nv12TexParams &p [[buffer(1)]],\n"
+    "                                texture2d<float, access::write> y_tex [[texture(0)]],\n"
+    "                                texture2d<float, access::write> uv_tex [[texture(1)]],\n"
+    "                                uint2 gid [[thread_position_in_grid]]) {\n"
+    "    if (gid.x >= p.width / 2u || gid.y >= p.height / 2u) return;\n"
+    "    const size_t plane = size_t(p.width) * size_t(p.height);\n"
+    "    const size_t stride = size_t(p.frames) * plane;\n"
+    "    const size_t foff = size_t(p.frame_idx) * plane;\n"
+    "    float3 sum = float3(0.0f);\n"
+    "    for (uint dy = 0; dy < 2u; ++dy) {\n"
+    "        for (uint dx = 0; dx < 2u; ++dx) {\n"
+    "            uint2 coord = gid * 2u + uint2(dx, dy);\n"
+    "            size_t pix = size_t(coord.y) * size_t(p.width) + size_t(coord.x);\n"
+    "            float3 c;\n"
+    "            if (p.planar_rgb) {\n"
+    "                size_t idx = foff + pix;\n"
+    "                c = float3(rgb[idx], rgb[idx + stride], rgb[idx + 2u * stride]);\n"
+    "            } else {\n"
+    "                size_t idx = (foff + pix) * 3u;\n"
+    "                c = float3(rgb[idx], rgb[idx + 1u], rgb[idx + 2u]);\n"
+    "            }\n"
+    "            c = clamp(c, 0.0f, 1.0f);\n"
+    "            y_tex.write(float4(quant_unorm8(16.0f + 219.0f * bt709_luma(c)), 0.0f, 0.0f, 1.0f), coord);\n"
+    "            sum += c;\n"
+    "        }\n"
+    "    }\n"
+    "    float3 avg = sum * 0.25f;\n"
+    "    float yy = bt709_luma(avg);\n"
+    "    float cb = (avg.b - yy) / (2.0f * (1.0f - 0.0722f));\n"
+    "    float cr = (avg.r - yy) / (2.0f * (1.0f - 0.2126f));\n"
+    "    uv_tex.write(float4(quant_unorm8(128.0f + 224.0f * cb), quant_unorm8(128.0f + 224.0f * cr), 0.0f, 1.0f), gid);\n"
+    "}\n"
+    "kernel void rgb_u8_to_nv12_tex(device const uchar *rgb [[buffer(0)]],\n"
+    "                               constant Nv12TexParams &p [[buffer(1)]],\n"
+    "                               texture2d<float, access::write> y_tex [[texture(0)]],\n"
+    "                               texture2d<float, access::write> uv_tex [[texture(1)]],\n"
+    "                               uint2 gid [[thread_position_in_grid]]) {\n"
+    "    if (gid.x >= p.width / 2u || gid.y >= p.height / 2u) return;\n"
+    "    const size_t plane = size_t(p.width) * size_t(p.height);\n"
+    "    const size_t foff = size_t(p.frame_idx) * plane;\n"
+    "    const float inv255 = 1.0f / 255.0f;\n"
+    "    float3 sum = float3(0.0f);\n"
+    "    for (uint dy = 0; dy < 2u; ++dy) {\n"
+    "        for (uint dx = 0; dx < 2u; ++dx) {\n"
+    "            uint2 coord = gid * 2u + uint2(dx, dy);\n"
+    "            size_t idx = (foff + size_t(coord.y) * size_t(p.width) + size_t(coord.x)) * 3u;\n"
+    "            float3 c = float3(float(rgb[idx]), float(rgb[idx + 1u]), float(rgb[idx + 2u])) * inv255;\n"
+    "            y_tex.write(float4(quant_unorm8(16.0f + 219.0f * bt709_luma(c)), 0.0f, 0.0f, 1.0f), coord);\n"
+    "            sum += c;\n"
+    "        }\n"
+    "    }\n"
+    "    float3 avg = sum * 0.25f;\n"
+    "    float yy = bt709_luma(avg);\n"
+    "    float cb = (avg.b - yy) / (2.0f * (1.0f - 0.0722f));\n"
+    "    float cr = (avg.r - yy) / (2.0f * (1.0f - 0.2126f));\n"
+    "    uv_tex.write(float4(quant_unorm8(128.0f + 224.0f * cb), quant_unorm8(128.0f + 224.0f * cr), 0.0f, 1.0f), gid);\n"
+    "}\n";
+
+typedef struct {
+    uint32_t width;
+    uint32_t height;
+    uint32_t frames;
+    uint32_t frame_idx;
+    uint32_t planar_rgb;
+} Nv12TexParamsHost;
+
 @interface RumlxPendingVideo : NSObject
 @property(nonatomic) uint64_t ptsIdx;
-@property(nonatomic, strong) NSData *rgbData;
+@property(nonatomic) CVPixelBufferRef pixelBuffer;
 @end
 
 @implementation RumlxPendingVideo
+- (void)setPixelBuffer:(CVPixelBufferRef)pb {
+    if (_pixelBuffer == pb) return;
+    if (_pixelBuffer) CVPixelBufferRelease(_pixelBuffer);
+    _pixelBuffer = pb ? CVPixelBufferRetain(pb) : NULL;
+}
+- (void)dealloc {
+    if (_pixelBuffer) {
+        CVPixelBufferRelease(_pixelBuffer);
+        _pixelBuffer = NULL;
+    }
+}
 @end
 
 @interface RumlxPendingAudio : NSObject
@@ -53,6 +153,12 @@ static void media_set_err(char *buf, size_t cap, const char *fmt, ...) {
 @property(nonatomic, strong) NSMutableArray<RumlxPendingVideo *> *pendingVideo;
 @property(nonatomic, strong) NSMutableArray<RumlxPendingAudio *> *pendingAudio;
 @property(nonatomic) BOOL finished;
+// Lazy GPU NV12 conversion state (zero-copy IOSurface via CVMetalTextureCache).
+@property(nonatomic, strong) id<MTLDevice> metalDevice;
+@property(nonatomic, strong) id<MTLCommandQueue> metalQueue;
+@property(nonatomic, strong) id<MTLComputePipelineState> nv12F32Pso;
+@property(nonatomic, strong) id<MTLComputePipelineState> nv12U8Pso;
+@property(nonatomic) CVMetalTextureCacheRef metalTexCache;
 @end
 
 @implementation RumlxMp4WriterObj
@@ -60,6 +166,10 @@ static void media_set_err(char *buf, size_t cap, const char *fmt, ...) {
     if (_audioFormatDesc) {
         CFRelease(_audioFormatDesc);
         _audioFormatDesc = NULL;
+    }
+    if (_metalTexCache) {
+        CFRelease(_metalTexCache);
+        _metalTexCache = NULL;
     }
 }
 @end
@@ -84,8 +194,6 @@ static int wait_for_single_track_ready(AVAssetWriter *writer,
                                        const char *kind,
                                        char *err_buf,
                                        size_t err_cap) {
-    // Bounded wait (~15 seconds max) used only for single-track (video-only) writers
-    // where no cross-track interleaving backpressure exists.
     for (int iter = 0; iter < 15000; ++iter) {
         if (!check_writer_healthy(writer, kind, err_buf, err_cap)) {
             return 0;
@@ -99,11 +207,27 @@ static int wait_for_single_track_ready(AVAssetWriter *writer,
     return 0;
 }
 
-static int append_video_rgb24_now(RumlxMp4WriterObj *w,
-                                  uint64_t pts_idx,
-                                  const uint8_t *rgb24,
-                                  char *err_buf,
-                                  size_t err_cap) {
+static void attach_bt709_metadata(CVPixelBufferRef pb) {
+    CVBufferSetAttachment(pb, kCVImageBufferColorPrimariesKey,
+                          kCVImageBufferColorPrimaries_ITU_R_709_2,
+                          kCVAttachmentMode_ShouldPropagate);
+    CVBufferSetAttachment(pb, kCVImageBufferTransferFunctionKey,
+                          kCVImageBufferTransferFunction_ITU_R_709_2,
+                          kCVAttachmentMode_ShouldPropagate);
+    CVBufferSetAttachment(pb, kCVImageBufferYCbCrMatrixKey,
+                          kCVImageBufferYCbCrMatrix_ITU_R_709_2,
+                          kCVAttachmentMode_ShouldPropagate);
+    CVBufferSetAttachment(pb, kCVImageBufferChromaLocationTopFieldKey,
+                          kCVImageBufferChromaLocation_Center,
+                          kCVAttachmentMode_ShouldPropagate);
+    CVBufferSetAttachment(pb, kCVImageBufferChromaLocationBottomFieldKey,
+                          kCVImageBufferChromaLocation_Center,
+                          kCVAttachmentMode_ShouldPropagate);
+}
+
+static CVPixelBufferRef acquire_nv12_pixel_buffer(RumlxMp4WriterObj *w,
+                                                  char *err_buf,
+                                                  size_t err_cap) {
     CVPixelBufferRef pb = NULL;
     CVReturn cvr = kCVReturnError;
     if (w.pixelAdaptor.pixelBufferPool) {
@@ -112,42 +236,36 @@ static int append_video_rgb24_now(RumlxMp4WriterObj *w,
     }
     if (cvr != kCVReturnSuccess || !pb) {
         NSDictionary *attrs = @{
+            (NSString *)kCVPixelBufferMetalCompatibilityKey : @YES,
             (NSString *)kCVPixelBufferIOSurfacePropertiesKey : @{},
         };
         cvr = CVPixelBufferCreate(kCFAllocatorDefault, w.width, w.height,
-                                  kCVPixelFormatType_32BGRA,
+                                  kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
                                   (__bridge CFDictionaryRef)attrs, &pb);
         if (cvr != kCVReturnSuccess || !pb) {
-            media_set_err(err_buf, err_cap, "CVPixelBufferCreate failed (%d)", (int)cvr);
-            return 0;
+            media_set_err(err_buf, err_cap, "CVPixelBufferCreate(NV12) failed (%d)", (int)cvr);
+            return NULL;
         }
     }
+    attach_bt709_metadata(pb);
+    return pb;
+}
 
-    CVPixelBufferLockBaseAddress(pb, 0);
-    uint8_t *dst_base = (uint8_t *)CVPixelBufferGetBaseAddress(pb);
-    size_t dst_stride = CVPixelBufferGetBytesPerRow(pb);
-    for (uint32_t y = 0; y < w.height; ++y) {
-        const uint8_t *src = rgb24 + (size_t)y * (size_t)w.width * 3u;
-        uint8_t *dst = dst_base + (size_t)y * dst_stride;
-        for (uint32_t x = 0; x < w.width; ++x) {
-            dst[x * 4u + 0u] = src[x * 3u + 2u]; // B
-            dst[x * 4u + 1u] = src[x * 3u + 1u]; // G
-            dst[x * 4u + 2u] = src[x * 3u + 0u]; // R
-            dst[x * 4u + 3u] = 255u;             // A
-        }
+static CMTime make_video_pts(double fps, uint64_t pts_idx) {
+    double rounded = round(fps);
+    if (fabs(fps - rounded) < 1e-4) {
+        return CMTimeMake((int64_t)pts_idx, (int32_t)llround(rounded));
     }
-    CVPixelBufferUnlockBaseAddress(pb, 0);
+    return CMTimeMake((int64_t)llround((double)pts_idx * 60000.0 / fps), 60000);
+}
 
-    CMTime pts;
-    double rounded = round(w.fps);
-    if (fabs(w.fps - rounded) < 1e-4) {
-        pts = CMTimeMake((int64_t)pts_idx, (int32_t)llround(rounded));
-    } else {
-        pts = CMTimeMake((int64_t)llround((double)pts_idx * 60000.0 / w.fps), 60000);
-    }
-
+static int append_pixel_buffer_now(RumlxMp4WriterObj *w,
+                                   uint64_t pts_idx,
+                                   CVPixelBufferRef pb,
+                                   char *err_buf,
+                                   size_t err_cap) {
+    CMTime pts = make_video_pts(w.fps, pts_idx);
     BOOL appended = [w.pixelAdaptor appendPixelBuffer:pb withPresentationTime:pts];
-    CVPixelBufferRelease(pb);
     if (!appended) {
         const char *msg = w.writer.error ? w.writer.error.localizedDescription.UTF8String
                                          : "appendPixelBuffer returned NO";
@@ -156,6 +274,251 @@ static int append_video_rgb24_now(RumlxMp4WriterObj *w,
         return 0;
     }
     return 1;
+}
+
+static inline uint8_t clamp_u8_f(float v) {
+    float q = floorf(v + 0.5f);
+    if (q < 0.0f) return 0u;
+    if (q > 255.0f) return 255u;
+    return (uint8_t)q;
+}
+
+static CVPixelBufferRef make_nv12_from_rgb24(RumlxMp4WriterObj *w,
+                                             const uint8_t *rgb24,
+                                             char *err_buf,
+                                             size_t err_cap) {
+    CVPixelBufferRef pb = acquire_nv12_pixel_buffer(w, err_buf, err_cap);
+    if (!pb) return NULL;
+
+    CVPixelBufferLockBaseAddress(pb, 0);
+    uint8_t *y_base = (uint8_t *)CVPixelBufferGetBaseAddressOfPlane(pb, 0);
+    size_t y_stride = CVPixelBufferGetBytesPerRowOfPlane(pb, 0);
+    uint8_t *uv_base = (uint8_t *)CVPixelBufferGetBaseAddressOfPlane(pb, 1);
+    size_t uv_stride = CVPixelBufferGetBytesPerRowOfPlane(pb, 1);
+
+    const float inv255 = 1.0f / 255.0f;
+    const uint32_t W = w.width;
+    const uint32_t H = w.height;
+    for (uint32_t cy = 0; cy < H / 2u; ++cy) {
+        uint8_t *y_row0 = y_base + (size_t)(cy * 2u) * y_stride;
+        uint8_t *y_row1 = y_base + (size_t)(cy * 2u + 1u) * y_stride;
+        uint8_t *uv_row = uv_base + (size_t)cy * uv_stride;
+        const uint8_t *src0 = rgb24 + (size_t)(cy * 2u) * (size_t)W * 3u;
+        const uint8_t *src1 = rgb24 + (size_t)(cy * 2u + 1u) * (size_t)W * 3u;
+
+        for (uint32_t cx = 0; cx < W / 2u; ++cx) {
+            const uint32_t x0 = cx * 2u;
+            const uint8_t *p00 = src0 + (size_t)x0 * 3u;
+            const uint8_t *p01 = p00 + 3u;
+            const uint8_t *p10 = src1 + (size_t)x0 * 3u;
+            const uint8_t *p11 = p10 + 3u;
+
+            float r00 = p00[0] * inv255, g00 = p00[1] * inv255, b00 = p00[2] * inv255;
+            float r01 = p01[0] * inv255, g01 = p01[1] * inv255, b01 = p01[2] * inv255;
+            float r10 = p10[0] * inv255, g10 = p10[1] * inv255, b10 = p10[2] * inv255;
+            float r11 = p11[0] * inv255, g11 = p11[1] * inv255, b11 = p11[2] * inv255;
+
+            y_row0[x0]      = clamp_u8_f(16.0f + 219.0f * (0.2126f * r00 + 0.7152f * g00 + 0.0722f * b00));
+            y_row0[x0 + 1u] = clamp_u8_f(16.0f + 219.0f * (0.2126f * r01 + 0.7152f * g01 + 0.0722f * b01));
+            y_row1[x0]      = clamp_u8_f(16.0f + 219.0f * (0.2126f * r10 + 0.7152f * g10 + 0.0722f * b10));
+            y_row1[x0 + 1u] = clamp_u8_f(16.0f + 219.0f * (0.2126f * r11 + 0.7152f * g11 + 0.0722f * b11));
+
+            float ar = 0.25f * (r00 + r01 + r10 + r11);
+            float ag = 0.25f * (g00 + g01 + g10 + g11);
+            float ab = 0.25f * (b00 + b01 + b10 + b11);
+            float yy = 0.2126f * ar + 0.7152f * ag + 0.0722f * ab;
+            float cb = (ab - yy) / (2.0f * (1.0f - 0.0722f));
+            float cr = (ar - yy) / (2.0f * (1.0f - 0.2126f));
+            uv_row[cx * 2u + 0u] = clamp_u8_f(128.0f + 224.0f * cb);
+            uv_row[cx * 2u + 1u] = clamp_u8_f(128.0f + 224.0f * cr);
+        }
+    }
+    CVPixelBufferUnlockBaseAddress(pb, 0);
+    return pb;
+}
+
+static CVPixelBufferRef make_nv12_from_planes(RumlxMp4WriterObj *w,
+                                              const uint8_t *y_src,
+                                              size_t y_src_stride,
+                                              const uint8_t *uv_src,
+                                              size_t uv_src_stride,
+                                              char *err_buf,
+                                              size_t err_cap) {
+    CVPixelBufferRef pb = acquire_nv12_pixel_buffer(w, err_buf, err_cap);
+    if (!pb) return NULL;
+
+    CVPixelBufferLockBaseAddress(pb, 0);
+    uint8_t *y_dst = (uint8_t *)CVPixelBufferGetBaseAddressOfPlane(pb, 0);
+    size_t y_dst_stride = CVPixelBufferGetBytesPerRowOfPlane(pb, 0);
+    uint8_t *uv_dst = (uint8_t *)CVPixelBufferGetBaseAddressOfPlane(pb, 1);
+    size_t uv_dst_stride = CVPixelBufferGetBytesPerRowOfPlane(pb, 1);
+
+    for (uint32_t row = 0; row < w.height; ++row) {
+        memcpy(y_dst + (size_t)row * y_dst_stride,
+               y_src + (size_t)row * y_src_stride,
+               (size_t)w.width);
+    }
+    for (uint32_t row = 0; row < w.height / 2u; ++row) {
+        memcpy(uv_dst + (size_t)row * uv_dst_stride,
+               uv_src + (size_t)row * uv_src_stride,
+               (size_t)w.width);
+    }
+    CVPixelBufferUnlockBaseAddress(pb, 0);
+    return pb;
+}
+
+static int ensure_metal_nv12_converter(RumlxMp4WriterObj *w,
+                                       id<MTLDevice> device,
+                                       char *err_buf,
+                                       size_t err_cap) {
+    if (w.metalTexCache && w.nv12F32Pso && w.nv12U8Pso &&
+        w.metalDevice.registryID == device.registryID) {
+        return 1;
+    }
+    if (!device) {
+        device = MTLCreateSystemDefaultDevice();
+    }
+    if (!device) {
+        media_set_err(err_buf, err_cap, "no Metal device available for NV12 conversion");
+        return 0;
+    }
+
+    static NSMutableDictionary<NSNumber *, NSArray<id<MTLComputePipelineState>> *> *sPsoCache = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        sPsoCache = [NSMutableDictionary dictionary];
+    });
+
+    NSArray<id<MTLComputePipelineState>> *psos = nil;
+    @synchronized(sPsoCache) {
+        NSNumber *devKey = @(device.registryID);
+        psos = sPsoCache[devKey];
+        if (!psos) {
+            MTLCompileOptions *opts = [[MTLCompileOptions alloc] init];
+            opts.mathMode = MTLMathModeSafe;
+            NSError *err = nil;
+            id<MTLLibrary> lib = [device newLibraryWithSource:kNv12MetalSource
+                                                      options:opts
+                                                        error:&err];
+            if (!lib) {
+                const char *msg = err ? err.localizedDescription.UTF8String : "unknown";
+                media_set_err(err_buf, err_cap, "failed to compile NV12 Metal shader: %s",
+                              msg ? msg : "unknown");
+                return 0;
+            }
+            id<MTLFunction> f32Fn = [lib newFunctionWithName:@"rgb_f32_to_nv12_tex"];
+            id<MTLFunction> u8Fn = [lib newFunctionWithName:@"rgb_u8_to_nv12_tex"];
+            id<MTLComputePipelineState> f32Pso =
+                f32Fn ? [device newComputePipelineStateWithFunction:f32Fn error:&err] : nil;
+            id<MTLComputePipelineState> u8Pso =
+                u8Fn ? [device newComputePipelineStateWithFunction:u8Fn error:&err] : nil;
+            if (!f32Pso || !u8Pso) {
+                const char *msg = err ? err.localizedDescription.UTF8String : "unknown";
+                media_set_err(err_buf, err_cap, "failed to create NV12 compute pipelines: %s",
+                              msg ? msg : "unknown");
+                return 0;
+            }
+            psos = @[f32Pso, u8Pso];
+            sPsoCache[devKey] = psos;
+        }
+    }
+
+    if (w.metalTexCache) {
+        CFRelease(w.metalTexCache);
+        w.metalTexCache = NULL;
+    }
+    CVMetalTextureCacheRef cache = NULL;
+    CVReturn cvr = CVMetalTextureCacheCreate(kCFAllocatorDefault, NULL, device, NULL, &cache);
+    if (cvr != kCVReturnSuccess || !cache) {
+        media_set_err(err_buf, err_cap, "CVMetalTextureCacheCreate failed (%d)", (int)cvr);
+        return 0;
+    }
+
+    w.metalDevice = device;
+    w.metalQueue = [device newCommandQueue];
+    w.nv12F32Pso = psos[0];
+    w.nv12U8Pso = psos[1];
+    w.metalTexCache = cache;
+    return w.metalQueue != nil;
+}
+
+static CVPixelBufferRef make_nv12_from_metal_rgb(RumlxMp4WriterObj *w,
+                                                 id<MTLDevice> device,
+                                                 id<MTLBuffer> rgbBuf,
+                                                 uint32_t frames,
+                                                 uint32_t frame_idx,
+                                                 int planar_rgb,
+                                                 int is_u8,
+                                                 char *err_buf,
+                                                 size_t err_cap) {
+    if (!ensure_metal_nv12_converter(w, device, err_buf, err_cap)) {
+        return NULL;
+    }
+    CVPixelBufferRef pb = acquire_nv12_pixel_buffer(w, err_buf, err_cap);
+    if (!pb) return NULL;
+
+    NSDictionary *texAttrs = @{
+        (NSString *)kCVMetalTextureUsage : @(MTLTextureUsageShaderWrite),
+    };
+    CVMetalTextureRef yRef = NULL;
+    CVMetalTextureRef uvRef = NULL;
+    CVReturn cvr1 = CVMetalTextureCacheCreateTextureFromImage(
+        kCFAllocatorDefault, w.metalTexCache, pb, (__bridge CFDictionaryRef)texAttrs,
+        MTLPixelFormatR8Unorm, w.width, w.height, 0, &yRef);
+    CVReturn cvr2 = CVMetalTextureCacheCreateTextureFromImage(
+        kCFAllocatorDefault, w.metalTexCache, pb, (__bridge CFDictionaryRef)texAttrs,
+        MTLPixelFormatRG8Unorm, w.width / 2u, w.height / 2u, 1, &uvRef);
+    if (cvr1 != kCVReturnSuccess || cvr2 != kCVReturnSuccess || !yRef || !uvRef) {
+        if (yRef) CFRelease(yRef);
+        if (uvRef) CFRelease(uvRef);
+        CVPixelBufferRelease(pb);
+        media_set_err(err_buf, err_cap,
+                      "CVMetalTextureCacheCreateTextureFromImage failed (y=%d, uv=%d)",
+                      (int)cvr1, (int)cvr2);
+        return NULL;
+    }
+
+    id<MTLTexture> yTex = CVMetalTextureGetTexture(yRef);
+    id<MTLTexture> uvTex = CVMetalTextureGetTexture(uvRef);
+    id<MTLCommandBuffer> cb = [w.metalQueue commandBuffer];
+    id<MTLComputeCommandEncoder> enc = cb ? [cb computeCommandEncoder] : nil;
+    if (!yTex || !uvTex || !enc) {
+        CFRelease(yRef);
+        CFRelease(uvRef);
+        CVPixelBufferRelease(pb);
+        media_set_err(err_buf, err_cap, "failed to create Metal NV12 compute encoder");
+        return NULL;
+    }
+
+    Nv12TexParamsHost params = {
+        .width = w.width,
+        .height = w.height,
+        .frames = frames,
+        .frame_idx = frame_idx,
+        .planar_rgb = (uint32_t)(planar_rgb ? 1 : 0),
+    };
+    [enc setComputePipelineState:(is_u8 ? w.nv12U8Pso : w.nv12F32Pso)];
+    [enc setBuffer:rgbBuf offset:0 atIndex:0];
+    [enc setBytes:&params length:sizeof(params) atIndex:1];
+    [enc setTexture:yTex atIndex:0];
+    [enc setTexture:uvTex atIndex:1];
+    [enc dispatchThreads:MTLSizeMake(w.width / 2u, w.height / 2u, 1)
+        threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+    [enc endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+
+    MTLCommandBufferStatus status = cb.status;
+    NSError *cbErr = cb.error;
+    CFRelease(yRef);
+    CFRelease(uvRef);
+    if (status != MTLCommandBufferStatusCompleted) {
+        CVPixelBufferRelease(pb);
+        const char *msg = cbErr ? cbErr.localizedDescription.UTF8String : "GPU NV12 failed";
+        media_set_err(err_buf, err_cap, "Metal GPU RGB->NV12 failed: %s", msg ? msg : "unknown");
+        return NULL;
+    }
+    return pb;
 }
 
 static int append_audio_chunk_now(RumlxMp4WriterObj *w,
@@ -212,8 +575,6 @@ static int append_audio_chunk_now(RumlxMp4WriterObj *w,
     return 1;
 }
 
-// Opportunistically drains queued video and audio items whenever either AVAssetWriterInput
-// reports ready, preventing cross-track interleaving deadlocks without blocking.
 static int drain_ready_queues(RumlxMp4WriterObj *w, char *err_buf, size_t err_cap) {
     for (;;) {
         BOOL progressed = NO;
@@ -223,8 +584,7 @@ static int drain_ready_queues(RumlxMp4WriterObj *w, char *err_buf, size_t err_ca
             }
             RumlxPendingVideo *item = w.pendingVideo.firstObject;
             [w.pendingVideo removeObjectAtIndex:0];
-            if (!append_video_rgb24_now(w, item.ptsIdx, (const uint8_t *)item.rgbData.bytes,
-                                        err_buf, err_cap)) {
+            if (!append_pixel_buffer_now(w, item.ptsIdx, item.pixelBuffer, err_buf, err_cap)) {
                 return 0;
             }
             progressed = YES;
@@ -246,6 +606,42 @@ static int drain_ready_queues(RumlxMp4WriterObj *w, char *err_buf, size_t err_ca
         }
     }
     return 1;
+}
+
+// Consumes one caller-owned `CVPixelBufferRef` (always releases `pb` before returning).
+static int enqueue_or_append_pixel_buffer(RumlxMp4WriterObj *w,
+                                          uint64_t pts_idx,
+                                          CVPixelBufferRef pb,
+                                          char *err_buf,
+                                          size_t err_cap) {
+    if (!check_writer_healthy(w.writer, "video", err_buf, err_cap) ||
+        !drain_ready_queues(w, err_buf, err_cap)) {
+        CVPixelBufferRelease(pb);
+        return 0;
+    }
+
+    if (w.pendingVideo.count == 0 && w.videoInput.isReadyForMoreMediaData) {
+        int ok = append_pixel_buffer_now(w, pts_idx, pb, err_buf, err_cap);
+        CVPixelBufferRelease(pb);
+        return ok;
+    }
+
+    if (w.audioInput != nil) {
+        RumlxPendingVideo *item = [[RumlxPendingVideo alloc] init];
+        item.ptsIdx = pts_idx;
+        item.pixelBuffer = pb; // retained by setter
+        [w.pendingVideo addObject:item];
+        CVPixelBufferRelease(pb);
+        return 1;
+    }
+
+    if (!wait_for_single_track_ready(w.writer, w.videoInput, "video", err_buf, err_cap)) {
+        CVPixelBufferRelease(pb);
+        return 0;
+    }
+    int ok = append_pixel_buffer_now(w, pts_idx, pb, err_buf, err_cap);
+    CVPixelBufferRelease(pb);
+    return ok;
 }
 
 rumlx_mp4_writer *rumlx_mp4_writer_create(const char *path,
@@ -290,18 +686,26 @@ rumlx_mp4_writer *rumlx_mp4_writer_create(const char *path,
         }
         writer.shouldOptimizeForNetworkUse = YES;
 
-        // Hardware-accelerated H.264 via VideoToolbox.
-        double estBitrate = (double)width * (double)height * fps * 0.15;
-        NSInteger bitrate = (NSInteger)fmax(1500000.0, fmin(estBitrate, 40000000.0));
+        // High-quality adaptive VBR H.264 + full BT.709 color properties (P0-10):
+        // scales target ceiling with resolution & frame rate (8 Mbps floor -> 24 Mbps ceiling).
+        double estBitrate = (double)width * (double)height * fps * 0.85;
+        NSInteger bitrate = (NSInteger)fmax(8000000.0, fmin(estBitrate, 24000000.0));
         NSInteger keyInterval = (NSInteger)fmax(1.0, llround(fps));
 
         NSDictionary *videoSettings = @{
             AVVideoCodecKey : AVVideoCodecTypeH264,
             AVVideoWidthKey : @(width),
             AVVideoHeightKey : @(height),
+            AVVideoColorPropertiesKey : @{
+                AVVideoColorPrimariesKey : AVVideoColorPrimaries_ITU_R_709_2,
+                AVVideoTransferFunctionKey : AVVideoTransferFunction_ITU_R_709_2,
+                AVVideoYCbCrMatrixKey : AVVideoYCbCrMatrix_ITU_R_709_2,
+            },
             AVVideoCompressionPropertiesKey : @{
                 AVVideoAverageBitRateKey : @(bitrate),
                 AVVideoProfileLevelKey : AVVideoProfileLevelH264HighAutoLevel,
+                AVVideoH264EntropyModeKey : AVVideoH264EntropyModeCABAC,
+                AVVideoAllowFrameReorderingKey : @NO,
                 AVVideoExpectedSourceFrameRateKey : @(fps),
                 AVVideoMaxKeyFrameIntervalKey : @(keyInterval),
             },
@@ -310,15 +714,17 @@ rumlx_mp4_writer *rumlx_mp4_writer_create(const char *path,
             [AVAssetWriterInput assetWriterInputWithMediaType:AVMediaTypeVideo
                                                outputSettings:videoSettings];
         if (!videoInput || ![writer canAddInput:videoInput]) {
-            media_set_err(err_buf, err_cap, "cannot add H.264 video input to AVAssetWriter");
+            media_set_err(err_buf, err_cap, "cannot add BT.709 H.264 video input to AVAssetWriter");
             return NULL;
         }
         videoInput.expectsMediaDataInRealTime = NO;
 
+        // Native NV12 IOSurface pool with Metal compatibility for zero-copy GPU NV12 output.
         NSDictionary *pixelAttrs = @{
-            (NSString *)kCVPixelBufferPixelFormatTypeKey : @(kCVPixelFormatType_32BGRA),
+            (NSString *)kCVPixelBufferPixelFormatTypeKey : @(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange),
             (NSString *)kCVPixelBufferWidthKey : @(width),
             (NSString *)kCVPixelBufferHeightKey : @(height),
+            (NSString *)kCVPixelBufferMetalCompatibilityKey : @YES,
             (NSString *)kCVPixelBufferIOSurfacePropertiesKey : @{},
         };
         AVAssetWriterInputPixelBufferAdaptor *adaptor =
@@ -327,7 +733,7 @@ rumlx_mp4_writer *rumlx_mp4_writer_create(const char *path,
                                            sourcePixelBufferAttributes:pixelAttrs];
         [writer addInput:videoInput];
 
-        // Optional AudioToolbox AAC audio track.
+        // Optional AudioToolbox AAC audio track (192 kbps stereo / 128 kbps mono).
         AVAssetWriterInput *audioInput = nil;
         CMAudioFormatDescriptionRef audioFmt = NULL;
         if (sample_rate > 0 && channels > 0) {
@@ -340,7 +746,7 @@ rumlx_mp4_writer *rumlx_mp4_writer_create(const char *path,
                 AVFormatIDKey : @(kAudioFormatMPEG4AAC),
                 AVSampleRateKey : @(sample_rate),
                 AVNumberOfChannelsKey : @(channels),
-                AVEncoderBitRateKey : @(channels == 1 ? 96000 : 128000),
+                AVEncoderBitRateKey : @(channels == 1 ? 128000 : 192000),
                 AVChannelLayoutKey : [NSData dataWithBytes:&acl length:sizeof(acl)],
             };
             audioInput = [AVAssetWriterInput assetWriterInputWithMediaType:AVMediaTypeAudio
@@ -397,6 +803,7 @@ rumlx_mp4_writer *rumlx_mp4_writer_create(const char *path,
         obj.pendingVideo = [NSMutableArray array];
         obj.pendingAudio = [NSMutableArray array];
         obj.finished = NO;
+        obj.metalTexCache = NULL;
 
         return (rumlx_mp4_writer *)CFBridgingRetain(obj);
     }
@@ -424,31 +831,81 @@ int rumlx_mp4_writer_push_video_rgb24(rumlx_mp4_writer *writer_ptr,
                           rgb24_len, expected);
             return 0;
         }
-        if (!check_writer_healthy(w.writer, "video", err_buf, err_cap)) {
+        CVPixelBufferRef pb = make_nv12_from_rgb24(w, rgb24, err_buf, err_cap);
+        if (!pb) return 0;
+        return enqueue_or_append_pixel_buffer(w, pts_idx, pb, err_buf, err_cap);
+    }
+}
+
+int rumlx_mp4_writer_push_video_nv12(rumlx_mp4_writer *writer_ptr,
+                                     uint64_t pts_idx,
+                                     const uint8_t *y_plane,
+                                     size_t y_stride,
+                                     const uint8_t *uv_plane,
+                                     size_t uv_stride,
+                                     char *err_buf,
+                                     size_t err_cap) {
+    if (!writer_ptr || !y_plane || !uv_plane) {
+        media_set_err(err_buf, err_cap, "null writer or NV12 plane pointer");
+        return 0;
+    }
+    @autoreleasepool {
+        RumlxMp4WriterObj *w = (__bridge RumlxMp4WriterObj *)(void *)writer_ptr;
+        if (w.finished) {
+            media_set_err(err_buf, err_cap, "cannot push NV12 frame after finish");
             return 0;
         }
-        if (!drain_ready_queues(w, err_buf, err_cap)) {
+        if (y_stride < (size_t)w.width || uv_stride < (size_t)w.width) {
+            media_set_err(err_buf, err_cap,
+                          "NV12 stride too small (y_stride=%zu, uv_stride=%zu, width=%u)",
+                          y_stride, uv_stride, w.width);
             return 0;
         }
+        CVPixelBufferRef pb =
+            make_nv12_from_planes(w, y_plane, y_stride, uv_plane, uv_stride, err_buf, err_cap);
+        if (!pb) return 0;
+        return enqueue_or_append_pixel_buffer(w, pts_idx, pb, err_buf, err_cap);
+    }
+}
 
-        if (w.pendingVideo.count == 0 && w.videoInput.isReadyForMoreMediaData) {
-            return append_video_rgb24_now(w, pts_idx, rgb24, err_buf, err_cap);
-        }
-
-        if (w.audioInput != nil) {
-            // Dual-track interleaving backpressure: queue this frame rather than blocking,
-            // allowing the caller to supply audio chunks (or drain cleanly via pull mode in finish).
-            RumlxPendingVideo *item = [[RumlxPendingVideo alloc] init];
-            item.ptsIdx = pts_idx;
-            item.rgbData = [NSData dataWithBytes:rgb24 length:rgb24_len];
-            [w.pendingVideo addObject:item];
-            return 1;
-        }
-
-        if (!wait_for_single_track_ready(w.writer, w.videoInput, "video", err_buf, err_cap)) {
+int rumlx_mp4_writer_push_video_metal_rgb(rumlx_mp4_writer *writer_ptr,
+                                          void *metal_device_ptr,
+                                          void *mtl_buffer_ptr,
+                                          uint32_t frames,
+                                          uint32_t frame_idx,
+                                          int planar_rgb,
+                                          int is_u8,
+                                          uint64_t pts_idx,
+                                          char *err_buf,
+                                          size_t err_cap) {
+    if (!writer_ptr || !mtl_buffer_ptr) {
+        media_set_err(err_buf, err_cap, "null writer or Metal buffer pointer");
+        return 0;
+    }
+    @autoreleasepool {
+        RumlxMp4WriterObj *w = (__bridge RumlxMp4WriterObj *)(void *)writer_ptr;
+        if (w.finished) {
+            media_set_err(err_buf, err_cap, "cannot push Metal RGB frame after finish");
             return 0;
         }
-        return append_video_rgb24_now(w, pts_idx, rgb24, err_buf, err_cap);
+        if (frames == 0 || frame_idx >= frames) {
+            media_set_err(err_buf, err_cap, "invalid Metal frame_idx %u for frames %u",
+                          frame_idx, frames);
+            return 0;
+        }
+        id<MTLDevice> dev = metal_device_ptr ? (__bridge id<MTLDevice>)metal_device_ptr : nil;
+        id<MTLBuffer> buf = (__bridge id<MTLBuffer>)mtl_buffer_ptr;
+        size_t elem_bytes = is_u8 ? 1u : sizeof(float);
+        size_t need = (size_t)frames * (size_t)w.width * (size_t)w.height * 3u * elem_bytes;
+        if (buf.length < need) {
+            media_set_err(err_buf, err_cap, "Metal RGB buffer too small (%lu < %zu bytes)",
+                          (unsigned long)buf.length, need);
+            return 0;
+        }
+        CVPixelBufferRef pb = make_nv12_from_metal_rgb(w, dev, buf, frames, frame_idx, planar_rgb,
+                                                       is_u8, err_buf, err_cap);
+        if (!pb) return 0;
+        return enqueue_or_append_pixel_buffer(w, pts_idx, pb, err_buf, err_cap);
     }
 }
 
@@ -521,7 +978,6 @@ int rumlx_mp4_writer_finish(rumlx_mp4_writer *writer_ptr, char *err_buf, size_t 
         if (w.finished) return 1;
         w.finished = YES;
 
-        // First drain anything immediately ready on the calling thread.
         if (!drain_ready_queues(w, err_buf, err_cap)) {
             return 0;
         }
@@ -530,8 +986,6 @@ int rumlx_mp4_writer_finish(rumlx_mp4_writer *writer_ptr, char *err_buf, size_t 
         BOOL hasPendingAudio = (w.audioInput != nil && w.pendingAudio.count > 0);
 
         if (hasPendingVideo || hasPendingAudio) {
-            // Official AVAssetWriter pull-mode drain (`requestMediaDataWhenReadyOnQueue:`)
-            // lets AVAssetWriter schedule video & audio interleaving concurrently with zero deadlocks.
             if (!hasPendingVideo) {
                 [w.videoInput markAsFinished];
             }
@@ -554,6 +1008,25 @@ int rumlx_mp4_writer_finish(rumlx_mp4_writer *writer_ptr, char *err_buf, size_t 
                 dispatch_group_enter(grp);
                 [w.videoInput requestMediaDataWhenReadyOnQueue:vq usingBlock:^{
                     if (vDone) return;
+                    if (w.writer.status == AVAssetWriterStatusFailed ||
+                        w.writer.status == AVAssetWriterStatusCancelled) {
+                        [errLock lock];
+                        if (pullOk) {
+                            pullOk = 0;
+                            pullErr = w.writer.error.localizedDescription ?: @"AVAssetWriter video failed";
+                        }
+                        [errLock unlock];
+                        vDone = YES;
+                        [w.videoInput markAsFinished];
+                        dispatch_group_leave(grp);
+                        return;
+                    }
+                    if (vIdx >= vItems.count) {
+                        vDone = YES;
+                        [w.videoInput markAsFinished];
+                        dispatch_group_leave(grp);
+                        return;
+                    }
                     while (w.videoInput.isReadyForMoreMediaData) {
                         if (w.writer.status == AVAssetWriterStatusFailed ||
                             w.writer.status == AVAssetWriterStatusCancelled) {
@@ -568,23 +1041,22 @@ int rumlx_mp4_writer_finish(rumlx_mp4_writer *writer_ptr, char *err_buf, size_t 
                             dispatch_group_leave(grp);
                             return;
                         }
-                        if (vIdx >= vItems.count) {
-                            vDone = YES;
-                            [w.videoInput markAsFinished];
-                            dispatch_group_leave(grp);
-                            return;
-                        }
                         RumlxPendingVideo *item = vItems[vIdx++];
                         char localErr[256] = {0};
-                        if (!append_video_rgb24_now(w, item.ptsIdx,
-                                                    (const uint8_t *)item.rgbData.bytes,
-                                                    localErr, sizeof(localErr))) {
+                        if (!append_pixel_buffer_now(w, item.ptsIdx, item.pixelBuffer,
+                                                     localErr, sizeof(localErr))) {
                             [errLock lock];
                             if (pullOk) {
                                 pullOk = 0;
                                 pullErr = [NSString stringWithUTF8String:localErr];
                             }
                             [errLock unlock];
+                            vDone = YES;
+                            [w.videoInput markAsFinished];
+                            dispatch_group_leave(grp);
+                            return;
+                        }
+                        if (vIdx >= vItems.count) {
                             vDone = YES;
                             [w.videoInput markAsFinished];
                             dispatch_group_leave(grp);
@@ -604,6 +1076,25 @@ int rumlx_mp4_writer_finish(rumlx_mp4_writer *writer_ptr, char *err_buf, size_t 
                 dispatch_group_enter(grp);
                 [w.audioInput requestMediaDataWhenReadyOnQueue:aq usingBlock:^{
                     if (aDone) return;
+                    if (w.writer.status == AVAssetWriterStatusFailed ||
+                        w.writer.status == AVAssetWriterStatusCancelled) {
+                        [errLock lock];
+                        if (pullOk) {
+                            pullOk = 0;
+                            pullErr = w.writer.error.localizedDescription ?: @"AVAssetWriter audio failed";
+                        }
+                        [errLock unlock];
+                        aDone = YES;
+                        [w.audioInput markAsFinished];
+                        dispatch_group_leave(grp);
+                        return;
+                    }
+                    if (aIdx >= aItems.count) {
+                        aDone = YES;
+                        [w.audioInput markAsFinished];
+                        dispatch_group_leave(grp);
+                        return;
+                    }
                     while (w.audioInput.isReadyForMoreMediaData) {
                         if (w.writer.status == AVAssetWriterStatusFailed ||
                             w.writer.status == AVAssetWriterStatusCancelled) {
@@ -613,12 +1104,6 @@ int rumlx_mp4_writer_finish(rumlx_mp4_writer *writer_ptr, char *err_buf, size_t 
                                 pullErr = w.writer.error.localizedDescription ?: @"AVAssetWriter audio failed";
                             }
                             [errLock unlock];
-                            aDone = YES;
-                            [w.audioInput markAsFinished];
-                            dispatch_group_leave(grp);
-                            return;
-                        }
-                        if (aIdx >= aItems.count) {
                             aDone = YES;
                             [w.audioInput markAsFinished];
                             dispatch_group_leave(grp);
@@ -634,6 +1119,12 @@ int rumlx_mp4_writer_finish(rumlx_mp4_writer *writer_ptr, char *err_buf, size_t 
                                 pullErr = [NSString stringWithUTF8String:localErr];
                             }
                             [errLock unlock];
+                            aDone = YES;
+                            [w.audioInput markAsFinished];
+                            dispatch_group_leave(grp);
+                            return;
+                        }
+                        if (aIdx >= aItems.count) {
                             aDone = YES;
                             [w.audioInput markAsFinished];
                             dispatch_group_leave(grp);
@@ -699,6 +1190,21 @@ static void fourcc_to_str(FourCharCode code, char out[16]) {
     out[4] = '\0';
 }
 
+static void copy_cfstring_ext(CMFormatDescriptionRef desc,
+                              CFStringRef key,
+                              char *dst,
+                              size_t cap) {
+    if (!desc || !key || !dst || cap == 0) return;
+    CFPropertyListRef val = CMFormatDescriptionGetExtension(desc, key);
+    if (val && CFGetTypeID(val) == CFStringGetTypeID()) {
+        NSString *s = (__bridge NSString *)val;
+        const char *utf8 = s.UTF8String;
+        if (utf8) {
+            snprintf(dst, cap, "%s", utf8);
+        }
+    }
+}
+
 int rumlx_mp4_probe(const char *path,
                     rumlx_mp4_probe_info *out,
                     char *err_buf,
@@ -748,7 +1254,6 @@ int rumlx_mp4_probe(const char *path,
 #pragma clang diagnostic pop
         }
 
-        // Load duration & track descriptions via modern async API (macOS 15+).
         [asset loadValuesAsynchronouslyForKeys:@[@"duration"]
                              completionHandler:^{
             NSError *durErr = nil;
@@ -790,6 +1295,12 @@ int rumlx_mp4_probe(const char *path,
             if (fmtDescs.count > 0) {
                 CMFormatDescriptionRef desc = (__bridge CMFormatDescriptionRef)fmtDescs.firstObject;
                 fourcc_to_str(CMFormatDescriptionGetMediaSubType(desc), out->video_codec);
+                copy_cfstring_ext(desc, kCMFormatDescriptionExtension_ColorPrimaries,
+                                  out->color_primaries, sizeof(out->color_primaries));
+                copy_cfstring_ext(desc, kCMFormatDescriptionExtension_TransferFunction,
+                                  out->transfer_function, sizeof(out->transfer_function));
+                copy_cfstring_ext(desc, kCMFormatDescriptionExtension_YCbCrMatrix,
+                                  out->ycbcr_matrix, sizeof(out->ycbcr_matrix));
             }
         }
 

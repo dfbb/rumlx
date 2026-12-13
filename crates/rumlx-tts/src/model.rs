@@ -1,9 +1,11 @@
 //! End-to-end Fish Audio Drama 3 TTS engine:
-//! - Prompt construction (`reference-bracket-v1`)
+//! - Prompt construction (`reference-bracket-v1`) with full `speaker_tag` semantic closure
 //! - Chunked prefill (`PREFILL_CHUNK = 256`) updating Backbone + 13-layer Codebook Tower
-//! - Joint deep-copy LRU=4 voice prefix cache (`VoicePrefixSnapshot`)
-//! - Pipelined frame-level autoregressive decode with RAS sampling + trailing-click suppression
-//! - 64-frame chunked causal Fish S1 DAC streaming audio decode
+//!   using `KvCache::collect_eval_arrays` and ladder-growth pre-reserved KV buffers
+//! - Joint deep-copy LRU=4 voice prefix cache (`VoicePrefixSnapshot`) without double deep-copy on miss
+//! - Pipelined frame-level autoregressive decode with GPU/compiled RAS sampling,
+//!   EOS trailing-click `<|semantic:0|>` suppression, and async DAC overlap
+//! - 64-frame chunked causal native-NLC Fish S1 DAC streaming audio decode
 //! - Zero-sync static `ModelGraphSpec` & post-eval MoE expert histograms
 
 use std::path::Path;
@@ -15,13 +17,15 @@ use rumlx_audio_io::{
 };
 use rumlx_core::{GraphEdge, GraphNode, ModelGraphSpec, TraceRegistry};
 use rumlx_mlx::nn::{KvCache, Linear, MaybeQuantizedLinear, MoeLayer};
-use rumlx_mlx::{Dtype, MlxArray, MlxError, SafetensorsLoader, async_eval, clear_cache, eval, ops};
+use rumlx_mlx::{
+    Dtype, MlxArray, MlxError, SafetensorsLoader, async_eval, eval, ops, safe_clear_cache,
+};
 use tokenizers::Tokenizer;
 
 use crate::backbone::{BackboneLayerCache, FishBackbone};
 use crate::chunking::{
-    CHUNK_BYTES, CHUNK_SPEAKERS, primary_speaker_tag, reference_transcript, split_text,
-    validate_text, with_speaker_tag,
+    CHUNK_BYTES, CHUNK_SPEAKERS, reference_transcript_for, split_text_for_speaker,
+    validate_speaker_tag, validate_text, with_speaker_tag_for,
 };
 use crate::codec::{FISH_S1_DAC_FRAME_LENGTH, FISH_S1_DAC_SAMPLE_RATE, FishS1Dac};
 use crate::config::{
@@ -34,6 +38,9 @@ use crate::tower::CodebookTower;
 use crate::voice_cache::{
     CachedVoice, VoicePrefixCache, VoicePrefixSnapshot, compute_voice_cache_key,
 };
+
+/// Interval (in generated frames) between periodic `safe_clear_cache()` calls during long synthesis.
+const DECODE_CACHE_CLEAR_INTERVAL: usize = 256;
 
 /// Reference audio/transcript pair provided for voice cloning.
 #[derive(Debug, Clone)]
@@ -419,9 +426,15 @@ impl FishDrama3Model {
             config.semantic_end_token_id,
             &loader,
         )?;
+        // Reuse already-mapped `codec.safetensors` when present in `loader` (no index.json),
+        // avoiding opening and mapping the 1.46 GiB codec shard twice.
+        let codec = if loader.contains("quantizer.semantic_quantizer.quantizers.0.codebook.weight") {
+            FishS1Dac::load(&loader)?
+        } else {
+            FishS1Dac::load_from_dir(model_dir)?
+        };
+        loader.advise_dontneed();
         drop(loader);
-
-        let codec = FishS1Dac::load_from_dir(model_dir)?;
 
         let candidate_ids = Self::build_candidate_ids(&config)?;
         candidate_ids.eval()?;
@@ -543,7 +556,7 @@ impl FishDrama3Model {
     }
 
     /// Builds the `reference-bracket-v1` prompt frame matrix `[T, 1 + num_codebooks]` (Int32)
-    /// and returns `(frames, system_rows)`, aligned with `drama3.py:271-336`.
+    /// and returns `(frames, system_rows)`, defaulting untagged segments to `<|speaker:0|>`.
     pub fn build_frames(
         &self,
         references: &[(String, MlxArray)],
@@ -551,7 +564,22 @@ impl FishDrama3Model {
         target: &str,
         trace: Option<&TraceRegistry>,
     ) -> Result<(MlxArray, usize), TtsError> {
+        self.build_frames_with_speaker(references, history, target, None, trace)
+    }
+
+    /// Builds the `reference-bracket-v1` prompt frame matrix `[T, 1 + num_codebooks]` (Int32)
+    /// with explicit default `speaker_tag` propagation across references, history, and target
+    /// (preserving any inline `<|speaker:N|>` tags already present in multi-speaker prompts).
+    pub fn build_frames_with_speaker(
+        &self,
+        references: &[(String, MlxArray)],
+        history: &[(String, MlxArray)],
+        target: &str,
+        speaker_tag: Option<&str>,
+        trace: Option<&TraceRegistry>,
+    ) -> Result<(MlxArray, usize), TtsError> {
         validate_text(target, "text")?;
+        let default_speaker = validate_speaker_tag(speaker_tag)?;
         if let Some(t) = trace {
             t.inc_node(self.graph_layout.tokenizer_node);
         }
@@ -569,7 +597,7 @@ impl FishDrama3Model {
                 segments.push(PromptSegment::Text(format!(
                     "\n\n[Reference {}]\nText: {}\nSpeech: ",
                     idx + 1,
-                    reference_transcript(transcript)
+                    reference_transcript_for(transcript, &default_speaker)
                 )));
                 segments.push(PromptSegment::Audio(codes));
             }
@@ -586,7 +614,10 @@ impl FishDrama3Model {
             validate_text(turn_text, &loc)?;
             self.check_codes(codes, &loc)?;
             segments.push(PromptSegment::Text("<|im_start|>user\n".to_string()));
-            segments.push(PromptSegment::Text(with_speaker_tag(turn_text)));
+            segments.push(PromptSegment::Text(with_speaker_tag_for(
+                turn_text,
+                &default_speaker,
+            )));
             segments.push(PromptSegment::Text("<|im_end|>\n".to_string()));
             segments.push(PromptSegment::Text(
                 "<|im_start|>assistant\n<|voice|>".to_string(),
@@ -596,7 +627,10 @@ impl FishDrama3Model {
         }
 
         segments.push(PromptSegment::Text("<|im_start|>user\n".to_string()));
-        segments.push(PromptSegment::Text(with_speaker_tag(target)));
+        segments.push(PromptSegment::Text(with_speaker_tag_for(
+            target,
+            &default_speaker,
+        )));
         segments.push(PromptSegment::Text("<|im_end|>\n".to_string()));
         segments.push(PromptSegment::Text(
             "<|im_start|>assistant\n<|voice|>".to_string(),
@@ -673,6 +707,14 @@ impl FishDrama3Model {
             )));
         }
 
+        // Pre-reserve KV capacity up to `stop` so chunked prefill performs zero mid-prefill copies.
+        let kv_dtype = self.backbone.activation_dtype();
+        self.backbone
+            .reserve_cache_capacity(backbone_caches, stop, 1, kv_dtype)?;
+        let tower_target = stop.min(total_rows.saturating_sub(1));
+        self.tower
+            .reserve_cache_capacity(tower_caches, tower_target, 1, kv_dtype)?;
+
         let frames_3d = frames.expand_dims(0)?; // [1, T, 11]
         let last = total_rows - 1;
         let mut hidden_opt: Option<MlxArray> = None;
@@ -708,25 +750,25 @@ impl FishDrama3Model {
                 )?;
             }
 
-            // Evaluate chunk state + optional MoE expert indices in one natural boundary eval
-            let mut to_eval: Vec<MlxArray> = vec![hidden.clone()];
+            // P0 #3 fix: directly materialize underlying KV/DeltaNet buffers via `collect_eval_arrays`
+            // without constructing 23 intermediate `Slice` views via `fetch()`.
+            let mut to_eval: Vec<&MlxArray> = Vec::with_capacity(
+                1 + backbone_caches.len() * 2 + tower_caches.len() * 2 + expert_indices.len(),
+            );
+            to_eval.push(&hidden);
             for bc in backbone_caches.iter() {
-                bc.collect_eval_arrays(&mut to_eval)?;
+                bc.collect_eval_arrays(&mut to_eval);
             }
             for tc in tower_caches.iter() {
-                if let Some((k, v)) = tc.fetch()? {
-                    to_eval.push(k);
-                    to_eval.push(v);
-                }
+                tc.collect_eval_arrays(&mut to_eval);
             }
             let record_experts = trace.is_some_and(TraceRegistry::expert_tracing_enabled);
             if record_experts {
                 for (_, idx_arr) in &expert_indices {
-                    to_eval.push(idx_arr.clone());
+                    to_eval.push(idx_arr);
                 }
             }
-            let eval_refs: Vec<&MlxArray> = to_eval.iter().collect();
-            eval(&eval_refs)?;
+            eval(&to_eval)?;
 
             if let Some(t) = trace
                 && record_experts
@@ -748,10 +790,14 @@ impl FishDrama3Model {
 
     /// Ensures the voice key exists in the LRU=4 cache (encoding references once on miss),
     /// returning the cache key and cloned `(ref_text, codes)` pairs.
+    ///
+    /// When `predecoded_refs` is supplied (e.g. from the HTTP validation layer), reuses the
+    /// already-decoded mono PCM clips directly to avoid decoding reference audio twice.
     fn get_or_encode_voice(
         &mut self,
         references: &[ReferenceAudioInput],
         speaker_tag: &str,
+        predecoded_refs: Option<Vec<Vec<f32>>>,
     ) -> Result<(String, Vec<(String, MlxArray)>), TtsError> {
         let key_refs: Vec<(&[u8], &str)> = references
             .iter()
@@ -764,8 +810,28 @@ impl FishDrama3Model {
         }
 
         let target_sr = self.sample_rate();
-        let decoded_refs =
-            decode_reference_audio_bounded(references, target_sr, self.max_ref_audio_samples)?;
+        let decoded_refs = match predecoded_refs {
+            Some(pcm_vecs) if pcm_vecs.len() == references.len() => {
+                // Defense-in-depth duration check on pre-decoded PCM slices.
+                let mut total = 0usize;
+                for v in &pcm_vecs {
+                    if v.is_empty() {
+                        return Err(TtsError::AudioIo(AudioIoError::EmptyInput));
+                    }
+                    total = total.saturating_add(v.len());
+                    if total > self.max_ref_audio_samples {
+                        return Err(TtsError::AudioIo(AudioIoError::DurationLimitExceeded {
+                            actual_samples: total,
+                            max_samples: self.max_ref_audio_samples,
+                            sample_rate: target_sr,
+                        }));
+                    }
+                }
+                pcm_vecs
+            }
+            _ => decode_reference_audio_bounded(references, target_sr, self.max_ref_audio_samples)?,
+        };
+
         let mut encoded_refs = Vec::with_capacity(references.len());
         for (r, mono) in references.iter().zip(decoded_refs) {
             let codec = self.codec.as_ref().ok_or_else(|| {
@@ -785,6 +851,11 @@ impl FishDrama3Model {
 
     /// Returns fresh live `(backbone_caches, tower_caches)` initialized to the system block
     /// `[0, system_rows)`, populating and reusing the voice's [`VoicePrefixSnapshot`].
+    ///
+    /// P0 #3 fix:
+    /// - On cache miss, captures a deep-copied snapshot into the cache via `peek_mut` (without
+    ///   polluting hit statistics) and returns the already-prefilled live caches directly,
+    ///   eliminating the second 53-layer deep copy and `eval()`.
     pub fn start_caches_for_voice(
         &mut self,
         cache_key: &str,
@@ -810,10 +881,10 @@ impl FishDrama3Model {
             trace,
         )?;
         let snapshot = VoicePrefixSnapshot::capture(&backbone_caches, &tower_caches)?;
-        if let Some(entry) = self.voice_cache.get_mut(cache_key) {
-            entry.prefix = Some(snapshot.clone());
+        if let Some(entry) = self.voice_cache.peek_mut(cache_key) {
+            entry.prefix = Some(snapshot);
         }
-        Ok(snapshot.restore()?)
+        Ok((backbone_caches, tower_caches))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -920,9 +991,27 @@ impl FishDrama3Model {
         }
     }
 
-    fn enqueue_step_async(step: &PendingStep, trace: Option<&TraceRegistry>) -> Result<(), MlxError> {
-        let mut arrays: Vec<&MlxArray> =
-            vec![&step.frame, &step.hidden, &step.history, &step.main];
+    fn enqueue_step_async(
+        step: &PendingStep,
+        backbone_caches: &[BackboneLayerCache],
+        tower_caches: &[KvCache],
+        trace: Option<&TraceRegistry>,
+    ) -> Result<(), MlxError> {
+        let mut arrays: Vec<&MlxArray> = Vec::with_capacity(
+            4 + backbone_caches.len() * 2 + tower_caches.len() * 2 + step.expert_indices.len(),
+        );
+        arrays.push(&step.frame);
+        arrays.push(&step.hidden);
+        arrays.push(&step.history);
+        arrays.push(&step.main);
+        // Include DeltaNet `conv_state` & KV backing arrays so contiguous state slices evaluate
+        // on-stream instead of accumulating lazy graph chains across 1024 frames.
+        for bc in backbone_caches {
+            bc.collect_eval_arrays(&mut arrays);
+        }
+        for tc in tower_caches {
+            tc.collect_eval_arrays(&mut arrays);
+        }
         if trace.is_some_and(TraceRegistry::expert_tracing_enabled) {
             for (_, idx) in &step.expert_indices {
                 arrays.push(idx);
@@ -943,6 +1032,123 @@ impl FishDrama3Model {
         Ok(())
     }
 
+    /// Runs the pipelined autoregressive frame loop for a single prompt chunk (`frames`),
+    /// returning generated `[num_codebooks]` acoustic code vectors.
+    ///
+    /// Exact EOS trailing-click suppression (P0 #1, aligned with `drama3.py:454-464`):
+    /// - `<|semantic:0|>` is held for one step; when `eos_token_id` follows, `held` is cleared
+    ///   (`held = None`) and dropped.
+    /// - Only when the loop finishes `max_frames` without encountering EOS is a trailing `held`
+    ///   frame appended to the returned codes.
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_chunk_codes<F>(
+        &self,
+        frames: &MlxArray,
+        backbone_caches: &mut [BackboneLayerCache],
+        tower_caches: &mut [KvCache],
+        hidden: &MlxArray,
+        max_frames: usize,
+        temperature: f32,
+        top_k: Option<usize>,
+        top_p: f32,
+        trace: Option<&TraceRegistry>,
+        cancel_flag: Option<&AtomicBool>,
+        mut on_after_frame: F,
+    ) -> Result<Vec<MlxArray>, TtsError>
+    where
+        F: FnMut(&[MlxArray]) -> Result<(), TtsError>,
+    {
+        let total_prompt_rows = frames.dim(0) as usize;
+        let last_frame = frames
+            .slice_axis(0, (total_prompt_rows - 1) as i32, total_prompt_rows as i32)?
+            .expand_dims(0)?; // [1, 1, 11]
+        let init_history = Self::init_ras_history(frames)?;
+
+        let mut pending = self.decode_step(
+            hidden,
+            &last_frame,
+            &init_history,
+            backbone_caches,
+            tower_caches,
+            temperature,
+            top_k,
+            top_p,
+            trace,
+        )?;
+        Self::enqueue_step_async(&pending, backbone_caches, tower_caches, trace)?;
+
+        let mut held: Option<MlxArray> = None;
+        let mut codes: Vec<MlxArray> = Vec::new();
+        let num_cb = self.config.audio_decoder_config.num_codebooks as i32;
+
+        for step_idx in 0..max_frames {
+            if cancel_flag.is_some_and(|f| f.load(Ordering::Acquire)) {
+                return Err(TtsError::Cancelled);
+            }
+            let current = pending;
+            let next_pending = if step_idx + 1 < max_frames {
+                let next = self.decode_step(
+                    &current.hidden,
+                    &current.frame,
+                    &current.history,
+                    backbone_caches,
+                    tower_caches,
+                    temperature,
+                    top_k,
+                    top_p,
+                    trace,
+                )?;
+                Self::enqueue_step_async(&next, backbone_caches, tower_caches, trace)?;
+                Some(next)
+            } else {
+                None
+            };
+
+            let token = current.main.item_i32()?;
+            Self::record_step_experts(&current, trace)?;
+
+            // P0 #1 fix: drop any held `<|semantic:0|>` frame when EOS follows (drama3.py:455-456).
+            if token == self.config.eos_token_id {
+                held = None;
+                break;
+            }
+
+            if let Some(prev_held) = held.take() {
+                codes.push(prev_held);
+            }
+            let frame_codes = current
+                .frame
+                .slice_axis(2, 1, 1 + num_cb)?
+                .squeeze_axis(0)?
+                .squeeze_axis(0)?; // [num_codebooks]
+            if token == self.config.semantic_start_token_id {
+                held = Some(frame_codes);
+            } else {
+                codes.push(frame_codes);
+            }
+
+            on_after_frame(&codes)?;
+
+            // Periodically drain & release idle Metal buffer pool during long generations.
+            if step_idx > 0 && step_idx % DECODE_CACHE_CLEAR_INTERVAL == 0 {
+                let _ = safe_clear_cache();
+            }
+
+            if let Some(next) = next_pending {
+                pending = next;
+            } else {
+                break;
+            }
+        }
+
+        // Only kept when `max_frames` was exhausted without encountering EOS (`drama3.py:463-464`).
+        if let Some(last_held) = held.take() {
+            codes.push(last_held);
+        }
+
+        Ok(codes)
+    }
+
     /// Synthesizes `opts.text` into streaming mono `f32` PCM chunks via `on_pcm_chunk`.
     ///
     /// Decodes acoustic frames in bounded `DECODE_FRAMES = 64` chunks through Fish S1 DAC
@@ -950,6 +1156,32 @@ impl FishDrama3Model {
     pub fn synthesize_streaming<F, P>(
         &mut self,
         opts: &SynthesisOptions,
+        trace: Option<&TraceRegistry>,
+        cancel_flag: Option<&AtomicBool>,
+        on_progress: P,
+        on_pcm_chunk: F,
+    ) -> Result<SynthesisStats, TtsError>
+    where
+        F: FnMut(Vec<f32>) -> Result<(), TtsError>,
+        P: FnMut(usize, usize, &str),
+    {
+        self.synthesize_streaming_with_decoded_refs(
+            opts,
+            None,
+            trace,
+            cancel_flag,
+            on_progress,
+            on_pcm_chunk,
+        )
+    }
+
+    /// Same as [`Self::synthesize_streaming`], optionally accepting pre-decoded mono reference
+    /// PCM buffers (matching `opts.references` in order) so HTTP validation never triggers a
+    /// duplicate audio decode.
+    pub fn synthesize_streaming_with_decoded_refs<F, P>(
+        &mut self,
+        opts: &SynthesisOptions,
+        predecoded_refs: Option<Vec<Vec<f32>>>,
         trace: Option<&TraceRegistry>,
         cancel_flag: Option<&AtomicBool>,
         mut on_progress: P,
@@ -979,8 +1211,9 @@ impl FishDrama3Model {
         }
 
         let started = Instant::now();
-        let speaker_tag = primary_speaker_tag(opts.speaker_tag.as_deref());
-        let (cache_key, encoded_refs) = self.get_or_encode_voice(&opts.references, &speaker_tag)?;
+        let speaker_tag = validate_speaker_tag(opts.speaker_tag.as_deref())?;
+        let (cache_key, encoded_refs) =
+            self.get_or_encode_voice(&opts.references, &speaker_tag, predecoded_refs)?;
 
         let sample_rate = self.sample_rate();
         let frame_length = self.frame_length();
@@ -989,12 +1222,16 @@ impl FishDrama3Model {
         let first_interval = opts.first_chunk_frames.unwrap_or(interval).max(1);
         let decode_chunk_size = opts.decode_frames.clamp(1, self.admitted_decode_frames);
         let effective_max_frames = opts.max_frames.min(self.admitted_max_frames);
+        let dac_node = self.graph_layout.dac_node;
+        let kv_dtype = self.backbone.activation_dtype();
 
-        if let Some(codec) = self.codec.as_mut() {
-            codec.reset_streaming_state();
-        }
+        let mut codec = self
+            .codec
+            .take()
+            .ok_or_else(|| TtsError::InvalidConfig("Fish S1 DAC codec is not loaded".into()))?;
+        codec.reset_streaming_state();
 
-        let chunks = split_text(&opts.text, CHUNK_BYTES, CHUNK_SPEAKERS);
+        let chunks = split_text_for_speaker(&opts.text, CHUNK_BYTES, CHUNK_SPEAKERS, &speaker_tag);
         let total_chunks = chunks.len().max(1);
         let mut pinned: Option<(String, MlxArray)> = None;
         let mut latest: Option<(String, MlxArray)> = None;
@@ -1016,12 +1253,24 @@ impl FishDrama3Model {
                     history_turns.push(l.clone());
                 }
 
-                let (frames, system_rows) =
-                    self.build_frames(&encoded_refs, &history_turns, chunk_text, trace)?;
+                let (frames, system_rows) = self.build_frames_with_speaker(
+                    &encoded_refs,
+                    &history_turns,
+                    chunk_text,
+                    Some(&speaker_tag),
+                    trace,
+                )?;
                 let total_prompt_rows = frames.dim(0) as usize;
 
                 let (mut backbone_caches, mut tower_caches) =
                     self.start_caches_for_voice(&cache_key, &frames, system_rows, trace)?;
+
+                // Pre-reserve KV capacity across prompt + decode headroom (ladder-growth backed).
+                let target_cap = total_prompt_rows + effective_max_frames.min(256);
+                self.backbone
+                    .reserve_cache_capacity(&mut backbone_caches, target_cap, 1, kv_dtype)?;
+                self.tower
+                    .reserve_cache_capacity(&mut tower_caches, target_cap, 1, kv_dtype)?;
 
                 let hidden = self.prefill(
                     &frames,
@@ -1032,99 +1281,72 @@ impl FishDrama3Model {
                     trace,
                 )?;
 
-                let last_frame = frames
-                    .slice_axis(0, (total_prompt_rows - 1) as i32, total_prompt_rows as i32)?
-                    .expand_dims(0)?; // [1, 1, 11]
-                let init_history = Self::init_ras_history(&frames)?;
+                let mut emitted = 0usize;
+                let mut pending_audio: Option<MlxArray> = None;
 
-                let mut pending = self.decode_step(
-                    &hidden,
-                    &last_frame,
-                    &init_history,
+                on_progress(chunk_idx, total_chunks, "generate");
+
+                let codes = self.generate_chunk_codes(
+                    &frames,
                     &mut backbone_caches,
                     &mut tower_caches,
+                    &hidden,
+                    effective_max_frames,
                     opts.temperature,
                     opts.top_k,
                     opts.top_p,
                     trace,
-                )?;
-                Self::enqueue_step_async(&pending, trace)?;
-
-                let mut held: Option<MlxArray> = None;
-                let mut codes: Vec<MlxArray> = Vec::new();
-                let mut emitted = 0usize;
-
-                on_progress(chunk_idx, total_chunks, "generate");
-
-                for step_idx in 0..effective_max_frames {
-                    if cancel_flag.is_some_and(|f| f.load(Ordering::Acquire)) {
-                        return Err(TtsError::Cancelled);
-                    }
-                    let current = pending;
-                    let next_pending = if step_idx + 1 < effective_max_frames {
-                        let next = self.decode_step(
-                            &current.hidden,
-                            &current.frame,
-                            &current.history,
-                            &mut backbone_caches,
-                            &mut tower_caches,
-                            opts.temperature,
-                            opts.top_k,
-                            opts.top_p,
-                            trace,
-                        )?;
-                        Self::enqueue_step_async(&next, trace)?;
-                        Some(next)
-                    } else {
-                        None
-                    };
-
-                    let token = current.main.item_i32()?;
-                    Self::record_step_experts(&current, trace)?;
-
-                    if token == self.config.eos_token_id {
-                        break;
-                    }
-
-                    if let Some(prev_held) = held.take() {
-                        codes.push(prev_held);
-                    }
-                    let frame_codes = current
-                        .frame
-                        .slice_axis(2, 1, (1 + self.config.audio_decoder_config.num_codebooks) as i32)?
-                        .squeeze_axis(0)?
-                        .squeeze_axis(0)?; // [10]
-                    if token == self.config.semantic_start_token_id {
-                        held = Some(frame_codes);
-                    } else {
-                        codes.push(frame_codes);
-                    }
-
-                    // Stream intermediate pieces when requested
-                    let due = if chunk_idx == 0 && emitted == 0 {
-                        first_interval
-                    } else {
-                        interval
-                    };
-                    if opts.stream && codes.len() - emitted >= due {
-                        let piece_slice = &codes[emitted..];
-                        let pcm = self.decode_codes_chunked(piece_slice, decode_chunk_size, trace)?;
-                        total_samples += pcm.len();
-                        emitted = codes.len();
-                        if !pcm.is_empty() {
-                            on_pcm_chunk(pcm)?;
+                    cancel_flag,
+                    |codes_so_far| {
+                        // Drain previous async DAC piece while the next frame executes on GPU.
+                        if let Some(audio_arr) = pending_audio.take() {
+                            let pcm = audio_arr.to_vec_f32()?;
+                            total_samples += pcm.len();
+                            if !pcm.is_empty() {
+                                on_pcm_chunk(pcm)?;
+                            }
                         }
-                    }
 
-                    if let Some(next) = next_pending {
-                        pending = next;
-                    } else {
-                        break;
-                    }
-                }
+                        let due = if chunk_idx == 0 && emitted == 0 {
+                            first_interval
+                        } else {
+                            interval
+                        };
+                        if opts.stream && codes_so_far.len() - emitted >= due {
+                            let piece_slice = &codes_so_far[emitted..];
+                            emitted = codes_so_far.len();
+                            let sub_chunks: Vec<&[MlxArray]> =
+                                piece_slice.chunks(decode_chunk_size).collect();
+                            if let Some((last_sub, earlier)) = sub_chunks.split_last() {
+                                for sub in earlier {
+                                    if let Some(t) = trace {
+                                        t.inc_node(dac_node);
+                                    }
+                                    let pcm = codec.decode_frames_chunked(sub, decode_chunk_size)?;
+                                    total_samples += pcm.len();
+                                    if !pcm.is_empty() {
+                                        on_pcm_chunk(pcm)?;
+                                    }
+                                }
+                                if let Some(t) = trace {
+                                    t.inc_node(dac_node);
+                                }
+                                // Overlap async DAC decode + contiguous state eval with next frame!
+                                pending_audio =
+                                    Some(codec.streaming_step_frames_async(last_sub)?);
+                            }
+                        }
+                        Ok(())
+                    },
+                )?;
 
-                if let Some(last_held) = held.take() {
-                    codes.push(last_held);
+                // Flush any in-flight async streaming DAC piece before decoding remaining tail frames.
+                if let Some(audio_arr) = pending_audio.take() {
+                    let pcm = audio_arr.to_vec_f32()?;
+                    total_samples += pcm.len();
+                    if !pcm.is_empty() {
+                        on_pcm_chunk(pcm)?;
+                    }
                 }
 
                 total_frames += codes.len();
@@ -1144,8 +1366,12 @@ impl FishDrama3Model {
                 if codes.len() > emitted {
                     on_progress(chunk_idx, total_chunks, "decode_dac");
                     let remaining = &codes[emitted..];
+                    // Single-level chunking capped at `decode_chunk_size` (~4 GiB peak).
                     for dac_piece in remaining.chunks(decode_chunk_size) {
-                        let pcm = self.decode_codes_chunked(dac_piece, decode_chunk_size, trace)?;
+                        if let Some(t) = trace {
+                            t.inc_node(dac_node);
+                        }
+                        let pcm = codec.decode_frames_chunked(dac_piece, decode_chunk_size)?;
                         total_samples += pcm.len();
                         if !pcm.is_empty() {
                             on_pcm_chunk(pcm)?;
@@ -1155,12 +1381,13 @@ impl FishDrama3Model {
 
                 drop(backbone_caches);
                 drop(tower_caches);
-                let _ = clear_cache();
+                let _ = safe_clear_cache();
             }
             Ok(())
         })();
 
-        let _ = clear_cache();
+        self.codec = Some(codec);
+        let _ = safe_clear_cache();
         synth_result?;
 
         on_progress(total_chunks, total_chunks, "done");
@@ -1187,30 +1414,5 @@ impl FishDrama3Model {
             rtf,
             audio_speedup,
         })
-    }
-
-    fn decode_codes_chunked(
-        &mut self,
-        codes: &[MlxArray],
-        chunk_frames: usize,
-        trace: Option<&TraceRegistry>,
-    ) -> Result<Vec<f32>, TtsError> {
-        if codes.is_empty() {
-            return Ok(Vec::new());
-        }
-        let codec = self
-            .codec
-            .as_mut()
-            .ok_or_else(|| TtsError::InvalidConfig("Fish S1 DAC codec is not loaded".into()))?;
-        let step = chunk_frames.clamp(1, self.admitted_decode_frames);
-        let mut out = Vec::with_capacity(codes.len() * codec.frame_length);
-        for piece in codes.chunks(step) {
-            if let Some(t) = trace {
-                t.inc_node(self.graph_layout.dac_node);
-            }
-            let pcm = codec.decode_frames_chunked(piece, step)?;
-            out.extend_from_slice(&pcm);
-        }
-        Ok(out)
     }
 }

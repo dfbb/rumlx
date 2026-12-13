@@ -1,32 +1,60 @@
-//! Dedicated single-thread MLX GPU inference scheduler with chunked prefill,
-//! block-16 prefix cache reuse, MTP speculative decoding, `async_eval` pipelining,
-//! zero-overhead `TraceRegistry` accounting, and real-time `/api/stats` updates.
+//! Iteration-level Continuous Batching MLX GPU scheduler with:
+//! - GPU-resident sampling & penalties (`gpu_sample`, `gpu_sample_with_density`, `CompiledFn`) (P0-6, P0-14)
+//! - Async zero-blocking MTP pipeline (fused replay+step-0 draft, GPU-resident draft chain,
+//!   1-`eval` GPU greedy & stochastic rejection/residual/bonus verify, `async_eval` SSE overlap) (P0-7)
+//! - Adaptive `DepthController` (P1-5), 3-gram `ContextCopy` prompt lookup (P1-7), and
+//!   optional `DFlash2DraftModel` parallel block drafter (P1-8)
+//! - `BlockPagedPrefixCache` (RAM + optional SSD tier) + `VisionFeatureCache` + SSD PLE
+//!   lookahead prefetch + `safe_clear_cache` / `eval_with_retry` memory governance (P0-8/10/11, P1-4/9/10)
+//! - Per-request `request_id` cancellation tokens, 3-queue (`waiting`/`prefilling`/`running`)
+//!   iteration-level scheduling, `DecodeFairnessGate` debt system, and `BatchQwen4Cache`
+//!   (`BatchKvCache`) concurrent multi-request decoding (P0-13, P1-11)
+//! - Zero-leak `StopSequenceMatcher` + MTP coalesced `GenerationEvent::Delta` emission (P2-8)
 
-use std::cmp::Ordering;
-use std::collections::HashMap;
-use std::sync::Arc;
+use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use parking_lot::Mutex;
 use rumlx_core::{EngineStats, TraceRegistry};
-use rumlx_mlx::{Dtype, MlxArray, MlxError, MlxGpuExecutor, MoeLayer, async_eval, eval, ops};
+use rumlx_mlx::kernels::{
+    GpuSamplingConfig, apply_min_p, apply_presence_frequency_penalty, apply_repetition_penalty,
+    apply_top_k, apply_top_p, gpu_sample, gpu_sample_with_density,
+};
+use rumlx_mlx::{
+    CompiledFn, Dtype, KvCache, MlxArray, MlxError, MlxGpuExecutor, MoeLayer, async_eval,
+    eval_with_retry, ops, safe_clear_cache,
+};
 use rumlx_server::WorkerServerState;
 use serde_json::json;
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 
-use crate::cache::{PREFIX_BLOCK_SIZE, PrefixCachePool, Qwen4BoundarySnapshot, Qwen4SpeculativeWindow};
+use crate::cache::{
+    BlockPagedPrefixCache, DEFAULT_VISION_CACHE_MAX_ENTRIES, DEFAULT_VISION_CACHE_RAM_BYTES,
+    DEFAULT_VISION_CACHE_SSD_BYTES, DeltaNetSidecarDtype, PREFIX_BLOCK_SIZE, PendingMtpCatchup,
+    PrefixCacheStats, Qwen4SpeculativeWindow, VisionCacheStats, VisionFeatureCache,
+};
 use crate::config::LlmEffectiveParams;
-use crate::qwen4::model::{LogitsMode, Qwen4Cache, Qwen4Model};
+use crate::qwen4::dflash::DFlashConfidenceSizer;
+use crate::qwen4::model::{BatchQwen4Cache, LogitsMode, Qwen4Cache, Qwen4Model};
 use crate::qwen4::mtp::MtpStep0Snapshot;
 use crate::qwen4::qsa::QsaCache;
-use crate::qwen4::vision::{PreprocessedImage, compute_mrope_prefill, preprocess_image_bytes};
+use crate::qwen4::vision::{MRopePrefillData, compute_mrope_prefill, preprocess_image_bytes};
 use crate::tokenizer::{
     ChatMessage, ChatOptions, ChatPart, IMAGE_PAD_ID, IncrementalTokenDecoder, Qwen4ChatEncoder,
     Qwen4Tokenizer, StreamingDelta, StreamingResponseParser, ToolDefinition,
 };
 
+/// Temperature threshold at or below which greedy argmax sampling is used.
+const GREEDY_TEMP_EPS: f32 = 1e-5;
+
+/// Periodic safe Metal cache sweep cadence (in decoded tokens) to prevent allocator bloat (P0-8).
+const SAFE_CLEAR_CACHE_TOKEN_INTERVAL: u64 = 1024;
+
 // ============================================================================
-// Sampling Configuration & Deterministic SplitMix64 RNG
+// 1. Sampling Configuration, Compiled Log-Density & Pure-GPU Sampling (P0-6, P0-14)
 // ============================================================================
 
 #[derive(Debug, Clone)]
@@ -34,7 +62,13 @@ pub struct SamplingParams {
     pub temperature: f32,
     pub top_p: f32,
     pub top_k: usize,
+    pub min_p: f32,
     pub repetition_penalty: f32,
+    pub presence_penalty: f32,
+    pub frequency_penalty: f32,
+    /// Number of most-recent generated tokens considered for repetition/presence/frequency
+    /// penalties (`0` = full generated history).
+    pub repetition_context_size: usize,
     pub max_tokens: usize,
     pub seed: Option<u64>,
     pub stop_token_ids: Vec<u32>,
@@ -47,7 +81,11 @@ impl Default for SamplingParams {
             temperature: 0.7,
             top_p: 0.95,
             top_k: 20,
+            min_p: 0.0,
             repetition_penalty: 1.0,
+            presence_penalty: 0.0,
+            frequency_penalty: 0.0,
+            repetition_context_size: 0,
             max_tokens: 2048,
             seed: None,
             stop_token_ids: vec![248_046, 248_044],
@@ -56,413 +94,833 @@ impl Default for SamplingParams {
     }
 }
 
-#[derive(Debug, Clone)]
-struct SimpleRng {
-    state: u64,
-}
-
-impl SimpleRng {
-    fn new(seed: u64) -> Self {
-        Self {
-            state: seed.wrapping_add(0x9E37_79B9_7F4A_7C15),
-        }
+impl SamplingParams {
+    pub fn is_greedy(&self) -> bool {
+        self.temperature <= GREEDY_TEMP_EPS
     }
 
-    fn next_u64(&mut self) -> u64 {
-        self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = self.state;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
+    pub fn has_penalties(&self) -> bool {
+        (self.repetition_penalty - 1.0).abs() >= 1e-6
+            || self.presence_penalty.abs() >= 1e-7
+            || self.frequency_penalty.abs() >= 1e-7
     }
 
-    fn next_f64(&mut self) -> f64 {
-        ((self.next_u64() >> 11) as f64) * (1.0 / ((1u64 << 53) as f64))
-    }
-}
-
-/// Temperature threshold at or below which greedy argmax sampling is used.
-const GREEDY_TEMP_EPS: f32 = 1e-5;
-
-/// Applies standard repetition penalty to all unique token IDs in `history ∪ extra_ids`.
-///
-/// Accepting `extra_ids` lets MTP draft (`&draft_tokens[..step_i]`), target verification
-/// (`&draft_tokens[..i]`), and bonus sampling (`&draft_tokens[..draft_k]`) include
-/// in-window preceding tokens so MTP greedy/stochastic outputs match single-token decode.
-fn apply_repetition_penalty(
-    logits: &mut [f32],
-    history: &[u32],
-    extra_ids: &[u32],
-    penalty: f32,
-) {
-    if (penalty - 1.0).abs() < 1e-6 || (history.is_empty() && extra_ids.is_empty()) {
-        return;
-    }
-    let mut unique = Vec::with_capacity(history.len() + extra_ids.len());
-    unique.extend_from_slice(history);
-    unique.extend_from_slice(extra_ids);
-    unique.sort_unstable();
-    unique.dedup();
-    for tok in unique {
-        if let Some(v) = logits.get_mut(tok as usize) {
-            if *v > 0.0 {
-                *v /= penalty;
-            } else {
-                *v *= penalty;
-            }
-        }
-    }
-}
-
-fn argmax_slice(vals: &[f32]) -> u32 {
-    let mut best_idx = 0usize;
-    let mut best_val = f32::NEG_INFINITY;
-    for (i, &v) in vals.iter().enumerate() {
-        if v > best_val {
-            best_val = v;
-            best_idx = i;
-        }
-    }
-    best_idx as u32
-}
-
-#[inline]
-fn cmp_token_val_desc(a: &(u32, f32), b: &(u32, f32)) -> Ordering {
-    b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0))
-}
-
-/// Sparse normalized probability distribution over vocabulary IDs (typically `<= top_k` items),
-/// avoiding O(V log V) full-vocabulary sorts and 248k dense allocations during sampling & MTP rejection.
-#[derive(Debug, Clone)]
-struct SparseDistribution {
-    entries: Vec<(u32, f32)>,
-}
-
-impl SparseDistribution {
-    fn from_logits(logits: &[f32], temperature: f32, top_p: f32, top_k: usize) -> Self {
-        let n = logits.len();
-        if n == 0 {
-            return Self {
-                entries: Vec::new(),
-            };
-        }
-        let inv_t = 1.0 / temperature.max(1e-6);
-        let apply_top_k = top_k > 0 && top_k < n;
-        let apply_top_p = top_p > 0.0 && top_p < 1.0;
-
-        if apply_top_k {
-            // O(V) selection of top_k logits via Introselect, then sort only k entries.
-            let mut pairs: Vec<(u32, f32)> = logits
-                .iter()
-                .enumerate()
-                .map(|(i, &v)| (i as u32, if v.is_nan() { f32::NEG_INFINITY } else { v }))
-                .collect();
-            pairs.select_nth_unstable_by(top_k - 1, cmp_token_val_desc);
-            pairs.truncate(top_k);
-            pairs.sort_unstable_by(cmp_token_val_desc);
-
-            let max_val = pairs[0].1;
-            let mut sum = 0.0f32;
-            for &mut (_, ref mut v) in &mut pairs {
-                let e = ((*v - max_val) * inv_t).exp();
-                *v = e;
-                sum += e;
-            }
-            if sum > 0.0 {
-                let inv_sum = 1.0 / sum;
-                for &mut (_, ref mut p) in &mut pairs {
-                    *p *= inv_sum;
-                }
-            }
-
-            if apply_top_p {
-                let mut cum = 0.0f32;
-                let mut keep_len = 0usize;
-                for &(_, p) in &pairs {
-                    keep_len += 1;
-                    cum += p;
-                    if cum >= top_p {
-                        break;
-                    }
-                }
-                pairs.truncate(keep_len);
-                let renorm: f32 = pairs.iter().map(|&(_, p)| p).sum();
-                if renorm > 0.0 {
-                    let inv_r = 1.0 / renorm;
-                    for &mut (_, ref mut p) in &mut pairs {
-                        *p *= inv_r;
-                    }
-                }
-            }
-
-            return Self { entries: pairs };
-        }
-
-        // Full-vocab softmax when top_k is disabled (`top_k == 0 || top_k >= V`).
-        let max_val = logits
-            .iter()
-            .copied()
-            .filter(|v| !v.is_nan())
-            .fold(f32::NEG_INFINITY, f32::max);
-        let mut pairs: Vec<(u32, f32)> = Vec::with_capacity(n);
-        let mut sum = 0.0f32;
-        for (i, &v) in logits.iter().enumerate() {
-            let e = if v.is_nan() {
+    pub fn to_gpu_config(&self) -> GpuSamplingConfig {
+        GpuSamplingConfig {
+            temperature: if self.is_greedy() {
                 0.0
             } else {
-                ((v - max_val) * inv_t).exp()
-            };
-            sum += e;
-            pairs.push((i as u32, e));
-        }
-        if sum > 0.0 {
-            let inv_sum = 1.0 / sum;
-            for &mut (_, ref mut p) in &mut pairs {
-                *p *= inv_sum;
-            }
-        }
-
-        if apply_top_p {
-            // Progressive O(V) partition so top_p without top_k still avoids sorting all 248k entries.
-            for &cand in &[256usize, 2048usize] {
-                if cand < pairs.len() {
-                    pairs.select_nth_unstable_by(cand - 1, cmp_token_val_desc);
-                    let mass: f32 = pairs[..cand].iter().map(|&(_, p)| p).sum();
-                    if mass >= top_p {
-                        pairs.truncate(cand);
-                        break;
-                    }
-                }
-            }
-            pairs.sort_unstable_by(cmp_token_val_desc);
-            let mut cum = 0.0f32;
-            let mut keep_len = 0usize;
-            for &(_, p) in &pairs {
-                keep_len += 1;
-                cum += p;
-                if cum >= top_p {
-                    break;
-                }
-            }
-            pairs.truncate(keep_len);
-            let renorm: f32 = pairs.iter().map(|&(_, p)| p).sum();
-            if renorm > 0.0 {
-                let inv_r = 1.0 / renorm;
-                for &mut (_, ref mut p) in &mut pairs {
-                    *p *= inv_r;
-                }
-            }
-        }
-
-        Self { entries: pairs }
-    }
-
-    fn prob_of(&self, tok: u32) -> f32 {
-        for &(id, p) in &self.entries {
-            if id == tok {
-                return p;
-            }
-        }
-        0.0
-    }
-
-    fn sample(&self, rng: &mut SimpleRng) -> u32 {
-        let u = rng.next_f64();
-        let mut acc = 0.0f64;
-        for &(id, p) in &self.entries {
-            acc += p as f64;
-            if u < acc {
-                return id;
-            }
-        }
-        self.entries.last().map(|&(id, _)| id).unwrap_or(0)
-    }
-
-    fn sample_residual(p: &Self, q: &Self, rng: &mut SimpleRng) -> u32 {
-        let q_map = if p.entries.len() > 64 && q.entries.len() > 64 {
-            Some(q.entries.iter().copied().collect::<HashMap<u32, f32>>())
-        } else {
-            None
-        };
-        let mut residual = Vec::with_capacity(p.entries.len());
-        let mut r_sum = 0.0f32;
-        for &(tok, pi) in &p.entries {
-            let qi = match &q_map {
-                Some(m) => m.get(&tok).copied().unwrap_or(0.0),
-                None => q.prob_of(tok),
-            };
-            let r = (pi - qi).max(0.0);
-            if r > 0.0 {
-                residual.push((tok, r));
-                r_sum += r;
-            }
-        }
-        if r_sum > 0.0 {
-            let inv = 1.0 / r_sum;
-            for &mut (_, ref mut r) in &mut residual {
-                *r *= inv;
-            }
-            Self { entries: residual }.sample(rng)
-        } else {
-            p.sample(rng)
+                self.temperature
+            },
+            top_k: self.top_k.min(i32::MAX as usize) as i32,
+            top_p: self.top_p,
+            min_p: self.min_p,
+            min_tokens_to_keep: 1,
+            repetition_penalty: self.repetition_penalty,
+            presence_penalty: self.presence_penalty,
+            frequency_penalty: self.frequency_penalty,
         }
     }
 }
 
-fn sample_from_logits(
-    logits: &mut [f32],
-    history: &[u32],
-    extra_ids: &[u32],
-    params: &SamplingParams,
-    rng: &mut SimpleRng,
-) -> u32 {
-    apply_repetition_penalty(logits, history, extra_ids, params.repetition_penalty);
-    if params.temperature <= GREEDY_TEMP_EPS {
-        argmax_slice(logits)
+/// Deterministic counter-based seed generator producing independent MLX PRNG keys.
+#[derive(Debug, Clone)]
+struct GpuKeyGen {
+    seed: u64,
+    step: u64,
+}
+
+impl GpuKeyGen {
+    fn new(seed: u64) -> Self {
+        Self { seed, step: 0 }
+    }
+
+    fn next_key(&mut self) -> Result<MlxArray, MlxError> {
+        self.step = self.step.wrapping_add(1);
+        let mixed = self
+            .seed
+            .wrapping_add(self.step.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        let mut z = mixed;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        ops::random_key(z ^ (z >> 31))
+    }
+}
+
+/// Shapeless-compiled GPU log-softmax (`logits -> log_softmax(logits_f32)`), safe across
+/// arbitrary `[..., V]` shapes with zero state leakage (P0-6).
+fn compiled_log_softmax_fn() -> Result<&'static CompiledFn, MlxError> {
+    static CELL: OnceLock<Result<CompiledFn, String>> = OnceLock::new();
+    let res = CELL.get_or_init(|| {
+        CompiledFn::compile_shapeless(|inputs| {
+            let f = inputs[0].astype(Dtype::Float32)?;
+            let lse = ops::logsumexp_axis(&f, -1, true)?;
+            Ok(vec![f.sub(&lse)?])
+        })
+        .map_err(|e| e.to_string())
+    });
+    res.as_ref().map_err(|e| MlxError::CApi(e.clone()))
+}
+
+fn penalty_window(history: &[u32], ctx_size: usize) -> &[u32] {
+    if ctx_size > 0 && history.len() > ctx_size {
+        &history[history.len() - ctx_size..]
     } else {
-        let dist = SparseDistribution::from_logits(
-            logits,
-            params.temperature,
-            params.top_p,
-            params.top_k,
-        );
-        dist.sample(rng)
+        history
     }
 }
 
-/// Prepared GPU output tensor for single-sync token sampling:
-/// - `GpuArgmax`: 4-byte `[1]` `UInt32` token ID computed directly on GPU (`temperature <= 1e-5` && no repetition penalty)
-/// - `CpuLogitsF32`: contiguous `[V]` `Float32` logits converted on GPU BEFORE `eval()` to eliminate the second sync
-enum PendingSample {
-    GpuArgmax(MlxArray),
-    CpuLogitsF32(MlxArray),
-}
-
-impl PendingSample {
-    fn from_last_logits(logits: &MlxArray, use_gpu_greedy: bool) -> Result<Self, MlxError> {
-        if use_gpu_greedy {
-            let tok = ops::argmax_axis(logits, -1, false)?.reshape(&[1])?;
-            Ok(Self::GpuArgmax(tok))
-        } else {
-            let vocab = logits.dim(2);
-            let f32_contig = logits
-                .reshape(&[vocab])?
-                .astype(Dtype::Float32)?
-                .contiguous()?;
-            Ok(Self::CpuLogitsF32(f32_contig))
-        }
-    }
-
-    fn array(&self) -> &MlxArray {
-        match self {
-            Self::GpuArgmax(a) | Self::CpuLogitsF32(a) => a,
-        }
-    }
-
-    fn sample_token(
-        &self,
-        history: &[u32],
-        extra_ids: &[u32],
-        params: &SamplingParams,
-        rng: &mut SimpleRng,
-    ) -> Result<u32, MlxError> {
-        match self {
-            Self::GpuArgmax(tok_arr) => tok_arr.item_u32(),
-            Self::CpuLogitsF32(logits_arr) => {
-                let mut logits = logits_arr.to_vec_f32()?;
-                Ok(sample_from_logits(&mut logits, history, extra_ids, params, rng))
-            }
-        }
-    }
-}
-
-/// Enqueues a single-token decode forward pass and immediately triggers `async_eval`
-/// on the prepared sampling tensor (GPU argmax or F32 contiguous logits) + optional expert indices.
-fn launch_decode_step(
-    model: &Qwen4Model,
-    tok: u32,
-    cache: &mut Qwen4Cache,
-    use_gpu_greedy: bool,
-    trace: &TraceRegistry,
-) -> Result<(PendingSample, Vec<(usize, MlxArray)>), MlxError> {
-    let out = model.forward_tokens_last_logits(&[tok], cache, Some(trace))?;
-    let pending = PendingSample::from_last_logits(&out.logits, use_gpu_greedy)?;
-    let mut async_refs: Vec<&MlxArray> = vec![pending.array()];
-    if trace.expert_tracing_enabled() {
-        for (_, tk) in &out.expert_indices {
-            async_refs.push(tk);
-        }
-    }
-    async_eval(&async_refs)?;
-    Ok((pending, out.expert_indices))
-}
-
-/// Primes the 1-layer hybrid MTP cache incrementally across prefill chunks using `prev_last_hc`.
-#[allow(clippy::too_many_arguments)]
-fn prime_mtp_chunk(
-    model: &Qwen4Model,
-    mtp_cache: &mut [QsaCache],
-    chunk_hc_hidden: &MlxArray,
-    chunk_tokens: &[u32],
-    chunk_embeds_opt: Option<&MlxArray>,
-    prev_last_hc: Option<MlxArray>,
-    mrope_position_delta: i32,
-    trace: &TraceRegistry,
-) -> Result<Option<MlxArray>, MlxError> {
-    let Some(mtp) = model.mtp.as_ref() else {
+fn history_slice_to_gpu(history: &[u32], ctx_size: usize) -> Result<Option<MlxArray>, MlxError> {
+    let win = penalty_window(history, ctx_size);
+    if win.is_empty() {
         return Ok(None);
-    };
-    let take = chunk_tokens.len();
-    if let Some(prev_h) = prev_last_hc {
-        let sync_h = if take > 1 {
-            let tail_h = chunk_hc_hidden.slice_axis(1, 0, (take - 1) as i32)?;
-            ops::concatenate(&[&prev_h, &tail_h], 1)?
-        } else {
-            prev_h
-        };
-        let emb = match chunk_embeds_opt {
-            Some(ce) => ce.clone(),
-            None => {
-                let ids_i32: Vec<i32> = chunk_tokens.iter().map(|&t| t as i32).collect();
-                let ids_arr = MlxArray::from_slice_i32(&ids_i32, &[1, take as i32])?;
-                model.embed_tokens(&ids_arr)?
-            }
-        };
-        let (_, _, tk) = mtp.forward(
-            &sync_h,
-            &emb,
-            mtp_cache,
-            mrope_position_delta,
-            Some(trace),
-            model.graph_ids.mtp,
-        )?;
-        Ok(tk)
-    } else if take > 1 {
-        let sync_h = chunk_hc_hidden.slice_axis(1, 0, (take - 1) as i32)?;
-        let emb = match chunk_embeds_opt {
-            Some(ce) => ce.slice_axis(1, 1, take as i32)?,
-            None => {
-                let ids_i32: Vec<i32> = chunk_tokens[1..].iter().map(|&t| t as i32).collect();
-                let ids_arr = MlxArray::from_slice_i32(&ids_i32, &[1, (take - 1) as i32])?;
-                model.embed_tokens(&ids_arr)?
-            }
-        };
-        let (_, _, tk) = mtp.forward(
-            &sync_h,
-            &emb,
-            mtp_cache,
-            mrope_position_delta,
-            Some(trace),
-            model.graph_ids.mtp,
-        )?;
-        Ok(tk)
+    }
+    let i32_ids: Vec<i32> = win.iter().map(|&t| t as i32).collect();
+    Ok(Some(MlxArray::from_slice_i32(
+        &i32_ids,
+        &[i32_ids.len() as i32],
+    )?))
+}
+
+fn concat_gpu_history(
+    base: Option<&MlxArray>,
+    extra: &[MlxArray],
+    ctx_size: usize,
+) -> Result<Option<MlxArray>, MlxError> {
+    if base.is_none() && extra.is_empty() {
+        return Ok(None);
+    }
+    let mut parts: Vec<MlxArray> = Vec::with_capacity(1 + extra.len());
+    if let Some(b) = base {
+        parts.push(b.reshape(&[b.size() as i32])?.astype(Dtype::Int32)?);
+    }
+    for e in extra {
+        parts.push(e.reshape(&[e.size() as i32])?.astype(Dtype::Int32)?);
+    }
+    let refs: Vec<&MlxArray> = parts.iter().collect();
+    let mut combined = if refs.len() == 1 {
+        refs[0].clone()
     } else {
-        Ok(None)
+        ops::concatenate(&refs, 0)?
+    };
+    if ctx_size > 0 && (combined.dim(0) as usize) > ctx_size {
+        let len = combined.dim(0);
+        combined = combined.slice_axis(0, len - ctx_size as i32, len)?;
+    }
+    Ok(Some(combined))
+}
+
+/// Applies GPU penalties + temperature/top_p/min_p/top_k filters and returns the exact
+/// normalized sampling log-density `[..., V]` (used by full-vocab GPU MTP verification).
+fn gpu_normalized_sampling_log_density(
+    logits: &MlxArray,
+    history_gpu: Option<&MlxArray>,
+    cfg: &GpuSamplingConfig,
+) -> Result<MlxArray, MlxError> {
+    let mut cur = logits.clone();
+    if let Some(hist) = history_gpu {
+        if (cfg.repetition_penalty - 1.0).abs() >= 1e-6 {
+            cur = apply_repetition_penalty(&cur, hist, cfg.repetition_penalty)?;
+        }
+        if cfg.presence_penalty.abs() >= 1e-7 || cfg.frequency_penalty.abs() >= 1e-7 {
+            cur = apply_presence_frequency_penalty(
+                &cur,
+                hist,
+                cfg.presence_penalty,
+                cfg.frequency_penalty,
+            )?;
+        }
+    }
+    let vocab = *cur.shape().last().unwrap_or(&0);
+    let mut logprobs = compiled_log_softmax_fn()?.call_one(&[&cur])?;
+    if cfg.top_p > 0.0 && cfg.top_p < 1.0 {
+        logprobs = apply_top_p(&logprobs, cfg.top_p)?;
+    }
+    if cfg.min_p > 0.0 {
+        logprobs = apply_min_p(&logprobs, cfg.min_p, cfg.min_tokens_to_keep.max(1))?;
+    }
+    if cfg.top_k > 0 && cfg.top_k < vocab {
+        logprobs = apply_top_k(&logprobs, cfg.top_k)?;
+    }
+    let scaled = logprobs.mul(&MlxArray::from_f32(1.0 / cfg.temperature.max(1e-6)))?;
+    let norm_lse = ops::logsumexp_axis(&scaled, -1, true)?;
+    scaled.sub(&norm_lse)
+}
+
+/// Public GPU-resident token sampler for `[1, 1, V]`, `[B, V]`, or `[V]` logits (P0-14).
+///
+/// Executes penalties (`repetition_penalty`, `presence_penalty`, `frequency_penalty`) and
+/// `temperature`/`top_k`/`top_p`/`min_p` filtering completely on GPU without copying the
+/// 248k-vocab FP32 logits vector to host memory.
+pub fn gpu_sample_from_logits(
+    logits: &MlxArray,
+    history: &[u32],
+    params: &SamplingParams,
+    rng_key: Option<&MlxArray>,
+) -> Result<MlxArray, MlxError> {
+    let shape = logits.shape();
+    let vocab = *shape
+        .last()
+        .ok_or_else(|| MlxError::ShapeMismatch("empty logits tensor".into()))?;
+    let flat = if shape.len() == 3 && shape[0] == 1 && shape[1] == 1 {
+        logits.reshape(&[vocab])?
+    } else if shape.len() == 3 && shape[1] == 1 {
+        logits.reshape(&[shape[0], vocab])?
+    } else {
+        logits.clone()
+    };
+    let hist_gpu = if params.has_penalties() {
+        history_slice_to_gpu(history, params.repetition_context_size)?
+    } else {
+        None
+    };
+    let cfg = params.to_gpu_config();
+    gpu_sample(&flat, hist_gpu.as_ref(), &cfg, rng_key)
+}
+
+/// Samples a single token (`[1]` `UInt32`) + optional sampling density for GPU MTP verification.
+#[derive(Debug, Clone)]
+enum DraftDensityGpu {
+    Greedy,
+    TopK { ids: MlxArray, log_density: MlxArray },
+    Full { log_density: MlxArray },
+}
+
+fn gpu_sample_1tok_for_mtp(
+    logits_1_1_v: &MlxArray,
+    history_gpu: Option<&MlxArray>,
+    params: &SamplingParams,
+    rng_key: &MlxArray,
+) -> Result<(MlxArray, DraftDensityGpu), MlxError> {
+    let vocab = *logits_1_1_v.shape().last().unwrap();
+    let logits_1v = logits_1_1_v.reshape(&[1, vocab])?;
+    let cfg = params.to_gpu_config();
+    if params.is_greedy() {
+        let tok = gpu_sample(&logits_1v, history_gpu, &cfg, None)?.reshape(&[1])?;
+        return Ok((tok, DraftDensityGpu::Greedy));
+    }
+    let res = gpu_sample_with_density(&logits_1v, history_gpu, &cfg, Some(rng_key))?;
+    let tok = res.tokens.reshape(&[1])?;
+    if let (Some(ids), Some(ld)) = (res.topk_ids, res.topk_log_density) {
+        Ok((
+            tok,
+            DraftDensityGpu::TopK {
+                ids,
+                log_density: ld,
+            },
+        ))
+    } else {
+        let full_ld = gpu_normalized_sampling_log_density(&logits_1v, history_gpu, &cfg)?;
+        Ok((tok, DraftDensityGpu::Full { log_density: full_ld }))
+    }
+}
+
+/// Pure-GPU speculative verification (BOTH greedy and lossless stochastic rejection +
+/// residual `max(p - q, 0)` + bonus sampling) returning ONE tiny `Int32[2]` array
+/// `[n_accepted, final_tok]` (8 bytes readback, zero 4–9 MB F32 logits host copy!) (P0-7).
+#[allow(clippy::too_many_arguments)]
+fn gpu_verify_speculative_round(
+    verify_logits: &MlxArray, // [1, draft_k + 1, V]
+    draft_tok_arrs: &[MlxArray],
+    draft_densities: &[DraftDensityGpu],
+    base_history: &[u32],
+    params: &SamplingParams,
+    key_gen: &mut GpuKeyGen,
+) -> Result<MlxArray, MlxError> {
+    let draft_k = draft_tok_arrs.len();
+    let draft_k_i32 = draft_k as i32;
+    let vocab = verify_logits.dim(2);
+    let logits_2d = verify_logits.reshape(&[draft_k_i32 + 1, vocab])?;
+    let cfg = params.to_gpu_config();
+    let has_penalties = params.has_penalties();
+    let base_hist_gpu = if has_penalties {
+        history_slice_to_gpu(base_history, params.repetition_context_size)?
+    } else {
+        None
+    };
+
+    let d_refs: Vec<&MlxArray> = draft_tok_arrs.iter().collect();
+    let draft_toks_i32 = if d_refs.len() == 1 {
+        d_refs[0].reshape(&[1])?.astype(Dtype::Int32)?
+    } else {
+        ops::concatenate(&d_refs, 0)?
+            .reshape(&[draft_k_i32])?
+            .astype(Dtype::Int32)?
+    };
+
+    // ------------------------------------------------------------------
+    // Path A: Pure-GPU Greedy Verify (with or without per-step penalties)
+    // ------------------------------------------------------------------
+    if params.is_greedy() {
+        let target_toks_i32 = if !has_penalties {
+            ops::argmax_axis(&logits_2d, -1, false)?
+                .reshape(&[draft_k_i32 + 1])?
+                .astype(Dtype::Int32)?
+        } else {
+            // Exact per-position history `base_history ∪ draft_toks[0..i]` on GPU!
+            let mut per_pos = Vec::with_capacity(draft_k + 1);
+            for i in 0..=draft_k {
+                let row = logits_2d.slice_axis(0, i as i32, i as i32 + 1)?;
+                let hist_i = concat_gpu_history(
+                    base_hist_gpu.as_ref(),
+                    &draft_tok_arrs[..i],
+                    params.repetition_context_size,
+                )?;
+                let tok_i = gpu_sample(&row, hist_i.as_ref(), &cfg, None)?
+                    .reshape(&[1])?
+                    .astype(Dtype::Int32)?;
+                per_pos.push(tok_i);
+            }
+            let p_refs: Vec<&MlxArray> = per_pos.iter().collect();
+            ops::concatenate(&p_refs, 0)?
+        };
+
+        let target_prefix = target_toks_i32.slice_axis(0, 0, draft_k_i32)?;
+        let accept_mask = ops::equal(&draft_toks_i32, &target_prefix)?;
+        let rejected_i32 = ops::logical_not(&accept_mask)?.astype(Dtype::Int32)?;
+        let prefix_rejects = ops::cumsum(&rejected_i32, 0, false, true)?;
+        let still_ok = ops::equal(&prefix_rejects, &MlxArray::from_i32(0))?.astype(Dtype::Int32)?;
+        let n_accepted = still_ok.sum_axis(0, false)?.reshape(&[1])?;
+        let final_tok = ops::take_axis(&target_toks_i32, &n_accepted, 0)?.reshape(&[1])?;
+        return ops::concatenate(&[&n_accepted, &final_tok], 0);
+    }
+
+    // ------------------------------------------------------------------
+    // Path B: Pure-GPU Lossless Stochastic Verify (Rejection + Residual + Bonus)
+    // ------------------------------------------------------------------
+    let all_topk = !draft_densities.is_empty()
+        && draft_densities
+            .iter()
+            .all(|d| matches!(d, DraftDensityGpu::TopK { .. }));
+
+    let zero = MlxArray::from_f32(0.0);
+    let one = MlxArray::from_f32(1.0);
+    let tiny = MlxArray::from_f32(1e-30);
+    let eps_sum = MlxArray::from_f32(1e-12);
+    let eps_log = MlxArray::from_f32(1e-38);
+
+    // Bonus token at position `draft_k`
+    let bonus_row = logits_2d.slice_axis(0, draft_k_i32, draft_k_i32 + 1)?;
+    let bonus_hist = if has_penalties {
+        concat_gpu_history(
+            base_hist_gpu.as_ref(),
+            draft_tok_arrs,
+            params.repetition_context_size,
+        )?
+    } else {
+        None
+    };
+    let bonus_key = key_gen.next_key()?;
+    let bonus_tok = gpu_sample(&bonus_row, bonus_hist.as_ref(), &cfg, Some(&bonus_key))?
+        .reshape(&[1])?
+        .astype(Dtype::Int32)?;
+
+    let u_key = key_gen.next_key()?;
+    let res_key = key_gen.next_key()?;
+    let u = ops::random_uniform(&zero, &one, &[draft_k_i32], Dtype::Float32, Some(&u_key))?;
+    let d_col = draft_toks_i32.reshape(&[draft_k_i32, 1])?;
+
+    let (p_d, q_d, corr_toks) = if all_topk {
+        // Compact [draft_k, top_k] Metal path (top_k <= 64): zero 248k dense allocations!
+        let mut q_ids_list = Vec::with_capacity(draft_k);
+        let mut q_ld_list = Vec::with_capacity(draft_k);
+        for d in draft_densities {
+            if let DraftDensityGpu::TopK { ids, log_density } = d {
+                q_ids_list.push(ids);
+                q_ld_list.push(log_density);
+            }
+        }
+        let q_ids = if draft_k == 1 {
+            q_ids_list[0].clone()
+        } else {
+            ops::concatenate(&q_ids_list, 0)?
+        };
+        let q_ld = if draft_k == 1 {
+            q_ld_list[0].clone()
+        } else {
+            ops::concatenate(&q_ld_list, 0)?
+        };
+        let k_top = q_ids.dim(1);
+
+        let (p_ids, p_ld) = if !has_penalties {
+            let prefix_logits = logits_2d.slice_axis(0, 0, draft_k_i32)?;
+            let dummy_key = key_gen.next_key()?;
+            let res = gpu_sample_with_density(&prefix_logits, None, &cfg, Some(&dummy_key))?;
+            (
+                res.topk_ids.expect("topk path active"),
+                res.topk_log_density.expect("topk path active"),
+            )
+        } else {
+            let mut p_id_rows = Vec::with_capacity(draft_k);
+            let mut p_ld_rows = Vec::with_capacity(draft_k);
+            for i in 0..draft_k {
+                let row = logits_2d.slice_axis(0, i as i32, i as i32 + 1)?;
+                let hist_i = concat_gpu_history(
+                    base_hist_gpu.as_ref(),
+                    &draft_tok_arrs[..i],
+                    params.repetition_context_size,
+                )?;
+                let k_i = key_gen.next_key()?;
+                let res =
+                    gpu_sample_with_density(&row, hist_i.as_ref(), &cfg, Some(&k_i))?;
+                p_id_rows.push(res.topk_ids.expect("topk path active"));
+                p_ld_rows.push(res.topk_log_density.expect("topk path active"));
+            }
+            let id_refs: Vec<&MlxArray> = p_id_rows.iter().collect();
+            let ld_refs: Vec<&MlxArray> = p_ld_rows.iter().collect();
+            let p_ids_cat = if draft_k == 1 {
+                id_refs[0].clone()
+            } else {
+                ops::concatenate(&id_refs, 0)?
+            };
+            let p_ld_cat = if draft_k == 1 {
+                ld_refs[0].clone()
+            } else {
+                ops::concatenate(&ld_refs, 0)?
+            };
+            (p_ids_cat, p_ld_cat)
+        };
+
+        let p_prob = ops::exp(&p_ld)?;
+        let q_prob = ops::exp(&q_ld)?;
+        let q_d = ops::where_cond(&ops::equal(&q_ids, &d_col)?, &q_prob, &zero)?
+            .sum_axis(-1, false)?;
+        let p_d = ops::where_cond(&ops::equal(&p_ids, &d_col)?, &p_prob, &zero)?
+            .sum_axis(-1, false)?;
+
+        // Residual max(p(x) - q(x), 0) over top_k candidates: [draft_k, k_top, k_top]
+        let match_mat = ops::equal(
+            &p_ids.reshape(&[draft_k_i32, k_top, 1])?,
+            &q_ids.reshape(&[draft_k_i32, 1, k_top])?,
+        )?;
+        let q_at_p = ops::where_cond(
+            &match_mat,
+            &q_prob.reshape(&[draft_k_i32, 1, k_top])?,
+            &zero,
+        )?
+        .sum_axis(-1, false)?;
+        let res = ops::maximum(&p_prob.sub(&q_at_p)?, &zero)?;
+        let res_sum = res.sum_axis(-1, true)?;
+        let res_probs = ops::where_cond(
+            &ops::greater(&res_sum, &eps_sum)?,
+            &res.div(&ops::maximum(&res_sum, &eps_sum)?)?,
+            &p_prob,
+        )?;
+        let res_log = ops::log(&ops::maximum(&res_probs, &eps_log)?)?;
+        let res_slot = ops::random_categorical(&res_log, -1, Some(&res_key))?
+            .reshape(&[draft_k_i32, 1])?;
+        let corr_toks = ops::take_along_axis(&p_ids, &res_slot, -1)?
+            .reshape(&[draft_k_i32])?
+            .astype(Dtype::Int32)?;
+        (p_d, q_d, corr_toks)
+    } else {
+        // Full-vocab pure-GPU fallback (top_k == 0 or top_k > 64)
+        let mut q_ld_list = Vec::with_capacity(draft_k);
+        for d in draft_densities {
+            match d {
+                DraftDensityGpu::Full { log_density } => q_ld_list.push(log_density.clone()),
+                DraftDensityGpu::TopK { ids, log_density } => {
+                    let full_neg_inf = MlxArray::full(&[1, vocab], f32::NEG_INFINITY, Dtype::Float32)?;
+                    q_ld_list.push(ops::put_along_axis(&full_neg_inf, ids, log_density, -1)?);
+                }
+                DraftDensityGpu::Greedy => {
+                    let full_neg_inf = MlxArray::full(&[1, vocab], f32::NEG_INFINITY, Dtype::Float32)?;
+                    q_ld_list.push(full_neg_inf);
+                }
+            }
+        }
+        let q_refs: Vec<&MlxArray> = q_ld_list.iter().collect();
+        let q_ld = if draft_k == 1 {
+            q_refs[0].clone()
+        } else {
+            ops::concatenate(&q_refs, 0)?
+        };
+
+        let p_ld = if !has_penalties {
+            let prefix_logits = logits_2d.slice_axis(0, 0, draft_k_i32)?;
+            gpu_normalized_sampling_log_density(&prefix_logits, None, &cfg)?
+        } else {
+            let mut rows = Vec::with_capacity(draft_k);
+            for i in 0..draft_k {
+                let row = logits_2d.slice_axis(0, i as i32, i as i32 + 1)?;
+                let hist_i = concat_gpu_history(
+                    base_hist_gpu.as_ref(),
+                    &draft_tok_arrs[..i],
+                    params.repetition_context_size,
+                )?;
+                rows.push(gpu_normalized_sampling_log_density(
+                    &row,
+                    hist_i.as_ref(),
+                    &cfg,
+                )?);
+            }
+            let r_refs: Vec<&MlxArray> = rows.iter().collect();
+            if draft_k == 1 {
+                r_refs[0].clone()
+            } else {
+                ops::concatenate(&r_refs, 0)?
+            }
+        };
+
+        let p_prob = ops::exp(&p_ld)?;
+        let q_prob = ops::exp(&q_ld)?;
+        let p_d = ops::take_along_axis(&p_prob, &d_col, -1)?.reshape(&[draft_k_i32])?;
+        let q_d = ops::take_along_axis(&q_prob, &d_col, -1)?.reshape(&[draft_k_i32])?;
+        let res = ops::maximum(&p_prob.sub(&q_prob)?, &zero)?;
+        let res_sum = res.sum_axis(-1, true)?;
+        let res_probs = ops::where_cond(
+            &ops::greater(&res_sum, &eps_sum)?,
+            &res.div(&ops::maximum(&res_sum, &eps_sum)?)?,
+            &p_prob,
+        )?;
+        let res_log = ops::log(&ops::maximum(&res_probs, &eps_log)?)?;
+        let corr_toks = ops::random_categorical(&res_log, -1, Some(&res_key))?
+            .reshape(&[draft_k_i32])?
+            .astype(Dtype::Int32)?;
+        (p_d, q_d, corr_toks)
+    };
+
+    let ratio = ops::where_cond(
+        &ops::less_equal(&q_d, &zero)?,
+        &ops::where_cond(&ops::greater(&p_d, &zero)?, &one, &zero)?,
+        &ops::minimum(&one, &p_d.div(&ops::maximum(&q_d, &tiny)?)?)?,
+    )?;
+    let accept_mask = ops::less(&u, &ratio)?;
+    let rejected_i32 = ops::logical_not(&accept_mask)?.astype(Dtype::Int32)?;
+    let prefix_rejects = ops::cumsum(&rejected_i32, 0, false, true)?;
+    let still_ok = ops::equal(&prefix_rejects, &MlxArray::from_i32(0))?.astype(Dtype::Int32)?;
+    let n_accepted = still_ok.sum_axis(0, false)?.reshape(&[1])?;
+    let all_next = ops::concatenate(&[&corr_toks, &bonus_tok], 0)?;
+    let final_tok = ops::take_axis(&all_next, &n_accepted, 0)?.reshape(&[1])?;
+    ops::concatenate(&[&n_accepted, &final_tok], 0)
+}
+
+// ============================================================================
+// 2. Adaptive DepthController (P1-5) & 3-gram ContextCopy Prompt Lookup (P1-7)
+// ============================================================================
+
+/// Adaptive MTP draft depth controller with low-acceptance parking (P1-5).
+///
+/// Mirrors `3rd/omlx/omlx/mlx_lm_mtp/batch_generator.py`: tracks EWMA acceptance rate,
+/// shrinks draft depth on rejection streaks, parks MTP for a brief cooldown on sustained
+/// zero-acceptance stretches, and ramps back up to `max_draft` when acceptance recovers.
+#[derive(Debug, Clone)]
+pub struct DepthController {
+    max_draft: usize,
+    current_depth: usize,
+    ewma_accept_rate: f64,
+    zero_streak: usize,
+    parked_rounds_remaining: usize,
+    park_cooldown: usize,
+}
+
+impl DepthController {
+    pub fn new(max_draft: usize) -> Self {
+        let m = max_draft.clamp(1, 8);
+        Self {
+            max_draft: m,
+            current_depth: m,
+            ewma_accept_rate: 0.65,
+            zero_streak: 0,
+            parked_rounds_remaining: 0,
+            park_cooldown: 8,
+        }
+    }
+
+    pub fn is_parked(&self) -> bool {
+        self.parked_rounds_remaining > 0
+    }
+
+    pub fn ewma_accept_rate(&self) -> f64 {
+        self.ewma_accept_rate
+    }
+
+    /// Returns `0` while parked (caller performs 1-token standard decode and calls
+    /// [`Self::tick_parked`]); otherwise returns `1..=max_draft`.
+    pub fn recommended_depth(&self) -> usize {
+        if self.parked_rounds_remaining > 0 {
+            0
+        } else {
+            self.current_depth.clamp(1, self.max_draft)
+        }
+    }
+
+    /// Advances parked cooldown by 1 single-token decode step; re-enables probing at depth 1
+    /// once cooldown expires.
+    pub fn tick_parked(&mut self) {
+        if self.parked_rounds_remaining > 0 {
+            self.parked_rounds_remaining -= 1;
+            if self.parked_rounds_remaining == 0 {
+                self.current_depth = 1;
+                self.zero_streak = 0;
+            }
+        }
+    }
+
+    /// Updates depth policy after observing one MTP round (`drafted` proposed, `accepted` kept).
+    pub fn record_round(&mut self, drafted: usize, accepted: usize) {
+        if drafted == 0 {
+            return;
+        }
+        let rate = (accepted as f64) / (drafted as f64);
+        self.ewma_accept_rate = 0.75 * self.ewma_accept_rate + 0.25 * rate;
+
+        if accepted == 0 {
+            self.zero_streak += 1;
+            if self.zero_streak >= 6 && self.current_depth <= 1 {
+                self.parked_rounds_remaining = self.park_cooldown;
+            } else if self.zero_streak >= 3 && self.current_depth > 1 {
+                self.current_depth = (self.current_depth / 2).max(1);
+            }
+        } else {
+            self.zero_streak = 0;
+            if (accepted == drafted || self.ewma_accept_rate >= 0.70)
+                && self.current_depth < self.max_draft
+            {
+                self.current_depth = (self.current_depth + 1).min(self.max_draft);
+            } else if self.ewma_accept_rate < 0.30 && self.current_depth > 1 {
+                self.current_depth = (self.current_depth - 1).max(1);
+            }
+        }
+    }
+}
+
+/// 3-gram Prompt / Context Lookup fast drafter (P1-7).
+///
+/// Mirrors `3rd/omlx/omlx/mlx_lm_mtp/context_copy.py`: indexes every 3-gram in the prompt
+/// and generated history in O(1), proposing up to `max_draft` continuation tokens with
+/// **zero draft forward passes** on repetitive code edits, JSON structures, and summaries.
+#[derive(Debug, Clone)]
+pub struct ContextCopy {
+    tokens: Vec<u32>,
+    trigrams: HashMap<[u32; 3], VecDeque<usize>>,
+    min_match: usize,
+    max_positions_per_key: usize,
+}
+
+impl ContextCopy {
+    pub fn new(prompt_ids: &[u32]) -> Self {
+        let mut cc = Self {
+            tokens: Vec::with_capacity(prompt_ids.len() + 64),
+            trigrams: HashMap::new(),
+            min_match: 2,
+            max_positions_per_key: 8,
+        };
+        cc.push_tokens(prompt_ids);
+        cc
+    }
+
+    pub fn push_token(&mut self, tok: u32) {
+        self.tokens.push(tok);
+        let n = self.tokens.len();
+        if n >= 3 {
+            let start = n - 3;
+            let key = [self.tokens[start], self.tokens[start + 1], self.tokens[start + 2]];
+            let entry = self.trigrams.entry(key).or_default();
+            entry.push_back(start);
+            if entry.len() > self.max_positions_per_key {
+                entry.pop_front();
+            }
+        }
+    }
+
+    pub fn push_tokens(&mut self, toks: &[u32]) {
+        for &t in toks {
+            self.push_token(t);
+        }
+    }
+
+    /// Proposes up to `max_draft` continuation tokens from the most recent earlier occurrence
+    /// of the trailing 3-gram (returns `None` if fewer than `min_match = 2` tokens follow).
+    pub fn propose(&self, max_draft: usize) -> Option<Vec<u32>> {
+        let n = self.tokens.len();
+        if n < 6 || max_draft < self.min_match {
+            return None;
+        }
+        let tail_start = n - 3;
+        let key = [
+            self.tokens[tail_start],
+            self.tokens[tail_start + 1],
+            self.tokens[tail_start + 2],
+        ];
+        let positions = self.trigrams.get(&key)?;
+        for &pos in positions.iter().rev() {
+            if pos >= tail_start {
+                continue;
+            }
+            let copy_start = pos + 3;
+            let avail = tail_start.saturating_sub(copy_start);
+            if avail >= self.min_match {
+                let take = avail.min(max_draft);
+                return Some(self.tokens[copy_start..copy_start + take].to_vec());
+            }
+        }
+        None
     }
 }
 
 // ============================================================================
-// Streamed Generation Events & Request Payload
+// 3. Zero-Leak StopSequenceMatcher (P2-8) & DecodeFairnessGate (P1-11)
+// ============================================================================
+
+/// Bounded tail-window stop-sequence matcher (P2-8).
+///
+/// Holds at most `max_stop_len - 1` trailing bytes (char-boundary aligned) so that:
+/// 1. A matched stop sequence is truncated strictly BEFORE the stop string and NEVER leaked
+///    into downstream SSE deltas — even when the stop string spans multiple BPE tokens.
+/// 2. Internal buffer size is strictly `O(max_stop_len)` instead of growing unboundedly over
+///    long generations.
+#[derive(Debug, Clone)]
+pub struct StopSequenceMatcher {
+    stop_sequences: Vec<String>,
+    max_stop_len: usize,
+    pending: String,
+    stopped: bool,
+}
+
+impl StopSequenceMatcher {
+    pub fn new(stop_sequences: Vec<String>) -> Self {
+        let filtered: Vec<String> = stop_sequences
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect();
+        let max_stop_len = filtered.iter().map(String::len).max().unwrap_or(0);
+        Self {
+            stop_sequences: filtered,
+            max_stop_len,
+            pending: String::new(),
+            stopped: false,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.stop_sequences.is_empty()
+    }
+
+    /// Pushes decoded text `chunk`, returning `(safe_text_to_emit, matched_stop)`.
+    pub fn push(&mut self, chunk: &str) -> (String, bool) {
+        if self.stopped {
+            return (String::new(), true);
+        }
+        if self.stop_sequences.is_empty() {
+            return (chunk.to_string(), false);
+        }
+        if chunk.is_empty() {
+            return (String::new(), false);
+        }
+        self.pending.push_str(chunk);
+
+        // Find the earliest match across all configured stop sequences.
+        let mut earliest: Option<usize> = None;
+        for stop in &self.stop_sequences {
+            if let Some(pos) = self.pending.find(stop.as_str()) {
+                earliest = Some(match earliest {
+                    Some(prev) => prev.min(pos),
+                    None => pos,
+                });
+            }
+        }
+        if let Some(hit_idx) = earliest {
+            let safe = self.pending[..hit_idx].to_string();
+            self.pending.clear();
+            self.stopped = true;
+            return (safe, true);
+        }
+
+        // Hold ONLY the longest tail suffix (`<= max_stop_len - 1`) that could begin a stop string.
+        let mut hold = 0usize;
+        let max_hold = self.pending.len().min(self.max_stop_len.saturating_sub(1));
+        for stop in &self.stop_sequences {
+            let cap = max_hold.min(stop.len().saturating_sub(1));
+            for sz in (1..=cap).rev() {
+                if self.pending.is_char_boundary(self.pending.len() - sz)
+                    && stop.starts_with(&self.pending[self.pending.len() - sz..])
+                {
+                    hold = hold.max(sz);
+                    break;
+                }
+            }
+        }
+        let emit_len = self.pending.len() - hold;
+        if emit_len == 0 {
+            return (String::new(), false);
+        }
+        let safe = self.pending[..emit_len].to_string();
+        self.pending.drain(..emit_len);
+        (safe, false)
+    }
+
+    /// Flushes any held tail bytes at EOS (if no stop sequence matched).
+    pub fn finish(&mut self) -> String {
+        if self.stopped {
+            self.pending.clear();
+            return String::new();
+        }
+        std::mem::take(&mut self.pending)
+    }
+}
+
+/// Debt-based Decode Fairness scheduler gate (P1-11, mirroring `forward_fairness.py`).
+///
+/// Prevents long chunked prefills from starving active decode streams while avoiding
+/// starvation of incoming prefills under steady decode load.
+#[derive(Debug, Clone)]
+pub struct DecodeFairnessGate {
+    prefill_debt_ms: f64,
+    last_decode_at: Option<Instant>,
+    stall_target_ms: f64,
+    fair_share: f64,
+}
+
+impl Default for DecodeFairnessGate {
+    fn default() -> Self {
+        Self::new(500.0, 0.5)
+    }
+}
+
+impl DecodeFairnessGate {
+    pub fn new(stall_target_ms: f64, fair_share: f64) -> Self {
+        Self {
+            prefill_debt_ms: 0.0,
+            last_decode_at: None,
+            stall_target_ms: stall_target_ms.max(10.0),
+            fair_share: fair_share.clamp(0.1, 0.9),
+        }
+    }
+
+    pub fn prefill_debt_ms(&self) -> f64 {
+        self.prefill_debt_ms
+    }
+
+    /// Returns `true` if the next GPU tick should run a decode step rather than a prefill chunk.
+    pub fn should_prefer_decode(&self, has_running: bool, has_prefill: bool) -> bool {
+        if !has_running {
+            return false;
+        }
+        if !has_prefill {
+            return true;
+        }
+        if let Some(last) = self.last_decode_at
+            && last.elapsed().as_secs_f64() * 1000.0 >= self.stall_target_ms
+        {
+            return true;
+        }
+        self.prefill_debt_ms > 0.0
+    }
+
+    pub fn record_prefill(&mut self, elapsed_ms: f64) {
+        self.prefill_debt_ms += elapsed_ms.max(0.0) * self.fair_share;
+    }
+
+    pub fn record_decode(&mut self, elapsed_ms: f64) {
+        let credit = elapsed_ms.max(0.0) * (1.0 - self.fair_share);
+        self.prefill_debt_ms = (self.prefill_debt_ms - credit).max(0.0);
+        self.last_decode_at = Some(Instant::now());
+    }
+}
+
+// ============================================================================
+// 4. Streamed Generation Events & Request Payload
 // ============================================================================
 
 #[derive(Debug, Clone)]
@@ -495,7 +953,292 @@ pub struct ChatGenerationRequest {
 }
 
 // ============================================================================
-// LlmEngine (Dedicated GPU Executor + Bounded Prefix Pool + Stats)
+// 5. Internal Request State Machine (Prefilling -> Running -> Finished)
+// ============================================================================
+
+struct SubmittedJob {
+    request_id: String,
+    req: ChatGenerationRequest,
+    tx: mpsc::UnboundedSender<GenerationEvent>,
+    cancel_flag: Arc<AtomicBool>,
+    _permit: OwnedSemaphorePermit,
+}
+
+struct MultimodalPrefillContext {
+    visual_embeds: MlxArray,
+    mrope: MRopePrefillData,
+    vis_cursor: usize,
+}
+
+/// Pre-launched GPU-resident MTP draft chain (P0-7) overlapped with previous round's SSE emit.
+struct PendingMtpDraft {
+    draft_tok_arrs: Vec<MlxArray>,
+    draft_toks_cat: MlxArray,
+    draft_densities: Vec<DraftDensityGpu>,
+    step0_snap: MtpStep0Snapshot,
+    draft_k: usize,
+    expert_indices: Vec<(usize, MlxArray)>,
+}
+
+/// Per-request speculative decoding mode.
+enum DecodeMode {
+    Standard {
+        pending_tok: Option<(MlxArray, Vec<(usize, MlxArray)>)>,
+    },
+    Mtp {
+        mtp_cache: Vec<QsaCache>,
+        last_hc: MlxArray,
+        depth_ctrl: DepthController,
+        pending_draft: Option<PendingMtpDraft>,
+        pending_catchup: PendingMtpCatchup,
+    },
+    DFlash {
+        dflash_cache: Vec<KvCache>,
+        pending_target_hiddens: MlxArray,
+        sizer: DFlashConfidenceSizer,
+    },
+}
+
+struct PrefillingRequest {
+    request_id: String,
+    tx: mpsc::UnboundedSender<GenerationEvent>,
+    cancel_flag: Arc<AtomicBool>,
+    _permit: OwnedSemaphorePermit,
+
+    sampling: SamplingParams,
+    stop_ids: Vec<u32>,
+    effective_max_tokens: usize,
+    tools: Vec<ToolDefinition>,
+    in_thinking: bool,
+
+    prompt_ids: Vec<u32>,
+    extra_key_ranges: Vec<(usize, usize, [u8; 32])>,
+    pinned_prefix_blocks: Vec<[u8; 32]>,
+    cached_tokens: usize,
+    cursor: usize,
+
+    cache: Qwen4Cache,
+    mtp_cache: Option<Vec<QsaCache>>,
+    dflash_cache: Option<Vec<KvCache>>,
+    dflash_target_chunks: Vec<MlxArray>,
+    prev_last_hc: Option<MlxArray>,
+    multimodal: Option<MultimodalPrefillContext>,
+    key_gen: GpuKeyGen,
+    t_start: Instant,
+}
+
+struct ActiveDecodeRequest {
+    request_id: String,
+    tx: mpsc::UnboundedSender<GenerationEvent>,
+    cancel_flag: Arc<AtomicBool>,
+    _permit: OwnedSemaphorePermit,
+
+    sampling: SamplingParams,
+    stop_ids: Vec<u32>,
+    effective_max_tokens: usize,
+
+    prompt_len: usize,
+    cached_tokens: usize,
+    pinned_prefix_blocks: Vec<[u8; 32]>,
+    prefill_tok_s: f64,
+    ttft_ms: f64,
+    t_decode_start: Instant,
+
+    cache: Qwen4Cache,
+    mode: DecodeMode,
+    context_copy: ContextCopy,
+    key_gen: GpuKeyGen,
+
+    last_tok: u32,
+    generated_ids: Vec<u32>,
+    utf8_decoder: IncrementalTokenDecoder,
+    stop_matcher: StopSequenceMatcher,
+    resp_parser: StreamingResponseParser,
+
+    mtp_drafted: u64,
+    mtp_accepted: u64,
+}
+
+impl ActiveDecodeRequest {
+    fn is_cancelled(&self, global_cancelled: bool) -> bool {
+        global_cancelled || self.cancel_flag.load(Ordering::Relaxed) || self.tx.is_closed()
+    }
+
+    fn can_join_batch(&self, config: &crate::config::Qwen4TextConfig) -> bool {
+        if !matches!(self.mode, DecodeMode::Standard { .. }) {
+            return false;
+        }
+        let budget = config.indexer_budget as usize;
+        let max_final_pos = self
+            .cache
+            .token_pos()
+            .saturating_add(self.effective_max_tokens.saturating_sub(self.generated_ids.len()));
+        BatchQwen4Cache::is_compatible_single(&self.cache, config) && max_final_pos < budget
+    }
+
+    /// Processes a batch of 1 or more newly accepted tokens, emitting at most ONE coalesced
+    /// [`GenerationEvent::Delta`] (P2-8) and returning `Some(finish_reason)` when stopped.
+    fn emit_tokens_coalesced(
+        &mut self,
+        tokens: &[u32],
+        tokenizer: &Qwen4Tokenizer,
+    ) -> Option<String> {
+        let mut combined = StreamingDelta::default();
+        let mut finish_reason: Option<String> = None;
+
+        for &tok in tokens {
+            if self.stop_ids.contains(&tok) {
+                finish_reason = Some("stop".to_string());
+                break;
+            }
+            self.generated_ids.push(tok);
+            self.context_copy.push_token(tok);
+            let chunk = self.utf8_decoder.push_token(tokenizer, tok);
+            if !chunk.is_empty() {
+                let (safe_text, hit_stop) = self.stop_matcher.push(&chunk);
+                if !safe_text.is_empty() {
+                    // Use control-token-ID aware parsing when stop matcher isn't delaying text,
+                    // or string parsing across buffered stop windows.
+                    let d = if self.stop_matcher.is_empty() {
+                        self.resp_parser.push_token_text(Some(tok), &safe_text)
+                    } else {
+                        self.resp_parser.push(&safe_text)
+                    };
+                    merge_streaming_delta(&mut combined, d);
+                }
+                if hit_stop {
+                    finish_reason = Some("stop".to_string());
+                    break;
+                }
+            }
+            if self.generated_ids.len() >= self.effective_max_tokens {
+                finish_reason = Some("length".to_string());
+                break;
+            }
+        }
+
+        if !combined.reasoning_delta.is_empty()
+            || !combined.content_delta.is_empty()
+            || !combined.tool_calls.is_empty()
+        {
+            let _ = self.tx.send(GenerationEvent::Delta(combined));
+        }
+
+        finish_reason
+    }
+
+    fn flush_and_finish(mut self, engine: &LlmEngine, finish_reason: String) {
+        if !self.pinned_prefix_blocks.is_empty() {
+            engine
+                .prefix_cache
+                .lock()
+                .unpin_blocks(&self.pinned_prefix_blocks);
+            self.pinned_prefix_blocks.clear();
+        }
+        engine.unregister_cancel_token(&self.request_id);
+
+        let mut final_delta = StreamingDelta::default();
+        let utf8_tail = self.utf8_decoder.finish();
+        if !utf8_tail.is_empty() {
+            let (safe, _) = self.stop_matcher.push(&utf8_tail);
+            if !safe.is_empty() {
+                merge_streaming_delta(&mut final_delta, self.resp_parser.push(&safe));
+            }
+        }
+        let stop_tail = self.stop_matcher.finish();
+        if !stop_tail.is_empty() {
+            merge_streaming_delta(&mut final_delta, self.resp_parser.push(&stop_tail));
+        }
+        merge_streaming_delta(&mut final_delta, self.resp_parser.finish());
+        if !final_delta.reasoning_delta.is_empty()
+            || !final_delta.content_delta.is_empty()
+            || !final_delta.tool_calls.is_empty()
+        {
+            let _ = self.tx.send(GenerationEvent::Delta(final_delta));
+        }
+
+        let decode_elapsed = self.t_decode_start.elapsed().as_secs_f64();
+        let completion_tokens = self.generated_ids.len();
+        let decode_tok_s = if decode_elapsed > 1e-6 && completion_tokens > 0 {
+            (completion_tokens as f64) / decode_elapsed
+        } else {
+            0.0
+        };
+
+        let (cum_mtp_rate, prefix_hit_rate, vision_stats) = {
+            let mut tel = engine.telemetry.lock();
+            tel.total_mtp_drafted = tel.total_mtp_drafted.saturating_add(self.mtp_drafted);
+            tel.total_mtp_accepted = tel.total_mtp_accepted.saturating_add(self.mtp_accepted);
+            let mtp_rate = if tel.total_mtp_drafted > 0 {
+                Some((tel.total_mtp_accepted as f64) / (tel.total_mtp_drafted as f64))
+            } else {
+                None
+            };
+            let p_stats = engine.prefix_cache.lock().stats();
+            let hit_rate = if p_stats.total_prompt_tokens > 0 {
+                Some(p_stats.hit_rate())
+            } else {
+                None
+            };
+            let v_stats = engine.vision_cache.lock().stats();
+            (mtp_rate, hit_rate, v_stats)
+        };
+
+        engine.base_state.update_stats(|s: &mut EngineStats| {
+            s.requests_active = s.requests_active.saturating_sub(1);
+            s.requests_completed = s.requests_completed.saturating_add(1);
+            s.decode_tok_s = Some(decode_tok_s);
+            s.prefill_tok_s = Some(self.prefill_tok_s);
+            s.ttft_ms = Some(self.ttft_ms);
+            s.prompt_tokens = s.prompt_tokens.saturating_add(self.prompt_len as u64);
+            s.completion_tokens = s
+                .completion_tokens
+                .saturating_add(completion_tokens as u64);
+            s.total_tokens = s.prompt_tokens.saturating_add(s.completion_tokens);
+            s.mtp_acceptance_rate = cum_mtp_rate;
+            s.prefix_cache_hit_rate = prefix_hit_rate;
+            if let Some(r) = cum_mtp_rate {
+                s.extra.insert("mtp_accept_rate".into(), json!(r));
+            }
+            if let Some(r) = prefix_hit_rate {
+                s.extra.insert("prefix_hit_rate".into(), json!(r));
+            }
+            if vision_stats.lookups > 0 {
+                s.extra.insert(
+                    "vision_cache_hits".into(),
+                    json!(vision_stats.ram_hits + vision_stats.ssd_hits),
+                );
+            }
+        });
+
+        let _ = self.tx.send(GenerationEvent::Finished(GenerationSummary {
+            finish_reason,
+            prompt_tokens: self.prompt_len,
+            cached_tokens: self.cached_tokens,
+            completion_tokens,
+            prefill_tok_s: self.prefill_tok_s,
+            decode_tok_s,
+            ttft_ms: self.ttft_ms,
+            mtp_drafted: self.mtp_drafted,
+            mtp_accepted: self.mtp_accepted,
+        }));
+    }
+}
+
+/// Active multi-request continuous-batching decode group backed by [`BatchQwen4Cache`].
+struct BatchedDecodeGroup {
+    batch_cache: BatchQwen4Cache,
+    members: Vec<ActiveDecodeRequest>,
+}
+
+fn merge_streaming_delta(dst: &mut StreamingDelta, src: StreamingDelta) {
+    dst.reasoning_delta.push_str(&src.reasoning_delta);
+    dst.content_delta.push_str(&src.content_delta);
+    dst.tool_calls.extend(src.tool_calls);
+}
+
+// ============================================================================
+// 6. LlmEngine (Continuous Batching Scheduler + Per-Request Cancel + Caches)
 // ============================================================================
 
 #[derive(Debug, Default)]
@@ -505,8 +1248,9 @@ struct CumulativeTelemetry {
 }
 
 /// Thread-safe LLM inference engine wrapping a dedicated single-thread [`MlxGpuExecutor`],
-/// the loaded [`Qwen4Model`], [`Qwen4Tokenizer`], hard-capped [`PrefixCachePool`], and
-/// shared [`WorkerServerState`].
+/// loaded [`Qwen4Model`], [`Qwen4Tokenizer`], [`BlockPagedPrefixCache`] (RAM + optional SSD),
+/// [`VisionFeatureCache`] (RAM + optional SSD), per-request cancel tokens, and iteration-level
+/// continuous batching scheduler.
 pub struct LlmEngine {
     pub executor: MlxGpuExecutor,
     model: Mutex<Qwen4Model>,
@@ -514,8 +1258,13 @@ pub struct LlmEngine {
     pub tokenizer: Arc<Qwen4Tokenizer>,
     pub params: LlmEffectiveParams,
     pub base_state: Arc<WorkerServerState>,
-    prefix_pool: Arc<Mutex<PrefixCachePool>>,
+    prefix_cache: Arc<Mutex<BlockPagedPrefixCache>>,
+    vision_cache: Arc<Mutex<VisionFeatureCache>>,
     concurrency: Arc<Semaphore>,
+    incoming: Arc<Mutex<VecDeque<SubmittedJob>>>,
+    loop_active: Arc<AtomicBool>,
+    cancel_tokens: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
+    decoded_tokens_since_sweep: AtomicU64,
     telemetry: Arc<Mutex<CumulativeTelemetry>>,
 }
 
@@ -528,11 +1277,53 @@ impl LlmEngine {
         base_state: Arc<WorkerServerState>,
         prefix_cache_max_bytes: u64,
     ) -> Self {
-        let pool = PrefixCachePool::new(
+        Self::new_with_data_dir(
+            executor,
+            model,
+            tokenizer,
+            params,
+            base_state,
             prefix_cache_max_bytes,
-            params.kv_bits,
-            params.mtp_enabled && model.mtp.is_some(),
+            None,
+        )
+    }
+
+    pub fn new_with_data_dir(
+        executor: MlxGpuExecutor,
+        model: Qwen4Model,
+        tokenizer: Arc<Qwen4Tokenizer>,
+        params: LlmEffectiveParams,
+        base_state: Arc<WorkerServerState>,
+        prefix_cache_max_bytes: u64,
+        data_dir: Option<PathBuf>,
+    ) -> Self {
+        let model_name = model.graph_spec.model_id.clone();
+        let ssd_prefix_dir = data_dir.as_ref().map(|d| d.join("prefix_cache"));
+        let ssd_vision_dir = data_dir.as_ref().map(|d| d.join("vision_cache"));
+
+        let ssd_prefix_cap = params.ssd_prefix_cache_max_bytes.unwrap_or(0);
+        let vision_ssd_cap = params
+            .vision_cache_max_bytes
+            .unwrap_or(DEFAULT_VISION_CACHE_SSD_BYTES);
+        let prefix_cache = BlockPagedPrefixCache::new(
+            &model_name,
+            &model.config.text_config,
+            prefix_cache_max_bytes,
+            params.effective_kv_k_bits(),
+            params.effective_kv_v_bits(),
+            params.kv_rht,
+            DeltaNetSidecarDtype::BFloat16,
+            ssd_prefix_dir,
+            ssd_prefix_cap,
         );
+        let vision_cache = VisionFeatureCache::new(
+            &model_name,
+            DEFAULT_VISION_CACHE_RAM_BYTES.min(vision_ssd_cap.max(64 * 1024 * 1024)),
+            DEFAULT_VISION_CACHE_MAX_ENTRIES,
+            ssd_vision_dir,
+            vision_ssd_cap,
+        );
+
         let has_vision_loaded = model.vision_tower.is_some();
         let max_conc = params.max_concurrent_requests.max(1);
         Self {
@@ -542,8 +1333,13 @@ impl LlmEngine {
             tokenizer,
             params,
             base_state,
-            prefix_pool: Arc::new(Mutex::new(pool)),
+            prefix_cache: Arc::new(Mutex::new(prefix_cache)),
+            vision_cache: Arc::new(Mutex::new(vision_cache)),
             concurrency: Arc::new(Semaphore::new(max_conc)),
+            incoming: Arc::new(Mutex::new(VecDeque::new())),
+            loop_active: Arc::new(AtomicBool::new(false)),
+            cancel_tokens: Arc::new(Mutex::new(HashMap::new())),
+            decoded_tokens_since_sweep: AtomicU64::new(0),
             telemetry: Arc::new(Mutex::new(CumulativeTelemetry::default())),
         }
     }
@@ -552,13 +1348,63 @@ impl LlmEngine {
         !self.params.language_only && self.has_vision_loaded
     }
 
-    /// Submits a chat generation request, returning an async stream of [`GenerationEvent`]s.
+    pub fn prefix_cache_stats(&self) -> PrefixCacheStats {
+        self.prefix_cache.lock().stats()
+    }
+
+    pub fn vision_cache_stats(&self) -> VisionCacheStats {
+        self.vision_cache.lock().stats()
+    }
+
+    /// Cancels a single in-flight request by `request_id` without disturbing any other
+    /// concurrent requests (P0-13 per-request cancellation isolation).
+    pub fn cancel_request(&self, request_id: &str) -> bool {
+        if let Some(flag) = self.cancel_tokens.lock().get(request_id) {
+            flag.store(true, Ordering::Release);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn unregister_cancel_token(&self, request_id: &str) {
+        self.cancel_tokens.lock().remove(request_id);
+    }
+
+    fn maybe_periodic_cache_sweep(&self, added_tokens: u64) {
+        if added_tokens == 0 {
+            return;
+        }
+        let prev = self
+            .decoded_tokens_since_sweep
+            .fetch_add(added_tokens, Ordering::Relaxed);
+        if (prev + added_tokens) / SAFE_CLEAR_CACHE_TOKEN_INTERVAL
+            > prev / SAFE_CLEAR_CACHE_TOKEN_INTERVAL
+        {
+            let _ = safe_clear_cache();
+        }
+    }
+
+    /// Submits a chat generation request with an auto-generated `request_id`.
     pub async fn submit_chat(
         self: &Arc<Self>,
         req: ChatGenerationRequest,
     ) -> Result<mpsc::UnboundedReceiver<GenerationEvent>, String> {
+        let request_id = format!("req-{}", uuid::Uuid::new_v4());
+        self.submit_chat_with_id(request_id, req).await
+    }
+
+    /// Submits a chat generation request with an explicit `request_id` for per-request
+    /// cancellation via [`Self::cancel_request`].
+    pub async fn submit_chat_with_id(
+        self: &Arc<Self>,
+        request_id: String,
+        req: ChatGenerationRequest,
+    ) -> Result<mpsc::UnboundedReceiver<GenerationEvent>, String> {
         if !req.raw_images.is_empty() && !self.has_vision() {
-            return Err("vision input is disabled (language_only=true or vision_tower absent)".into());
+            return Err(
+                "vision input is disabled (language_only=true or vision_tower absent)".into(),
+            );
         }
 
         let permit = self
@@ -569,183 +1415,539 @@ impl LlmEngine {
             .map_err(|_| "LLM concurrency semaphore closed".to_string())?;
 
         let (tx, rx) = mpsc::unbounded_channel::<GenerationEvent>();
-        let engine = Arc::clone(self);
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        self.cancel_tokens
+            .lock()
+            .insert(request_id.clone(), Arc::clone(&cancel_flag));
 
-        self.base_state.reset_cancel();
+        // NOTE: Never call `base_state.reset_cancel()` here — doing so would clobber active
+        // concurrent requests! Per-request cancellation uses `cancel_flag`.
         self.base_state.update_stats(|s| {
             s.requests_active = s.requests_active.saturating_add(1);
         });
 
-        let submit_res = self.executor.submit(move || {
-            let _permit = permit;
-            let outcome = run_single_chat_request(&engine, req, &tx);
-            engine.base_state.update_stats(|s| {
-                s.requests_active = s.requests_active.saturating_sub(1);
-            });
-            if let Err(err) = outcome {
-                let _ = tx.send(GenerationEvent::Error(err.to_string()));
-            }
-            Ok(())
+        self.incoming.lock().push_back(SubmittedJob {
+            request_id,
+            req,
+            tx,
+            cancel_flag,
+            _permit: permit,
         });
 
-        if let Err(e) = submit_res {
-            self.base_state.update_stats(|s| {
-                s.requests_active = s.requests_active.saturating_sub(1);
-            });
-            return Err(format!("failed to enqueue GPU job: {e}"));
-        }
-
+        self.ensure_scheduler_running()?;
         Ok(rx)
+    }
+
+    fn ensure_scheduler_running(self: &Arc<Self>) -> Result<(), String> {
+        if self
+            .loop_active
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Ok(());
+        }
+        let engine = Arc::clone(self);
+        if let Err(e) = self.executor.submit(move || {
+            run_continuous_scheduler_loop(&engine);
+            Ok(())
+        }) {
+            self.loop_active.store(false, Ordering::Release);
+            return Err(format!("failed to wake GPU scheduler loop: {e}"));
+        }
+        Ok(())
     }
 }
 
-/// Evaluates `target_arrays` + any lazy `expert_indices` in ONE batched MLX `eval()`,
-/// then records post-eval MoE expert histograms ONLY when `trace.expert_tracing_enabled()`.
+// ============================================================================
+// 7. Continuous Batching Scheduler Loop (`waiting` / `prefilling` / `running`)
+// ============================================================================
+
 fn eval_and_record_experts(
     primary: &[&MlxArray],
     expert_indices: &[(usize, MlxArray)],
     trace: &TraceRegistry,
 ) -> Result<(), MlxError> {
     if !trace.expert_tracing_enabled() || expert_indices.is_empty() {
-        return eval(primary);
+        return eval_with_retry(primary, 2);
     }
     let mut all: Vec<&MlxArray> = Vec::with_capacity(primary.len() + expert_indices.len());
     all.extend_from_slice(primary);
     for (_, idx_arr) in expert_indices {
         all.push(idx_arr);
     }
-    eval(&all)?;
+    eval_with_retry(&all, 2)?;
     for (node_id, idx_arr) in expert_indices {
         MoeLayer::record_post_eval_experts(trace, *node_id, idx_arr)?;
     }
     Ok(())
 }
 
-fn run_single_chat_request(
-    engine: &LlmEngine,
-    mut req: ChatGenerationRequest,
-    tx: &mpsc::UnboundedSender<GenerationEvent>,
-) -> Result<(), MlxError> {
-    let model_guard = engine.model.lock();
-    let model = &*model_guard;
-    let tokenizer = &engine.tokenizer;
-    let trace = &engine.base_state.trace;
-    let params = &engine.params;
+fn run_continuous_scheduler_loop(engine: &Arc<LlmEngine>) {
+    let mut waiting: VecDeque<SubmittedJob> = VecDeque::new();
+    let mut prefilling: VecDeque<PrefillingRequest> = VecDeque::new();
+    let mut running_singles: VecDeque<ActiveDecodeRequest> = VecDeque::new();
+    let mut batch_group: Option<BatchedDecodeGroup> = None;
+    let mut fairness = DecodeFairnessGate::default();
+    let max_active = engine.params.max_concurrent_requests.max(1);
 
-    // 1. Preprocess images (if any) before rendering chat template so image_pad counts match exact grids.
-    let mut preproc_images: Vec<PreprocessedImage> = Vec::new();
-    if !req.raw_images.is_empty() {
-        let vt = model
-            .vision_tower
-            .as_ref()
-            .ok_or_else(|| MlxError::InvalidArg("vision_tower not loaded".into()))?;
-        for bytes in &req.raw_images {
-            preproc_images.push(preprocess_image_bytes(bytes, &vt.preprocessor)?);
+    loop {
+        // 1. Drain newly arrived submissions into `waiting`.
+        {
+            let mut inc = engine.incoming.lock();
+            while let Some(job) = inc.pop_front() {
+                waiting.push_back(job);
+            }
         }
+
+        let global_cancelled = engine.base_state.is_cancelled();
+
+        // 2. Admit requests from `waiting` into `prefilling` up to `max_active`.
+        while !waiting.is_empty() {
+            let active_cnt = prefilling.len()
+                + running_singles.len()
+                + batch_group.as_ref().map(|g| g.members.len()).unwrap_or(0);
+            if active_cnt >= max_active {
+                break;
+            }
+            let job = waiting.pop_front().unwrap();
+            if global_cancelled || job.cancel_flag.load(Ordering::Relaxed) || job.tx.is_closed() {
+                abort_submitted_job(engine, job, "cancelled");
+                continue;
+            }
+            let model_guard = engine.model.lock();
+            match prepare_prefilling_request(engine, &model_guard, job) {
+                Ok(pre) => prefilling.push_back(pre),
+                Err((req_id, tx, err)) => {
+                    engine.unregister_cancel_token(&req_id);
+                    engine.base_state.update_stats(|s| {
+                        s.requests_active = s.requests_active.saturating_sub(1);
+                    });
+                    let _ = tx.send(GenerationEvent::Error(err.to_string()));
+                }
+            }
+        }
+
+        // 3. Reap cancelled requests from `prefilling` before spending GPU work.
+        let mut kept_pre = VecDeque::with_capacity(prefilling.len());
+        while let Some(mut pre) = prefilling.pop_front() {
+            if global_cancelled || pre.cancel_flag.load(Ordering::Relaxed) || pre.tx.is_closed() {
+                if !pre.pinned_prefix_blocks.is_empty() {
+                    engine
+                        .prefix_cache
+                        .lock()
+                        .unpin_blocks(&pre.pinned_prefix_blocks);
+                    pre.pinned_prefix_blocks.clear();
+                }
+                engine.unregister_cancel_token(&pre.request_id);
+                engine.base_state.update_stats(|s| {
+                    s.requests_active = s.requests_active.saturating_sub(1);
+                });
+                let _ = pre.tx.send(GenerationEvent::Finished(GenerationSummary {
+                    finish_reason: "cancelled".to_string(),
+                    prompt_tokens: pre.prompt_ids.len(),
+                    cached_tokens: pre.cached_tokens,
+                    completion_tokens: 0,
+                    prefill_tok_s: 0.0,
+                    decode_tok_s: 0.0,
+                    ttft_ms: pre.t_start.elapsed().as_secs_f64() * 1000.0,
+                    mtp_drafted: 0,
+                    mtp_accepted: 0,
+                }));
+            } else {
+                kept_pre.push_back(pre);
+            }
+        }
+        prefilling = kept_pre;
+
+        // 4. Form / expand `BatchQwen4Cache` group when >= 2 compatible standard requests run.
+        {
+            let model_guard = engine.model.lock();
+            try_form_or_expand_batch_group(
+                &model_guard.config.text_config,
+                &mut running_singles,
+                &mut batch_group,
+            );
+        }
+
+        let has_running = !running_singles.is_empty() || batch_group.is_some();
+        let has_prefill = !prefilling.is_empty();
+
+        if !has_running && !has_prefill {
+            // Double-check `incoming` under lock before releasing `loop_active` to avoid race.
+            let inc = engine.incoming.lock();
+            if inc.is_empty() {
+                engine.loop_active.store(false, Ordering::Release);
+                break;
+            }
+            continue;
+        }
+
+        // 5. Consult `DecodeFairnessGate` to interleave chunked prefill & active decode ticks!
+        let prefer_decode = fairness.should_prefer_decode(has_running, has_prefill);
+
+        if prefer_decode {
+            let t_dec = Instant::now();
+            let model_guard = engine.model.lock();
+
+            // 5a. Step `BatchQwen4Cache` multi-request batch (1 batched GPU forward for B >= 2!).
+            if let Some(grp) = batch_group.take()
+                && let Some(surviving) =
+                    step_batched_decode_group(engine, &model_guard, grp, global_cancelled)
+            {
+                if surviving.members.len() == 1 {
+                    // Demote back to single for optimal B=1 `async_eval` pipelining
+                    let mut single = surviving.members.into_iter().next().unwrap();
+                    if let Ok(extracted) = surviving.batch_cache.extract_row(0) {
+                        single.cache = extracted;
+                    }
+                    running_singles.push_back(single);
+                } else {
+                    batch_group = Some(surviving);
+                }
+            }
+
+            // 5b. Step one iteration of each active single decode request (round-robin).
+            if let Some(req) = running_singles.pop_front()
+                && let Some(still_running) =
+                    step_single_decode_request(engine, &model_guard, req, global_cancelled)
+            {
+                running_singles.push_back(still_running);
+            }
+
+            fairness.record_decode(t_dec.elapsed().as_secs_f64() * 1000.0);
+        } else if let Some(pre) = prefilling.pop_front() {
+            let t_pre = Instant::now();
+            let model_guard = engine.model.lock();
+            match step_prefill_chunk(engine, &model_guard, pre) {
+                PrefillStepOutcome::MoreChunks(next_pre) => {
+                    prefilling.push_back(*next_pre);
+                }
+                PrefillStepOutcome::ReadyToDecode(active) => {
+                    running_singles.push_back(*active);
+                }
+                PrefillStepOutcome::Finished => {}
+            }
+            fairness.record_prefill(t_pre.elapsed().as_secs_f64() * 1000.0);
+        }
+    }
+}
+
+fn abort_submitted_job(engine: &LlmEngine, job: SubmittedJob, reason: &str) {
+    engine.unregister_cancel_token(&job.request_id);
+    engine.base_state.update_stats(|s| {
+        s.requests_active = s.requests_active.saturating_sub(1);
+    });
+    let _ = job.tx.send(GenerationEvent::Finished(GenerationSummary {
+        finish_reason: reason.to_string(),
+        prompt_tokens: 0,
+        cached_tokens: 0,
+        completion_tokens: 0,
+        prefill_tok_s: 0.0,
+        decode_tok_s: 0.0,
+        ttft_ms: 0.0,
+        mtp_drafted: 0,
+        mtp_accepted: 0,
+    }));
+}
+
+fn try_form_or_expand_batch_group(
+    config: &crate::config::Qwen4TextConfig,
+    running_singles: &mut VecDeque<ActiveDecodeRequest>,
+    batch_group: &mut Option<BatchedDecodeGroup>,
+) {
+    // Only merge when we have >= 2 compatible standard requests (or expanding an existing group).
+    let compat_count = running_singles
+        .iter()
+        .filter(|r| r.can_join_batch(config))
+        .count();
+    let existing_count = batch_group.as_ref().map(|g| g.members.len()).unwrap_or(0);
+    if existing_count + compat_count < 2 || compat_count == 0 {
+        return;
+    }
+
+    let mut extracted_members = Vec::new();
+    let mut remaining = VecDeque::with_capacity(running_singles.len());
+
+    if let Some(grp) = batch_group.take() {
+        let b = grp.members.len();
+        let mut ok_all = true;
+        let mut old_caches = Vec::with_capacity(b);
+        for i in 0..b {
+            match grp.batch_cache.extract_row(i) {
+                Ok(c) => old_caches.push(c),
+                Err(_) => {
+                    ok_all = false;
+                    break;
+                }
+            }
+        }
+        if ok_all {
+            for (mut m, c) in grp.members.into_iter().zip(old_caches) {
+                m.cache = c;
+                extracted_members.push(m);
+            }
+        } else {
+            *batch_group = Some(grp);
+            return;
+        }
+    }
+
+    while let Some(mut r) = running_singles.pop_front() {
+        if r.can_join_batch(config) {
+            // Flush any pending `async_eval` single-token step before merging into BatchQwen4Cache.
+            if let DecodeMode::Standard { pending_tok } = &mut r.mode
+                && pending_tok.is_some()
+            {
+                remaining.push_back(r);
+                continue;
+            }
+            extracted_members.push(r);
+        } else {
+            remaining.push_back(r);
+        }
+    }
+    *running_singles = remaining;
+
+    if extracted_members.len() < 2 {
+        for m in extracted_members {
+            running_singles.push_back(m);
+        }
+        return;
+    }
+
+    let extracted_caches: Vec<Qwen4Cache> = extracted_members.iter().map(|m| m.cache.clone()).collect();
+    match BatchQwen4Cache::merge(extracted_caches) {
+        Ok(batch_cache) => {
+            *batch_group = Some(BatchedDecodeGroup {
+                batch_cache,
+                members: extracted_members,
+            });
+        }
+        Err(_) => {
+            for m in extracted_members {
+                running_singles.push_back(m);
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 8. Prefill Preparation & Chunked Prefill Step (with Prefix & Vision Caches)
+// ============================================================================
+
+#[allow(clippy::type_complexity)]
+fn prepare_prefilling_request(
+    engine: &LlmEngine,
+    model: &Qwen4Model,
+    mut job: SubmittedJob,
+) -> Result<PrefillingRequest, (String, mpsc::UnboundedSender<GenerationEvent>, MlxError)> {
+    let t_start = Instant::now();
+    let params = &engine.params;
+    let trace = &engine.base_state.trace;
+
+    // 1. Vision encoding with `VisionFeatureCache` (P1-10): cache hits skip BOTH image
+    //    preprocessing and the 27-layer ViT forward pass!
+    let mut cached_vis_embeds: Vec<MlxArray> = Vec::new();
+    let mut grids: Vec<[i32; 3]> = Vec::new();
+    let mut img_token_counts: Vec<usize> = Vec::new();
+    let mut img_hashes: Vec<[u8; 32]> = Vec::new();
+
+    if !job.req.raw_images.is_empty() {
+        let Some(vt) = model.vision_tower.as_ref() else {
+            return Err((
+                job.request_id,
+                job.tx,
+                MlxError::InvalidArg("vision_tower not loaded".into()),
+            ));
+        };
+        for raw_bytes in &job.req.raw_images {
+            let img_hash = VisionFeatureCache::image_sha256(raw_bytes);
+            img_hashes.push(img_hash);
+
+            let hit = engine.vision_cache.lock().get_by_hash(&img_hash);
+            if let Some(feat) = hit {
+                cached_vis_embeds.push(feat.visual_embeds);
+                grids.push(feat.grid_thw);
+                img_token_counts.push(feat.num_vision_tokens);
+            } else {
+                let pi = match preprocess_image_bytes(raw_bytes, &vt.preprocessor) {
+                    Ok(v) => v,
+                    Err(e) => return Err((job.request_id, job.tx, e)),
+                };
+                if let Some(vid) = model.graph_ids.vision {
+                    trace.inc_node(vid);
+                }
+                let vis_emb = match vt.forward(&pi.pixel_values, &[pi.grid_thw]) {
+                    Ok(v) => v,
+                    Err(e) => return Err((job.request_id, job.tx, e)),
+                };
+                let _ = engine.vision_cache.lock().insert_by_hash(
+                    img_hash,
+                    &vis_emb,
+                    pi.grid_thw,
+                    pi.num_vision_tokens,
+                );
+                cached_vis_embeds.push(vis_emb);
+                grids.push(pi.grid_thw);
+                img_token_counts.push(pi.num_vision_tokens);
+            }
+        }
+
         // Patch placeholder `ChatPart::Image { num_tokens }` counts in order.
         let mut img_cursor = 0usize;
-        for m in &mut req.messages {
+        for m in &mut job.req.messages {
             for part in &mut m.parts {
                 if let ChatPart::Image { num_tokens } = part
-                    && let Some(pi) = preproc_images.get(img_cursor)
+                    && let Some(&cnt) = img_token_counts.get(img_cursor)
                 {
-                    *num_tokens = pi.num_vision_tokens;
+                    *num_tokens = cnt;
                     img_cursor += 1;
                 }
             }
         }
     }
 
-    // 2. Render chat template into anti-injection Qwen4 token IDs
+    // 2. Render chat template into anti-injection Qwen4 token IDs.
     let encoder = Qwen4ChatEncoder::new();
-    let (mut prompt_ids, in_thinking) = encoder
-        .render_tokens(&req.messages, &req.tools, &req.chat_options, tokenizer)
-        .map_err(|e| MlxError::InvalidArg(format!("chat encoding failed: {e}")))?;
-
+    let (mut prompt_ids, in_thinking) = match encoder.render_tokens(
+        &job.req.messages,
+        &job.req.tools,
+        &job.req.chat_options,
+        &engine.tokenizer,
+    ) {
+        Ok(v) => v,
+        Err(e) => {
+            return Err((
+                job.request_id,
+                job.tx,
+                MlxError::InvalidArg(format!("chat encoding failed: {e}")),
+            ));
+        }
+    };
     if prompt_ids.is_empty() {
-        return Err(MlxError::InvalidArg("prompt produced 0 tokens".into()));
+        return Err((
+            job.request_id,
+            job.tx,
+            MlxError::InvalidArg("prompt produced 0 tokens".into()),
+        ));
     }
     if prompt_ids.len() > params.max_context {
         let keep_from = prompt_ids.len() - params.max_context;
         prompt_ids.drain(..keep_from);
     }
-    let prompt_len = prompt_ids.len();
 
-    let mut stop_ids = req.sampling.stop_token_ids.clone();
+    // Build VLM `extra_key_ranges: Vec<(start_tok, end_tok, image_sha256)>` for multimodal
+    // prefix cache isolation (P0-10)!
+    let extra_key_ranges = build_vlm_extra_key_ranges(&prompt_ids, &img_hashes);
+
+    let mut stop_ids = job.req.sampling.stop_token_ids.clone();
     for id in model.config.stop_token_ids() {
         if !stop_ids.contains(&id) {
             stop_ids.push(id);
         }
     }
-
-    let seed = req.sampling.seed.unwrap_or_else(|| {
+    let seed = job.req.sampling.seed.unwrap_or_else(|| {
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos() as u64)
             .unwrap_or(42)
     });
-    let mut rng = SimpleRng::new(seed);
+    let effective_max_tokens = job.req.sampling.max_tokens.min(params.max_context);
 
-    let effective_max_tokens = req.sampling.max_tokens.min(params.max_context);
-    let is_greedy = req.sampling.temperature <= GREEDY_TEMP_EPS;
-    let has_rep_penalty = (req.sampling.repetition_penalty - 1.0).abs() >= 1e-6;
-    let use_gpu_greedy = is_greedy && !has_rep_penalty;
+    let use_dflash = params.mtp_enabled && model.dflash.is_some();
+    let use_mtp = params.mtp_enabled && !use_dflash && model.mtp.is_some();
+    let k_bits = params.effective_kv_k_bits();
+    let v_bits = params.effective_kv_v_bits();
 
-    let use_mtp = params.mtp_enabled && model.mtp.is_some();
-    let mut cache = model.make_cache(params.kv_bits);
+    let mut cache = model.make_cache_with_options(k_bits, v_bits, params.kv_rht);
     cache.set_max_context(params.max_context);
+    let _ = cache.reserve_prefill_capacity(
+        prompt_ids.len().min(params.max_context),
+        1,
+        &model.config.text_config,
+        Dtype::BFloat16,
+    );
+
     let mut mtp_cache = if use_mtp {
-        model.make_mtp_cache(params.kv_bits).map(|mut mc| {
-            for c in &mut mc {
-                c.kv.set_max_capacity(Some(params.max_context));
-            }
-            mc
-        })
+        model
+            .make_mtp_cache_with_options(k_bits, v_bits, params.kv_rht)
+            .map(|mut mc| {
+                for c in &mut mc {
+                    c.kv.set_max_capacity(Some(params.max_context));
+                }
+                mc
+            })
+    } else {
+        None
+    };
+    let dflash_cache = if use_dflash {
+        model.dflash.as_ref().map(|df| df.make_cache())
     } else {
         None
     };
 
-    let t_start = Instant::now();
+    // 3. Block-Paged Prefix Cache lookup (works for BOTH text AND multimodal VLM prompts!)
+    //    NOTE: When DFlash2 is active we skip prefix restore if it needs full target hidden
+    //    context, or start from cached boundary cleanly for standard/MTP paths.
     let mut cached_tokens = 0usize;
+    let mut pinned_prefix_blocks = Vec::new();
     let mut prev_last_hc: Option<MlxArray> = None;
 
-    // 3. Prefix cache lookup (text-only prompts; multimodal images use 3D M-RoPE prefill)
-    if preproc_images.is_empty() {
-        let matched = engine.prefix_pool.lock().match_longest_prefix(&prompt_ids);
-        if let Some((hit_len, snap)) = matched {
-            prev_last_hc = snap.restore_into(&mut cache, mtp_cache.as_deref_mut())?;
-            cached_tokens = hit_len;
+    if !use_dflash {
+        let match_res = engine.prefix_cache.lock().match_and_restore(
+            &prompt_ids,
+            &extra_key_ranges,
+            &mut cache,
+            mtp_cache.as_deref_mut(),
+        );
+        if let Ok(Some(hit)) = match_res {
+            if use_mtp && !hit.mtp_restored && hit.matched_tokens < 64 {
+                // Skipping < 64 prefill tokens is NOT worth losing 3× MTP decode speed when the
+                // matched block has no MTP sidecar (e.g. a sub-chunk aligned prefix); reset and
+                // prefill cleanly with MTP active!
+                cache.reset();
+                if let Some(mc) = mtp_cache.as_deref_mut() {
+                    for c in mc.iter_mut() {
+                        c.reset();
+                    }
+                }
+            } else {
+                cached_tokens = hit.matched_tokens;
+                engine.prefix_cache.lock().pin_blocks(&hit.block_hashes);
+                pinned_prefix_blocks = hit.block_hashes;
+                prev_last_hc = hit.restored_last_hc;
+                if use_mtp && !hit.mtp_restored {
+                    mtp_cache = None;
+                }
+            }
         }
     }
 
-    // 4. Budget-bounded chunked prefill (both multimodal 3D M-RoPE & text) with last-row-only LM head
-    //    on the final chunk and zero LM head allocation on intermediate chunks!
-    let chunk_size = params.prefill_chunk_size.max(PREFIX_BLOCK_SIZE);
-    let mut first_sample_opt: Option<PendingSample> = None;
-
-    if !preproc_images.is_empty() {
+    // 4. Prepare multimodal M-RoPE + spliced visual embeddings (fast-forwarding `vis_cursor`
+    //    past any prefix-cached image tokens!).
+    let multimodal = if !cached_vis_embeds.is_empty() {
         let vt = model.vision_tower.as_ref().unwrap();
-        if let Some(vid) = model.graph_ids.vision {
-            trace.inc_node(vid);
-        }
-        let px_refs: Vec<&MlxArray> = preproc_images.iter().map(|p| &p.pixel_values).collect();
-        let all_pixels = if px_refs.len() == 1 {
-            px_refs[0].clone()
+        let visual_embeds = if cached_vis_embeds.len() == 1 {
+            cached_vis_embeds.into_iter().next().unwrap()
         } else {
-            ops::concatenate(&px_refs, 0)?
+            let refs: Vec<&MlxArray> = cached_vis_embeds.iter().collect();
+            match ops::concatenate(&refs, 0) {
+                Ok(v) => v,
+                Err(e) => return Err((job.request_id, job.tx, e)),
+            }
         };
-        let grids: Vec<[i32; 3]> = preproc_images.iter().map(|p| p.grid_thw).collect();
-        let visual_embeds = vt.forward(&all_pixels, &grids)?; // [N_vis, H]
-
         let total_pad_count = prompt_ids.iter().filter(|&&id| id == IMAGE_PAD_ID).count();
         let total_vis_rows = visual_embeds.dim(0) as usize;
         if total_pad_count != total_vis_rows {
-            return Err(MlxError::ShapeMismatch(format!(
-                "image_pad token count ({total_pad_count}) != visual_embeds rows ({total_vis_rows})"
-            )));
+            return Err((
+                job.request_id,
+                job.tx,
+                MlxError::ShapeMismatch(format!(
+                    "image_pad token count ({total_pad_count}) != visual_embeds rows ({total_vis_rows})"
+                )),
+            ));
         }
-
-        let mrope = compute_mrope_prefill(
+        let mrope = match compute_mrope_prefill(
             &prompt_ids,
             IMAGE_PAD_ID,
             &grids,
@@ -754,687 +1956,1423 @@ fn run_single_chat_request(
             model.config.text_config.rope_parameters.rope_theta,
             model.config.text_config.mrope_section_array(),
             model.config.text_config.rope_parameters.mrope_interleaved,
-        )?;
+        ) {
+            Ok(v) => v,
+            Err(e) => return Err((job.request_id, job.tx, e)),
+        };
         cache.mrope_position_delta = mrope.mrope_position_delta;
+        let vis_cursor = prompt_ids[..cached_tokens]
+            .iter()
+            .filter(|&&id| id == IMAGE_PAD_ID)
+            .count();
+        Some(MultimodalPrefillContext {
+            visual_embeds,
+            mrope,
+            vis_cursor,
+        })
+    } else {
+        None
+    };
 
-        let mut cursor = 0usize;
-        let mut vis_cursor = 0usize;
-        while cursor < prompt_len {
-            if engine.base_state.is_cancelled() || tx.is_closed() {
-                return Ok(());
+    Ok(PrefillingRequest {
+        request_id: job.request_id,
+        tx: job.tx,
+        cancel_flag: job.cancel_flag,
+        _permit: job._permit,
+        sampling: job.req.sampling,
+        stop_ids,
+        effective_max_tokens,
+        tools: job.req.tools,
+        in_thinking,
+        prompt_ids,
+        extra_key_ranges,
+        pinned_prefix_blocks,
+        cached_tokens,
+        cursor: cached_tokens,
+        cache,
+        mtp_cache,
+        dflash_cache,
+        dflash_target_chunks: Vec::new(),
+        prev_last_hc,
+        multimodal,
+        key_gen: GpuKeyGen::new(seed),
+        t_start,
+    })
+}
+
+fn build_vlm_extra_key_ranges(
+    prompt_ids: &[u32],
+    img_hashes: &[[u8; 32]],
+) -> Vec<(usize, usize, [u8; 32])> {
+    if img_hashes.is_empty() {
+        return Vec::new();
+    }
+    let mut ranges = Vec::with_capacity(img_hashes.len());
+    let mut i = 0usize;
+    let mut img_i = 0usize;
+    while i < prompt_ids.len() && img_i < img_hashes.len() {
+        if prompt_ids[i] == IMAGE_PAD_ID {
+            let start = i;
+            while i < prompt_ids.len() && prompt_ids[i] == IMAGE_PAD_ID {
+                i += 1;
             }
-            let remaining = prompt_len - cursor;
-            let take = if remaining > chunk_size {
-                // Keep intermediate chunk boundaries aligned to PREFIX_BLOCK_SIZE = 16
-                // (also divisible by indexer_compress_ratio = 4).
-                let aligned_end = ((cursor + chunk_size) / PREFIX_BLOCK_SIZE) * PREFIX_BLOCK_SIZE;
-                aligned_end
-                    .saturating_sub(cursor)
-                    .max(PREFIX_BLOCK_SIZE)
-                    .min(remaining)
-            } else {
-                remaining
-            };
-            let is_final = cursor + take == prompt_len;
-            let chunk_tokens = &prompt_ids[cursor..cursor + take];
+            ranges.push((start, i, img_hashes[img_i]));
+            img_i += 1;
+        } else {
+            i += 1;
+        }
+    }
+    ranges
+}
+
+enum PrefillStepOutcome {
+    MoreChunks(Box<PrefillingRequest>),
+    ReadyToDecode(Box<ActiveDecodeRequest>),
+    Finished,
+}
+
+fn step_prefill_chunk(
+    engine: &LlmEngine,
+    model: &Qwen4Model,
+    mut pre: PrefillingRequest,
+) -> PrefillStepOutcome {
+    let prompt_len = pre.prompt_ids.len();
+    let chunk_size = engine.params.prefill_chunk_size.max(PREFIX_BLOCK_SIZE);
+    let trace = &engine.base_state.trace;
+
+    let remaining = prompt_len - pre.cursor;
+    let take = if remaining > chunk_size {
+        let aligned_end = ((pre.cursor + chunk_size) / PREFIX_BLOCK_SIZE) * PREFIX_BLOCK_SIZE;
+        aligned_end
+            .saturating_sub(pre.cursor)
+            .max(PREFIX_BLOCK_SIZE)
+            .min(remaining)
+    } else {
+        remaining
+    };
+    let is_final = pre.cursor + take == prompt_len;
+    let chunk_tokens = pre.prompt_ids[pre.cursor..pre.cursor + take].to_vec();
+
+    // P1-4 SSD PLE lookahead prefetch: trigger background coalesced pread for the NEXT chunk
+    // while Metal executes the current chunk!
+    if !is_final {
+        let next_start = pre.cursor + take;
+        let next_rem = prompt_len - next_start;
+        let next_take = next_rem.min(chunk_size);
+        model.prefetch_ple_next_chunk(&pre.cache, &pre.prompt_ids[next_start..next_start + next_take]);
+    }
+
+    let logits_mode = if is_final {
+        LogitsMode::LastTokenOnly
+    } else {
+        LogitsMode::Skip
+    };
+
+    let chunk_res = (|| -> Result<(Option<MlxArray>, MlxArray, Option<MlxArray>), MlxError> {
+        let (out, chunk_embeds_opt) = if let Some(mm) = pre.multimodal.as_mut() {
             let chunk_ids_i32: Vec<i32> = chunk_tokens.iter().map(|&t| t as i32).collect();
             let chunk_ids_i64: Vec<i64> = chunk_tokens.iter().map(|&t| t as i64).collect();
             let chunk_ids_arr = MlxArray::from_slice_i32(&chunk_ids_i32, &[1, take as i32])?;
             trace.inc_node(model.graph_ids.embed);
             let chunk_text_embeds = model.embed_tokens(&chunk_ids_arr)?;
-
-            let n_chunk_vis = chunk_tokens.iter().filter(|&&id| id == IMAGE_PAD_ID).count();
+            let n_chunk_vis = chunk_tokens
+                .iter()
+                .filter(|&&id| id == IMAGE_PAD_ID)
+                .count();
             let chunk_embeds = if n_chunk_vis > 0 {
-                let vis_slice = visual_embeds
-                    .slice_axis(0, vis_cursor as i32, (vis_cursor + n_chunk_vis) as i32)?
+                let vis_slice = mm
+                    .visual_embeds
+                    .slice_axis(0, mm.vis_cursor as i32, (mm.vis_cursor + n_chunk_vis) as i32)?
                     .astype(chunk_text_embeds.dtype())?;
-                vis_cursor += n_chunk_vis;
-                splice_visual_embeddings(&chunk_text_embeds, chunk_tokens, IMAGE_PAD_ID, &vis_slice)?
+                mm.vis_cursor += n_chunk_vis;
+                splice_visual_embeddings(
+                    &chunk_text_embeds,
+                    &chunk_tokens,
+                    IMAGE_PAD_ID,
+                    &vis_slice,
+                )?
             } else {
                 chunk_text_embeds
             };
-
-            let chunk_cos = mrope
+            let chunk_cos = mm
+                .mrope
                 .cos
-                .slice_axis(1, cursor as i32, (cursor + take) as i32)?;
-            let chunk_sin = mrope
+                .slice_axis(1, pre.cursor as i32, (pre.cursor + take) as i32)?;
+            let chunk_sin = mm
+                .mrope
                 .sin
-                .slice_axis(1, cursor as i32, (cursor + take) as i32)?;
-
-            let logits_mode = if is_final {
-                LogitsMode::LastTokenOnly
-            } else {
-                LogitsMode::Skip
-            };
+                .slice_axis(1, pre.cursor as i32, (pre.cursor + take) as i32)?;
             let out = model.forward_embeddings_with_logits_mode(
                 &chunk_embeds,
                 Some(&chunk_ids_i64),
-                &mut cache,
+                &mut pre.cache,
                 Some((&chunk_cos, &chunk_sin)),
                 false,
                 logits_mode,
                 Some(trace.as_ref()),
             )?;
-
-            let mtp_topk_opt = if let Some(mc) = mtp_cache.as_mut() {
-                prime_mtp_chunk(
-                    model,
-                    mc,
-                    &out.hc_hidden,
-                    chunk_tokens,
-                    Some(&chunk_embeds),
-                    prev_last_hc.take(),
-                    cache.mrope_position_delta,
-                    trace,
-                )?
-            } else {
-                None
-            };
-
-            let last_h = out
-                .hc_hidden
-                .slice_axis(1, (take - 1) as i32, take as i32)?;
-            let chunk_sample = if is_final {
-                // `generated_ids` is empty for the first token, so `is_greedy` can always use GPU argmax.
-                Some(PendingSample::from_last_logits(&out.logits, is_greedy)?)
-            } else {
-                None
-            };
-            let mut extra_experts = out.expert_indices.clone();
-            if let (Some(nid), Some(tk)) = (model.graph_ids.mtp, mtp_topk_opt) {
-                extra_experts.push((nid, tk));
-            }
-            let mut to_eval: Vec<&MlxArray> = Vec::new();
-            to_eval.push(&last_h);
-            if let Some(ref s) = chunk_sample {
-                to_eval.push(s.array());
-            }
-            cache.collect_eval_arrays(&mut to_eval);
-            if let Some(mc) = mtp_cache.as_deref() {
-                for c in mc {
-                    c.collect_eval_arrays(&mut to_eval);
-                }
-            }
-            eval_and_record_experts(&to_eval, &extra_experts, trace)?;
-
-            cursor += take;
-            prev_last_hc = Some(last_h);
-            if is_final {
-                first_sample_opt = chunk_sample;
-            }
-        }
-    } else {
-        // Chunked text prefill aligned to PREFIX_BLOCK_SIZE = 16
-        let mut cursor = cached_tokens;
-        while cursor < prompt_len {
-            if engine.base_state.is_cancelled() || tx.is_closed() {
-                return Ok(());
-            }
-            let remaining = prompt_len - cursor;
-            let take = if remaining > chunk_size {
-                // Keep intermediate chunk boundaries aligned to PREFIX_BLOCK_SIZE = 16
-                let aligned_end = ((cursor + chunk_size) / PREFIX_BLOCK_SIZE) * PREFIX_BLOCK_SIZE;
-                aligned_end
-                    .saturating_sub(cursor)
-                    .max(PREFIX_BLOCK_SIZE)
-                    .min(remaining)
-            } else {
-                remaining
-            };
-            let is_final = cursor + take == prompt_len;
-            let chunk_tokens = &prompt_ids[cursor..cursor + take];
-            let logits_mode = if is_final {
-                LogitsMode::LastTokenOnly
-            } else {
-                LogitsMode::Skip
-            };
+            (out, Some(chunk_embeds))
+        } else {
             let out = model.forward_tokens_with_logits_mode(
-                chunk_tokens,
-                &mut cache,
+                &chunk_tokens,
+                &mut pre.cache,
                 false,
                 logits_mode,
                 Some(trace.as_ref()),
             )?;
+            (out, None)
+        };
 
-            // Prime MTP incrementally across chunks with exact `prev_last_hc` bridge
-            let mtp_topk_opt = if let Some(mc) = mtp_cache.as_mut() {
-                prime_mtp_chunk(
-                    model,
-                    mc,
-                    &out.hc_hidden,
-                    chunk_tokens,
-                    None,
-                    prev_last_hc.take(),
-                    cache.mrope_position_delta,
-                    trace,
-                )?
-            } else {
-                None
-            };
+        let mtp_topk_opt = if let Some(mc) = pre.mtp_cache.as_mut() {
+            prime_mtp_chunk(
+                model,
+                mc,
+                &out.hc_hidden,
+                &chunk_tokens,
+                chunk_embeds_opt.as_ref(),
+                pre.prev_last_hc.take(),
+                pre.cache.mrope_position_delta,
+                trace,
+            )?
+        } else {
+            None
+        };
 
-            let last_h = out
-                .hc_hidden
-                .slice_axis(1, (take - 1) as i32, take as i32)?;
-            let chunk_sample = if is_final {
-                Some(PendingSample::from_last_logits(&out.logits, is_greedy)?)
-            } else {
-                None
-            };
-            let mut extra_experts = out.expert_indices.clone();
-            if let (Some(nid), Some(tk)) = (model.graph_ids.mtp, mtp_topk_opt) {
-                extra_experts.push((nid, tk));
-            }
-            let mut to_eval: Vec<&MlxArray> = Vec::new();
-            to_eval.push(&last_h);
-            if let Some(ref s) = chunk_sample {
-                to_eval.push(s.array());
-            }
-            cache.collect_eval_arrays(&mut to_eval);
-            if let Some(mc) = mtp_cache.as_deref() {
-                for c in mc {
-                    c.collect_eval_arrays(&mut to_eval);
-                }
-            }
-            eval_and_record_experts(&to_eval, &extra_experts, trace)?;
+        let last_h = out
+            .hc_hidden
+            .slice_axis(1, (take - 1) as i32, take as i32)?;
 
-            cursor += take;
+        let first_tok_arr = if is_final {
+            let key = pre.key_gen.next_key()?;
+            Some(gpu_sample_from_logits(&out.logits, &[], &pre.sampling, Some(&key))?)
+        } else {
+            None
+        };
 
-            // Save block-16 aligned boundary snapshot for future prefix reuse
-            if cursor.is_multiple_of(PREFIX_BLOCK_SIZE)
-                && cursor > cached_tokens
-                && let Ok(snap) = Qwen4BoundarySnapshot::capture(
-                    &cache,
-                    mtp_cache.as_deref(),
-                    Some(&last_h),
-                    &model.config.text_config,
-                )
-            {
-                engine.prefix_pool.lock().insert(&prompt_ids[..cursor], snap);
-            }
+        let mut extra_experts = out.expert_indices.clone();
+        if let (Some(nid), Some(tk)) = (model.graph_ids.mtp, mtp_topk_opt) {
+            extra_experts.push((nid, tk));
+        }
 
-            prev_last_hc = Some(last_h);
-            if is_final {
-                first_sample_opt = chunk_sample;
+        let mut to_eval: Vec<&MlxArray> = Vec::new();
+        to_eval.push(&last_h);
+        if let Some(ref ft) = first_tok_arr {
+            to_eval.push(ft);
+        }
+        if let Some(ref df_h) = out.dflash_target_hiddens {
+            to_eval.push(df_h);
+        }
+        pre.cache.collect_eval_arrays(&mut to_eval);
+        if let Some(mc) = pre.mtp_cache.as_deref() {
+            for c in mc {
+                c.collect_eval_arrays(&mut to_eval);
             }
         }
+        eval_and_record_experts(&to_eval, &extra_experts, trace)?;
+
+        Ok((first_tok_arr, last_h, out.dflash_target_hiddens))
+    })();
+
+    let (first_tok_arr, last_h, dflash_h_opt) = match chunk_res {
+        Ok(v) => v,
+        Err(e) => {
+            fail_prefilling_request(engine, pre, e);
+            return PrefillStepOutcome::Finished;
+        }
+    };
+
+    if let Some(df_h) = dflash_h_opt {
+        pre.dflash_target_chunks.push(df_h);
+    }
+    pre.cursor += take;
+    pre.prev_last_hc = Some(last_h.clone());
+
+    // Store incremental blocks into `BlockPagedPrefixCache` at every block-16 boundary (or final
+    // tail boundary) so subsequent requests share blocks via O(1) CoW without O(N²) copies!
+    if pre.cursor > pre.cached_tokens
+        && (pre.cursor.is_multiple_of(PREFIX_BLOCK_SIZE) || is_final)
+    {
+        let _ = engine.prefix_cache.lock().store_from_cache(
+            &pre.prompt_ids[..pre.cursor],
+            &pre.extra_key_ranges,
+            &pre.cache,
+            pre.mtp_cache.as_deref(),
+            Some(&last_h),
+            &model.config.text_config,
+        );
     }
 
-    let first_sample = first_sample_opt
-        .ok_or_else(|| MlxError::InvalidArg("prefill produced no output".into()))?;
-    let mut last_hc = prev_last_hc
-        .ok_or_else(|| MlxError::InvalidArg("prefill produced no hidden state".into()))?;
+    if !is_final {
+        return PrefillStepOutcome::MoreChunks(Box::new(pre));
+    }
 
-    let prefill_elapsed = t_start.elapsed().as_secs_f64();
+    // Final chunk finished: sample first token (4-byte readback), emit immediately for min TTFT!
+    let first_tok = match first_tok_arr.unwrap().item_u32() {
+        Ok(t) => t,
+        Err(e) => {
+            fail_prefilling_request(engine, pre, e);
+            return PrefillStepOutcome::Finished;
+        }
+    };
+
+    let prefill_elapsed = pre.t_start.elapsed().as_secs_f64();
     let ttft_ms = prefill_elapsed * 1000.0;
-    let computed_prompt_tokens = prompt_len.saturating_sub(cached_tokens).max(1);
+    let computed_prompt_tokens = prompt_len.saturating_sub(pre.cached_tokens).max(1);
     let prefill_tok_s = if prefill_elapsed > 1e-6 {
         (computed_prompt_tokens as f64) / prefill_elapsed
     } else {
         0.0
     };
 
-    let mut generated_ids: Vec<u32> = Vec::new();
-    let mut utf8_decoder = IncrementalTokenDecoder::new();
-    let mut resp_parser = StreamingResponseParser::new(in_thinking);
-    let mut emitted_text = String::new();
-
-    let first_tok = first_sample.sample_token(&generated_ids, &[], &req.sampling, &mut rng)?;
-    let mut finish_reason = "length".to_string();
-
-    let emit_token = |tok: u32,
-                      generated_ids: &mut Vec<u32>,
-                      utf8_decoder: &mut IncrementalTokenDecoder,
-                      resp_parser: &mut StreamingResponseParser,
-                      emitted_text: &mut String|
-     -> Option<String> {
-        if stop_ids.contains(&tok) {
-            return Some("stop".to_string());
-        }
-        generated_ids.push(tok);
-        let chunk = utf8_decoder.push_token(tokenizer, tok);
-        if !chunk.is_empty() {
-            emitted_text.push_str(&chunk);
-            for stop_seq in &req.sampling.stop_sequences {
-                if !stop_seq.is_empty() && emitted_text.ends_with(stop_seq) {
-                    return Some("stop".to_string());
+    let mode = if let Some(df_cache) = pre.dflash_cache.take()
+        && let Some(df) = model.dflash.as_ref()
+    {
+        let refs: Vec<&MlxArray> = pre.dflash_target_chunks.iter().collect();
+        let target_cat = if refs.len() == 1 {
+            refs[0].clone()
+        } else {
+            match ops::concatenate(&refs, 1) {
+                Ok(c) => c,
+                Err(e) => {
+                    fail_prefilling_request(engine, pre, e);
+                    return PrefillStepOutcome::Finished;
                 }
             }
-            let delta = resp_parser.push(&chunk);
-            if !delta.reasoning_delta.is_empty()
-                || !delta.content_delta.is_empty()
-                || !delta.tool_calls.is_empty()
+        };
+        DecodeMode::DFlash {
+            dflash_cache: df_cache,
+            pending_target_hiddens: target_cat,
+            sizer: DFlashConfidenceSizer::new(df.block_size().saturating_sub(1).max(2)),
+        }
+    } else if let Some(mc) = pre.mtp_cache {
+        DecodeMode::Mtp {
+            mtp_cache: mc,
+            last_hc: last_h,
+            depth_ctrl: DepthController::new(engine.params.num_draft_tokens),
+            pending_draft: None,
+            pending_catchup: PendingMtpCatchup::default(),
+        }
+    } else {
+        DecodeMode::Standard { pending_tok: None }
+    };
+
+    let stop_matcher = StopSequenceMatcher::new(pre.sampling.stop_sequences.clone());
+    let resp_parser = StreamingResponseParser::with_tools(pre.in_thinking, pre.tools);
+    let context_copy = ContextCopy::new(&pre.prompt_ids);
+
+    let mut active = ActiveDecodeRequest {
+        request_id: pre.request_id,
+        tx: pre.tx,
+        cancel_flag: pre.cancel_flag,
+        _permit: pre._permit,
+        sampling: pre.sampling,
+        stop_ids: pre.stop_ids,
+        effective_max_tokens: pre.effective_max_tokens,
+        prompt_len,
+        cached_tokens: pre.cached_tokens,
+        pinned_prefix_blocks: pre.pinned_prefix_blocks,
+        prefill_tok_s,
+        ttft_ms,
+        t_decode_start: Instant::now(),
+        cache: pre.cache,
+        mode,
+        context_copy,
+        key_gen: pre.key_gen,
+        last_tok: first_tok,
+        generated_ids: Vec::new(),
+        utf8_decoder: IncrementalTokenDecoder::new(),
+        stop_matcher,
+        resp_parser,
+        mtp_drafted: 0,
+        mtp_accepted: 0,
+    };
+
+    if active.effective_max_tokens == 0 {
+        active.flush_and_finish(engine, "length".to_string());
+        return PrefillStepOutcome::Finished;
+    }
+
+    // Immediate emission of token 0 (never delayed!)
+    if let Some(reason) = active.emit_tokens_coalesced(&[first_tok], &engine.tokenizer) {
+        active.flush_and_finish(engine, reason);
+        return PrefillStepOutcome::Finished;
+    }
+    engine.maybe_periodic_cache_sweep(1);
+
+    if active.generated_ids.len() >= active.effective_max_tokens
+        || active.cache.token_pos() >= engine.params.max_context
+    {
+        active.flush_and_finish(engine, "length".to_string());
+        return PrefillStepOutcome::Finished;
+    }
+
+    PrefillStepOutcome::ReadyToDecode(Box::new(active))
+}
+
+fn fail_prefilling_request(engine: &LlmEngine, mut pre: PrefillingRequest, err: MlxError) {
+    if !pre.pinned_prefix_blocks.is_empty() {
+        engine
+            .prefix_cache
+            .lock()
+            .unpin_blocks(&pre.pinned_prefix_blocks);
+        pre.pinned_prefix_blocks.clear();
+    }
+    engine.unregister_cancel_token(&pre.request_id);
+    engine.base_state.update_stats(|s| {
+        s.requests_active = s.requests_active.saturating_sub(1);
+    });
+    let _ = pre.tx.send(GenerationEvent::Error(err.to_string()));
+}
+
+// ============================================================================
+// 9. Batched Multi-Request Decode Tick (`BatchQwen4Cache`, P0-13)
+// ============================================================================
+
+fn step_batched_decode_group(
+    engine: &LlmEngine,
+    model: &Qwen4Model,
+    mut grp: BatchedDecodeGroup,
+    global_cancelled: bool,
+) -> Option<BatchedDecodeGroup> {
+    let trace = &engine.base_state.trace;
+
+    // 1. Drop any cancelled members BEFORE launching the batched forward pass.
+    let mut keep_indices = Vec::with_capacity(grp.members.len());
+    let mut cancelled_members = Vec::new();
+    let mut remaining_members = Vec::with_capacity(grp.members.len());
+    for (idx, m) in grp.members.into_iter().enumerate() {
+        if m.is_cancelled(global_cancelled) {
+            cancelled_members.push(m);
+        } else {
+            keep_indices.push(idx);
+            remaining_members.push(m);
+        }
+    }
+    for m in cancelled_members {
+        m.flush_and_finish(engine, "cancelled".to_string());
+    }
+    if remaining_members.is_empty() {
+        return None;
+    }
+    if keep_indices.len() != grp.batch_cache.batch_size()
+        && grp.batch_cache.filter_indices(&keep_indices).is_err()
+    {
+        for m in remaining_members {
+            let _ = m
+                .tx
+                .send(GenerationEvent::Error("BatchQwen4Cache filter failed".into()));
+            m.flush_and_finish(engine, "error".to_string());
+        }
+        return None;
+    }
+    grp.members = remaining_members;
+
+    // 2. Run ONE batched forward pass for ALL `B` sequences simultaneously!
+    let last_toks: Vec<u32> = grp.members.iter().map(|m| m.last_tok).collect();
+    let b = grp.members.len();
+    let step_res = (|| -> Result<Vec<u32>, MlxError> {
+        let out = model.forward_tokens_batched(&last_toks, &mut grp.batch_cache, Some(trace))?;
+        let mut sampled_arrs = Vec::with_capacity(b);
+        for (i, m) in grp.members.iter_mut().enumerate() {
+            let row_logits = out.logits.slice_axis(0, i as i32, i as i32 + 1)?;
+            let key = m.key_gen.next_key()?;
+            let tok_arr = gpu_sample_from_logits(
+                &row_logits,
+                &m.generated_ids,
+                &m.sampling,
+                Some(&key),
+            )?
+            .reshape(&[1])?
+            .astype(Dtype::UInt32)?;
+            sampled_arrs.push(tok_arr);
+        }
+        let s_refs: Vec<&MlxArray> = sampled_arrs.iter().collect();
+        let all_toks = if b == 1 {
+            s_refs[0].clone()
+        } else {
+            ops::concatenate(&s_refs, 0)?
+        };
+        eval_and_record_experts(&[&all_toks], &out.expert_indices, trace)?;
+        all_toks.to_vec_u32()
+    })();
+
+    let next_toks = match step_res {
+        Ok(v) => v,
+        Err(e) => {
+            for m in grp.members {
+                let _ = m.tx.send(GenerationEvent::Error(e.to_string()));
+                engine.unregister_cancel_token(&m.request_id);
+                engine.base_state.update_stats(|s| {
+                    s.requests_active = s.requests_active.saturating_sub(1);
+                });
+            }
+            return None;
+        }
+    };
+
+    engine.maybe_periodic_cache_sweep(next_toks.len() as u64);
+
+    // 3. Emit tokens & compact finished sequences out of `BatchQwen4Cache`.
+    let mut survivors = Vec::with_capacity(b);
+    let mut survivor_indices = Vec::with_capacity(b);
+    for (idx, (mut m, tok)) in grp.members.into_iter().zip(next_toks).enumerate() {
+        m.last_tok = tok;
+        let cur_pos = grp.batch_cache.row_offsets[idx];
+        if let Some(reason) = m.emit_tokens_coalesced(&[tok], &engine.tokenizer) {
+            m.flush_and_finish(engine, reason);
+        } else if cur_pos >= engine.params.max_context
+            || m.generated_ids.len() >= m.effective_max_tokens
+        {
+            m.flush_and_finish(engine, "length".to_string());
+        } else {
+            survivor_indices.push(idx);
+            survivors.push(m);
+        }
+    }
+
+    if survivors.is_empty() {
+        return None;
+    }
+    if survivor_indices.len() != grp.batch_cache.batch_size()
+        && grp.batch_cache.filter_indices(&survivor_indices).is_err()
+    {
+        for m in survivors {
+            m.flush_and_finish(engine, "length".to_string());
+        }
+        return None;
+    }
+    grp.members = survivors;
+    Some(grp)
+}
+
+// ============================================================================
+// 10. Single-Request Decode Tick (Standard / Async MTP / ContextCopy / DFlash2)
+// ============================================================================
+
+fn step_single_decode_request(
+    engine: &LlmEngine,
+    model: &Qwen4Model,
+    mut req: ActiveDecodeRequest,
+    global_cancelled: bool,
+) -> Option<ActiveDecodeRequest> {
+    if req.is_cancelled(global_cancelled) {
+        req.flush_and_finish(engine, "cancelled".to_string());
+        return None;
+    }
+    if req.generated_ids.len() >= req.effective_max_tokens
+        || req.cache.token_pos() >= engine.params.max_context
+    {
+        req.flush_and_finish(engine, "length".to_string());
+        return None;
+    }
+
+    let outcome = match &req.mode {
+        DecodeMode::Standard { .. } => step_standard_decode(engine, model, &mut req),
+        DecodeMode::Mtp { .. } => step_async_mtp_round(engine, model, &mut req),
+        DecodeMode::DFlash { .. } => step_dflash_round(engine, model, &mut req),
+    };
+
+    match outcome {
+        Ok(Some(finish_reason)) => {
+            req.flush_and_finish(engine, finish_reason);
+            None
+        }
+        Ok(None) => {
+            if req.generated_ids.len() >= req.effective_max_tokens
+                || req.cache.token_pos() >= engine.params.max_context
             {
-                let _ = tx.send(GenerationEvent::Delta(delta));
+                req.flush_and_finish(engine, "length".to_string());
+                None
+            } else {
+                Some(req)
             }
         }
+        Err(e) => {
+            if !req.pinned_prefix_blocks.is_empty() {
+                engine
+                    .prefix_cache
+                    .lock()
+                    .unpin_blocks(&req.pinned_prefix_blocks);
+                req.pinned_prefix_blocks.clear();
+            }
+            engine.unregister_cancel_token(&req.request_id);
+            engine.base_state.update_stats(|s| {
+                s.requests_active = s.requests_active.saturating_sub(1);
+            });
+            let _ = req.tx.send(GenerationEvent::Error(e.to_string()));
+            None
+        }
+    }
+}
+
+/// Standard single-token GPU-sampled decode step with `async_eval` pipelining (P0-14).
+/// Also attempts zero-forward 3-gram `ContextCopy` fast draft on greedy prompts when no
+/// pending step is already in flight!
+fn step_standard_decode(
+    engine: &LlmEngine,
+    model: &Qwen4Model,
+    req: &mut ActiveDecodeRequest,
+) -> Result<Option<String>, MlxError> {
+    let trace = &engine.base_state.trace;
+
+    // Optional 3-gram ContextCopy fast draft when greedy and no pipelined step is pending!
+    let has_pending = matches!(&req.mode, DecodeMode::Standard { pending_tok: Some(_) });
+    if !has_pending && req.sampling.is_greedy() {
+        let remaining_budget = req.effective_max_tokens.saturating_sub(req.generated_ids.len());
+        let max_ctx_draft = engine
+            .params
+            .max_context
+            .saturating_sub(req.cache.token_pos() + 1);
+        let max_cc = engine
+            .params
+            .num_draft_tokens
+            .clamp(2, 8)
+            .min(remaining_budget.max(1))
+            .min(max_ctx_draft);
+        if max_cc >= 2
+            && let Some(cc_drafts) = req.context_copy.propose(max_cc)
+        {
+            return execute_context_copy_verify_round(engine, model, req, &cc_drafts, None);
+        }
+    }
+
+    // Consume previous pipelined `async_eval` token (or launch now on first tick).
+    let (tok_arr, expert_indices) = match &mut req.mode {
+        DecodeMode::Standard { pending_tok } => match pending_tok.take() {
+            Some(p) => p,
+            None => launch_gpu_decode_step(model, req, trace)?,
+        },
+        _ => unreachable!(),
+    };
+
+    eval_and_record_experts(&[&tok_arr], &expert_indices, trace)?;
+    let tok = tok_arr.item_u32()?;
+    req.last_tok = tok;
+
+    let is_stop_id = req.stop_ids.contains(&tok);
+    let will_hit_max = req.generated_ids.len() + 1 >= req.effective_max_tokens;
+    let has_ctx_room = req.cache.token_pos() < engine.params.max_context;
+    let next_cancelled = req.cancel_flag.load(Ordering::Relaxed) || req.tx.is_closed();
+
+    // Launch NEXT step via `async_eval` BEFORE UTF-8 decoding & SSE emission!
+    if !is_stop_id && !will_hit_max && has_ctx_room && !next_cancelled {
+        // Include `tok` in penalty history for the next step without duplicating it in `generated_ids`.
+        let mut next_hist = req.generated_ids.clone();
+        next_hist.push(tok);
+        let next_pending = launch_gpu_decode_step_with_hist(model, req, &next_hist, trace)?;
+        if let DecodeMode::Standard { pending_tok } = &mut req.mode {
+            *pending_tok = Some(next_pending);
+        }
+    }
+
+    engine.maybe_periodic_cache_sweep(1);
+    Ok(req.emit_tokens_coalesced(&[tok], &engine.tokenizer))
+}
+
+fn launch_gpu_decode_step(
+    model: &Qwen4Model,
+    req: &mut ActiveDecodeRequest,
+    trace: &TraceRegistry,
+) -> Result<(MlxArray, Vec<(usize, MlxArray)>), MlxError> {
+    let hist = req.generated_ids.clone();
+    launch_gpu_decode_step_with_hist(model, req, &hist, trace)
+}
+
+fn launch_gpu_decode_step_with_hist(
+    model: &Qwen4Model,
+    req: &mut ActiveDecodeRequest,
+    history: &[u32],
+    trace: &TraceRegistry,
+) -> Result<(MlxArray, Vec<(usize, MlxArray)>), MlxError> {
+    let out = model.forward_tokens_last_logits(&[req.last_tok], &mut req.cache, Some(trace))?;
+    let key = req.key_gen.next_key()?;
+    let tok_arr = gpu_sample_from_logits(&out.logits, history, &req.sampling, Some(&key))?
+        .reshape(&[1])?
+        .astype(Dtype::UInt32)?;
+    let mut async_refs: Vec<&MlxArray> = vec![&tok_arr];
+    if trace.expert_tracing_enabled() {
+        for (_, tk) in &out.expert_indices {
+            async_refs.push(tk);
+        }
+    }
+    async_eval(&async_refs)?;
+    Ok((tok_arr, out.expert_indices))
+}
+
+/// Runs a 0-draft-forward 3-gram `ContextCopy` speculative verify round (P1-7).
+fn execute_context_copy_verify_round(
+    engine: &LlmEngine,
+    model: &Qwen4Model,
+    req: &mut ActiveDecodeRequest,
+    draft_tokens: &[u32],
+    mut mtp_catchup: Option<(&mut PendingMtpCatchup, &mut MlxArray)>,
+) -> Result<Option<String>, MlxError> {
+    let trace = &engine.base_state.trace;
+    let draft_k = draft_tokens.len();
+    let mut verify_ids = Vec::with_capacity(draft_k + 1);
+    verify_ids.push(req.last_tok);
+    verify_ids.extend_from_slice(draft_tokens);
+    let verify_out = model.forward_tokens(&verify_ids, &mut req.cache, true, Some(trace))?;
+
+    let mut draft_arrs = Vec::with_capacity(draft_k);
+    let mut densities = Vec::with_capacity(draft_k);
+    for &t in draft_tokens {
+        draft_arrs.push(MlxArray::from_slice_i32(&[t as i32], &[1])?);
+        densities.push(DraftDensityGpu::Greedy);
+    }
+
+    let summary_arr = gpu_verify_speculative_round(
+        &verify_out.logits,
+        &draft_arrs,
+        &densities,
+        &req.generated_ids,
+        &req.sampling,
+        &mut req.key_gen,
+    )?;
+    eval_and_record_experts(
+        &[&summary_arr, &verify_out.hc_hidden],
+        &verify_out.expert_indices,
+        trace,
+    )?;
+    let summary = summary_arr.to_vec_i32()?;
+    let accepted = (summary[0].max(0) as usize).min(draft_k);
+    let final_tok = summary[1] as u32;
+
+    model.rollback_backbone_cache(&mut req.cache, accepted, draft_k)?;
+
+    if let Some((catchup, last_hc)) = mtp_catchup.as_mut() {
+        // Queue exact `(hc_hidden, tok)` pairs for lazy batched MTP replay before next MTP round!
+        catchup.push((*last_hc).clone(), req.last_tok);
+        for (i, &d_tok) in draft_tokens[..accepted].iter().enumerate() {
+            let h_i = verify_out.hc_hidden.slice_axis(1, i as i32, i as i32 + 1)?;
+            catchup.push(h_i, d_tok);
+        }
+        let next_idx = accepted as i32;
+        **last_hc = verify_out.hc_hidden.slice_axis(1, next_idx, next_idx + 1)?;
+    }
+
+    let mut emitted_round = Vec::with_capacity(accepted + 1);
+    emitted_round.extend_from_slice(&draft_tokens[..accepted]);
+    emitted_round.push(final_tok);
+    req.mtp_drafted += draft_k as u64;
+    req.mtp_accepted += accepted as u64;
+    req.last_tok = final_tok;
+
+    engine.maybe_periodic_cache_sweep(emitted_round.len() as u64);
+    Ok(req.emit_tokens_coalesced(&emitted_round, &engine.tokenizer))
+}
+
+/// **P0-7 Async Zero-Blocking MTP Pipeline + P1-5 DepthController + P1-7 ContextCopy**:
+///
+/// 1. Consumes pre-launched GPU draft chain (if any from previous round's overlap) OR
+///    launches GPU-resident draft chain `0..K` with `async_eval` inside chain.
+/// 2. Runs target verification `[last_tok, d_0..d_{K-1}]` + **1 single `eval()`** GPU verify
+///    (8-byte `Int32[2]` readback for BOTH greedy and stochastic rejection/residual/bonus!).
+/// 3. Immediately executes **fused replay + next step-0 draft (`LastTokenOnly`)** and chains
+///    next round's `1..next_k` drafts on GPU + `async_eval` BEFORE CPU UTF-8 decode &
+///    coalesced `GenerationEvent::Delta` SSE emission!
+fn step_async_mtp_round(
+    engine: &LlmEngine,
+    model: &Qwen4Model,
+    req: &mut ActiveDecodeRequest,
+) -> Result<Option<String>, MlxError> {
+    let trace = &engine.base_state.trace;
+    let mtp = model
+        .mtp
+        .as_ref()
+        .ok_or_else(|| MlxError::InvalidArg("MTP module missing in MTP decode mode".into()))?;
+
+    let cur_pos = req.cache.token_pos();
+    let remaining_budget = req.effective_max_tokens.saturating_sub(req.generated_ids.len());
+    let max_draft_by_ctx = engine.params.max_context.saturating_sub(cur_pos + 1);
+
+    // Edge case: exactly 1 KV slot remaining (`cur_pos + 1 == max_context`) -> 1-token target step.
+    if max_draft_by_ctx == 0 {
+        let out = model.forward_tokens_last_logits(&[req.last_tok], &mut req.cache, Some(trace))?;
+        let key = req.key_gen.next_key()?;
+        let tok_arr = gpu_sample_from_logits(
+            &out.logits,
+            &req.generated_ids,
+            &req.sampling,
+            Some(&key),
+        )?;
+        eval_and_record_experts(&[&tok_arr], &out.expert_indices, trace)?;
+        let tok = tok_arr.item_u32()?;
+        req.last_tok = tok;
+        engine.maybe_periodic_cache_sweep(1);
+        let reason = req
+            .emit_tokens_coalesced(&[tok], &engine.tokenizer)
+            .unwrap_or_else(|| "length".to_string());
+        return Ok(Some(reason));
+    }
+
+    // Check if DepthController is parked or if ContextCopy can bypass MTP draft entirely!
+    let (is_parked, has_pending_draft) = match &req.mode {
+        DecodeMode::Mtp {
+            depth_ctrl,
+            pending_draft,
+            ..
+        } => (depth_ctrl.is_parked(), pending_draft.is_some()),
+        _ => unreachable!(),
+    };
+
+    if is_parked && !has_pending_draft {
+        // Parked cooldown: cheap single-token target decode + queue `(hc, tok)` for lazy MTP catchup.
+        let out = model.forward_tokens_last_logits(&[req.last_tok], &mut req.cache, Some(trace))?;
+        let key = req.key_gen.next_key()?;
+        let tok_arr = gpu_sample_from_logits(
+            &out.logits,
+            &req.generated_ids,
+            &req.sampling,
+            Some(&key),
+        )?;
+        eval_and_record_experts(&[&tok_arr, &out.hc_hidden], &out.expert_indices, trace)?;
+        let tok = tok_arr.item_u32()?;
+        if let DecodeMode::Mtp {
+            last_hc,
+            depth_ctrl,
+            pending_catchup,
+            ..
+        } = &mut req.mode
+        {
+            pending_catchup.push(last_hc.clone(), req.last_tok);
+            *last_hc = out.hc_hidden;
+            depth_ctrl.tick_parked();
+        }
+        req.last_tok = tok;
+        engine.maybe_periodic_cache_sweep(1);
+        return Ok(req.emit_tokens_coalesced(&[tok], &engine.tokenizer));
+    }
+
+    // Optional 3-gram ContextCopy fast draft (only when greedy and no pre-launched MTP draft).
+    if !has_pending_draft && req.sampling.is_greedy() {
+        let max_cc = engine
+            .params
+            .num_draft_tokens
+            .clamp(2, 8)
+            .min(remaining_budget.max(1))
+            .min(max_draft_by_ctx);
+        if max_cc >= 2
+            && let Some(cc_drafts) = req.context_copy.propose(max_cc)
+        {
+            // Temporarily extract `pending_catchup` and `last_hc` cleanly
+            let mut catchup_tmp = PendingMtpCatchup::default();
+            let mut hc_tmp = MlxArray::from_f32(0.0);
+            if let DecodeMode::Mtp {
+                pending_catchup,
+                last_hc,
+                ..
+            } = &mut req.mode
+            {
+                std::mem::swap(&mut catchup_tmp, pending_catchup);
+                std::mem::swap(&mut hc_tmp, last_hc);
+            }
+            let res = execute_context_copy_verify_round(
+                engine,
+                model,
+                req,
+                &cc_drafts,
+                Some((&mut catchup_tmp, &mut hc_tmp)),
+            );
+            if let DecodeMode::Mtp {
+                pending_catchup,
+                last_hc,
+                ..
+            } = &mut req.mode
+            {
+                std::mem::swap(&mut catchup_tmp, pending_catchup);
+                std::mem::swap(&mut hc_tmp, last_hc);
+            }
+            return res;
+        }
+    }
+
+    // 1. Obtain current round's GPU draft chain (either pre-launched during previous round's
+    //    SSE overlap or built right now on Round 0).
+    let pending_draft = match &mut req.mode {
+        DecodeMode::Mtp {
+            mtp_cache,
+            last_hc,
+            depth_ctrl,
+            pending_draft,
+            pending_catchup,
+        } => {
+            if let Some(pd) = pending_draft.take() {
+                pd
+            } else {
+                // Flush any lazy ContextCopy/parked catchup in ONE batched MTP forward.
+                if !pending_catchup.is_empty() {
+                    pending_catchup.flush_into_mtp(
+                        model,
+                        mtp,
+                        mtp_cache,
+                        req.cache.mrope_position_delta,
+                        Some(trace),
+                    )?;
+                }
+                let rec_k = depth_ctrl.recommended_depth().max(1);
+                let draft_k = rec_k.min(remaining_budget.max(1)).min(max_draft_by_ctx);
+                build_gpu_mtp_draft_chain_from_scratch(
+                    model,
+                    mtp,
+                    mtp_cache,
+                    last_hc,
+                    req.last_tok,
+                    draft_k,
+                    req.cache.mrope_position_delta,
+                    &req.generated_ids,
+                    &req.sampling,
+                    &mut req.key_gen,
+                    trace,
+                )?
+            }
+        }
+        _ => unreachable!(),
+    };
+
+    // Read back the tiny `draft_k * 4` byte int32 draft token IDs (already executing via `async_eval`!)
+    // so `verify_target` can feed PLE host IDs.
+    eval_and_record_experts(
+        &[&pending_draft.draft_toks_cat],
+        &pending_draft.expert_indices,
+        trace,
+    )?;
+    let draft_tokens: Vec<u32> = pending_draft
+        .draft_toks_cat
+        .to_vec_i32()?
+        .into_iter()
+        .map(|x| x as u32)
+        .collect();
+    let draft_k = pending_draft.draft_k;
+
+    // 2. Verify `[last_tok, d_0..d_{K-1}]` on target model + pure-GPU verify in ONE `eval()`!
+    let window = Qwen4SpeculativeWindow {
+        num_drafts: draft_k,
+        draft_tokens: draft_tokens.clone(),
+        mtp_step0_snap: pending_draft.step0_snap,
+    };
+    let verify_out = window.verify_target(model, &mut req.cache, req.last_tok, Some(trace))?;
+
+    let verify_summary_arr = gpu_verify_speculative_round(
+        &verify_out.logits,
+        &pending_draft.draft_tok_arrs,
+        &pending_draft.draft_densities,
+        &req.generated_ids,
+        &req.sampling,
+        &mut req.key_gen,
+    )?;
+    eval_and_record_experts(
+        &[&verify_summary_arr, &verify_out.hc_hidden],
+        &verify_out.expert_indices,
+        trace,
+    )?;
+    let summary = verify_summary_arr.to_vec_i32()?;
+    let accepted = (summary[0].max(0) as usize).min(draft_k);
+    let final_tok = summary[1] as u32;
+
+    let mut emitted_round = Vec::with_capacity(accepted + 1);
+    emitted_round.extend_from_slice(&draft_tokens[..accepted]);
+    emitted_round.push(final_tok);
+    req.mtp_drafted += draft_k as u64;
+    req.mtp_accepted += accepted as u64;
+
+    // Inspect stop IDs / budget on the 1..K+1 integers (nanoseconds) BEFORE deciding whether
+    // to pre-launch Round r+1's fused replay + draft chain overlapped with SSE emission!
+    let mut stop_in_round = false;
+    let mut next_gen_len = req.generated_ids.len();
+    for &t in &emitted_round {
+        if req.stop_ids.contains(&t) {
+            stop_in_round = true;
+            break;
+        }
+        next_gen_len += 1;
+        if next_gen_len >= req.effective_max_tokens {
+            stop_in_round = true;
+            break;
+        }
+    }
+
+    let next_pos_after_rollback = req.cache.token_pos().saturating_sub(draft_k - accepted);
+    let next_remaining = req.effective_max_tokens.saturating_sub(next_gen_len);
+    let next_max_ctx = engine
+        .params
+        .max_context
+        .saturating_sub(next_pos_after_rollback + 1);
+    let cancelled = req.cancel_flag.load(Ordering::Relaxed) || req.tx.is_closed();
+
+    // Update adaptive DepthController
+    let next_rec_k = if let DecodeMode::Mtp { depth_ctrl, .. } = &mut req.mode {
+        depth_ctrl.record_round(draft_k, accepted);
+        depth_ctrl.recommended_depth()
+    } else {
+        0
+    };
+
+    // 3. P0-7 Fused Replay + Step-0 Draft (`LastTokenOnly`) + Async GPU Draft Chain 1..next_k!
+    //    Overlapped with Round r's CPU UTF-8 decode + tool-call parse + coalesced SSE emit!
+    let can_prelaunch_next = !stop_in_round
+        && !cancelled
+        && next_rec_k > 0
+        && next_remaining > 0
+        && next_max_ctx > 0;
+
+    if let DecodeMode::Mtp {
+        mtp_cache,
+        last_hc,
+        pending_draft: next_pending_slot,
+        ..
+    } = &mut req.mode
+    {
+        if can_prelaunch_next {
+            let next_k = next_rec_k.min(next_remaining).min(next_max_ctx);
+            let (step0_logits, step0_hc_out, next_step0_snap, next_hc, replay_topk) = window
+                .rollback_and_fused_step0_draft(
+                    model,
+                    &mut req.cache,
+                    mtp,
+                    mtp_cache,
+                    &verify_out,
+                    accepted,
+                    final_tok,
+                    Some(trace),
+                )?;
+            *last_hc = next_hc;
+
+            // Build exact post-round history for next round's GPU penalty calculation.
+            let mut next_history = req.generated_ids.clone();
+            next_history.extend_from_slice(&emitted_round);
+
+            let pd = finish_gpu_mtp_draft_chain_from_step0(
+                model,
+                mtp,
+                mtp_cache,
+                &step0_logits,
+                &step0_hc_out,
+                next_step0_snap,
+                replay_topk,
+                next_k,
+                req.cache.mrope_position_delta,
+                &next_history,
+                &req.sampling,
+                &mut req.key_gen,
+                trace,
+            )?;
+            *next_pending_slot = Some(pd);
+        } else {
+            // Stopping, parked, or hitting context limit: clean rollback only (zero wasted draft).
+            let (next_hc, replay_topk) = window.rollback_and_resync(
+                model,
+                &mut req.cache,
+                mtp,
+                mtp_cache,
+                &verify_out,
+                accepted,
+                Some(trace),
+            )?;
+            if let (Some(nid), Some(tk)) = (model.graph_ids.mtp, replay_topk) {
+                eval_and_record_experts(&[&next_hc], &[(nid, tk)], trace)?;
+            }
+            *last_hc = next_hc;
+        }
+    }
+
+    req.last_tok = final_tok;
+    engine.maybe_periodic_cache_sweep(emitted_round.len() as u64);
+
+    // 4. Coalesced CPU decode + SSE emission (runs while Metal executes Round r+1's draft chain!)
+    let stop_reason = req.emit_tokens_coalesced(&emitted_round, &engine.tokenizer);
+    if stop_reason.is_some()
+        && let DecodeMode::Mtp { pending_draft, .. } = &mut req.mode
+    {
+        *pending_draft = None;
+    }
+    Ok(stop_reason)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_gpu_mtp_draft_chain_from_scratch(
+    model: &Qwen4Model,
+    mtp: &crate::qwen4::mtp::Qwen4MtpModule,
+    mtp_cache: &mut [QsaCache],
+    last_hc: &MlxArray,
+    last_tok: u32,
+    draft_k: usize,
+    mrope_position_delta: i32,
+    history: &[u32],
+    sampling: &SamplingParams,
+    key_gen: &mut GpuKeyGen,
+    trace: &TraceRegistry,
+) -> Result<PendingMtpDraft, MlxError> {
+    let tok_arr = MlxArray::from_slice_i32(&[last_tok as i32], &[1, 1])?;
+    let tok_emb = model.embed_tokens(&tok_arr)?;
+    let (step0_mixed, step0_hc_out, topk0) = mtp.forward_with_last_only(
+        last_hc,
+        &tok_emb,
+        mtp_cache,
+        mrope_position_delta,
+        true,
+        Some(trace),
+        model.graph_ids.mtp,
+    )?;
+    let step0_logits = model.apply_lm_head(&step0_mixed)?;
+    let step0_snap = MtpStep0Snapshot::capture(mtp_cache);
+    finish_gpu_mtp_draft_chain_from_step0(
+        model,
+        mtp,
+        mtp_cache,
+        &step0_logits,
+        &step0_hc_out,
+        step0_snap,
+        topk0,
+        draft_k,
+        mrope_position_delta,
+        history,
+        sampling,
+        key_gen,
+        trace,
+    )
+}
+
+/// Samples step 0 from `step0_logits` and chains GPU-resident draft steps `1..draft_k`,
+/// calling `async_eval` inside the chain and at the chain tail so Metal executes without CPU stalls!
+#[allow(clippy::too_many_arguments)]
+fn finish_gpu_mtp_draft_chain_from_step0(
+    model: &Qwen4Model,
+    mtp: &crate::qwen4::mtp::Qwen4MtpModule,
+    mtp_cache: &mut [QsaCache],
+    step0_logits: &MlxArray,
+    step0_hc_out: &MlxArray,
+    step0_snap: MtpStep0Snapshot,
+    topk0: Option<MlxArray>,
+    draft_k: usize,
+    mrope_position_delta: i32,
+    history: &[u32],
+    sampling: &SamplingParams,
+    key_gen: &mut GpuKeyGen,
+    trace: &TraceRegistry,
+) -> Result<PendingMtpDraft, MlxError> {
+    let has_penalties = sampling.has_penalties();
+    let base_hist_gpu = if has_penalties {
+        history_slice_to_gpu(history, sampling.repetition_context_size)?
+    } else {
         None
     };
 
-    let mut stopped = false;
-    if effective_max_tokens == 0 {
-        stopped = true;
-    } else if let Some(reason) = emit_token(
-        first_tok,
-        &mut generated_ids,
-        &mut utf8_decoder,
-        &mut resp_parser,
-        &mut emitted_text,
-    ) {
-        finish_reason = reason;
-        stopped = true;
+    let mut draft_tok_arrs: Vec<MlxArray> = Vec::with_capacity(draft_k);
+    let mut draft_densities: Vec<DraftDensityGpu> = Vec::with_capacity(draft_k);
+    let mut expert_indices: Vec<(usize, MlxArray)> = Vec::new();
+    if let (Some(nid), Some(tk)) = (model.graph_ids.mtp, topk0) {
+        expert_indices.push((nid, tk));
     }
 
-    let t_decode_start = Instant::now();
-    let mut last_tok = first_tok;
-    let mut mtp_drafted: u64 = 0;
-    let mut mtp_accepted: u64 = 0;
+    // Step 0 GPU sample (zero host readback!)
+    let k0 = key_gen.next_key()?;
+    let (d0_tok, d0_den) =
+        gpu_sample_1tok_for_mtp(step0_logits, base_hist_gpu.as_ref(), sampling, &k0)?;
+    draft_tok_arrs.push(d0_tok.clone());
+    draft_densities.push(d0_den);
 
-    // 5. Decode loop: MTP speculative decoding OR pipelined `async_eval` single-token decode
-    if !stopped && generated_ids.len() < effective_max_tokens {
-        if let (Some(mtp), Some(mc)) = (model.mtp.as_ref().filter(|_| use_mtp), mtp_cache.as_mut())
-        {
-            let k = params.num_draft_tokens.clamp(1, 8);
-            while generated_ids.len() < effective_max_tokens {
-                if engine.base_state.is_cancelled() || tx.is_closed() {
-                    finish_reason = "cancelled".to_string();
-                    break;
-                }
-                let cur_pos = cache.token_pos();
-                if cur_pos >= params.max_context {
-                    finish_reason = "length".to_string();
-                    break;
-                }
+    let mut cur_h = step0_hc_out.clone();
+    let mut cur_tok_gpu = d0_tok;
 
-                let remaining_budget = effective_max_tokens - generated_ids.len();
-                let max_draft_by_ctx = params.max_context.saturating_sub(cur_pos + 1);
-                if max_draft_by_ctx == 0 {
-                    // Exactly 1 KV slot remaining (`cur_pos + 1 == params.max_context`):
-                    // perform one single-token target step so KV cache stays strictly <= max_context.
-                    let out = model.forward_tokens_last_logits(
-                        &[last_tok],
-                        &mut cache,
-                        Some(trace.as_ref()),
-                    )?;
-                    let pending = PendingSample::from_last_logits(&out.logits, use_gpu_greedy)?;
-                    eval_and_record_experts(&[pending.array()], &out.expert_indices, trace)?;
-                    let tok = pending.sample_token(&generated_ids, &[], &req.sampling, &mut rng)?;
-                    if let Some(reason) = emit_token(
-                        tok,
-                        &mut generated_ids,
-                        &mut utf8_decoder,
-                        &mut resp_parser,
-                        &mut emitted_text,
-                    ) {
-                        finish_reason = reason;
-                    } else {
-                        finish_reason = "length".to_string();
-                    }
-                    break;
-                }
+    // Chain steps 1..draft_k completely GPU-resident (`MlxArray` token ID straight into `embed_tokens`!)
+    for _step_i in 1..draft_k {
+        async_eval(&[&cur_tok_gpu, &cur_h])?;
+        let tok_2d = cur_tok_gpu.reshape(&[1, 1])?.astype(Dtype::Int32)?;
+        let tok_emb = model.embed_tokens(&tok_2d)?;
+        let (step_mixed, next_h, topk_opt) = mtp.forward_with_last_only(
+            &cur_h,
+            &tok_emb,
+            mtp_cache,
+            mrope_position_delta,
+            true,
+            Some(trace),
+            model.graph_ids.mtp,
+        )?;
+        let step_logits = model.apply_lm_head(&step_mixed)?;
+        if let (Some(nid), Some(tk)) = (model.graph_ids.mtp, topk_opt) {
+            expert_indices.push((nid, tk));
+        }
 
-                let draft_k = k.min(remaining_budget.max(1)).min(max_draft_by_ctx);
-
-                // 5a. Draft `draft_k` candidate tokens autoregressively via 1-layer MTP head
-                let mut draft_tokens = Vec::with_capacity(draft_k);
-                let mut draft_dists: Vec<SparseDistribution> = Vec::with_capacity(draft_k);
-                let mut cur_h = last_hc.clone();
-                let mut cur_tok = last_tok;
-                let mut step0_snap: Option<MtpStep0Snapshot> = None;
-
-                for step_i in 0..draft_k {
-                    let tok_arr = MlxArray::from_slice_i32(&[cur_tok as i32], &[1, 1])?;
-                    let tok_emb = model.embed_tokens(&tok_arr)?;
-                    let (mixed, next_h, topk_opt) = mtp.forward(
-                        &cur_h,
-                        &tok_emb,
-                        mc,
-                        cache.mrope_position_delta,
-                        Some(trace.as_ref()),
-                        model.graph_ids.mtp,
-                    )?;
-                    let d_logits_arr = model.apply_lm_head(&mixed)?;
-                    let d_pending =
-                        PendingSample::from_last_logits(&d_logits_arr, use_gpu_greedy)?;
-                    let mut exp = Vec::new();
-                    if let (Some(nid), Some(tk)) = (model.graph_ids.mtp, topk_opt) {
-                        exp.push((nid, tk));
-                    }
-                    // Single batched eval (includes GPU argmax or Float32 conversion — zero 2nd sync!)
-                    eval_and_record_experts(&[d_pending.array(), &next_h], &exp, trace)?;
-
-                    if step_i == 0 {
-                        // Capture exact MTP cache state right after step 0 (`mtp_offset_before + 1`)
-                        step0_snap = Some(MtpStep0Snapshot::capture(mc));
-                    }
-
-                    let d_tok = match d_pending {
-                        PendingSample::GpuArgmax(tok_arr) => tok_arr.item_u32()?,
-                        PendingSample::CpuLogitsF32(logits_arr) => {
-                            let mut d_logits = logits_arr.to_vec_f32()?;
-                            apply_repetition_penalty(
-                                &mut d_logits,
-                                &generated_ids,
-                                &draft_tokens[..step_i],
-                                req.sampling.repetition_penalty,
-                            );
-                            if is_greedy {
-                                argmax_slice(&d_logits)
-                            } else {
-                                let q = SparseDistribution::from_logits(
-                                    &d_logits,
-                                    req.sampling.temperature,
-                                    req.sampling.top_p,
-                                    req.sampling.top_k,
-                                );
-                                let tok = q.sample(&mut rng);
-                                draft_dists.push(q);
-                                tok
-                            }
-                        }
-                    };
-                    draft_tokens.push(d_tok);
-                    cur_h = next_h;
-                    cur_tok = d_tok;
-                }
-
-                // 5b. Verify `[last_tok, d_0..d_{K-1}]` in ONE batched target forward (full window logits)
-                let window = Qwen4SpeculativeWindow {
-                    num_drafts: draft_k,
-                    draft_tokens: draft_tokens.clone(),
-                    mtp_step0_snap: step0_snap.expect("draft_k >= 1"),
-                };
-                let verify_out =
-                    window.verify_target(model, &mut cache, last_tok, Some(trace.as_ref()))?;
-
-                // 5c. Exact greedy (GPU argmax fast path when penalty == 1.0) or lossless rejection sampling
-                let mut accepted = 0usize;
-                let mut emitted_round = Vec::with_capacity(draft_k + 1);
-                let mut correction_tok: Option<u32> = None;
-
-                let final_tok = if use_gpu_greedy {
-                    let target_toks_arr = ops::argmax_axis(&verify_out.logits, -1, false)?
-                        .reshape(&[(draft_k + 1) as i32])?
-                        .contiguous()?;
-                    eval_and_record_experts(
-                        &[&target_toks_arr, &verify_out.hc_hidden],
-                        &verify_out.expert_indices,
-                        trace,
-                    )?;
-                    let target_toks = target_toks_arr.to_vec_u32()?;
-                    for i in 0..draft_k {
-                        let d_tok = draft_tokens[i];
-                        let target_tok = target_toks[i];
-                        if d_tok == target_tok {
-                            emitted_round.push(d_tok);
-                            accepted += 1;
-                        } else {
-                            correction_tok = Some(target_tok);
-                            break;
-                        }
-                    }
-                    correction_tok.unwrap_or(target_toks[draft_k])
-                } else {
-                    let vocab = verify_out.logits.dim(2) as usize;
-                    let target_logits_f32 = verify_out
-                        .logits
-                        .squeeze_axis(0)?
-                        .astype(Dtype::Float32)?
-                        .contiguous()?;
-                    eval_and_record_experts(
-                        &[&target_logits_f32, &verify_out.hc_hidden],
-                        &verify_out.expert_indices,
-                        trace,
-                    )?;
-                    let target_flat = target_logits_f32.to_vec_f32()?;
-
-                    for i in 0..draft_k {
-                        let mut t_logits = target_flat[i * vocab..(i + 1) * vocab].to_vec();
-                        apply_repetition_penalty(
-                            &mut t_logits,
-                            &generated_ids,
-                            &draft_tokens[..i],
-                            req.sampling.repetition_penalty,
-                        );
-                        let d_tok = draft_tokens[i];
-                        if is_greedy {
-                            let target_tok = argmax_slice(&t_logits);
-                            if d_tok == target_tok {
-                                emitted_round.push(d_tok);
-                                accepted += 1;
-                            } else {
-                                correction_tok = Some(target_tok);
-                                break;
-                            }
-                        } else {
-                            let p = SparseDistribution::from_logits(
-                                &t_logits,
-                                req.sampling.temperature,
-                                req.sampling.top_p,
-                                req.sampling.top_k,
-                            );
-                            let q = &draft_dists[i];
-                            let p_d = p.prob_of(d_tok) as f64;
-                            let q_d = q.prob_of(d_tok) as f64;
-                            let accept_prob = if q_d <= 0.0 {
-                                if p_d > 0.0 { 1.0 } else { 0.0 }
-                            } else {
-                                (p_d / q_d).min(1.0)
-                            };
-                            if rng.next_f64() < accept_prob {
-                                emitted_round.push(d_tok);
-                                accepted += 1;
-                            } else {
-                                let corr = SparseDistribution::sample_residual(&p, q, &mut rng);
-                                correction_tok = Some(corr);
-                                break;
-                            }
-                        }
-                    }
-
-                    match correction_tok {
-                        Some(tok) => tok,
-                        None => {
-                            let mut bonus_logits =
-                                target_flat[draft_k * vocab..(draft_k + 1) * vocab].to_vec();
-                            sample_from_logits(
-                                &mut bonus_logits,
-                                &generated_ids,
-                                &draft_tokens[..draft_k],
-                                &req.sampling,
-                                &mut rng,
-                            )
-                        }
-                    }
-                };
-                emitted_round.push(final_tok);
-
-                mtp_drafted += draft_k as u64;
-                mtp_accepted += accepted as u64;
-
-                // 5d. Roll back ALL 5 state groups + single-batch MTP target-hidden replay
-                let (next_hc, replay_topk) = window.rollback_and_resync(
-                    model,
-                    &mut cache,
-                    mtp,
-                    mc,
-                    &verify_out,
-                    accepted,
-                    Some(trace.as_ref()),
-                )?;
-                if let (Some(nid), Some(tk)) = (model.graph_ids.mtp, replay_topk) {
-                    eval_and_record_experts(&[&next_hc], &[(nid, tk)], trace)?;
-                }
-
-                last_tok = final_tok;
-                last_hc = next_hc;
-
-                let mut hit_stop = false;
-                for tok in emitted_round {
-                    if let Some(reason) = emit_token(
-                        tok,
-                        &mut generated_ids,
-                        &mut utf8_decoder,
-                        &mut resp_parser,
-                        &mut emitted_text,
-                    ) {
-                        finish_reason = reason;
-                        hit_stop = true;
-                        break;
-                    }
-                    if generated_ids.len() >= effective_max_tokens {
-                        finish_reason = "length".to_string();
-                        hit_stop = true;
-                        break;
-                    }
-                }
-                if hit_stop {
-                    break;
-                }
-            }
-        } else if cache.token_pos() >= params.max_context {
-            finish_reason = "length".to_string();
+        let hist_i = if has_penalties {
+            concat_gpu_history(
+                base_hist_gpu.as_ref(),
+                &draft_tok_arrs,
+                sampling.repetition_context_size,
+            )?
         } else {
-            // Standard `async_eval`-pipelined autoregressive decode loop:
-            // overlaps next-step GPU execution with CPU token decoding & SSE streaming.
-            let mut pending_opt = Some(launch_decode_step(
-                model,
-                last_tok,
-                &mut cache,
-                use_gpu_greedy,
-                trace,
-            )?);
-
-            while let Some((pending, expert_indices)) = pending_opt.take() {
-                if generated_ids.len() >= effective_max_tokens {
-                    finish_reason = "length".to_string();
-                    break;
-                }
-                if engine.base_state.is_cancelled() || tx.is_closed() {
-                    finish_reason = "cancelled".to_string();
-                    break;
-                }
-                eval_and_record_experts(&[pending.array()], &expert_indices, trace)?;
-                let tok = pending.sample_token(&generated_ids, &[], &req.sampling, &mut rng)?;
-
-                let is_stop_id = stop_ids.contains(&tok);
-                let will_hit_max_tokens = generated_ids.len() + 1 >= effective_max_tokens;
-                let has_ctx_room = cache.token_pos() < params.max_context;
-                let cancelled = engine.base_state.is_cancelled() || tx.is_closed();
-
-                // Kick off next token's GPU forward + `async_eval` BEFORE CPU decode / SSE emit!
-                if !is_stop_id && !will_hit_max_tokens && has_ctx_room && !cancelled {
-                    pending_opt = Some(launch_decode_step(
-                        model,
-                        tok,
-                        &mut cache,
-                        use_gpu_greedy,
-                        trace,
-                    )?);
-                }
-
-                if let Some(reason) = emit_token(
-                    tok,
-                    &mut generated_ids,
-                    &mut utf8_decoder,
-                    &mut resp_parser,
-                    &mut emitted_text,
-                ) {
-                    finish_reason = reason;
-                    break;
-                }
-                if generated_ids.len() >= effective_max_tokens {
-                    finish_reason = "length".to_string();
-                    break;
-                }
-                if pending_opt.is_none() {
-                    finish_reason = if cancelled {
-                        "cancelled".to_string()
-                    } else {
-                        "length".to_string()
-                    };
-                    break;
-                }
-            }
-        }
+            None
+        };
+        let ki = key_gen.next_key()?;
+        let (di_tok, di_den) =
+            gpu_sample_1tok_for_mtp(&step_logits, hist_i.as_ref(), sampling, &ki)?;
+        draft_tok_arrs.push(di_tok.clone());
+        draft_densities.push(di_den);
+        cur_h = next_h;
+        cur_tok_gpu = di_tok;
     }
 
-    // Flush remaining UTF-8 / parser buffers
-    let tail_text = utf8_decoder.finish();
-    if !tail_text.is_empty() {
-        let delta = resp_parser.push(&tail_text);
-        if !delta.reasoning_delta.is_empty()
-            || !delta.content_delta.is_empty()
-            || !delta.tool_calls.is_empty()
-        {
-            let _ = tx.send(GenerationEvent::Delta(delta));
-        }
-    }
-    let final_delta = resp_parser.finish();
-    if !final_delta.reasoning_delta.is_empty()
-        || !final_delta.content_delta.is_empty()
-        || !final_delta.tool_calls.is_empty()
-    {
-        let _ = tx.send(GenerationEvent::Delta(final_delta));
-    }
-
-    let decode_elapsed = t_decode_start.elapsed().as_secs_f64();
-    let completion_tokens = generated_ids.len();
-    let decode_tok_s = if decode_elapsed > 1e-6 && completion_tokens > 0 {
-        (completion_tokens as f64) / decode_elapsed
+    let tok_refs: Vec<&MlxArray> = draft_tok_arrs.iter().collect();
+    let draft_toks_cat = if draft_k == 1 {
+        tok_refs[0].reshape(&[1])?.astype(Dtype::Int32)?
     } else {
-        0.0
+        ops::concatenate(&tok_refs, 0)?
+            .reshape(&[draft_k as i32])?
+            .astype(Dtype::Int32)?
     };
 
-    // Update cumulative stats in `WorkerServerState` for `GET /api/stats`
-    let (cum_mtp_rate, prefix_hit_rate) = {
-        let mut tel = engine.telemetry.lock();
-        tel.total_mtp_drafted = tel.total_mtp_drafted.saturating_add(mtp_drafted);
-        tel.total_mtp_accepted = tel.total_mtp_accepted.saturating_add(mtp_accepted);
-        let mtp_rate = if tel.total_mtp_drafted > 0 {
-            Some((tel.total_mtp_accepted as f64) / (tel.total_mtp_drafted as f64))
+    // Kick off tail `async_eval` so draft chain computes concurrently with caller's SSE emit!
+    let mut async_tail: Vec<&MlxArray> = vec![&draft_toks_cat, &cur_h];
+    for den in &draft_densities {
+        match den {
+            DraftDensityGpu::Greedy => {}
+            DraftDensityGpu::TopK { ids, log_density } => {
+                async_tail.push(ids);
+                async_tail.push(log_density);
+            }
+            DraftDensityGpu::Full { log_density } => {
+                async_tail.push(log_density);
+            }
+        }
+    }
+    if trace.expert_tracing_enabled() {
+        for (_, tk) in &expert_indices {
+            async_tail.push(tk);
+        }
+    }
+    async_eval(&async_tail)?;
+
+    Ok(PendingMtpDraft {
+        draft_tok_arrs,
+        draft_toks_cat,
+        draft_densities,
+        step0_snap,
+        draft_k,
+        expert_indices,
+    })
+}
+
+/// **P1-8 DFlash2 Parallel Block Speculative Decoding Round**:
+///
+/// Drafts `draft_k` mask positions in ONE parallel 5-layer bidirectional diffusion pass
+/// conditioned on captured multi-layer target hidden states, verifies `[last_tok, d_0..d_{K-1}]`
+/// on GPU, rolls back backbone cache to `accepted`, and updates `DFlashConfidenceSizer`.
+fn step_dflash_round(
+    engine: &LlmEngine,
+    model: &Qwen4Model,
+    req: &mut ActiveDecodeRequest,
+) -> Result<Option<String>, MlxError> {
+    let trace = &engine.base_state.trace;
+    let dflash = model
+        .dflash
+        .as_ref()
+        .ok_or_else(|| MlxError::InvalidArg("DFlash2 model missing in DFlash mode".into()))?;
+
+    let cur_pos = req.cache.token_pos();
+    let remaining_budget = req.effective_max_tokens.saturating_sub(req.generated_ids.len());
+    let max_draft_by_ctx = engine.params.max_context.saturating_sub(cur_pos + 1);
+    if max_draft_by_ctx == 0 {
+        let out = model.forward_tokens_last_logits(&[req.last_tok], &mut req.cache, Some(trace))?;
+        let key = req.key_gen.next_key()?;
+        let tok_arr = gpu_sample_from_logits(
+            &out.logits,
+            &req.generated_ids,
+            &req.sampling,
+            Some(&key),
+        )?;
+        eval_and_record_experts(&[&tok_arr], &out.expert_indices, trace)?;
+        let tok = tok_arr.item_u32()?;
+        req.last_tok = tok;
+        engine.maybe_periodic_cache_sweep(1);
+        let reason = req
+            .emit_tokens_coalesced(&[tok], &engine.tokenizer)
+            .unwrap_or_else(|| "length".to_string());
+        return Ok(Some(reason));
+    }
+
+    let draft_k = match &req.mode {
+        DecodeMode::DFlash { sizer, .. } => sizer
+            .current_draft_len(max_draft_by_ctx.min(remaining_budget.max(1)))
+            .max(1),
+        _ => unreachable!(),
+    };
+
+    // 1. Build parallel noise input `[last_tok, mask, ..., mask]` and draft `draft_k` tokens!
+    let mut noise_ids = Vec::with_capacity(draft_k + 1);
+    noise_ids.push(req.last_tok as i32);
+    noise_ids.resize(draft_k + 1, dflash.mask_token_id as i32);
+    let noise_arr = MlxArray::from_slice_i32(&noise_ids, &[1, (draft_k + 1) as i32])?;
+    let noise_embeds = model.embed_tokens(&noise_arr)?;
+
+    let h_out = match &mut req.mode {
+        DecodeMode::DFlash {
+            dflash_cache,
+            pending_target_hiddens,
+            ..
+        } => dflash.forward_block(pending_target_hiddens, &noise_embeds, dflash_cache)?,
+        _ => unreachable!(),
+    };
+    let mask_h = h_out.slice_axis(1, 1, (draft_k + 1) as i32)?;
+    let draft_logits = model.apply_lm_head(&mask_h)?; // [1, draft_k, V]
+
+    let has_penalties = req.sampling.has_penalties();
+    let base_hist_gpu = if has_penalties {
+        history_slice_to_gpu(&req.generated_ids, req.sampling.repetition_context_size)?
+    } else {
+        None
+    };
+
+    let mut draft_tok_arrs = Vec::with_capacity(draft_k);
+    let mut draft_densities = Vec::with_capacity(draft_k);
+    for i in 0..draft_k {
+        let row = draft_logits.slice_axis(1, i as i32, i as i32 + 1)?;
+        let hist_i = if has_penalties {
+            concat_gpu_history(
+                base_hist_gpu.as_ref(),
+                &draft_tok_arrs,
+                req.sampling.repetition_context_size,
+            )?
         } else {
             None
         };
-        let p_stats = engine.prefix_pool.lock().stats();
-        let hit_rate = if p_stats.total_prompt_tokens > 0 {
-            Some(p_stats.hit_rate())
-        } else {
-            None
-        };
-        (mtp_rate, hit_rate)
+        let ki = req.key_gen.next_key()?;
+        let (di_tok, di_den) =
+            gpu_sample_1tok_for_mtp(&row, hist_i.as_ref(), &req.sampling, &ki)?;
+        draft_tok_arrs.push(di_tok);
+        draft_densities.push(di_den);
+    }
+    let d_refs: Vec<&MlxArray> = draft_tok_arrs.iter().collect();
+    let draft_toks_cat = if draft_k == 1 {
+        d_refs[0].reshape(&[1])?.astype(Dtype::Int32)?
+    } else {
+        ops::concatenate(&d_refs, 0)?
+            .reshape(&[draft_k as i32])?
+            .astype(Dtype::Int32)?
     };
+    eval_with_retry(&[&draft_toks_cat], 2)?;
+    let draft_tokens: Vec<u32> = draft_toks_cat
+        .to_vec_i32()?
+        .into_iter()
+        .map(|x| x as u32)
+        .collect();
 
-    engine.base_state.update_stats(|s: &mut EngineStats| {
-        s.requests_completed = s.requests_completed.saturating_add(1);
-        s.decode_tok_s = Some(decode_tok_s);
-        s.prefill_tok_s = Some(prefill_tok_s);
-        s.ttft_ms = Some(ttft_ms);
-        s.prompt_tokens = s.prompt_tokens.saturating_add(prompt_len as u64);
-        s.completion_tokens = s.completion_tokens.saturating_add(completion_tokens as u64);
-        s.total_tokens = s.prompt_tokens.saturating_add(s.completion_tokens);
-        s.mtp_acceptance_rate = cum_mtp_rate;
-        s.prefix_cache_hit_rate = prefix_hit_rate;
-        if let Some(r) = cum_mtp_rate {
-            s.extra.insert("mtp_accept_rate".into(), json!(r));
+    // 2. Verify `[last_tok, d_0..d_{K-1}]` on target model + GPU verification!
+    let mut verify_ids = Vec::with_capacity(draft_k + 1);
+    verify_ids.push(req.last_tok);
+    verify_ids.extend_from_slice(&draft_tokens);
+    let verify_out = model.forward_tokens(&verify_ids, &mut req.cache, true, Some(trace))?;
+
+    let summary_arr = gpu_verify_speculative_round(
+        &verify_out.logits,
+        &draft_tok_arrs,
+        &draft_densities,
+        &req.generated_ids,
+        &req.sampling,
+        &mut req.key_gen,
+    )?;
+    let mut to_eval: Vec<&MlxArray> = vec![&summary_arr];
+    if let Some(ref df_h) = verify_out.dflash_target_hiddens {
+        to_eval.push(df_h);
+    }
+    eval_and_record_experts(&to_eval, &verify_out.expert_indices, trace)?;
+    let summary = summary_arr.to_vec_i32()?;
+    let accepted = (summary[0].max(0) as usize).min(draft_k);
+    let final_tok = summary[1] as u32;
+
+    model.rollback_backbone_cache(&mut req.cache, accepted, draft_k)?;
+
+    // Update committed target hidden slice `[0..accepted+1]` for next DFlash2 round + sizer!
+    if let DecodeMode::DFlash {
+        pending_target_hiddens,
+        sizer,
+        ..
+    } = &mut req.mode
+    {
+        if let Some(ref df_h) = verify_out.dflash_target_hiddens {
+            *pending_target_hiddens = df_h.slice_axis(1, 0, (accepted + 1) as i32)?;
         }
-        if let Some(r) = prefix_hit_rate {
-            s.extra.insert("prefix_hit_rate".into(), json!(r));
-        }
-    });
+        sizer.observe(draft_k, accepted);
+    }
 
-    let _ = tx.send(GenerationEvent::Finished(GenerationSummary {
-        finish_reason,
-        prompt_tokens: prompt_len,
-        cached_tokens,
-        completion_tokens,
-        prefill_tok_s,
-        decode_tok_s,
-        ttft_ms,
-        mtp_drafted,
-        mtp_accepted,
-    }));
+    let mut emitted_round = Vec::with_capacity(accepted + 1);
+    emitted_round.extend_from_slice(&draft_tokens[..accepted]);
+    emitted_round.push(final_tok);
+    req.mtp_drafted += draft_k as u64;
+    req.mtp_accepted += accepted as u64;
+    req.last_tok = final_tok;
 
-    Ok(())
+    engine.maybe_periodic_cache_sweep(emitted_round.len() as u64);
+    Ok(req.emit_tokens_coalesced(&emitted_round, &engine.tokenizer))
+}
+
+// ============================================================================
+// 11. Helpers (MTP Prefill Priming + Multimodal Embedding Splicing)
+// ============================================================================
+
+/// Primes the 1-layer hybrid MTP cache incrementally across prefill chunks using `prev_last_hc`.
+#[allow(clippy::too_many_arguments)]
+fn prime_mtp_chunk(
+    model: &Qwen4Model,
+    mtp_cache: &mut [QsaCache],
+    chunk_hc_hidden: &MlxArray,
+    chunk_tokens: &[u32],
+    chunk_embeds_opt: Option<&MlxArray>,
+    prev_last_hc: Option<MlxArray>,
+    mrope_position_delta: i32,
+    trace: &TraceRegistry,
+) -> Result<Option<MlxArray>, MlxError> {
+    let Some(mtp) = model.mtp.as_ref() else {
+        return Ok(None);
+    };
+    let take = chunk_tokens.len();
+    if let Some(prev_h) = prev_last_hc {
+        let sync_h = if take > 1 {
+            let tail_h = chunk_hc_hidden.slice_axis(1, 0, (take - 1) as i32)?;
+            ops::concatenate(&[&prev_h, &tail_h], 1)?
+        } else {
+            prev_h
+        };
+        let emb = match chunk_embeds_opt {
+            Some(ce) => ce.clone(),
+            None => {
+                let ids_i32: Vec<i32> = chunk_tokens.iter().map(|&t| t as i32).collect();
+                let ids_arr = MlxArray::from_slice_i32(&ids_i32, &[1, take as i32])?;
+                model.embed_tokens(&ids_arr)?
+            }
+        };
+        let (_, _, tk) = mtp.forward_with_last_only(
+            &sync_h,
+            &emb,
+            mtp_cache,
+            mrope_position_delta,
+            true,
+            Some(trace),
+            model.graph_ids.mtp,
+        )?;
+        Ok(tk)
+    } else if take > 1 {
+        let sync_h = chunk_hc_hidden.slice_axis(1, 0, (take - 1) as i32)?;
+        let emb = match chunk_embeds_opt {
+            Some(ce) => ce.slice_axis(1, 1, take as i32)?,
+            None => {
+                let ids_i32: Vec<i32> = chunk_tokens[1..].iter().map(|&t| t as i32).collect();
+                let ids_arr = MlxArray::from_slice_i32(&ids_i32, &[1, (take - 1) as i32])?;
+                model.embed_tokens(&ids_arr)?
+            }
+        };
+        let (_, _, tk) = mtp.forward_with_last_only(
+            &sync_h,
+            &emb,
+            mtp_cache,
+            mrope_position_delta,
+            true,
+            Some(trace),
+            model.graph_ids.mtp,
+        )?;
+        Ok(tk)
+    } else {
+        Ok(None)
+    }
 }
 
 /// Replaces `<|image_pad|>` rows in `text_embeds` (`[1, L, H]`) with `visual_embeds` (`[N_vis, H]`).
@@ -1462,7 +3400,6 @@ fn splice_visual_embeddings(
         return Ok(text_embeds.clone());
     }
 
-    // Build contiguous segments of text and visual embeddings and concatenate along axis 1.
     let mut segments: Vec<MlxArray> = Vec::new();
     let mut text_cursor = 0usize;
     let mut vis_cursor = 0usize;

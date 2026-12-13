@@ -1507,6 +1507,7 @@ async fn test_llm_decode_enforces_max_context_both_mtp_and_standard() {
                 enable_thinking: Some(false),
                 reasoning_effort: None,
                 preserve_thinking: true,
+                ..Default::default()
             },
             sampling: SamplingParams {
                 temperature: 0.0,
@@ -1517,6 +1518,7 @@ async fn test_llm_decode_enforces_max_context_both_mtp_and_standard() {
                 seed: Some(42),
                 stop_token_ids: vec![299], // Unlikely token so we hit max_context
                 stop_sequences: Vec::new(),
+                ..Default::default()
             },
         };
 
@@ -1786,6 +1788,7 @@ async fn test_mtp_repetition_penalty_matches_single_token_greedy_100_percent() {
                 enable_thinking: Some(false),
                 reasoning_effort: None,
                 preserve_thinking: true,
+                ..Default::default()
             },
             sampling: SamplingParams {
                 temperature,
@@ -1796,6 +1799,7 @@ async fn test_mtp_repetition_penalty_matches_single_token_greedy_100_percent() {
                 seed: Some(777),
                 stop_token_ids: vec![256, 257],
                 stop_sequences: Vec::new(),
+                ..Default::default()
             },
         };
         let mut rx = engine.submit_chat(req).await.unwrap();
@@ -1850,4 +1854,1152 @@ async fn test_mtp_repetition_penalty_matches_single_token_greedy_100_percent() {
     assert_eq!(single_stoch_sum.completion_tokens, 16);
     assert_eq!(mtp_stoch.len(), 16);
     assert_eq!(single_stoch.len(), 16);
+}
+
+#[test]
+fn test_wave_b_fused_kernels_numerical_parity() {
+    let _guard = mlx_lock();
+    ops::random_seed(2026).expect("seed");
+
+    let cfg = tiny_qwen4_config(4);
+    let tc = &cfg.text_config;
+
+    // 1. HC fused vs reference (including deferred residual write!)
+    let hc = rumlx_llm::GatedResidual::new_dense(tc, true).unwrap();
+    let x = ops::random_normal(&[1, 8, tc.hc_count * tc.hidden_size], rumlx_mlx::Dtype::Float32, 0.0, 0.5, None).unwrap();
+    let blk = ops::random_normal(&[1, 8, tc.hidden_size], rumlx_mlx::Dtype::Float32, 0.0, 0.5, None).unwrap();
+    let beta = ops::random_normal(&[1, 8, tc.hc_count], rumlx_mlx::Dtype::Float32, 0.5, 0.2, None).unwrap();
+
+    let (m_ref, i_ref) = hc.forward_reference(&x).unwrap();
+    let (m_fus, i_fus) = hc.forward_branch(&x).unwrap();
+    let hc_m_diff = max_abs_diff(&m_ref, &m_fus);
+    let hc_i_diff = max_abs_diff(i_ref.as_ref().unwrap(), &i_fus);
+    println!("HC parity: mixed_diff={hc_m_diff:.3e}, inject_diff={hc_i_diff:.3e}");
+    assert!(hc_m_diff < 1e-4, "HC mixed_diff={hc_m_diff}");
+    assert!(hc_i_diff < 1e-4, "HC inject_diff={hc_i_diff}");
+
+    let x_inj_ref = rumlx_llm::inject_residual(&x, &blk, &beta).unwrap();
+    let (m_def_ref, i_def_ref) = hc.forward_reference(&x_inj_ref).unwrap();
+    let (m_def, i_def, h_def) = hc.forward_branch_with_deferred(&x, Some(&blk), Some(&beta)).unwrap();
+    let def_h_diff = max_abs_diff(&x_inj_ref, &h_def);
+    let def_m_diff = max_abs_diff(&m_def_ref, &m_def);
+    let def_i_diff = max_abs_diff(i_def_ref.as_ref().unwrap(), &i_def);
+    println!("HC deferred parity: h={def_h_diff:.3e}, m={def_m_diff:.3e}, i={def_i_diff:.3e}");
+    assert!(def_h_diff < 1e-5);
+    assert!(def_m_diff < 1e-4);
+    assert!(def_i_diff < 1e-4);
+
+    // 2. PLE dilated conv1d (L=1 vs L=4 vs L=40)
+    let ple_cfg = rumlx_llm::PleConfig::from_text_config(tc, 1).unwrap();
+    let ple = rumlx_llm::Qwen4PleLayer::new_synthetic(ple_cfg).unwrap();
+    let h40 = ops::random_normal(&[1, 40, tc.hc_count * tc.hidden_size], rumlx_mlx::Dtype::Float32, 0.0, 0.5, None).unwrap();
+    let ids40: Vec<i64> = (0..40).map(|i| (i * 3 + 5) % 60).collect();
+    let mut pc_full = rumlx_llm::PleCache::new();
+    let y_full = ple.forward_with_host_ids(&h40, &ids40, Some(&mut pc_full), false).unwrap();
+    let mut pc_split = rumlx_llm::PleCache::new();
+    let _y32 = ple.forward_with_host_ids(&h40.slice_axis(1, 0, 32).unwrap(), &ids40[..32], Some(&mut pc_split), false).unwrap();
+    let y8 = ple.forward_with_host_ids(&h40.slice_axis(1, 32, 40).unwrap(), &ids40[32..], Some(&mut pc_split), false).unwrap();
+    let ple_split_diff = max_abs_diff(&y_full.slice_axis(1, 32, 40).unwrap(), &y8);
+    println!("PLE 40 vs 32+8 diff={ple_split_diff:.3e}");
+
+    // 3. QSA 40 vs 32+8
+    let qsa = rumlx_llm::QsaAttention::new_dense(tc, tc.rope_parameters.rope_theta, true).unwrap();
+    let qx40 = ops::random_normal(&[1, 40, tc.hidden_size], rumlx_mlx::Dtype::Float32, 0.0, 0.5, None).unwrap();
+    let mut qc_full = rumlx_llm::QsaCache::new(None);
+    let qy_full = qsa.forward_with_options(&qx40, &mut qc_full, rumlx_llm::QsaRopeInput::Offset(0), 0, false).unwrap();
+    let mut qc_split = rumlx_llm::QsaCache::new(None);
+    let _ = qsa.forward_with_options(&qx40.slice_axis(1, 0, 32).unwrap(), &mut qc_split, rumlx_llm::QsaRopeInput::Offset(0), 0, false).unwrap();
+    let qy8 = qsa.forward_with_options(&qx40.slice_axis(1, 32, 40).unwrap(), &mut qc_split, rumlx_llm::QsaRopeInput::Offset(32), 0, false).unwrap();
+    let qsa_split_diff = max_abs_diff(&qy_full.slice_axis(1, 32, 40).unwrap(), &qy8);
+    println!("QSA 40 vs 32+8 diff={qsa_split_diff:.3e}");
+
+    // 4. MoE fused gate_up vs unfused
+    let mut cfg_moe = tiny_qwen4_config(4);
+    cfg_moe.text_config.num_experts = 8;
+    let mut m_fused = Qwen4Model::new_synthetic("moe-parity", cfg_moe, false, false).unwrap();
+    let mx_in = ops::random_normal(&[1, 4, tc.hidden_size], rumlx_mlx::Dtype::Float32, 0.0, 0.5, None).unwrap();
+    let y_unfused = m_fused.layers[0].mlp.forward(&mx_in).unwrap();
+    eval(&[&y_unfused]).unwrap();
+    let n_fused = m_fused.fuse_moe_layers().unwrap();
+    assert_eq!(n_fused, 4);
+    let y_fused = m_fused.layers[0].mlp.forward(&mx_in).unwrap();
+    let moe_diff = max_abs_diff(&y_unfused, &y_fused);
+    println!("MoE fused gate_up diff={moe_diff:.3e}");
+    assert!(moe_diff < 1e-4, "MoE fused diff={moe_diff}");
+}
+
+
+// ============================================================================
+// Wave B Comprehensive Regression Suite
+// ============================================================================
+
+#[test]
+fn test_wave_b_quantized_kv_rht_asymmetric_and_last_layer_protection() {
+    let _guard = mlx_lock();
+    rumlx_mlx::ops::random_seed(404).unwrap();
+
+    // 1. `should_quantize_kv_layer` protects final full-attention layer when stack has > 2 full layers
+    for i in 0..9 {
+        assert!(rumlx_llm::should_quantize_kv_layer(i, 10));
+    }
+    assert!(!rumlx_llm::should_quantize_kv_layer(9, 10));
+    assert!(rumlx_llm::should_quantize_kv_layer(0, 1));
+    assert!(rumlx_llm::should_quantize_kv_layer(1, 2));
+
+    // 2. Build 12-layer config (3 full-attention layers at indices 3, 7, 11) with head_dim = 64
+    let mut cfg = tiny_qwen4_config(8);
+    cfg.text_config.num_hidden_layers = 12;
+    cfg.text_config.head_dim = 64;
+    cfg.text_config.indexer_head_dim = 16;
+    cfg.text_config.partial_rotary_factor = 0.25;
+    cfg.text_config.rope_parameters.partial_rotary_factor = 0.25;
+    cfg.text_config.rope_parameters.mrope_section = vec![4, 2, 2];
+
+    let qcache = rumlx_llm::Qwen4Cache::new_with_kv_options(&cfg.text_config, Some(4), Some(8), true);
+    let mut full_storages = Vec::new();
+    for lc in &qcache.layers {
+        if let LayerCache::Full(qsa) = lc {
+            full_storages.push(matches!(qsa.kv, rumlx_llm::QsaKvStorage::Quantized(_)));
+        }
+    }
+    assert_eq!(full_storages, vec![true, true, false]);
+
+    // 3. QSA 2-pass fused quantized SDPA (K=8, V=8 + RHT) numerical parity vs Full BF16/F32
+    //    both dense (L <= budget) and sparse (L > budget via `qsa_indexer_score_topk` + `sparse_gqa_attention`)
+    let tc = &cfg.text_config;
+    let qsa = rumlx_llm::QsaAttention::new_dense(tc, tc.rope_parameters.rope_theta, true).unwrap();
+    let x_prefill = ops::random_normal(&[1, 16, tc.hidden_size], rumlx_mlx::Dtype::Float32, 0.0, 0.4, None).unwrap();
+    let x_dec = ops::random_normal(&[1, 1, tc.hidden_size], rumlx_mlx::Dtype::Float32, 0.0, 0.4, None).unwrap();
+
+    let mut c_full = rumlx_llm::QsaCache::new(None);
+    let _ = qsa.forward_with_options(&x_prefill, &mut c_full, rumlx_llm::QsaRopeInput::Offset(0), 0, false).unwrap();
+    let y_full = qsa.forward_with_options(&x_dec, &mut c_full, rumlx_llm::QsaRopeInput::Offset(16), 0, false).unwrap();
+
+    let mut c_q8_rht = rumlx_llm::QsaCache::new_with_options(Some(8), Some(8), true, 1234);
+    let _ = qsa.forward_with_options(&x_prefill, &mut c_q8_rht, rumlx_llm::QsaRopeInput::Offset(0), 0, false).unwrap();
+    let y_q8_rht = qsa.forward_with_options(&x_dec, &mut c_q8_rht, rumlx_llm::QsaRopeInput::Offset(16), 0, false).unwrap();
+
+    let q8_diff = max_abs_diff(&y_full, &y_q8_rht);
+    println!("QSA quantized 8-bit+RHT 2-pass SDPA vs Full diff={q8_diff:.3e}");
+    assert!(q8_diff < 5e-2, "quantized 8-bit+RHT diff too large: {q8_diff}");
+
+    // 4. P2-5: QsaIndexer vectorized `rope_pos_delta != 0` & `QsaIndexerSnap.tail_mrope` preservation
+    let mut c_delta_bulk = rumlx_llm::QsaCache::new(None);
+    let y_bulk = qsa
+        .forward_with_options(&x_prefill, &mut c_delta_bulk, rumlx_llm::QsaRopeInput::Offset(0), 7, false)
+        .unwrap();
+    let mut c_delta_step = rumlx_llm::QsaCache::new(None);
+    let mut step_outs = Vec::new();
+    for t in 0..16 {
+        let xt = x_prefill.slice_axis(1, t, t + 1).unwrap();
+        step_outs.push(
+            qsa.forward_with_options(&xt, &mut c_delta_step, rumlx_llm::QsaRopeInput::Offset(t), 7, false)
+                .unwrap(),
+        );
+    }
+    let step_refs: Vec<&MlxArray> = step_outs.iter().collect();
+    let y_step = ops::concatenate(&step_refs, 1).unwrap();
+    let delta_diff = max_abs_diff(&y_bulk, &y_step);
+    let bk_bulk = c_delta_bulk.indexer.active_blocks().unwrap().unwrap();
+    let bk_step = c_delta_step.indexer.active_blocks().unwrap().unwrap();
+    let idx_bk_diff = max_abs_diff(&bk_bulk, &bk_step);
+    println!("QSA rope_pos_delta=7 idx_bk_diff={idx_bk_diff:.3e}, out_diff={delta_diff:.3e}");
+    // M5 Max Metal GEMM (S=16) vs GEMV (S=1) introduces ~1e-3 matmul rounding; exact RoPE alignment stays < 5e-3.
+    assert!(idx_bk_diff < 5e-3, "QsaIndexer vectorized block keys diff={idx_bk_diff}");
+    assert!(delta_diff < 5e-3, "rope_pos_delta vectorized diff={delta_diff}");
+
+    // Verify `QsaIndexerSnap` preserves `tail_mrope` across capture & restore
+    let cos_tail = ops::ones(&[1, 2, tc.indexer_head_dim], rumlx_mlx::Dtype::Float32).unwrap();
+    let sin_tail = ops::zeros(&[1, 2, tc.indexer_head_dim], rumlx_mlx::Dtype::Float32).unwrap();
+    c_delta_bulk.indexer.tail_mrope = Some((cos_tail.clone(), sin_tail.clone()));
+    let snap = rumlx_llm::QsaIndexerSnap::from_cache(&c_delta_bulk.indexer).unwrap();
+    assert!(snap.tail_mrope.is_some());
+    let mut restored_idx = rumlx_llm::QsaIndexerCache::new();
+    snap.restore_into(&mut restored_idx).unwrap();
+    let (rc, rs) = restored_idx.tail_mrope.as_ref().expect("tail_mrope restored");
+    assert!(max_abs_diff(&cos_tail, rc) < 1e-6);
+    assert!(max_abs_diff(&sin_tail, rs) < 1e-6);
+}
+
+#[test]
+fn test_wave_b_ssd_ple_coalesced_pread_and_lookahead_prefetch() {
+    let _guard = mlx_lock();
+    rumlx_mlx::ops::random_seed(505).unwrap();
+
+    // Write a tiny quantized 2-shard PLE table into a tempdir and compare
+    // `InRamShardedEmbedding` vs `SsdShardedEmbedding` (coalesced `pread` + `prefetch_async`).
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = tiny_qwen4_config(4);
+    cfg.text_config.ple_embed_dim = Some(64);
+    cfg.text_config.heads_per_ngram = 1; // 2 heads (bigram + trigram) -> total head dim 64 = 32 per head
+    let tc = &cfg.text_config;
+    let ple_cfg = rumlx_llm::PleConfig::from_text_config(tc, 1).unwrap();
+
+    let rows_per_shard = 16usize;
+    let dim = ple_cfg.ple_embed_dim; // 64
+    let mut weight_map = serde_json::Map::new();
+    let ple_prefix = "model.layers.1";
+    let ngram_prefix = format!("{ple_prefix}.ple_embedding.ngram_embedding");
+    let mut ram_shards = Vec::new();
+
+    for s in 0..2 {
+        let raw_w = ops::random_normal(
+            &[rows_per_shard as i32, dim as i32],
+            rumlx_mlx::Dtype::Float32,
+            0.0,
+            0.5,
+            None,
+        )
+        .unwrap();
+        let (qw, qs, qb) = ops::quantize(&raw_w, Some(32), Some(4), "affine").unwrap();
+        eval(&[&qw, &qs]).unwrap();
+        let qb_arr = qb.unwrap();
+        eval(&[&qb_arr]).unwrap();
+
+        ram_shards.push(rumlx_llm::qwen4::ple::InRamShard::AffineQuantized {
+            weight: qw.clone(),
+            scales: qs.clone(),
+            biases: Some(qb_arr.clone()),
+            bits: 4,
+            group_size: 32,
+            mode: rumlx_mlx::QuantMode::Affine,
+        });
+
+        let to_bytes = |a: &MlxArray| -> Vec<u8> {
+            let c = ops::contiguous(a, false).unwrap().flatten(0, -1).unwrap();
+            ops::view(&c, rumlx_mlx::Dtype::UInt8).unwrap().to_vec_u8().unwrap()
+        };
+        let qw_bytes = to_bytes(&qw);
+        let qs_bytes = to_bytes(&qs);
+        let qb_bytes = to_bytes(&qb_arr);
+
+        let qw_shape: Vec<usize> = qw.shape().into_iter().map(|d| d as usize).collect();
+        let qs_shape: Vec<usize> = qs.shape().into_iter().map(|d| d as usize).collect();
+        let qb_shape: Vec<usize> = qb_arr.shape().into_iter().map(|d| d as usize).collect();
+
+        let k_w = format!("{ngram_prefix}.{s}.weight");
+        let k_s = format!("{ngram_prefix}.{s}.scales");
+        let k_b = format!("{ngram_prefix}.{s}.biases");
+        let fname = format!("ple-shard-{s}.safetensors");
+        let views = vec![
+            (
+                k_w.as_str(),
+                safetensors::tensor::TensorView::new(safetensors::Dtype::U32, qw_shape, &qw_bytes)
+                    .unwrap(),
+            ),
+            (
+                k_s.as_str(),
+                safetensors::tensor::TensorView::new(safetensors::Dtype::F32, qs_shape, &qs_bytes)
+                    .unwrap(),
+            ),
+            (
+                k_b.as_str(),
+                safetensors::tensor::TensorView::new(safetensors::Dtype::F32, qb_shape, &qb_bytes)
+                    .unwrap(),
+            ),
+        ];
+        let st_bytes = safetensors::serialize(views, None).unwrap();
+        std::fs::write(dir.path().join(&fname), st_bytes).unwrap();
+        weight_map.insert(k_w, json!(fname));
+        weight_map.insert(k_s, json!(fname));
+        weight_map.insert(k_b, json!(fname));
+    }
+    let index_json = json!({
+        "metadata": {},
+        "weight_map": weight_map,
+    });
+    std::fs::write(
+        dir.path().join("model.safetensors.index.json"),
+        serde_json::to_vec_pretty(&index_json).unwrap(),
+    )
+    .unwrap();
+
+    let loader = rumlx_mlx::SafetensorsLoader::open(dir.path()).unwrap();
+    let ram_emb = rumlx_llm::InRamShardedEmbedding::new(ram_shards, dim, None).unwrap();
+    let ssd_emb =
+        rumlx_llm::SsdShardedEmbedding::open(&loader, ple_prefix, &[rows_per_shard, rows_per_shard], dim)
+            .unwrap();
+
+    let rows_a: Vec<i64> = vec![0, 5, 1, 15, 16, 31, 5, 17, 2, 18];
+    let rows_b: Vec<i64> = vec![3, 14, 29, 0, 20, 21, 7];
+
+    // Prefetch `rows_b` asynchronously before lookup!
+    ssd_emb.prefetch_async(rows_b.clone());
+
+    let y_ram_a = ram_emb.lookup_flat(&rows_a).unwrap();
+    let y_ssd_a = ssd_emb.lookup_flat(&rows_a).unwrap();
+    let diff_a = max_abs_diff(&y_ram_a, &y_ssd_a);
+
+    let y_ram_b = ram_emb.lookup_flat(&rows_b).unwrap();
+    let y_ssd_b = ssd_emb.lookup_flat(&rows_b).unwrap();
+    let diff_b = max_abs_diff(&y_ram_b, &y_ssd_b);
+
+    println!("SSD PLE coalesced pread diff_a={diff_a:.3e}, prefetched diff_b={diff_b:.3e}");
+    assert!(diff_a < 1e-5, "SSD PLE lookup diff_a={diff_a}");
+    assert!(diff_b < 1e-5, "SSD PLE prefetched diff_b={diff_b}");
+}
+
+#[tokio::test]
+async fn test_wave_b_gpu_sampling_penalties_async_mtp_stochastic_and_dflash2() {
+    {
+        let _guard = mlx_lock();
+        rumlx_mlx::ops::random_seed(606).unwrap();
+
+        // 1. GPU Sampling precision: penalties + top_k + min_p + determinism
+        let raw_logits =
+            MlxArray::from_slice_f32(&[1.0, 5.0, 4.5, 4.0, -2.0, 0.5, 0.1, -1.0], &[1, 1, 8])
+                .unwrap();
+        let mut sp = SamplingParams {
+            temperature: 0.0,
+            repetition_penalty: 2.0,
+            presence_penalty: 0.5,
+            frequency_penalty: 0.5,
+            ..Default::default()
+        };
+        let tok = rumlx_llm::gpu_sample_from_logits(&raw_logits, &[1, 1], &sp, None)
+            .unwrap()
+            .item_u32()
+            .unwrap();
+        assert_eq!(
+            tok, 2,
+            "GPU repetition+presence+frequency penalty argmax mismatch"
+        );
+
+        sp.temperature = 1.0;
+        sp.repetition_penalty = 1.0;
+        sp.presence_penalty = 0.0;
+        sp.frequency_penalty = 0.0;
+        sp.top_k = 4;
+        sp.top_p = 1.0;
+        sp.min_p = 0.5;
+        for seed in 1u64..16 {
+            let key = ops::random_key(seed).unwrap();
+            let t = rumlx_llm::gpu_sample_from_logits(&raw_logits, &[], &sp, Some(&key))
+                .unwrap()
+                .item_u32()
+                .unwrap();
+            assert!(
+                matches!(t, 1..=3),
+                "min_p=0.5 should filter low-prob tokens, got {t}"
+            );
+        }
+    }
+
+    // 2. DepthController adaptation + parking + unparking
+    let mut dc = rumlx_llm::DepthController::new(4);
+    assert_eq!(dc.recommended_depth(), 4);
+    for _ in 0..3 {
+        dc.record_round(4, 0);
+    }
+    assert!(dc.recommended_depth() < 4, "zero streak must shrink depth");
+    for _ in 0..10 {
+        let d = dc.recommended_depth().max(1);
+        dc.record_round(d, 0);
+    }
+    assert!(dc.is_parked(), "sustained 0-accept streak must park MTP");
+    assert_eq!(dc.recommended_depth(), 0);
+    for _ in 0..16 {
+        dc.tick_parked();
+    }
+    assert!(!dc.is_parked());
+    assert_eq!(dc.recommended_depth(), 1);
+    for _ in 0..6 {
+        let d = dc.recommended_depth();
+        dc.record_round(d, d);
+    }
+    assert_eq!(dc.recommended_depth(), 4, "100% acceptance must recover to max_draft");
+
+    // 3. ContextCopy 3-gram prompt lookup
+    let prompt = vec![10, 11, 12, 13, 14, 15, 16, 20, 21, 10, 11, 12];
+    let cc = rumlx_llm::ContextCopy::new(&prompt);
+    let proposed = cc.propose(4).expect("3-gram [10,11,12] should match");
+    assert_eq!(proposed, vec![13, 14, 15, 16]);
+
+    // 4. `plan_runtime_memory_caps` with `memory_cap_bytes == 0` gives safe non-zero default!
+    let mut eff0 = LlmEffectiveParams::default();
+    let plan0 = rumlx_llm::plan_runtime_memory_caps(&mut eff0, 1024 * 1024 * 1024, 0);
+    assert!(
+        plan0.prefix_cache_max_bytes > 0,
+        "memory_cap_bytes=0 must NOT silently set prefix cache to 0!"
+    );
+
+    // 5. Async MTP stochastic end-to-end (both top_k <= 64 Metal path and top_k = 0 full fallback)
+    let mut cfg = tiny_qwen4_config(8);
+    cfg.text_config.vocab_size = 300;
+    cfg.text_config.bos_token_id = Some(256);
+    cfg.text_config.eos_token_id = Some(rumlx_llm::EosTokenId::Single(257));
+    cfg.eos_token_id = Some(rumlx_llm::EosTokenId::Single(257));
+    let tok_arc = build_synthetic_byte_tokenizer();
+    let exec_mtp = MlxGpuExecutor::spawn();
+    let cfg_mtp = cfg.clone();
+    let model_mtp = exec_mtp
+        .run(move || {
+            ops::random_seed(606)?;
+            Qwen4Model::new_synthetic("async-mtp-stoch", cfg_mtp, true, true)
+        })
+        .unwrap();
+    let trace = Arc::new(TraceRegistry::new(model_mtp.graph_spec.clone()));
+    let base = Arc::new(WorkerServerState::new(synthetic_qwen4_entry(), trace));
+    let eff_mtp = LlmEffectiveParams {
+        mtp_enabled: true,
+        num_draft_tokens: 3,
+        max_context: 256,
+        ..Default::default()
+    };
+    let engine_mtp = Arc::new(LlmEngine::new(
+        exec_mtp,
+        model_mtp,
+        Arc::clone(&tok_arc),
+        eff_mtp,
+        base,
+        4 * 1024 * 1024,
+    ));
+
+    for &top_k in &[8usize, 0usize] {
+        let req = ChatGenerationRequest {
+            messages: vec![ChatMessage::user("stochastic mtp test")],
+            raw_images: Vec::new(),
+            tools: Vec::new(),
+            chat_options: ChatOptions {
+                enable_thinking: Some(false),
+                ..Default::default()
+            },
+            sampling: SamplingParams {
+                temperature: 0.85,
+                top_p: 0.9,
+                top_k,
+                min_p: 0.05,
+                repetition_penalty: 1.15,
+                presence_penalty: 0.2,
+                frequency_penalty: 0.1,
+                max_tokens: 14,
+                seed: Some(9001),
+                stop_token_ids: vec![299],
+                ..Default::default()
+            },
+        };
+        let mut rx = engine_mtp.submit_chat(req).await.unwrap();
+        let mut summary = None;
+        while let Some(ev) = rx.recv().await {
+            match ev {
+                GenerationEvent::Delta(_) => {}
+                GenerationEvent::Finished(s) => {
+                    summary = Some(s);
+                    break;
+                }
+                GenerationEvent::Error(e) => panic!("async MTP stochastic (top_k={top_k}) error: {e}"),
+            }
+        }
+        let s = summary.expect("finished summary");
+        assert!(
+            s.completion_tokens == 14 || s.finish_reason == "stop",
+            "expected 14 tokens or early EOS stop, got {} ({})",
+            s.completion_tokens,
+            s.finish_reason
+        );
+        assert!(s.completion_tokens > 0 && s.completion_tokens <= 14);
+        assert!(s.mtp_drafted > 0, "MTP must draft tokens (top_k={top_k})");
+    }
+
+    // 6. Synthetic DFlash2 speculative decoding: 100% bit-for-bit greedy match with single-token decode!
+    let dflash_cfg = rumlx_llm::DFlash2Config {
+        hidden_size: cfg.text_config.hidden_size,
+        vocab_size: cfg.text_config.vocab_size,
+        num_hidden_layers: 2,
+        num_attention_heads: cfg.text_config.num_attention_heads,
+        num_key_value_heads: cfg.text_config.num_key_value_heads,
+        head_dim: cfg.text_config.head_dim,
+        intermediate_size: 32,
+        rms_norm_eps: 1e-6,
+        rope_theta: 10_000.0,
+        block_size: 4,
+        dflash_config: Some(rumlx_llm::config::DFlash2InnerConfig {
+            mask_token_id: 298,
+            target_layer_ids: vec![1, 3],
+            block_size: 4,
+            conv_kernel_size: 4,
+            selector_rank: 16,
+            selector_top_k: 4,
+        }),
+    };
+    let exec_std = MlxGpuExecutor::spawn();
+    let cfg_std = cfg.clone();
+    let model_std = exec_std
+        .run(move || {
+            ops::random_seed(707)?;
+            Qwen4Model::new_synthetic("dflash-std", cfg_std, false, false)
+        })
+        .unwrap();
+    let exec_df = MlxGpuExecutor::spawn();
+    let cfg_df = cfg.clone();
+    let model_df = exec_df
+        .run(move || {
+            ops::random_seed(707)?;
+            let mut m = Qwen4Model::new_synthetic("dflash-spec", cfg_df, false, false)?;
+            m.dflash = Some(rumlx_llm::DFlash2DraftModel::new_synthetic(dflash_cfg)?);
+            Ok(m)
+        })
+        .unwrap();
+
+    let mk_engine = |exec: MlxGpuExecutor, m: Qwen4Model, mtp_on: bool| {
+        let tr = Arc::new(TraceRegistry::new(m.graph_spec.clone()));
+        let bs = Arc::new(WorkerServerState::new(synthetic_qwen4_entry(), tr));
+        let p = LlmEffectiveParams {
+            mtp_enabled: mtp_on,
+            max_context: 256,
+            ..Default::default()
+        };
+        Arc::new(LlmEngine::new(
+            exec,
+            m,
+            Arc::clone(&tok_arc),
+            p,
+            bs,
+            0,
+        ))
+    };
+
+    let eng_std = mk_engine(exec_std, model_std, false);
+    let eng_df = mk_engine(exec_df, model_df, true);
+
+    let run_greedy = |eng: Arc<LlmEngine>| async move {
+        let req = ChatGenerationRequest {
+            messages: vec![ChatMessage::user("dflash exact match check")],
+            raw_images: Vec::new(),
+            tools: Vec::new(),
+            chat_options: ChatOptions {
+                enable_thinking: Some(false),
+                ..Default::default()
+            },
+            sampling: SamplingParams {
+                temperature: 0.0,
+                max_tokens: 12,
+                seed: Some(123),
+                stop_token_ids: vec![299],
+                ..Default::default()
+            },
+        };
+        let mut rx = eng.submit_chat(req).await.unwrap();
+        let mut text = String::new();
+        let mut summary = None;
+        while let Some(ev) = rx.recv().await {
+            match ev {
+                GenerationEvent::Delta(d) => text.push_str(&d.content_delta),
+                GenerationEvent::Finished(s) => {
+                    summary = Some(s);
+                    break;
+                }
+                GenerationEvent::Error(e) => panic!("dflash test error: {e}"),
+            }
+        }
+        (text, summary.unwrap())
+    };
+
+    let (txt_std, sum_std) = run_greedy(eng_std).await;
+    let (txt_df, sum_df) = run_greedy(eng_df).await;
+    assert_eq!(txt_std, txt_df, "DFlash2 greedy output must match single-token decode 100%");
+    assert_eq!(sum_std.completion_tokens, sum_df.completion_tokens);
+    assert!(sum_df.mtp_drafted > 0, "DFlash2 must draft parallel blocks");
+}
+
+#[test]
+fn test_wave_b_block_paged_prefix_cache_cow_ssd_sidecar_and_corruption_fallback() {
+    let _guard = mlx_lock();
+    rumlx_mlx::ops::random_seed(808).unwrap();
+
+    let cfg = tiny_qwen4_config(4);
+    let model = Qwen4Model::new_synthetic("paged-test", cfg.clone(), true, true).unwrap();
+    let ssd_dir = tempfile::tempdir().unwrap();
+
+    let prompt_a: Vec<u32> = (0..40).map(|i| (i * 5 + 3) % 60).collect();
+    let mut prompt_b = prompt_a[..32].to_vec();
+    prompt_b.extend_from_slice(&[55, 56, 57, 58, 59, 60, 61, 62]);
+
+    // Ground truth uncached forward on prompt_b
+    let mut c_ref = model.make_cache(None);
+    let out_ref = model.forward_tokens(&prompt_b, &mut c_ref, false, None).unwrap();
+    let ref_last = out_ref.logits.slice_axis(1, 39, 40).unwrap();
+    eval(&[&ref_last]).unwrap();
+
+    // 1. Test `BlockPagedPrefixCache` with RhtInt8 compressed DeltaNet sidecar + RAM + SSD
+    let mut paged = rumlx_llm::BlockPagedPrefixCache::new(
+        "paged-test",
+        &cfg.text_config,
+        64 * 1024 * 1024,
+        None,
+        None,
+        false,
+        rumlx_llm::DeltaNetSidecarDtype::RhtInt8,
+        Some(ssd_dir.path().to_path_buf()),
+        64 * 1024 * 1024,
+    );
+
+    // Prefill prompt_a at block-16 boundary 16, block-32 boundary 32, and tail 39
+    let mut c_a = model.make_cache(None);
+    let mtp_a = model.make_mtp_cache(None).unwrap();
+    let o16 = model.forward_tokens(&prompt_a[..16], &mut c_a, false, None).unwrap();
+    let h16 = o16.hc_hidden.slice_axis(1, 15, 16).unwrap();
+    paged
+        .store_from_cache(&prompt_a[..16], &[], &c_a, Some(&mtp_a), Some(&h16), &cfg.text_config)
+        .unwrap();
+
+    let o32 = model.forward_tokens(&prompt_a[16..32], &mut c_a, false, None).unwrap();
+    let h32 = o32.hc_hidden.slice_axis(1, 15, 16).unwrap();
+    let n_new = paged
+        .store_from_cache(&prompt_a[..32], &[], &c_a, Some(&mtp_a), Some(&h32), &cfg.text_config)
+        .unwrap();
+    assert_eq!(n_new, 1, "incremental store must skip already-cached block 0 and store only block 1");
+
+    // Non-16-aligned tail block `32..39`
+    let o39 = model.forward_tokens(&prompt_a[32..39], &mut c_a, false, None).unwrap();
+    let h39 = o39.hc_hidden.slice_axis(1, 6, 7).unwrap();
+    paged
+        .store_from_cache(&prompt_a[..39], &[], &c_a, Some(&mtp_a), Some(&h39), &cfg.text_config)
+        .unwrap();
+
+    // Check tail_index populated under block-32 parent hash
+    let hashes_32 = paged.block_hashes(&prompt_a[..32], &[]);
+    let parent_32 = hashes_32.last().unwrap().2;
+    assert_eq!(paged.tail_children(&parent_32).len(), 1);
+
+    // Hit on prompt_b matches 32 tokens cleanly with RhtInt8 sidecar!
+    let mut c_hit = model.make_cache(None);
+    let mut mtp_hit = model.make_mtp_cache(None).unwrap();
+    let m = paged
+        .match_and_restore(&prompt_b, &[], &mut c_hit, Some(&mut mtp_hit))
+        .unwrap()
+        .expect("should hit 32-token paged prefix");
+    assert_eq!(m.matched_tokens, 32);
+    assert!(m.mtp_restored);
+
+    let out_tail = model.forward_tokens(&prompt_b[32..], &mut c_hit, false, None).unwrap();
+    let hit_last = out_tail.logits.slice_axis(1, 7, 8).unwrap();
+    let rht8_diff = max_abs_diff(&ref_last, &hit_last);
+    let mut c_direct = model.make_cache(None);
+    let _ = model.forward_tokens(&prompt_b[..32], &mut c_direct, false, None).unwrap();
+    let out_direct = model.forward_tokens(&prompt_b[32..], &mut c_direct, false, None).unwrap();
+    let direct_last = out_direct.logits.slice_axis(1, 7, 8).unwrap();
+    let hit_vs_direct = max_abs_diff(&direct_last, &hit_last);
+    println!(
+        "BlockPagedPrefixCache RhtInt8: hit_vs_ref={rht8_diff:.3e}, hit_vs_direct32+8={hit_vs_direct:.3e}"
+    );
+    assert!(rht8_diff < 1e-2, "RhtInt8 paged restore diff too large: {rht8_diff}");
+    assert!(hit_vs_direct < 1e-2, "RhtInt8 vs direct 32+8 diff too large: {hit_vs_direct}");
+
+    // 2. Pinning, Forking, and Copy-on-Write (`cow_clone_block`)
+    let table_a = paged.fork_block_table(&m.block_hashes);
+    let table_b = paged.fork_block_table(&m.block_hashes);
+    assert_eq!(paged.block_ref_count(&table_a[0]), 2);
+    assert!(paged.is_block_shared(&table_a[0]));
+    let cow_blk = paged
+        .cow_clone_block(&table_a[0])
+        .unwrap()
+        .expect("cow block");
+    assert_eq!(cow_blk.ref_count, 0);
+    paged.unpin_blocks(&table_a);
+    paged.unpin_blocks(&table_b);
+    assert_eq!(paged.block_ref_count(&table_a[0]), 0);
+
+    // 3. VLM `extra_key_ranges` isolation: different image hash MUST NOT collide!
+    let img_hash_1 = rumlx_llm::VisionFeatureCache::image_sha256(b"fake-image-A");
+    let img_hash_2 = rumlx_llm::VisionFeatureCache::image_sha256(b"fake-image-B");
+    let mut c_vlm = model.make_cache(None);
+    let _ = model.forward_tokens(&prompt_a[..16], &mut c_vlm, false, None).unwrap();
+    paged
+        .store_from_cache(
+            &prompt_a[..16],
+            &[(2, 10, img_hash_1)],
+            &c_vlm,
+            None,
+            None,
+            &cfg.text_config,
+        )
+        .unwrap();
+    let mut c_miss = model.make_cache(None);
+    let miss_vlm = paged
+        .match_and_restore(&prompt_a[..20], &[(2, 10, img_hash_2)], &mut c_miss, None)
+        .unwrap();
+    assert!(
+        miss_vlm.is_none(),
+        "different image SHA-256 must never collide in BlockPagedPrefixCache"
+    );
+    let hit_vlm = paged
+        .match_and_restore(&prompt_a[..20], &[(2, 10, img_hash_1)], &mut c_miss, None)
+        .unwrap()
+        .expect("same image SHA-256 must hit");
+    assert_eq!(hit_vlm.matched_tokens, 16);
+
+    // 4. SSD Tiering persistence across restart + corruption auto-fallback!
+    let ssd_dir2 = tempfile::tempdir().unwrap();
+    let mut tiny_ram = rumlx_llm::BlockPagedPrefixCache::new(
+        "paged-ssd",
+        &cfg.text_config,
+        1, // Force immediate spill to SSD!
+        None,
+        None,
+        false,
+        rumlx_llm::DeltaNetSidecarDtype::Float32,
+        Some(ssd_dir2.path().to_path_buf()),
+        64 * 1024 * 1024,
+    );
+    let mut c_s = model.make_cache(None);
+    let _ = model.forward_tokens(&prompt_b[..32], &mut c_s, false, None).unwrap();
+    tiny_ram
+        .store_from_cache(&prompt_b[..32], &[], &c_s, None, None, &cfg.text_config)
+        .unwrap();
+    tiny_ram.flush_ssd();
+    let block0_hash = tiny_ram.block_hashes(&prompt_b[..32], &[])[0].2;
+    let block0_path = tiny_ram.ssd_store().unwrap().block_file_path(&block0_hash);
+    assert!(block0_path.is_file(), "block 0 must be persisted to SSD");
+    drop(tiny_ram);
+
+    // Cold restart on same SSD directory -> must promote from SSD and match reference < 1e-4!
+    let mut restarted = rumlx_llm::BlockPagedPrefixCache::new(
+        "paged-ssd",
+        &cfg.text_config,
+        64 * 1024 * 1024,
+        None,
+        None,
+        false,
+        rumlx_llm::DeltaNetSidecarDtype::Float32,
+        Some(ssd_dir2.path().to_path_buf()),
+        64 * 1024 * 1024,
+    );
+    let mut c_r = model.make_cache(None);
+    let ssd_hit = restarted
+        .match_and_restore(&prompt_b, &[], &mut c_r, None)
+        .unwrap()
+        .expect("cold restart must hit SSD prefix cache");
+    assert_eq!(ssd_hit.matched_tokens, 32);
+    assert!(ssd_hit.ssd_blocks_loaded >= 2);
+    let out_ssd_tail = model.forward_tokens(&prompt_b[32..], &mut c_r, false, None).unwrap();
+    let ssd_last = out_ssd_tail.logits.slice_axis(1, 7, 8).unwrap();
+    let ssd_vs_direct = max_abs_diff(&direct_last, &ssd_last);
+    let ssd_vs_ref = max_abs_diff(&ref_last, &ssd_last);
+    println!(
+        "SSD Prefix Cache cold-restart: vs_direct32+8={ssd_vs_direct:.3e}, vs_1shot40={ssd_vs_ref:.3e}"
+    );
+    assert!(ssd_vs_direct < 1e-5, "SSD cold-restart must match direct 32+8 bit-exactly: {ssd_vs_direct}");
+    assert!(ssd_vs_ref < 5e-3, "SSD cold-restart vs 1-shot diff={ssd_vs_ref}");
+    drop(restarted);
+
+    // Corrupt block 0 on disk -> fresh instance must auto-detect checksum mismatch, delete file,
+    // increment `ssd_corrupt_fallbacks`, and fall back cleanly to cache miss!
+    let mut raw = std::fs::read(&block0_path).unwrap();
+    let flip_idx = raw.len() - 4;
+    raw[flip_idx] ^= 0xFF;
+    std::fs::write(&block0_path, raw).unwrap();
+
+    let mut corrupted = rumlx_llm::BlockPagedPrefixCache::new(
+        "paged-ssd",
+        &cfg.text_config,
+        64 * 1024 * 1024,
+        None,
+        None,
+        false,
+        rumlx_llm::DeltaNetSidecarDtype::Float32,
+        Some(ssd_dir2.path().to_path_buf()),
+        64 * 1024 * 1024,
+    );
+    let mut c_bad = model.make_cache(None);
+    let bad_res = corrupted.match_and_restore(&prompt_b, &[], &mut c_bad, None).unwrap();
+    assert!(bad_res.is_none(), "corrupted block 0 must gracefully fall back to uncached prefill");
+    assert!(corrupted.stats().ssd_corrupt_fallbacks >= 1);
+    assert!(!block0_path.exists(), "corrupted SSD block file must be removed");
+}
+
+#[test]
+fn test_wave_b_vision_feature_cache_ram_ssd_and_corruption_fallback() {
+    let _guard = mlx_lock();
+    rumlx_mlx::ops::random_seed(909).unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let img_bytes = b"synthetic-png-bytes-for-vision-cache-test";
+    let embeds = ops::random_normal(&[16, 32], rumlx_mlx::Dtype::BFloat16, 0.0, 0.5, None).unwrap();
+    eval(&[&embeds]).unwrap();
+
+    let mut vcache = rumlx_llm::VisionFeatureCache::new(
+        "qwen4-vl-test",
+        16 * 1024 * 1024,
+        10,
+        Some(dir.path().to_path_buf()),
+        64 * 1024 * 1024,
+    );
+    assert!(vcache.get(img_bytes).is_none());
+    assert!(vcache.insert(img_bytes, &embeds, [1, 8, 8], 16).unwrap());
+    vcache.flush_ssd();
+
+    // RAM hit
+    let ram_hit = vcache.get(img_bytes).expect("RAM hit");
+    assert_eq!(ram_hit.grid_thw, [1, 8, 8]);
+    assert_eq!(ram_hit.num_vision_tokens, 16);
+    assert!(max_abs_diff(&embeds, &ram_hit.visual_embeds) < 1e-6);
+    assert_eq!(vcache.stats().ram_hits, 1);
+
+    let img_hash = rumlx_llm::VisionFeatureCache::image_sha256(img_bytes);
+    let ssd_path = vcache.ssd_file_path(&img_hash).unwrap();
+    assert!(ssd_path.is_file());
+    drop(vcache);
+
+    // Cold restart -> SSD hit!
+    let mut vcache2 = rumlx_llm::VisionFeatureCache::new(
+        "qwen4-vl-test",
+        16 * 1024 * 1024,
+        10,
+        Some(dir.path().to_path_buf()),
+        64 * 1024 * 1024,
+    );
+    let ssd_hit = vcache2.get(img_bytes).expect("SSD hit on cold restart");
+    assert_eq!(ssd_hit.grid_thw, [1, 8, 8]);
+    assert!(max_abs_diff(&embeds, &ssd_hit.visual_embeds) < 1e-6);
+    assert_eq!(vcache2.stats().ssd_hits, 1);
+    drop(vcache2);
+
+    // Corrupt SSD file -> automatic deletion & fallback miss
+    let mut raw = std::fs::read(&ssd_path).unwrap();
+    let mid = raw.len() - 3;
+    raw[mid] ^= 0xAA;
+    std::fs::write(&ssd_path, raw).unwrap();
+
+    let mut vcache3 = rumlx_llm::VisionFeatureCache::new(
+        "qwen4-vl-test",
+        16 * 1024 * 1024,
+        10,
+        Some(dir.path().to_path_buf()),
+        64 * 1024 * 1024,
+    );
+    assert!(vcache3.get(img_bytes).is_none());
+    assert_eq!(vcache3.stats().ssd_corrupt_fallbacks, 1);
+    assert!(!ssd_path.exists());
+}
+
+#[tokio::test]
+async fn test_wave_b_per_request_cancel_continuous_batching_fairness_and_batch_kv_parity() {
+    // 1. `DecodeFairnessGate` debt accounting
+    let mut gate = rumlx_llm::DecodeFairnessGate::new(500.0, 0.5);
+    assert!(!gate.should_prefer_decode(true, true));
+    gate.record_prefill(100.0);
+    assert!(gate.prefill_debt_ms() > 0.0);
+    assert!(gate.should_prefer_decode(true, true));
+    gate.record_decode(120.0);
+    assert_eq!(gate.prefill_debt_ms(), 0.0);
+    assert!(!gate.should_prefer_decode(true, true));
+
+    // 2. `BatchQwen4Cache` (`BatchKvCache`) B=3 heterogeneous-length decode parity vs B=1!
+    let mut cfg = tiny_qwen4_config(64); // high budget so all 3 stay in dense BatchKvCache
+    cfg.text_config.vocab_size = 300;
+    cfg.text_config.bos_token_id = Some(256);
+    cfg.text_config.eos_token_id = Some(rumlx_llm::EosTokenId::Single(257));
+    cfg.eos_token_id = Some(rumlx_llm::EosTokenId::Single(257));
+
+    {
+        let _guard = mlx_lock();
+        rumlx_mlx::ops::random_seed(1010).unwrap();
+        let model = Qwen4Model::new_synthetic("batch-parity", cfg.clone(), true, false).unwrap();
+
+        let prompts: Vec<Vec<u32>> = vec![
+            vec![5, 6, 7, 8, 9, 10, 11, 12, 13, 14],
+            vec![20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33],
+            vec![40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58],
+        ];
+        let mut singles = Vec::new();
+        let mut cur_toks = Vec::new();
+        for p in &prompts {
+            let mut c = model.make_cache(None);
+            let out = model.forward_tokens_last_logits(p, &mut c, None).unwrap();
+            let t0 = ops::argmax_axis(&out.logits, -1, false).unwrap().item_u32().unwrap();
+            cur_toks.push(t0);
+            singles.push(c);
+        }
+
+        let mut batch_cache = rumlx_llm::BatchQwen4Cache::merge(singles.clone()).unwrap();
+        let mut batch_toks = cur_toks.clone();
+
+        // 5 batched steps for B=3, then filter_indices(&[0, 2]), then 3 more steps!
+        for step in 0..8 {
+            if step == 5 {
+                batch_cache.filter_indices(&[0, 2]).unwrap();
+                singles = vec![singles.remove(0), singles.remove(1)];
+                cur_toks = vec![cur_toks[0], cur_toks[2]];
+                batch_toks = vec![batch_toks[0], batch_toks[2]];
+            }
+            let b_out = model
+                .forward_tokens_batched(&batch_toks, &mut batch_cache, None)
+                .unwrap();
+            for i in 0..singles.len() {
+                let s_out = model
+                    .forward_tokens_last_logits(&[cur_toks[i]], &mut singles[i], None)
+                    .unwrap();
+                let b_row = b_out.logits.slice_axis(0, i as i32, i as i32 + 1).unwrap();
+                let diff = max_abs_diff(&s_out.logits, &b_row);
+                let next_t = ops::argmax_axis(&s_out.logits, -1, false).unwrap().item_u32().unwrap();
+                let batch_t = ops::argmax_axis(&b_row, -1, false).unwrap().item_u32().unwrap();
+                assert_eq!(
+                    batch_t, next_t,
+                    "BatchQwen4Cache step={step} row={i} argmax token mismatch (diff={diff:.3e})"
+                );
+                // M5 Max Metal GEMM (B=3) vs GEMV (B=1) accumulates ~1e-3/step across 4 recurrent layers
+                assert!(
+                    diff < 2e-2,
+                    "BatchQwen4Cache step={step} row={i} logits diff={diff}"
+                );
+                cur_toks[i] = next_t;
+                batch_toks[i] = next_t;
+            }
+        }
+    }
+
+    // 3. Concurrent continuous batching + per-request cancellation isolation in `LlmEngine`!
+    let tok_arc = build_synthetic_byte_tokenizer();
+    let exec = MlxGpuExecutor::spawn();
+    let cfg_e = cfg.clone();
+    let model_e = exec
+        .run(move || {
+            ops::random_seed(1010)?;
+            Qwen4Model::new_synthetic("batch-engine", cfg_e, true, false)
+        })
+        .unwrap();
+    let trace = Arc::new(TraceRegistry::new(model_e.graph_spec.clone()));
+    let base = Arc::new(WorkerServerState::new(synthetic_qwen4_entry(), trace));
+    let eff = LlmEffectiveParams {
+        mtp_enabled: false,
+        max_concurrent_requests: 4,
+        max_context: 128,
+        prefill_chunk_size: 16,
+        ..Default::default()
+    };
+
+    let engine = Arc::new(LlmEngine::new(
+        exec,
+        model_e,
+        Arc::clone(&tok_arc),
+        eff,
+        Arc::clone(&base),
+        4 * 1024 * 1024,
+    ));
+
+    let mk_req = |prompt: &str, max_toks: usize| ChatGenerationRequest {
+        messages: vec![ChatMessage::user(prompt)],
+        raw_images: Vec::new(),
+        tools: Vec::new(),
+        chat_options: ChatOptions {
+            enable_thinking: Some(false),
+            ..Default::default()
+        },
+        sampling: SamplingParams {
+            temperature: 0.0,
+            max_tokens: max_toks,
+            seed: Some(7),
+            stop_token_ids: vec![299],
+            ..Default::default()
+        },
+    };
+
+    // Baseline sequential outputs for prompts B and C
+    let collect = |mut rx: tokio::sync::mpsc::UnboundedReceiver<GenerationEvent>| async move {
+        let mut out = String::new();
+        let mut sum = None;
+        while let Some(ev) = rx.recv().await {
+            match ev {
+                GenerationEvent::Delta(d) => out.push_str(&d.content_delta),
+                GenerationEvent::Finished(s) => {
+                    sum = Some(s);
+                    break;
+                }
+                GenerationEvent::Error(e) => panic!("scheduler error: {e}"),
+            }
+        }
+        (out, sum.unwrap())
+    };
+
+    let rx_b_ref = engine.submit_chat(mk_req("short prompt beta", 10)).await.unwrap();
+    let (out_b_ref, _) = collect(rx_b_ref).await;
+    let rx_c_ref = engine.submit_chat(mk_req("another prompt gamma", 10)).await.unwrap();
+    let (out_c_ref, _) = collect(rx_c_ref).await;
+
+    // Submit Req A (long, will be cancelled), Req B, and Req C concurrently!
+    let rx_a = engine
+        .submit_chat_with_id(
+            "req-cancel-me".to_string(),
+            mk_req(&"long prompt ".repeat(12), 48),
+        )
+        .await
+        .unwrap();
+    assert!(engine.cancel_request("req-cancel-me"));
+
+    // Submitting Req B & Req C MUST NOT reset Req A's cancel flag!
+    let rx_b = engine
+        .submit_chat_with_id("req-keep-b".to_string(), mk_req("short prompt beta", 10))
+        .await
+        .unwrap();
+    let rx_c = engine
+        .submit_chat_with_id("req-keep-c".to_string(), mk_req("another prompt gamma", 10))
+        .await
+        .unwrap();
+
+    let ((_, sum_a), (out_b, sum_b), (out_c, sum_c)) =
+        tokio::join!(collect(rx_a), collect(rx_b), collect(rx_c));
+
+    assert_eq!(
+        sum_a.finish_reason, "cancelled",
+        "cancelled request must finish with 'cancelled'"
+    );
+    assert_eq!(sum_b.finish_reason, "length");
+    assert_eq!(sum_c.finish_reason, "length");
+    assert_eq!(out_b, out_b_ref, "concurrent batched Req B must match solo greedy 100%");
+    assert_eq!(out_c, out_c_ref, "concurrent batched Req C must match solo greedy 100%");
+
+    // Verify HTTP `POST /api/cancel/{request_id}` route cleanly returns JSON status
+    let router = build_llm_router(Arc::clone(&engine), Arc::clone(&base));
+    let cancel_resp = router
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/cancel/nonexistent-req-id")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cancel_resp.status(), StatusCode::OK);
+    let body_bytes = cancel_resp.into_body().collect().await.unwrap().to_bytes();
+    let v: Value = serde_json::from_slice(&body_bytes).unwrap();
+    assert_eq!(v["cancelled"], json!(false));
+    assert_eq!(v["request_id"], json!("nonexistent-req-id"));
+}
+
+#[test]
+fn test_wave_b_stop_sequence_zero_leak_and_tool_calling_full_parity() {
+    // 1. `StopSequenceMatcher` zero-leak truncation across split chunks
+    let mut matcher = rumlx_llm::StopSequenceMatcher::new(vec!["<END>".into(), "STOP!".into()]);
+    let mut emitted = String::new();
+    let mut stopped = false;
+    for piece in ["Hel", "lo ", "<E", "ND>", "LEAKED"] {
+        let (safe, hit) = matcher.push(piece);
+        emitted.push_str(&safe);
+        if hit {
+            stopped = true;
+            break;
+        }
+    }
+    emitted.push_str(&matcher.finish());
+    assert!(stopped);
+    assert_eq!(emitted, "Hello ", "stop sequence or trailing text leaked!");
+
+    // No-match long stream flushes completely without loss
+    let mut m_long = rumlx_llm::StopSequenceMatcher::new(vec!["XYZ123".into()]);
+    let mut acc = String::new();
+    for _ in 0..500 {
+        let (s, hit) = m_long.push("abcdefghij");
+        assert!(!hit);
+        acc.push_str(&s);
+    }
+    acc.push_str(&m_long.finish());
+    assert_eq!(acc.len(), 5000);
+
+    // 2. Multi-turn `tool_calls` chat template + `reorder_tool_results` (P1-13)
+    let encoder = rumlx_llm::Qwen4ChatEncoder::new();
+    let msgs = vec![
+        ChatMessage::user("check weather in Tokyo and Paris"),
+        ChatMessage::assistant_with_tool_calls(
+            "",
+            vec![
+                rumlx_llm::ChatToolCall {
+                    id: Some("call_1".into()),
+                    name: "get_weather".into(),
+                    arguments: json!({"city": "Tokyo"}),
+                },
+                rumlx_llm::ChatToolCall {
+                    id: Some("call_2".into()),
+                    name: "get_weather".into(),
+                    arguments: json!({"city": "Paris"}),
+                },
+            ],
+        ),
+        // Intentionally reversed order: call_2 BEFORE call_1!
+        ChatMessage::tool(Some("call_2".into()), "Paris: 18C"),
+        ChatMessage::tool(Some("call_1".into()), "Tokyo: 24C"),
+    ];
+    let (segs, _) = encoder
+        .encode_segments(&msgs, &[], &ChatOptions::default())
+        .unwrap();
+    let rendered: String = segs.iter().map(|s| s.text.as_str()).collect();
+    assert!(rendered.contains("<tool_call>\n<function=get_weather>\n<parameter=city>\nTokyo\n</parameter>\n</function>\n</tool_call>"));
+    assert!(rendered.contains("<function=get_weather>\n<parameter=city>\nParis\n</parameter>"));
+    let tokyo_resp_pos = rendered.find("Tokyo: 24C").expect("Tokyo tool result");
+    let paris_resp_pos = rendered.find("Paris: 18C").expect("Paris tool result");
+    assert!(
+        tokyo_resp_pos < paris_resp_pos,
+        "reorder_tool_results must place call_1 result before call_2 result"
+    );
+
+    // Anti-injection check: XML `<function=` body must have `allow_special == false`
+    assert!(
+        segs.iter()
+            .any(|s| s.text.contains("<function=get_weather>") && !s.allow_special),
+        "tool call body must be encoded with allow_special=false"
+    );
+
+    // 3. `StreamingResponseParser`: incremental drain, exit to Content, schema-guided typing,
+    //    Hermes JSON fallback, control-token-ID gating, and unclosed EOF flush!
+    let tools = vec![rumlx_llm::ToolDefinition {
+        name: "lookup".into(),
+        description: None,
+        parameters: Some(json!({
+            "type": "object",
+            "properties": {
+                "zip_code": { "type": "string" },
+                "limit": { "type": "integer" }
+            }
+        })),
+    }];
+    let mut parser = rumlx_llm::StreamingResponseParser::with_tools(false, tools.clone());
+    let stream_text = concat!(
+        "Before ",
+        "<tool_call><function=lookup><parameter=zip_code>01234</parameter><parameter=limit>5</parameter></function></tool_call>",
+        " Middle ",
+        r#"<tool_call>{"name":"hermes_fn","arguments":{"k":"v"}}</tool_call>"#,
+        " After!"
+    );
+    let mut content = String::new();
+    let mut calls = Vec::new();
+    for ch in stream_text.as_bytes().chunks(7) {
+        let d = parser.push(std::str::from_utf8(ch).unwrap());
+        content.push_str(&d.content_delta);
+        calls.extend(d.tool_calls);
+    }
+    let fin = parser.finish();
+    content.push_str(&fin.content_delta);
+    calls.extend(fin.tool_calls);
+
+    assert_eq!(content, "Before  Middle  After!");
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0].name, "lookup");
+    assert_eq!(
+        calls[0].arguments.get("zip_code"),
+        Some(&json!("01234")),
+        "schema type='string' must prevent coercing '01234' to integer!"
+    );
+    assert_eq!(calls[0].arguments.get("limit"), Some(&json!(5)));
+    assert_eq!(calls[1].name, "hermes_fn");
+    assert_eq!(calls[1].arguments.get("k"), Some(&json!("v")));
+
+    // Control-token-ID gating: literal `"<tool_call>"` in normal token ID 100 stays Content!
+    let mut id_parser = rumlx_llm::StreamingResponseParser::with_tools(false, tools);
+    let d1 = id_parser.push_token_text(Some(100), "print('<tool_call>')");
+    assert_eq!(d1.content_delta, "print('<tool_call>')");
+    assert!(d1.tool_calls.is_empty());
+
+    let d2 = id_parser.push_token_text(Some(rumlx_llm::tokenizer::TOOL_CALL_START_ID), "<tool_call>");
+    assert!(d2.content_delta.is_empty());
+    let _ = id_parser.push_token_text(Some(101), "<function=lookup><parameter=zip_code>999</parameter></function>");
+    let d3 = id_parser.push_token_text(Some(rumlx_llm::tokenizer::TOOL_CALL_END_ID), "</tool_call>");
+    assert_eq!(d3.tool_calls.len(), 1);
+    assert_eq!(d3.tool_calls[0].arguments.get("zip_code"), Some(&json!("999")));
+
+    // Unclosed `<tool_call>` at EOF flushes instead of silently dropping!
+    let mut unclosed = rumlx_llm::StreamingResponseParser::new(false);
+    let _ = unclosed.push("<tool_call>partial garbage without close");
+    let fl = unclosed.finish();
+    assert_eq!(fl.content_delta, "<tool_call>partial garbage without close");
 }

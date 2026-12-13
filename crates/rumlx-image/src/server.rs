@@ -152,6 +152,14 @@ pub struct ImageGenerationRequest {
     pub image_strength: Option<f32>,
     #[serde(default)]
     pub response_format: Option<String>,
+    #[serde(default)]
+    pub cfg_end: Option<f32>,
+    #[serde(default)]
+    pub step_cache_threshold: Option<f32>,
+    #[serde(default, alias = "teacache_ratio")]
+    pub step_cache_ratio: Option<f32>,
+    #[serde(default, alias = "transparent", alias = "rgba")]
+    pub output_rgba: Option<bool>,
 }
 
 /// Pluggable image generation backend mounted behind [`build_image_router`].
@@ -417,7 +425,38 @@ async fn images_generations_handler(
         );
     }
 
+    if let Some(cfg_end) = req.cfg_end
+        && (!cfg_end.is_finite() || cfg_end <= 0.0 || cfg_end > 1.0)
+    {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "cfg_end must be finite and within (0.0, 1.0]",
+        );
+    }
+
+    if let Some(threshold) = req.step_cache_threshold
+        && (!threshold.is_finite() || threshold < 0.0)
+    {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "step_cache_threshold must be finite and >= 0.0",
+        );
+    }
+
+    if let Some(ratio) = req.step_cache_ratio
+        && (!ratio.is_finite() || ratio <= 0.0 || ratio >= 1.0)
+    {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "step_cache_ratio must be finite and within (0.0, 1.0)",
+        );
+    }
+
     let guidance = req.guidance.unwrap_or(defaults.guidance);
+    let output_rgba = req.output_rgba.unwrap_or(false);
     let count = req.n.unwrap_or(1).clamp(1, 4);
 
     let image_bytes = match req.image_b64.as_deref() {
@@ -456,6 +495,10 @@ async fn images_generations_handler(
             guidance,
             image_bytes: image_bytes.clone(),
             image_strength: req.image_strength,
+            cfg_end: req.cfg_end,
+            step_cache_threshold: req.step_cache_threshold,
+            step_cache_ratio: req.step_cache_ratio,
+            output_rgba,
         };
 
         let (gen_result, returned_permit) = state

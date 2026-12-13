@@ -1,9 +1,67 @@
 use std::fs;
 use std::path::Path;
+use std::sync::OnceLock;
 
-use rumlx_mlx::{Dtype, MlxArray, MlxError};
+use rumlx_mlx::{CompiledFn, Dtype, MlxArray, MlxError};
 
 use crate::config::{ImageError, ModelIndexConfig, SchedulerConfig};
+
+/// Shape-polymorphic compiled Euler step (`@partial(mx.compile, shapeless=True)`):
+/// `inputs = [latents, noise_pred, dt_f32]` -> `[(latents_f32 + noise_f32 * dt).astype(latents.dtype())]`.
+static COMPILED_EULER_STEP: OnceLock<Result<CompiledFn, String>> = OnceLock::new();
+
+fn compiled_euler_step() -> Option<&'static CompiledFn> {
+    COMPILED_EULER_STEP
+        .get_or_init(|| {
+            CompiledFn::compile_shapeless(|inputs| {
+                let latents = &inputs[0];
+                let noise_pred = &inputs[1];
+                let dt_arr = &inputs[2];
+                let orig_dtype = latents.dtype();
+                let lat_f32 = if orig_dtype == Dtype::Float32 {
+                    latents.clone()
+                } else {
+                    latents.astype(Dtype::Float32)?
+                };
+                let noise_f32 = if noise_pred.dtype() == Dtype::Float32 {
+                    noise_pred.clone()
+                } else {
+                    noise_pred.astype(Dtype::Float32)?
+                };
+                let updated = lat_f32.add(&noise_f32.mul(dt_arr)?)?;
+                let out = if orig_dtype == Dtype::Float32 {
+                    updated
+                } else {
+                    updated.astype(orig_dtype)?
+                };
+                Ok(vec![out])
+            })
+            .map_err(|e| e.to_string())
+        })
+        .as_ref()
+        .ok()
+}
+
+/// Computes the number of leading active steps that run True CFG (`CfgEnd.cutoff`,
+/// `3rd/mflux/src/mflux/models/common/cfg_end/cfg_end.py:18-24`).
+///
+/// - `None` => all `num_steps` run CFG.
+/// - `Some(frac)` in `(0.0, 1.0]` => `max(1, round(frac * num_steps))` (clamped to `num_steps`).
+pub fn cfg_end_cutoff(num_steps: usize, cfg_end: Option<f32>) -> Result<usize, ImageError> {
+    let Some(frac) = cfg_end else {
+        return Ok(num_steps);
+    };
+    if !frac.is_finite() || frac <= 0.0 || frac > 1.0 {
+        return Err(ImageError::InvalidRequest(format!(
+            "cfg_end must be finite and within (0.0, 1.0], got {frac}"
+        )));
+    }
+    if num_steps == 0 {
+        return Ok(0);
+    }
+    let cutoff = ((frac as f64) * (num_steps as f64)).round() as usize;
+    Ok(cutoff.max(1).min(num_steps))
+}
 
 /// Canonical 8-node Turbo sigma schedule shipped in `Qwen-Image-2.1-Turbo/model_index.json`
 /// (`3rd/mflux/src/mflux/models/qwen21/model/qwen21_scheduler.py:94`).
@@ -72,6 +130,9 @@ impl FlowMatchEulerDiscreteScheduler {
         }
 
         // Base (non-Turbo) Qwen-Image-2.1 linear flow-matching schedule with optional time shift.
+        // Matches `3rd/mflux/.../linear_scheduler.py:47-52` and Diffusers: linear extrapolation
+        // `mu = m * seq + b` WITHOUT clamping to `[base_shift, max_shift]` so >1448^2 resolutions
+        // (e.g. 2048x2048, seq=16384) follow the exact upstream sigma curve.
         let mut sigmas = Vec::with_capacity(steps + 1);
         let mu = if config.use_dynamic_shifting {
             let seq = image_seq_len.unwrap_or(config.base_image_seq_len) as f32;
@@ -79,7 +140,7 @@ impl FlowMatchEulerDiscreteScheduler {
             let x2 = config.max_image_seq_len as f32;
             let m = (config.max_shift - config.base_shift) / (x2 - x1).max(1.0);
             let b = config.base_shift - m * x1;
-            Some((m * seq + b).clamp(config.base_shift, config.max_shift))
+            Some(m * seq + b)
         } else {
             None
         };
@@ -179,8 +240,23 @@ impl FlowMatchEulerDiscreteScheduler {
     }
 
     /// First-order Euler flow-matching update in float32, cast back to `latents.dtype()`
-    /// (`qwen21_scheduler.py:169-172`).
+    /// (`qwen21_scheduler.py:169-172`), fused via `CompiledFn::compile_shapeless`.
     pub fn step(
+        &self,
+        noise_pred: &MlxArray,
+        step_idx: usize,
+        latents: &MlxArray,
+    ) -> Result<MlxArray, MlxError> {
+        let dt = self.sigmas[step_idx + 1] - self.sigmas[step_idx];
+        let dt_arr = MlxArray::from_f32(dt);
+        if let Some(compiled) = compiled_euler_step() {
+            return compiled.call_one(&[latents, noise_pred, &dt_arr]);
+        }
+        self.step_uncompiled(noise_pred, step_idx, latents)
+    }
+
+    /// Reference eager (uncompiled) Euler flow-matching update.
+    pub fn step_uncompiled(
         &self,
         noise_pred: &MlxArray,
         step_idx: usize,

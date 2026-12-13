@@ -17,6 +17,9 @@ pub const SUPPORTED_LANGUAGES: &[&str] = &[
 /// Supported transcript normalization modes.
 pub const SUPPORTED_TRANSCRIPT_MODES: &[&str] = &["verbatim", "clean"];
 
+/// Default transcript normalization mode matching `cohere_asr_v2.py` and `processor_config.json`.
+pub const DEFAULT_TRANSCRIPT_MODE: &str = "verbatim";
+
 /// Admitted runtime workspace budget for Cohere ASR v2 (covers 35s Mel + 48-layer Conformer +
 /// 8-layer Decoder KV + alignment heads + bounded decoded audio buffer).
 pub const ASR_RUNTIME_WORKSPACE_BYTES: u64 = 420 * MIB;
@@ -558,6 +561,7 @@ pub struct ProcessorSettings {
     pub word_boundary_window_frames: usize,
     pub word_boundary_penalty: f64,
     pub word_boundary_min_duration_frames: usize,
+    pub default_transcript_mode: String,
 }
 
 impl Default for ProcessorSettings {
@@ -576,6 +580,7 @@ impl Default for ProcessorSettings {
             word_boundary_window_frames: 48,
             word_boundary_penalty: 0.05,
             word_boundary_min_duration_frames: 6,
+            default_transcript_mode: DEFAULT_TRANSCRIPT_MODE.to_string(),
         }
     }
 }
@@ -634,6 +639,17 @@ impl ProcessorSettings {
             .and_then(|x| x.as_u64())
         {
             settings.word_boundary_min_duration_frames = v as usize;
+        }
+        if let Some(mode) = root
+            .get("prompt_slots")
+            .and_then(|s| s.get("transcript_mode"))
+            .and_then(|t| t.get("default"))
+            .and_then(|x| x.as_str())
+        {
+            let norm = mode.trim().to_ascii_lowercase();
+            if SUPPORTED_TRANSCRIPT_MODES.contains(&norm.as_str()) {
+                settings.default_transcript_mode = norm;
+            }
         }
         settings
     }

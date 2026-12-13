@@ -109,19 +109,27 @@ pub fn validate_text(text: &str, location: &str) -> Result<(), TtsError> {
     Ok(())
 }
 
-/// Ensures `text` starts (after leading Unicode whitespace) with a speaker tag; defaults to speaker 0.
-pub fn with_speaker_tag(text: &str) -> String {
+/// Ensures `text` starts (after leading Unicode whitespace) with a speaker tag;
+/// prepends `default_speaker_tag` (canonicalized, defaulting to `<|speaker:0|>`) when absent.
+pub fn with_speaker_tag_for(text: &str, default_speaker_tag: &str) -> String {
     let stripped = lstrip_unicode_whitespace(text);
     if match_speaker_tag_prefix(stripped).is_some() {
         text.to_string()
     } else {
-        format!("<|speaker:0|> {text}")
+        let tag = primary_speaker_tag(Some(default_speaker_tag));
+        format!("{tag} {text}")
     }
 }
 
-/// Normalizes a reference transcript so its speaker tag immediately follows `"Text: "`.
-pub fn reference_transcript(text: &str) -> String {
-    let tagged = with_speaker_tag(text);
+/// Ensures `text` starts (after leading Unicode whitespace) with a speaker tag; defaults to speaker 0.
+pub fn with_speaker_tag(text: &str) -> String {
+    with_speaker_tag_for(text, "<|speaker:0|>")
+}
+
+/// Normalizes a reference transcript so its speaker tag immediately follows `"Text: "`,
+/// defaulting to `default_speaker_tag` when the transcript does not carry an inline speaker tag.
+pub fn reference_transcript_for(text: &str, default_speaker_tag: &str) -> String {
+    let tagged = with_speaker_tag_for(text, default_speaker_tag);
     let body = lstrip_unicode_whitespace(&tagged);
     let leading_len = tagged.len() - body.len();
     let leading = &tagged[..leading_len];
@@ -130,6 +138,11 @@ pub fn reference_transcript(text: &str) -> String {
     } else {
         tagged
     }
+}
+
+/// Normalizes a reference transcript so its speaker tag immediately follows `"Text: "`.
+pub fn reference_transcript(text: &str) -> String {
+    reference_transcript_for(text, "<|speaker:0|>")
 }
 
 /// Replaces each Unicode whitespace run containing a line break with a single space
@@ -342,16 +355,27 @@ fn find_speaker_tags(text: &str) -> Vec<(usize, usize, String)> {
     out
 }
 
-/// Splits long input into generation chunks in order, preserving speaker tags across splits.
-pub fn split_text(text: &str, limit: usize, max_speakers: usize) -> Vec<String> {
+/// Splits long input into generation chunks in order, preserving speaker tags across splits
+/// and assigning `default_speaker_tag` to any untagged leading segment.
+pub fn split_text_for_speaker(
+    text: &str,
+    limit: usize,
+    max_speakers: usize,
+    default_speaker_tag: &str,
+) -> Vec<String> {
     let flat = flatten_lines(text);
     let tags = find_speaker_tags(&flat);
     if tags.is_empty() {
         return split_by_length(&flat, limit);
     }
 
+    let canonical_default = primary_speaker_tag(Some(default_speaker_tag));
+    let default_id = match_speaker_tag_prefix(&canonical_default)
+        .map(|(digits, _)| digits.to_string())
+        .unwrap_or_else(|| "0".to_string());
+
     let mut turns: Vec<(String, &str)> = Vec::new();
-    turns.push(("0".to_string(), &flat[..tags[0].0]));
+    turns.push((default_id, &flat[..tags[0].0]));
     for i in 0..tags.len() {
         let body_start = tags[i].1;
         let body_end = if i + 1 < tags.len() {
@@ -392,23 +416,74 @@ pub fn split_text(text: &str, limit: usize, max_speakers: usize) -> Vec<String> 
     chunks.into_iter().map(|c| c.join("\n")).collect()
 }
 
-/// Extracts the leading speaker tag string (or `<|speaker:0|>` default) for cache-key normalization.
-pub fn primary_speaker_tag(text_or_tag: Option<&str>) -> String {
-    match text_or_tag {
-        Some(raw) => {
-            let trimmed = strip_unicode_whitespace(raw);
-            if trimmed.is_empty() {
-                "<|speaker:0|>".to_string()
-            } else if let Some((_, len)) = match_speaker_tag_prefix(trimmed) {
-                trimmed[..len].to_string()
-            } else if let Ok(n) = trimmed.parse::<usize>()
-                && n <= MAX_SPEAKER_ID
-            {
-                format!("<|speaker:{n}|>")
-            } else {
-                trimmed.to_string()
-            }
-        }
-        None => "<|speaker:0|>".to_string(),
+/// Splits long input into generation chunks in order, preserving speaker tags across splits.
+pub fn split_text(text: &str, limit: usize, max_speakers: usize) -> Vec<String> {
+    split_text_for_speaker(text, limit, max_speakers, "<|speaker:0|>")
+}
+
+fn parse_speaker_index(digits: &str) -> Option<usize> {
+    let n = digits.parse::<usize>().ok()?;
+    if digits == n.to_string() && n <= MAX_SPEAKER_ID {
+        Some(n)
+    } else {
+        None
     }
+}
+
+/// Validates and canonicalizes an optional caller-supplied `speaker_tag`/`voice` into
+/// `<|speaker:N|>` (`0 <= N <= 15`).
+///
+/// - `None` or empty/whitespace maps to `<|speaker:0|>`.
+/// - Explicit `"<|speaker:N|>"`, `"N"`, `"speaker:N"`, or `"speaker_N"` (`0..=15`) maps to
+///   `"<|speaker:N|>"`.
+/// - Malformed `<|speaker:...` tags (e.g. out-of-range `<|speaker:99|>`) or structural prompt
+///   tokens are rejected with [`TtsError::InvalidRequest`].
+/// - Generic OpenAI compatibility voice aliases (e.g. `"alloy"`) normalize to `"<|speaker:0|>"`
+///   so they neither corrupt prompt text nor trigger spurious voice-cache misses.
+pub fn validate_speaker_tag(text_or_tag: Option<&str>) -> Result<String, TtsError> {
+    let Some(raw) = text_or_tag else {
+        return Ok("<|speaker:0|>".to_string());
+    };
+    let trimmed = strip_unicode_whitespace(raw);
+    if trimmed.is_empty() {
+        return Ok("<|speaker:0|>".to_string());
+    }
+    for &token in STRUCTURAL_TOKENS {
+        if trimmed.contains(token) {
+            return Err(TtsError::InvalidRequest(format!(
+                "speaker_tag: must not contain structural token {token}"
+            )));
+        }
+    }
+    if trimmed.contains("<|speaker") {
+        if let Some((digits, len)) = match_speaker_tag_prefix(trimmed)
+            && len == trimmed.len()
+            && let Some(n) = parse_speaker_index(digits)
+        {
+            return Ok(format!("<|speaker:{n}|>"));
+        }
+        return Err(TtsError::InvalidRequest(format!(
+            "speaker_tag: speaker tags run from <|speaker:0|> to <|speaker:{MAX_SPEAKER_ID}|>"
+        )));
+    }
+    if let Some(n) = parse_speaker_index(trimmed) {
+        return Ok(format!("<|speaker:{n}|>"));
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(rest) = lower
+        .strip_prefix("speaker:")
+        .or_else(|| lower.strip_prefix("speaker_"))
+        && let Some(n) = parse_speaker_index(rest)
+    {
+        return Ok(format!("<|speaker:{n}|>"));
+    }
+    // Generic OpenAI voice names (e.g. "alloy", "nova") do not correspond to Drama 3 speaker
+    // slots; normalize them to `<|speaker:0|>` so cache keys and prompt frames stay aligned.
+    Ok("<|speaker:0|>".to_string())
+}
+
+/// Extracts the canonical `<|speaker:N|>` tag (defaulting to `<|speaker:0|>`) for prompt
+/// construction and cache-key normalization.
+pub fn primary_speaker_tag(text_or_tag: Option<&str>) -> String {
+    validate_speaker_tag(text_or_tag).unwrap_or_else(|_| "<|speaker:0|>".to_string())
 }

@@ -14,17 +14,52 @@
 
 use std::collections::HashMap;
 use std::fs::File;
+use std::hash::{Hash, Hasher};
+#[cfg(unix)]
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::thread::JoinHandle;
 
 use memmap2::Mmap;
+use parking_lot::Mutex;
 use rumlx_mlx::{
-    Dtype, Linear, MaybeQuantizedLinear, MlxArray, MlxError, QuantMode, RmsNorm, RmsNormConfig,
-    SafetensorsLoader, normalize_conv1d_weight, ops,
+    CompiledFn, Dtype, Linear, MaybeQuantizedLinear, MlxArray, MlxError, QuantMode, RmsNorm,
+    RmsNormConfig, SafetensorsLoader, normalize_conv1d_weight, ops,
 };
 use safetensors::SafeTensors;
 
 use crate::config::{Qwen4TextConfig, ResolvedPleMode};
+
+/// Maximum byte gap between sorted SSD PLE row offsets merged into a single `pread` call (64 KiB).
+const PLE_PREAD_MAX_GAP: usize = 64 * 1024;
+/// Maximum byte span of a single coalesced `pread` call (4 MiB).
+const PLE_PREAD_MAX_SPAN: usize = 4 * 1024 * 1024;
+/// Maximum number of concurrent NVMe `pread` worker threads during SSD PLE gather.
+const PLE_PREAD_MAX_THREADS: usize = 8;
+
+fn compiled_ple_signed_sqrt_gate_fn() -> Result<&'static CompiledFn, MlxError> {
+    static FN: std::sync::OnceLock<Result<CompiledFn, String>> = std::sync::OnceLock::new();
+    let res = FN.get_or_init(|| {
+        CompiledFn::compile_shapeless(|inputs| {
+            // inputs[0]: keys [B, L, HC, H], inputs[1]: queries [B, L, HC, H],
+            // inputs[2]: values [B, L, 1, H], inputs[3]: inv_sqrt_h scalar (F32)
+            let orig_dtype = inputs[2].dtype();
+            let k_f32 = inputs[0].astype(Dtype::Float32)?;
+            let q_f32 = inputs[1].astype(Dtype::Float32)?;
+            let gate_raw = k_f32.mul(&q_f32)?.sum_axis(-1, true)?.mul(&inputs[3])?;
+            let gate_mag = ops::sqrt(&ops::maximum(
+                &gate_raw.abs()?,
+                &MlxArray::from_f32(1e-6),
+            )?)?;
+            let gate = ops::sign(&gate_raw)?.mul(&gate_mag)?;
+            let gate_sig = ops::sigmoid(&gate)?.astype(orig_dtype)?;
+            Ok(vec![gate_sig.mul(&inputs[2])?])
+        })
+        .map_err(|e| e.to_string())
+    });
+    res.as_ref().map_err(|msg| MlxError::CApi(msg.clone()))
+}
 
 // ============================================================================
 // Deterministic SplitMix64 Multipliers & Prime Table Layout
@@ -554,15 +589,16 @@ impl InRamShardedEmbedding {
     }
 }
 
+#[derive(Debug, Clone)]
 struct TensorSliceMeta {
     dtype: Dtype,
     shape: Vec<usize>,
     byte_start: usize,
-    byte_end: usize,
 }
 
 struct MappedSafetensorFile {
     _path: PathBuf,
+    file: File,
     mmap: Mmap,
     tensors: HashMap<String, TensorSliceMeta>,
 }
@@ -593,49 +629,18 @@ impl MappedSafetensorFile {
                     dtype,
                     shape: info.shape.clone(),
                     byte_start: data_base + info.data_offsets.0,
-                    byte_end: data_base + info.data_offsets.1,
                 },
             );
         }
         Ok(Self {
             _path: path.to_path_buf(),
+            file,
             mmap,
             tensors,
         })
     }
 
-    fn advise_rows(&self, key: &str, local_rows: &[usize]) {
-        let Some(meta) = self.tensors.get(key) else {
-            return;
-        };
-        if meta.shape.len() != 2 || meta.shape[0] == 0 {
-            return;
-        }
-        let row_bytes = (meta.byte_end - meta.byte_start) / meta.shape[0];
-        if row_bytes == 0 {
-            return;
-        }
-        #[cfg(unix)]
-        {
-            let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as usize;
-            for &r in local_rows {
-                let off = meta.byte_start + r * row_bytes;
-                let page_off = (off / page_size) * page_size;
-                let end = (off + row_bytes).min(self.mmap.len());
-                if page_off < end {
-                    unsafe {
-                        let _ = libc::madvise(
-                            self.mmap.as_ptr().add(page_off) as *mut libc::c_void,
-                            end - page_off,
-                            libc::MADV_WILLNEED,
-                        );
-                    }
-                }
-            }
-        }
-    }
-
-    fn gather_rows(&self, key: &str, local_rows: &[usize]) -> Result<MlxArray, MlxError> {
+    fn tensor_row_layout(&self, key: &str) -> Result<(Dtype, usize, usize, usize), MlxError> {
         let meta = self
             .tensors
             .get(key)
@@ -649,18 +654,104 @@ impl MappedSafetensorFile {
         let rows_total = meta.shape[0];
         let cols = meta.shape[1];
         let row_bytes = cols * meta.dtype.item_size();
-        let mut buf = vec![0u8; local_rows.len() * row_bytes];
-        for (i, &r) in local_rows.iter().enumerate() {
+        Ok((meta.dtype, rows_total, cols, row_bytes))
+    }
+
+    /// Reads a sorted list of `(file_byte_offset, dst_slot)` requests from `self.file`
+    /// using coalesced `pread` (`FileExt::read_exact_at`, merging runs with gap <= 64 KiB)
+    /// into `dst_buf` (`dst_slot * row_bytes`), minimizing random NVMe IOPS without
+    /// mmap page-fault storms.
+    fn pread_coalesced_rows(
+        &self,
+        reqs: &mut [(usize, usize)],
+        row_bytes: usize,
+        dst_buf: &mut [u8],
+    ) -> Result<(), MlxError> {
+        if reqs.is_empty() || row_bytes == 0 {
+            return Ok(());
+        }
+        reqs.sort_unstable_by_key(|&(off, _)| off);
+
+        let mut scratch = Vec::new();
+        let mut i = 0usize;
+        while i < reqs.len() {
+            let run_start_off = reqs[i].0;
+            let mut run_end_off = run_start_off + row_bytes;
+            let mut j = i + 1;
+            while j < reqs.len() {
+                let next_off = reqs[j].0;
+                let next_end = next_off + row_bytes;
+                let gap = next_off.saturating_sub(run_end_off);
+                let span = next_end.saturating_sub(run_start_off);
+                if gap <= PLE_PREAD_MAX_GAP && span <= PLE_PREAD_MAX_SPAN {
+                    run_end_off = run_end_off.max(next_end);
+                    j += 1;
+                } else {
+                    break;
+                }
+            }
+
+            let span = run_end_off - run_start_off;
+            if j == i + 1 {
+                // Single-row read directly into destination slice (zero scratch copy!)
+                let dst_off = reqs[i].1 * row_bytes;
+                let dst_slice = &mut dst_buf[dst_off..dst_off + row_bytes];
+                self.read_exact_range(run_start_off, dst_slice)?;
+            } else {
+                scratch.resize(span, 0);
+                self.read_exact_range(run_start_off, &mut scratch)?;
+                for &(off, dst_slot) in &reqs[i..j] {
+                    let rel = off - run_start_off;
+                    let dst_off = dst_slot * row_bytes;
+                    dst_buf[dst_off..dst_off + row_bytes]
+                        .copy_from_slice(&scratch[rel..rel + row_bytes]);
+                }
+            }
+            i = j;
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn read_exact_range(&self, offset: usize, dst: &mut [u8]) -> Result<(), MlxError> {
+        let end = offset + dst.len();
+        if end > self.mmap.len() {
+            return Err(MlxError::InvalidArg(format!(
+                "SSD PLE read [{offset}..{end}) exceeds file len {}",
+                self.mmap.len()
+            )));
+        }
+        #[cfg(unix)]
+        {
+            self.file.read_exact_at(dst, offset as u64)?;
+            Ok(())
+        }
+        #[cfg(not(unix))]
+        {
+            dst.copy_from_slice(&self.mmap[offset..end]);
+            Ok(())
+        }
+    }
+
+    fn gather_rows_bytes(
+        &self,
+        key: &str,
+        local_rows: &[usize],
+    ) -> Result<(Vec<u8>, usize, Dtype), MlxError> {
+        let (dtype, rows_total, cols, row_bytes) = self.tensor_row_layout(key)?;
+        let meta = &self.tensors[key];
+        let mut reqs = Vec::with_capacity(local_rows.len());
+        for (slot, &r) in local_rows.iter().enumerate() {
             if r >= rows_total {
                 return Err(MlxError::InvalidArg(format!(
                     "SSD PLE row {r} out of bounds for {key} ({rows_total})"
                 )));
             }
-            let src_start = meta.byte_start + r * row_bytes;
-            let src_end = src_start + row_bytes;
-            buf[i * row_bytes..(i + 1) * row_bytes].copy_from_slice(&self.mmap[src_start..src_end]);
+            reqs.push((meta.byte_start + r * row_bytes, slot));
         }
-        MlxArray::from_raw_bytes(&buf, &[local_rows.len() as i32, cols as i32], meta.dtype)
+        let mut buf = vec![0u8; local_rows.len() * row_bytes];
+        self.pread_coalesced_rows(&mut reqs, row_bytes, &mut buf)?;
+        Ok((buf, cols, dtype))
     }
 }
 
@@ -682,19 +773,381 @@ struct SsdQuantSpec {
     mode: QuantMode,
 }
 
-/// Zero-load SSD-backed sharded n-gram embedding table (keeps 16.7 GiB PLE shards on SSD).
-pub struct SsdShardedEmbedding {
+/// Pure-host pre-gathered SSD PLE payload (created on either the GPU thread or a
+/// background lookahead prefetch thread with ZERO Metal calls).
+struct GatheredSsdRows {
+    /// Mapping from caller position -> unique row index in `[0..unique_count)`.
+    inverse_pos: Vec<i32>,
+    payload: GatheredSsdPayload,
+}
+
+enum GatheredSsdPayload {
+    /// Fast path: all touched shards share one uniform quantized layout ->
+    /// ONLY 3 GPU uploads + 1 single `ops::dequantize`!
+    UniformQuantized {
+        unique_count: usize,
+        w_bytes: Vec<u8>,
+        w_cols: usize,
+        w_dtype: Dtype,
+        s_bytes: Vec<u8>,
+        s_cols: usize,
+        s_dtype: Dtype,
+        b_bytes: Option<(Vec<u8>, usize, Dtype)>,
+        bits: i32,
+        group_size: i32,
+        mode: QuantMode,
+    },
+    /// General path for dense or mixed-quantization shards.
+    PerShard(Vec<GatheredSsdShard>),
+}
+
+struct GatheredSsdShard {
+    rows: usize,
+    w_bytes: Vec<u8>,
+    w_cols: usize,
+    w_dtype: Dtype,
+    quant: Option<GatheredSsdShardQuant>,
+}
+
+struct GatheredSsdShardQuant {
+    s_bytes: Vec<u8>,
+    s_cols: usize,
+    s_dtype: Dtype,
+    b_bytes: Option<(Vec<u8>, usize, Dtype)>,
+    bits: i32,
+    group_size: i32,
+    mode: QuantMode,
+}
+
+struct PrefetchJob {
+    indices: Vec<i64>,
+    hash: u64,
+    handle: JoinHandle<Result<GatheredSsdRows, MlxError>>,
+}
+
+struct SsdSharedState {
     shard_specs: Vec<SsdShardSpec>,
     shard_offsets: Vec<usize>,
     mmaps: HashMap<PathBuf, Arc<MappedSafetensorFile>>,
+}
+
+fn hash_indices(indices: &[i64]) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    indices.hash(&mut h);
+    h.finish()
+}
+
+impl SsdSharedState {
+    fn total_rows(&self) -> usize {
+        *self.shard_offsets.last().unwrap()
+    }
+
+    /// Deduplicates requested row indices, sorts offsets per file, coalesces `pread`
+    /// runs within 64 KiB across parallel I/O threads, and aggregates uniform quantized
+    /// shards into 1 contiguous host buffer.
+    fn gather_host_rows(&self, indices: &[i64]) -> Result<GatheredSsdRows, MlxError> {
+        let total = self.total_rows() as i64;
+        // 1. Deduplicate global rows while preserving exact output mapping
+        let mut unique_map: HashMap<usize, usize> = HashMap::with_capacity(indices.len());
+        let mut unique_rows: Vec<(usize, usize)> = Vec::with_capacity(indices.len()); // (sid, local_row)
+        let mut inverse_pos = Vec::with_capacity(indices.len());
+
+        for &row in indices {
+            if row < 0 || row >= total {
+                return Err(MlxError::InvalidArg(format!(
+                    "SSD PLE row index {row} out of range [0, {total})"
+                )));
+            }
+            let r_usize = row as usize;
+            let u_idx = match unique_map.get(&r_usize) {
+                Some(&idx) => idx,
+                None => {
+                    let idx = unique_rows.len();
+                    let sid = find_shard(&self.shard_offsets, r_usize);
+                    let local_row = r_usize - self.shard_offsets[sid];
+                    unique_rows.push((sid, local_row));
+                    unique_map.insert(r_usize, idx);
+                    idx
+                }
+            };
+            inverse_pos.push(u_idx as i32);
+        }
+
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        struct UniformQuantFmt {
+            bits: i32,
+            group_size: i32,
+            mode: QuantMode,
+            has_biases: bool,
+            w_cols: usize,
+            w_dtype: Dtype,
+            s_cols: usize,
+            s_dtype: Dtype,
+            b_layout: Option<(usize, Dtype)>,
+        }
+
+        // Check if every touched shard shares one uniform quantized format (true for all 128 Qwen4 PLE shards!)
+        let uniform_fmt: Option<UniformQuantFmt> = {
+            let mut fmt = None;
+            let mut ok = !unique_rows.is_empty();
+            for &(sid, _) in &unique_rows {
+                let spec = &self.shard_specs[sid];
+                let Some(q) = &spec.quant else {
+                    ok = false;
+                    break;
+                };
+                let (w_dt, _, w_cols, _) =
+                    self.mmaps[&spec.weight_file].tensor_row_layout(&spec.weight_key)?;
+                let (s_dt, _, s_cols, _) =
+                    self.mmaps[&q.scales_file].tensor_row_layout(&q.scales_key)?;
+                let b_layout = match (&q.biases_file, &q.biases_key) {
+                    (Some(bf), Some(bk)) => {
+                        let (b_dt, _, b_cols, _) = self.mmaps[bf].tensor_row_layout(bk)?;
+                        Some((b_cols, b_dt))
+                    }
+                    _ => None,
+                };
+                let cur = UniformQuantFmt {
+                    bits: q.bits,
+                    group_size: q.group_size,
+                    mode: q.mode,
+                    has_biases: b_layout.is_some(),
+                    w_cols,
+                    w_dtype: w_dt,
+                    s_cols,
+                    s_dtype: s_dt,
+                    b_layout,
+                };
+                match fmt {
+                    None => fmt = Some(cur),
+                    Some(prev) if prev == cur => {}
+                    Some(_) => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if ok { fmt } else { None }
+        };
+
+        if let Some(UniformQuantFmt {
+            bits,
+            group_size,
+            mode,
+            has_biases,
+            w_cols,
+            w_dtype,
+            s_cols,
+            s_dtype,
+            b_layout,
+        }) = uniform_fmt
+        {
+            let unique_count = unique_rows.len();
+            let w_row_bytes = w_cols * w_dtype.item_size();
+            let s_row_bytes = s_cols * s_dtype.item_size();
+            let b_row_bytes = b_layout.map(|(bc, bdt)| bc * bdt.item_size()).unwrap_or(0);
+
+            // Group read requests by physical file so coalesced `pread` merges across shards in the same file!
+            let mut w_by_file: HashMap<&PathBuf, Vec<(usize, usize)>> = HashMap::new();
+            let mut s_by_file: HashMap<&PathBuf, Vec<(usize, usize)>> = HashMap::new();
+            let mut b_by_file: HashMap<&PathBuf, Vec<(usize, usize)>> = HashMap::new();
+
+            for (slot, &(sid, local_row)) in unique_rows.iter().enumerate() {
+                let spec = &self.shard_specs[sid];
+                let w_meta = &self.mmaps[&spec.weight_file].tensors[&spec.weight_key];
+                w_by_file
+                    .entry(&spec.weight_file)
+                    .or_default()
+                    .push((w_meta.byte_start + local_row * w_row_bytes, slot));
+
+                let q = spec.quant.as_ref().unwrap();
+                let s_meta = &self.mmaps[&q.scales_file].tensors[&q.scales_key];
+                s_by_file
+                    .entry(&q.scales_file)
+                    .or_default()
+                    .push((s_meta.byte_start + local_row * s_row_bytes, slot));
+
+                if has_biases
+                    && let (Some(bf), Some(bk)) = (&q.biases_file, &q.biases_key)
+                {
+                    let b_meta = &self.mmaps[bf].tensors[bk];
+                    b_by_file
+                        .entry(bf)
+                        .or_default()
+                        .push((b_meta.byte_start + local_row * b_row_bytes, slot));
+                }
+            }
+
+            let mut w_bytes = vec![0u8; unique_count * w_row_bytes];
+            let mut s_bytes = vec![0u8; unique_count * s_row_bytes];
+            let mut b_bytes = if has_biases {
+                Some(vec![0u8; unique_count * b_row_bytes])
+            } else {
+                None
+            };
+
+            // Execute coalesced `pread` across files (parallelized when multiple files are touched).
+            let read_file_map = |by_file: HashMap<&PathBuf, Vec<(usize, usize)>>,
+                                 row_b: usize,
+                                 out: &mut [u8]|
+             -> Result<(), MlxError> {
+                if by_file.len() <= 1 || unique_count < 32 {
+                    for (path, mut reqs) in by_file {
+                        self.mmaps[path].pread_coalesced_rows(&mut reqs, row_b, out)?;
+                    }
+                    return Ok(());
+                }
+                type FileReadTask<'a> = (&'a Arc<MappedSafetensorFile>, Vec<(usize, usize)>);
+                type WorkerRows = Result<Vec<(usize, Vec<u8>)>, MlxError>;
+                let tasks: Vec<FileReadTask<'_>> = by_file
+                    .into_iter()
+                    .map(|(p, reqs)| (&self.mmaps[p], reqs))
+                    .collect();
+                let n_workers = tasks.len().min(PLE_PREAD_MAX_THREADS);
+                let chunk_sz = tasks.len().div_ceil(n_workers);
+                let mut gathered: Vec<WorkerRows> = Vec::with_capacity(n_workers);
+                std::thread::scope(|s| {
+                    let mut handles = Vec::with_capacity(n_workers);
+                    for group in tasks.chunks(chunk_sz) {
+                        handles.push(s.spawn(move || -> Result<Vec<(usize, Vec<u8>)>, MlxError> {
+                            let mut local_out = Vec::new();
+                            for (mf, reqs_ref) in group {
+                                let mut local_reqs: Vec<(usize, usize)> = reqs_ref
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(idx, &(off, _))| (off, idx))
+                                    .collect();
+                                let mut tmp = vec![0u8; reqs_ref.len() * row_b];
+                                mf.pread_coalesced_rows(&mut local_reqs, row_b, &mut tmp)?;
+                                for (idx, &(_, orig_slot)) in reqs_ref.iter().enumerate() {
+                                    local_out.push((
+                                        orig_slot,
+                                        tmp[idx * row_b..(idx + 1) * row_b].to_vec(),
+                                    ));
+                                }
+                            }
+                            Ok(local_out)
+                        }));
+                    }
+                    for h in handles {
+                        gathered.push(h.join().unwrap_or_else(|_| {
+                            Err(MlxError::CApi("SSD PLE pread worker panicked".into()))
+                        }));
+                    }
+                });
+                for res in gathered {
+                    for (slot, row_data) in res? {
+                        out[slot * row_b..(slot + 1) * row_b].copy_from_slice(&row_data);
+                    }
+                }
+                Ok(())
+            };
+
+            read_file_map(w_by_file, w_row_bytes, &mut w_bytes)?;
+            read_file_map(s_by_file, s_row_bytes, &mut s_bytes)?;
+            if let Some(ref mut bb) = b_bytes {
+                read_file_map(b_by_file, b_row_bytes, bb)?;
+            }
+
+            let b_opt = b_bytes
+                .zip(b_layout)
+                .map(|(buf, (b_cols, b_dtype))| (buf, b_cols, b_dtype));
+
+            return Ok(GatheredSsdRows {
+                inverse_pos,
+                payload: GatheredSsdPayload::UniformQuantized {
+                    unique_count,
+                    w_bytes,
+                    w_cols,
+                    w_dtype,
+                    s_bytes,
+                    s_cols,
+                    s_dtype,
+                    b_bytes: b_opt,
+                    bits,
+                    group_size,
+                    mode,
+                },
+            });
+        }
+
+        // General path: group unique rows by shard (handles dense or heterogeneous shards)
+        let mut by_shard: HashMap<usize, (Vec<usize>, Vec<usize>)> = HashMap::new();
+        for (u_idx, &(sid, local_row)) in unique_rows.iter().enumerate() {
+            let entry = by_shard.entry(sid).or_default();
+            entry.0.push(u_idx);
+            entry.1.push(local_row);
+        }
+        let mut touched: Vec<usize> = by_shard.keys().copied().collect();
+        touched.sort_unstable();
+
+        let mut u_to_flat = vec![0i32; unique_rows.len()];
+        let mut running = 0i32;
+        let mut shard_payloads = Vec::with_capacity(touched.len());
+
+        for &sid in &touched {
+            let (u_indices, local_rows) = &by_shard[&sid];
+            let spec = &self.shard_specs[sid];
+            let (w_bytes, w_cols, w_dtype) =
+                self.mmaps[&spec.weight_file].gather_rows_bytes(&spec.weight_key, local_rows)?;
+            let quant = if let Some(q) = &spec.quant {
+                let (s_bytes, s_cols, s_dtype) =
+                    self.mmaps[&q.scales_file].gather_rows_bytes(&q.scales_key, local_rows)?;
+                let b_bytes = match (&q.biases_file, &q.biases_key) {
+                    (Some(bf), Some(bk)) => Some(self.mmaps[bf].gather_rows_bytes(bk, local_rows)?),
+                    _ => None,
+                };
+                Some(GatheredSsdShardQuant {
+                    s_bytes,
+                    s_cols,
+                    s_dtype,
+                    b_bytes,
+                    bits: q.bits,
+                    group_size: q.group_size,
+                    mode: q.mode,
+                })
+            } else {
+                None
+            };
+            for &u_idx in u_indices {
+                u_to_flat[u_idx] = running;
+                running += 1;
+            }
+            shard_payloads.push(GatheredSsdShard {
+                rows: local_rows.len(),
+                w_bytes,
+                w_cols,
+                w_dtype,
+                quant,
+            });
+        }
+
+        let remapped_inv: Vec<i32> = inverse_pos
+            .into_iter()
+            .map(|u| u_to_flat[u as usize])
+            .collect();
+
+        Ok(GatheredSsdRows {
+            inverse_pos: remapped_inv,
+            payload: GatheredSsdPayload::PerShard(shard_payloads),
+        })
+    }
+}
+
+/// Zero-load SSD-backed sharded n-gram embedding table (keeps 16.7 GiB PLE shards on SSD)
+/// with deduplicated coalesced `pread` (64 KiB gap merge), single-buffer GPU upload/dequantize,
+/// and lookahead asynchronous chunk prefetching (P1-4).
+pub struct SsdShardedEmbedding {
+    shared: Arc<SsdSharedState>,
     head_dim: usize,
     weight_scale: Option<MlxArray>,
+    prefetch_slot: Mutex<Option<PrefetchJob>>,
 }
 
 impl std::fmt::Debug for SsdShardedEmbedding {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SsdShardedEmbedding")
-            .field("num_shards", &self.shard_specs.len())
+            .field("num_shards", &self.shared.shard_specs.len())
             .field("total_rows", &self.total_rows())
             .field("head_dim", &self.head_dim)
             .finish()
@@ -749,8 +1202,8 @@ impl SsdShardedEmbedding {
 
             let quant = match loader.inspect_linear(&base)? {
                 rumlx_mlx::LinearWeightKind::Quantized {
-                    bits,
-                    group_size,
+                    bits: inferred_bits,
+                    group_size: inferred_gs,
                     mode,
                     has_biases,
                     ..
@@ -759,6 +1212,22 @@ impl SsdShardedEmbedding {
                     let s_meta = loader.tensor_meta(&scales_key).unwrap();
                     let scales_file = shard_files[s_meta.shard_idx].to_path_buf();
                     let _ = get_mmap(&scales_file)?;
+
+                    // Derive exact `(group_size, bits)` directly from safetensors tensor shapes
+                    // against known `head_dim` (handles mixed-quant checkpoints like oQ6e where
+                    // PLE is 4-bit while backbone is 6-bit, or missing `config.json` metadata!).
+                    let s_cols = s_meta.shape.get(1).copied().unwrap_or(0);
+                    let w_cols = w_meta.shape.get(1).copied().unwrap_or(0);
+                    let group_size = if s_cols > 0 && (head_dim as i32) % s_cols == 0 {
+                        (head_dim as i32) / s_cols
+                    } else {
+                        inferred_gs
+                    };
+                    let bits = if w_cols > 0 && (w_cols * 32) % (head_dim as i32) == 0 {
+                        (w_cols * 32) / (head_dim as i32)
+                    } else {
+                        inferred_bits
+                    };
 
                     let (biases_key, biases_file) = if has_biases {
                         let bk = format!("{base}.biases");
@@ -793,20 +1262,40 @@ impl SsdShardedEmbedding {
         let weight_scale = loader.load_tensor_opt(&format!("{ngram_prefix}.weight_scale"))?;
 
         Ok(Self {
-            shard_specs,
-            shard_offsets,
-            mmaps,
+            shared: Arc::new(SsdSharedState {
+                shard_specs,
+                shard_offsets,
+                mmaps,
+            }),
             head_dim,
             weight_scale,
+            prefetch_slot: Mutex::new(None),
         })
     }
 
     pub fn total_rows(&self) -> usize {
-        *self.shard_offsets.last().unwrap()
+        self.shared.total_rows()
+    }
+
+    /// Launches a background pure-host coalesced `pread` gather for `indices` so SSD I/O
+    /// overlaps with the current chunk's 40-layer GPU forward pass (P1-4 lookahead prefetch).
+    pub fn prefetch_async(&self, indices: Vec<i64>) {
+        if indices.is_empty() {
+            return;
+        }
+        let hash = hash_indices(&indices);
+        let shared = Arc::clone(&self.shared);
+        let indices_clone = indices.clone();
+        let handle = std::thread::spawn(move || shared.gather_host_rows(&indices_clone));
+        let mut slot = self.prefetch_slot.lock();
+        *slot = Some(PrefetchJob {
+            indices,
+            hash,
+            handle,
+        });
     }
 
     pub fn lookup_flat(&self, indices: &[i64]) -> Result<MlxArray, MlxError> {
-        let total = self.total_rows() as i64;
         if indices.is_empty() {
             let dt = self
                 .weight_scale
@@ -816,78 +1305,100 @@ impl SsdShardedEmbedding {
             return MlxArray::zeros(&[0, self.head_dim as i32], dt);
         }
 
-        let mut by_shard: HashMap<usize, (Vec<usize>, Vec<usize>)> = HashMap::new();
-        for (pos, &row) in indices.iter().enumerate() {
-            if row < 0 || row >= total {
-                return Err(MlxError::InvalidArg(format!(
-                    "SSD PLE row index {row} out of range [0, {total})"
-                )));
+        // Check lookahead prefetch slot first (zero redundant SSD I/O on hit!)
+        let req_hash = hash_indices(indices);
+        let prefetched = {
+            let mut slot = self.prefetch_slot.lock();
+            match slot.as_ref() {
+                Some(job) if job.hash == req_hash && job.indices == indices => slot.take(),
+                _ => None,
             }
-            let sid = find_shard(&self.shard_offsets, row as usize);
-            let local_row = row as usize - self.shard_offsets[sid];
-            let entry = by_shard.entry(sid).or_default();
-            entry.0.push(pos);
-            entry.1.push(local_row);
-        }
+        };
 
-        let mut touched: Vec<usize> = by_shard.keys().copied().collect();
-        touched.sort_unstable();
+        let gathered = match prefetched {
+            Some(job) => job.handle.join().unwrap_or_else(|_| {
+                Err(MlxError::CApi("SSD PLE prefetch thread panicked".into()))
+            })?,
+            None => self.shared.gather_host_rows(indices)?,
+        };
 
-        // Phase 1: Prefetch touched pages with MADV_WILLNEED
-        for &sid in &touched {
-            let (_, local_rows) = &by_shard[&sid];
-            let spec = &self.shard_specs[sid];
-            self.mmaps[&spec.weight_file].advise_rows(&spec.weight_key, local_rows);
-            if let Some(q) = &spec.quant {
-                self.mmaps[&q.scales_file].advise_rows(&q.scales_key, local_rows);
-                if let (Some(bf), Some(bk)) = (&q.biases_file, &q.biases_key) {
-                    self.mmaps[bf].advise_rows(bk, local_rows);
-                }
-            }
-        }
-
-        // Phase 2: Copy only needed rows and dequantize on GPU
-        let mut parts = Vec::with_capacity(touched.len());
-        let mut inverse_pos = vec![0i32; indices.len()];
-        let mut running = 0i32;
-
-        for &sid in &touched {
-            let (positions, local_rows) = &by_shard[&sid];
-            let spec = &self.shard_specs[sid];
-            let w_arr = self.mmaps[&spec.weight_file].gather_rows(&spec.weight_key, local_rows)?;
-            let part = if let Some(q) = &spec.quant {
-                let s_arr = self.mmaps[&q.scales_file].gather_rows(&q.scales_key, local_rows)?;
-                let b_arr = match (&q.biases_file, &q.biases_key) {
-                    (Some(bf), Some(bk)) => Some(self.mmaps[bf].gather_rows(bk, local_rows)?),
-                    _ => None,
+        let merged = match gathered.payload {
+            GatheredSsdPayload::UniformQuantized {
+                unique_count,
+                w_bytes,
+                w_cols,
+                w_dtype,
+                s_bytes,
+                s_cols,
+                s_dtype,
+                b_bytes,
+                bits,
+                group_size,
+                mode,
+            } => {
+                // Single contiguous GPU upload (3 tensors max) + ONE `ops::dequantize`!
+                let n = unique_count as i32;
+                let w_arr = MlxArray::from_raw_bytes(&w_bytes, &[n, w_cols as i32], w_dtype)?;
+                let s_arr = MlxArray::from_raw_bytes(&s_bytes, &[n, s_cols as i32], s_dtype)?;
+                let b_arr = match b_bytes {
+                    Some((bb, b_cols, b_dtype)) => {
+                        Some(MlxArray::from_raw_bytes(&bb, &[n, b_cols as i32], b_dtype)?)
+                    }
+                    None => None,
                 };
                 ops::dequantize(
                     &w_arr,
                     &s_arr,
                     b_arr.as_ref(),
-                    Some(q.group_size),
-                    Some(q.bits),
-                    q.mode.as_str(),
+                    Some(group_size),
+                    Some(bits),
+                    mode.as_str(),
                     None,
                 )?
-            } else {
-                w_arr
-            };
-
-            for &orig_pos in positions {
-                inverse_pos[orig_pos] = running;
-                running += 1;
             }
-            parts.push(part);
-        }
-
-        let merged = if parts.len() == 1 {
-            parts.pop().unwrap()
-        } else {
-            let refs: Vec<&MlxArray> = parts.iter().collect();
-            ops::concatenate(&refs, 0)?
+            GatheredSsdPayload::PerShard(shards) => {
+                let mut parts = Vec::with_capacity(shards.len());
+                for sh in shards {
+                    let n = sh.rows as i32;
+                    let w_arr =
+                        MlxArray::from_raw_bytes(&sh.w_bytes, &[n, sh.w_cols as i32], sh.w_dtype)?;
+                    let part = if let Some(q) = sh.quant {
+                        let s_arr = MlxArray::from_raw_bytes(
+                            &q.s_bytes,
+                            &[n, q.s_cols as i32],
+                            q.s_dtype,
+                        )?;
+                        let b_arr = match q.b_bytes {
+                            Some((bb, b_cols, b_dtype)) => {
+                                Some(MlxArray::from_raw_bytes(&bb, &[n, b_cols as i32], b_dtype)?)
+                            }
+                            None => None,
+                        };
+                        ops::dequantize(
+                            &w_arr,
+                            &s_arr,
+                            b_arr.as_ref(),
+                            Some(q.group_size),
+                            Some(q.bits),
+                            q.mode.as_str(),
+                            None,
+                        )?
+                    } else {
+                        w_arr
+                    };
+                    parts.push(part);
+                }
+                if parts.len() == 1 {
+                    parts.pop().unwrap()
+                } else {
+                    let refs: Vec<&MlxArray> = parts.iter().collect();
+                    ops::concatenate(&refs, 0)?
+                }
+            }
         };
-        let inv_arr = MlxArray::from_slice_i32(&inverse_pos, &[inverse_pos.len() as i32])?;
+
+        let inv_arr =
+            MlxArray::from_slice_i32(&gathered.inverse_pos, &[gathered.inverse_pos.len() as i32])?;
         let ordered = ops::take_axis(&merged, &inv_arr, 0)?;
         apply_optional_weight_scale(ordered, self.weight_scale.as_ref())
     }
@@ -904,6 +1415,12 @@ impl NgramEmbeddingBackend {
         match self {
             Self::InRam(ram) => ram.lookup_flat(indices),
             Self::Ssd(ssd) => ssd.lookup_flat(indices),
+        }
+    }
+
+    pub fn prefetch_async(&self, indices: Vec<i64>) {
+        if let Self::Ssd(ssd) = self {
+            ssd.prefetch_async(indices);
         }
     }
 }
@@ -992,6 +1509,8 @@ pub struct Qwen4PleLayer {
     pub norm_conv: RmsNorm,
     /// Normalized depthwise conv1d weight `[hc_hidden_size, kernel_size]`.
     pub conv1d_weight: MlxArray,
+    /// Native MLX NLC depthwise conv1d weight `[hc_hidden_size, kernel_size, 1]`.
+    conv1d_weight_nlc: MlxArray,
 }
 
 impl Qwen4PleLayer {
@@ -1037,6 +1556,7 @@ impl Qwen4PleLayer {
         let key_proj = MaybeQuantizedLinear::Dense(Linear::new(ple_dim, hc_dim, false)?);
         let value_proj = MaybeQuantizedLinear::Dense(Linear::new(ple_dim, hidden, false)?);
         let conv1d_weight = ops::random_normal(&[hc_dim, k], Dtype::Float32, 0.0, 0.1, None)?;
+        let conv1d_weight_nlc = conv1d_weight.reshape(&[hc_dim, k, 1])?;
 
         Ok(Self {
             config,
@@ -1050,6 +1570,7 @@ impl Qwen4PleLayer {
             norm_query,
             norm_conv,
             conv1d_weight,
+            conv1d_weight_nlc,
         })
     }
 
@@ -1184,6 +1705,11 @@ impl Qwen4PleLayer {
             config.hc_hidden_size() as i32,
             config.conv_kernel_size as i32,
         )?;
+        let conv1d_weight_nlc = conv1d_weight.reshape(&[
+            config.hc_hidden_size() as i32,
+            config.conv_kernel_size as i32,
+            1,
+        ])?;
 
         Ok(Self {
             config,
@@ -1197,7 +1723,46 @@ impl Qwen4PleLayer {
             norm_query,
             norm_conv,
             conv1d_weight,
+            conv1d_weight_nlc,
         })
+    }
+
+    /// Triggers background SSD PLE lookahead prefetch for the upcoming chunk `next_host_ids`
+    /// given the `context_len` trailing tokens preceding it (`prev_context`).
+    /// No-op when PLE is backed by RAM.
+    pub fn prefetch_next_chunk(
+        &self,
+        prev_context: &[i64],
+        batch: usize,
+        next_host_ids: &[i64],
+    ) {
+        if !matches!(self.backend, NgramEmbeddingBackend::Ssd(_)) || next_host_ids.is_empty() {
+            return;
+        }
+        let ctx_len = self.config.context_len();
+        let seq_len = next_host_ids.len() / batch.max(1);
+        if seq_len == 0 || prev_context.len() != batch * ctx_len {
+            return;
+        }
+        let hist_len = ctx_len + seq_len;
+        let mut token_history = Vec::with_capacity(batch * hist_len);
+        for b in 0..batch {
+            token_history.extend_from_slice(&prev_context[b * ctx_len..(b + 1) * ctx_len]);
+            token_history.extend_from_slice(&next_host_ids[b * seq_len..(b + 1) * seq_len]);
+        }
+        let ngram_indices = compute_ngram_indices(
+            &token_history,
+            batch,
+            hist_len,
+            seq_len,
+            self.config.ngram_size,
+            self.config.heads_per_ngram,
+            self.config.eos_token_id,
+            &self.layer_multipliers,
+            &self.head_vocab_sizes,
+            &self.head_offsets,
+        );
+        self.backend.prefetch_async(ngram_indices);
     }
 
     fn previous_context(&self, batch: usize, cache: Option<&PleCache>) -> Vec<i64> {
@@ -1218,11 +1783,9 @@ impl Qwen4PleLayer {
         cache: Option<&mut PleCache>,
     ) -> Result<(MlxArray, MlxArray), MlxError> {
         let batch = x.dim(0);
-        let seq_len = x.dim(1);
         let channels = x.dim(2);
         let state_len = self.config.short_conv_state_len() as i32;
-        let kernel_size = self.config.conv_kernel_size;
-        let dilation = self.config.conv_dilation();
+        let dilation = self.config.conv_dilation() as i32;
 
         let prev_state = match cache.as_deref().and_then(|c| c.conv_state.as_ref()) {
             Some(s) => s.clone(),
@@ -1242,23 +1805,29 @@ impl Qwen4PleLayer {
             c.conv_state = Some(conv_input.slice_axis(1, total_t - state_len, total_t)?);
         }
 
+        // Single native MLX dilated depthwise NLC conv1d (`groups = channels`, `dilation = 3`),
+        // eliminating the 4-tap slice+mul+add F32 loop (P1-4)!
         let orig_dtype = x.dtype();
-        let conv_in_f32 = conv_input.astype(Dtype::Float32)?;
-        let w_f32 = self.conv1d_weight.astype(Dtype::Float32)?;
-
-        let mut acc: Option<MlxArray> = None;
-        for tap in 0..kernel_size {
-            let start = (tap * dilation) as i32;
-            let end = start + seq_len;
-            let slice = conv_in_f32.slice_axis(1, start, end)?; // [B, L, C]
-            let w_tap = w_f32.slice_axis(1, tap as i32, tap as i32 + 1)?.squeeze_axis(1)?; // [C]
-            let term = slice.mul(&w_tap)?;
-            acc = Some(match acc {
-                None => term,
-                Some(prev) => prev.add(&term)?,
-            });
-        }
-        let conv_out = ops::silu(&acc.unwrap())?.astype(orig_dtype)?;
+        let w_dtype = self.conv1d_weight_nlc.dtype();
+        let conv_in_c = if conv_input.dtype() == w_dtype {
+            conv_input
+        } else {
+            conv_input.astype(w_dtype)?
+        };
+        let raw_conv = ops::conv1d(
+            &conv_in_c,
+            &self.conv1d_weight_nlc,
+            1,
+            0,
+            dilation,
+            channels,
+        )?;
+        let conv_out = ops::silu(&raw_conv)?;
+        let conv_out = if conv_out.dtype() == orig_dtype {
+            conv_out
+        } else {
+            conv_out.astype(orig_dtype)?
+        };
         Ok((conv_out, prev_state))
     }
 
@@ -1348,18 +1917,12 @@ impl Qwen4PleLayer {
             .forward(hidden_states)?
             .reshape(&[batch as i32, seq_len as i32, hc_count, hidden_size])?;
 
-        // 3. Per-stream signed-sqrt sigmoid gate
+        // 3. Per-stream signed-sqrt sigmoid gate (shapeless-compiled MLX subgraph, P0-6)
         let inv_sqrt_h = MlxArray::from_f32((self.config.hidden_size as f32).sqrt().recip());
-        let gate_raw = keys
-            .astype(Dtype::Float32)?
-            .mul(&queries.astype(Dtype::Float32)?)?
-            .sum_axis(-1, true)?
-            .mul(&inv_sqrt_h)?;
-        let gate_mag = ops::sqrt(&ops::maximum(&gate_raw.abs()?, &MlxArray::from_f32(1e-6))?)?;
-        let gate = ops::sign(&gate_raw)?.mul(&gate_mag)?;
-        let gate_sig = ops::sigmoid(&gate)?.astype(hidden_states.dtype())?;
         let values_exp = values.expand_dims(2)?; // [B, L, 1, H]
-        let gated_values = gate_sig.mul(&values_exp)?.reshape(&shape)?;
+        let gated_values = compiled_ple_signed_sqrt_gate_fn()?
+            .call_one(&[&keys, &queries, &values_exp, &inv_sqrt_h])?
+            .reshape(&shape)?;
 
         // 4. Normalize gated values + dilated causal conv1d (dilation = 3, K = 4) + SiLU
         let normed = self.norm_conv.forward(&gated_values)?;

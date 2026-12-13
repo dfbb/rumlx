@@ -21,8 +21,15 @@ pub use decode::{
 pub use encode::{
     WavStreamHeader, encode_pcm16_chunk, encode_wav_pcm16, encode_wav_pcm16_with_channels,
 };
-pub use mel::{MelConfig, compute_log_mel_spectrogram};
-pub use resample::{expected_resampled_len, into_resampled_mono, resample_mono};
+pub use mel::{
+    COHERE_LOG_ZERO_GUARD_VALUE, COHERE_PER_FEATURE_NORM_EPS, CohereMelExtractor, MelConfig,
+    cohere_hann_window, cohere_mel_filterbank_f32, compute_log_mel_spectrogram, padded_hann_window,
+    slaney_mel_filterbank_f32,
+};
+pub use resample::{
+    MonoResampler, ResamplerKind, expected_resampled_len, into_resampled_mono,
+    is_rational_fft_fast_path, resample_mono,
+};
 
 /// Errors produced by `rumlx-audio-io`.
 #[derive(Debug, Error)]

@@ -216,8 +216,17 @@ pub struct LlmEffectiveParams {
     pub ple_mode: PleMode,
     pub language_only: bool,
     pub max_context: usize,
-    /// Optional KV cache affine quantization bit-width (`None` = BF16, `Some(4)` or `Some(8)`).
+    /// Optional KV cache affine quantization bit-width (`None` = BF16, `Some(2|3|4|5|6|8)`).
     pub kv_bits: Option<i32>,
+    /// Optional asymmetric key bit-width (overrides `kv_bits` for keys when set).
+    #[serde(default)]
+    pub kv_k_bits: Option<i32>,
+    /// Optional asymmetric value bit-width (overrides `kv_bits` for values when set).
+    #[serde(default)]
+    pub kv_v_bits: Option<i32>,
+    /// Optional orthogonal RHT rotation before KV quantization (improves low-bit accuracy).
+    #[serde(default)]
+    pub kv_rht: bool,
     pub max_concurrent_requests: usize,
     pub mtp_enabled: bool,
     pub num_draft_tokens: usize,
@@ -227,6 +236,12 @@ pub struct LlmEffectiveParams {
     pub prefill_chunk_size: usize,
     /// Optional explicit cap on prefix cache bytes (further clamped by `--memory-cap-bytes`).
     pub prefix_cache_max_bytes: Option<u64>,
+    /// Optional cap on SSD tiered prefix cache bytes (`None` => 8 GiB when `data_dir` is enabled).
+    #[serde(default)]
+    pub ssd_prefix_cache_max_bytes: Option<u64>,
+    /// Optional cap on RAM `VisionFeatureCache` bytes (`None` => 1 GiB).
+    #[serde(default)]
+    pub vision_cache_max_bytes: Option<u64>,
 }
 
 impl Default for LlmEffectiveParams {
@@ -236,23 +251,60 @@ impl Default for LlmEffectiveParams {
             language_only: false,
             max_context: 32_768,
             kv_bits: None,
+            kv_k_bits: None,
+            kv_v_bits: None,
+            kv_rht: false,
             max_concurrent_requests: 1,
             mtp_enabled: true,
             num_draft_tokens: 3,
             dflash_enabled: false,
             prefill_chunk_size: 512,
             prefix_cache_max_bytes: None,
+            ssd_prefix_cache_max_bytes: None,
+            vision_cache_max_bytes: None,
         }
     }
 }
 
 impl LlmEffectiveParams {
+    /// Effective key quantization bit-width (`kv_k_bits` falling back to `kv_bits`).
+    pub const fn effective_kv_k_bits(&self) -> Option<i32> {
+        match self.kv_k_bits {
+            Some(b) => Some(b),
+            None => self.kv_bits,
+        }
+    }
+
+    /// Effective value quantization bit-width (`kv_v_bits` falling back to `kv_bits`).
+    pub const fn effective_kv_v_bits(&self) -> Option<i32> {
+        match self.kv_v_bits {
+            Some(b) => Some(b),
+            None => self.kv_bits,
+        }
+    }
+
     /// Parses `effective_params` JSON, accepting both canonical names and aliases from
     /// `rumlx-core::discovery` (`enable_mtp`/`mtp_enabled`, `kv_cache_bits`/`kv_bits`).
     pub fn from_value(params: &Value) -> Result<Self, CoreError> {
         let mut cfg = Self::default();
         let Some(obj) = params.as_object() else {
             return Ok(cfg);
+        };
+
+        let parse_bits = |name: &str, raw: &Value| -> Result<Option<i32>, CoreError> {
+            if raw.is_null() {
+                Ok(None)
+            } else if let Some(b) = raw.as_i64() {
+                let b = b as i32;
+                if !matches!(b, 2 | 3 | 4 | 5 | 6 | 8) {
+                    return Err(CoreError::InvalidConfig(format!(
+                        "unsupported {name}={b}; expected null or one of 2, 3, 4, 5, 6, 8"
+                    )));
+                }
+                Ok(Some(b))
+            } else {
+                Ok(None)
+            }
         };
 
         if let Some(v) = obj.get("ple_mode").and_then(Value::as_str) {
@@ -265,17 +317,20 @@ impl LlmEffectiveParams {
             cfg.max_context = (v as usize).clamp(256, 1_048_576);
         }
         if let Some(raw_bits) = obj.get("kv_bits").or_else(|| obj.get("kv_cache_bits")) {
-            if raw_bits.is_null() {
-                cfg.kv_bits = None;
-            } else if let Some(b) = raw_bits.as_i64() {
-                let b = b as i32;
-                if !matches!(b, 4 | 8) {
-                    return Err(CoreError::InvalidConfig(format!(
-                        "unsupported kv_bits={b}; expected null, 4, or 8"
-                    )));
-                }
-                cfg.kv_bits = Some(b);
-            }
+            cfg.kv_bits = parse_bits("kv_bits", raw_bits)?;
+        }
+        if let Some(raw_k) = obj.get("kv_k_bits") {
+            cfg.kv_k_bits = parse_bits("kv_k_bits", raw_k)?;
+        }
+        if let Some(raw_v) = obj.get("kv_v_bits") {
+            cfg.kv_v_bits = parse_bits("kv_v_bits", raw_v)?;
+        }
+        if let Some(v) = obj
+            .get("kv_rht")
+            .or_else(|| obj.get("kv_use_rht"))
+            .and_then(Value::as_bool)
+        {
+            cfg.kv_rht = v;
         }
         if let Some(v) = obj.get("max_concurrent_requests").and_then(Value::as_u64) {
             cfg.max_concurrent_requests = (v as usize).clamp(1, 32);
@@ -303,6 +358,12 @@ impl LlmEffectiveParams {
         }
         if let Some(v) = obj.get("prefix_cache_max_bytes").and_then(Value::as_u64) {
             cfg.prefix_cache_max_bytes = Some(v);
+        }
+        if let Some(v) = obj.get("ssd_prefix_cache_max_bytes").and_then(Value::as_u64) {
+            cfg.ssd_prefix_cache_max_bytes = Some(v);
+        }
+        if let Some(v) = obj.get("vision_cache_max_bytes").and_then(Value::as_u64) {
+            cfg.vision_cache_max_bytes = Some(v);
         }
 
         Ok(cfg)
@@ -468,19 +529,153 @@ pub const BASE_ACTIVATION_SCRATCH_BYTES: u64 = 1536 * MIB;
 pub const HOST_OVERHEAD_BYTES: u64 = 512 * MIB;
 /// QSA Lightning Indexer block-key cache bytes per token across all full-attention layers.
 pub const INDEXER_BYTES_PER_TOKEN: u64 = 640;
+/// Safe default Prefix Cache RAM capacity when `memory_cap_bytes == 0` and no explicit
+/// `prefix_cache_max_bytes` was requested (never silently disables prefix caching!).
+pub const DEFAULT_UNBOUNDED_PREFIX_CACHE_BYTES: u64 = GIB;
+
+/// Policy matching `3rd/omlx/.../qwen4_exp/cache.py:should_quantize_kv_layer`:
+/// For deep stacks (`num_full_layers > 2`), keeps the final QSA full-attention layer
+/// in full BF16 precision to preserve output quality while quantizing earlier layers.
+/// Shallow stacks (`num_full_layers <= 2`) quantize every full-attention layer.
+pub const fn should_quantize_kv_layer(full_layer_idx: usize, num_full_layers: usize) -> bool {
+    if num_full_layers <= 2 {
+        true
+    } else {
+        full_layer_idx + 1 < num_full_layers
+    }
+}
 
 /// Per-token KV cache bytes across all 11 full-attention layers (10 QSA + 1 MTP) for Qwen4-35B.
 pub const fn kv_bytes_per_token(kv_bits: Option<i32>) -> u64 {
     match kv_bits {
+        Some(2) => 4_096,
+        Some(3) => 5_376,
         Some(4) => 6_656,
+        Some(5) => 8_064,
+        Some(6) => 9_472,
         Some(8) => 12_288,
         _ => 22_528,
     }
 }
 
-/// Combined per-token KV + QSA Lightning Indexer bytes for one active request slot.
+/// Combined per-token KV + QSA Lightning Indexer bytes for one active request slot (Qwen4-35B default).
 pub const fn per_token_kv_indexer_bytes(kv_bits: Option<i32>) -> u64 {
     kv_bytes_per_token(kv_bits) + INDEXER_BYTES_PER_TOKEN
+}
+
+fn one_kv_tensor_bytes_per_token(n_kv_heads: u64, head_dim: u64, bits: Option<i32>) -> u64 {
+    let elems = n_kv_heads.saturating_mul(head_dim);
+    match bits {
+        Some(b @ (2 | 3 | 4 | 5 | 6 | 8)) => {
+            let b = b as u64;
+            let gs = 64u64.min(head_dim.max(1));
+            let packed = (elems.saturating_mul(b)).div_ceil(8);
+            let meta = (elems / gs.max(1)).saturating_mul(4); // BF16 scale + bias
+            packed.saturating_add(meta)
+        }
+        _ => elems.saturating_mul(2), // BF16
+    }
+}
+
+/// Dynamically computes per-token KV cache bytes from [`Qwen4TextConfig`] and optional
+/// asymmetric `(k_bits, v_bits)`, respecting [`should_quantize_kv_layer`] last-layer protection.
+pub fn kv_bytes_per_token_for_config(
+    cfg: &Qwen4TextConfig,
+    k_bits: Option<i32>,
+    v_bits: Option<i32>,
+    mtp_enabled: bool,
+) -> u64 {
+    let n_kv = cfg.num_key_value_heads.max(1) as u64;
+    let hd = cfg.head_dim.max(1) as u64;
+    let num_full = cfg
+        .effective_layer_types()
+        .iter()
+        .filter(|&&lt| lt == LayerType::FullAttention)
+        .count();
+
+    let full_layer_bytes = one_kv_tensor_bytes_per_token(n_kv, hd, None)
+        .saturating_add(one_kv_tensor_bytes_per_token(n_kv, hd, None));
+    let quant_layer_bytes = one_kv_tensor_bytes_per_token(n_kv, hd, k_bits)
+        .saturating_add(one_kv_tensor_bytes_per_token(n_kv, hd, v_bits));
+
+    let mut total = 0u64;
+    for i in 0..num_full {
+        if (k_bits.is_some() || v_bits.is_some()) && should_quantize_kv_layer(i, num_full) {
+            total = total.saturating_add(quant_layer_bytes);
+        } else {
+            total = total.saturating_add(full_layer_bytes);
+        }
+    }
+    if mtp_enabled
+        && let Some(mtp) = cfg.effective_mtp()
+    {
+        let mtp_layers = mtp.num_hidden_layers.max(1) as u64;
+        let per_mtp = if k_bits.is_some() || v_bits.is_some() {
+            quant_layer_bytes
+        } else {
+            full_layer_bytes
+        };
+        total = total.saturating_add(mtp_layers.saturating_mul(per_mtp));
+    }
+    total
+}
+
+/// Dynamically computes per-token QSA Lightning Indexer bytes from [`Qwen4TextConfig`].
+pub fn indexer_bytes_per_token_for_config(cfg: &Qwen4TextConfig, mtp_enabled: bool) -> u64 {
+    let num_full = cfg
+        .effective_layer_types()
+        .iter()
+        .filter(|&&lt| lt == LayerType::FullAttention)
+        .count() as u64;
+    let mtp_extra = if mtp_enabled {
+        cfg.effective_mtp()
+            .map(|m| m.num_hidden_layers.max(1) as u64)
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    let ratio = cfg.indexer_compress_ratio.max(1) as u64;
+    // BF16 block key vector (`indexer_head_dim * 2` bytes) amortized over `compress_ratio` tokens.
+    let per_layer = ((cfg.indexer_head_dim.max(1) as u64) * 2).div_ceil(ratio);
+    (num_full.saturating_add(mtp_extra)).saturating_mul(per_layer)
+}
+
+/// Dynamically computes combined per-token KV + Indexer bytes from [`Qwen4TextConfig`].
+pub fn per_token_kv_indexer_bytes_for_config(
+    cfg: &Qwen4TextConfig,
+    k_bits: Option<i32>,
+    v_bits: Option<i32>,
+    mtp_enabled: bool,
+) -> u64 {
+    kv_bytes_per_token_for_config(cfg, k_bits, v_bits, mtp_enabled)
+        .saturating_add(indexer_bytes_per_token_for_config(cfg, mtp_enabled))
+}
+
+/// Dynamically computes fixed DeltaNet recurrent + conv + PLE state bytes per active slot.
+pub fn deltanet_state_bytes_for_config(cfg: &Qwen4TextConfig) -> u64 {
+    let num_linear = cfg
+        .effective_layer_types()
+        .iter()
+        .filter(|&&lt| lt == LayerType::LinearAttention)
+        .count() as u64;
+    let hv = cfg.linear_num_value_heads.max(1) as u64;
+    let hk = cfg.linear_num_key_heads.max(1) as u64;
+    let dv = cfg.linear_value_head_dim.max(1) as u64;
+    let dk = cfg.linear_key_head_dim.max(1) as u64;
+    let conv_k = cfg.linear_conv_kernel_dim.saturating_sub(1).max(0) as u64;
+    let conv_dim = hk * dk * 2 + hv * dv;
+    let rec_per_layer = hv * dv * dk * 4; // Float32 recurrent state
+    let conv_per_layer = conv_k * conv_dim * 2; // BF16 conv state
+    let ple_conv = if !cfg.ple_layer_ids.is_empty() {
+        let state_len =
+            (cfg.ple_conv_kernel_size.saturating_sub(1).max(0) * cfg.ngram_size.max(1)) as u64;
+        state_len * (cfg.hc_count.max(1) as u64) * (cfg.hidden_size.max(1) as u64) * 2
+    } else {
+        0
+    };
+    num_linear
+        .saturating_mul(rec_per_layer.saturating_add(conv_per_layer))
+        .saturating_add(ple_conv)
 }
 
 /// Application-level memory budget split enforced inside `memory_cap_bytes`.
@@ -488,29 +683,89 @@ pub const fn per_token_kv_indexer_bytes(kv_bits: Option<i32>) -> u64 {
 pub struct RuntimeMemoryPlan {
     /// Total active reserve: `resident_weights + workspace + concurrent * (deltanet + max_context * per_tok)`.
     pub active_reserve_bytes: u64,
-    /// Hard byte cap granted to [`crate::PrefixCachePool`] from remaining headroom.
+    /// Hard byte cap granted to [`crate::BlockPagedPrefixCache`] / [`crate::PrefixCachePool`] from remaining headroom.
     pub prefix_cache_max_bytes: u64,
     /// Effective `max_context` after clamping to fit inside `memory_cap_bytes`.
     pub effective_max_context: usize,
 }
 
-/// Enforces `memory_cap_bytes` at the application layer:
-/// 1. Explicitly accounts for `resident_weights_bytes`, host/activation workspace, DeltaNet
-///    recurrent states, and `max_concurrent_requests * max_context * per_token_kv_indexer_bytes`.
-/// 2. Clamps `eff.max_context` (aligned to block-16 when `>= 16`) so active slots fit within
-///    `memory_cap_bytes`.
-/// 3. Computes `prefix_cache_max_bytes` strictly from the remaining headroom so
-///    `active_reserve_bytes + prefix_cache_max_bytes <= memory_cap_bytes`.
+fn default_unbounded_prefix_cap(
+    resident_weights_bytes: u64,
+    active_reserve_bytes: u64,
+    hw: Option<&HardwareProfile>,
+) -> u64 {
+    if let Some(hw) = hw {
+        let wired_headroom = hw
+            .metal_wired_limit_bytes
+            .saturating_sub(active_reserve_bytes.max(resident_weights_bytes));
+        let quarter = wired_headroom / 4;
+        if quarter >= 256 * MIB {
+            return quarter.min(4 * GIB);
+        }
+        return (256 * MIB).min(wired_headroom.max(64 * MIB));
+    }
+    DEFAULT_UNBOUNDED_PREFIX_CACHE_BYTES
+}
+
+/// Enforces `memory_cap_bytes` at the application layer (Qwen4-35B default constants).
+///
+/// When `memory_cap_bytes == 0` and `eff.prefix_cache_max_bytes.is_none()`, allocates a
+/// safe default prefix cache budget ([`DEFAULT_UNBOUNDED_PREFIX_CACHE_BYTES`]) instead of
+/// silently disabling prefix caching.
 pub fn plan_runtime_memory_caps(
     eff: &mut LlmEffectiveParams,
     resident_weights_bytes: u64,
     memory_cap_bytes: u64,
 ) -> RuntimeMemoryPlan {
-    let per_tok = per_token_kv_indexer_bytes(eff.kv_bits);
+    let per_tok = per_token_kv_indexer_bytes(eff.effective_kv_k_bits());
+    plan_runtime_memory_caps_inner(
+        eff,
+        resident_weights_bytes,
+        memory_cap_bytes,
+        per_tok,
+        DELTANET_STATE_PER_SLOT_BYTES,
+        None,
+    )
+}
+
+/// Dynamically enforces `memory_cap_bytes` using exact per-token KV/Indexer and DeltaNet
+/// byte counts derived from `text_cfg` and optional [`HardwareProfile`].
+pub fn plan_runtime_memory_caps_for_config(
+    eff: &mut LlmEffectiveParams,
+    text_cfg: &Qwen4TextConfig,
+    resident_weights_bytes: u64,
+    memory_cap_bytes: u64,
+    hw: Option<&HardwareProfile>,
+) -> RuntimeMemoryPlan {
+    let per_tok = per_token_kv_indexer_bytes_for_config(
+        text_cfg,
+        eff.effective_kv_k_bits(),
+        eff.effective_kv_v_bits(),
+        eff.mtp_enabled,
+    );
+    let dn_slot = deltanet_state_bytes_for_config(text_cfg);
+    plan_runtime_memory_caps_inner(
+        eff,
+        resident_weights_bytes,
+        memory_cap_bytes,
+        per_tok,
+        dn_slot,
+        hw,
+    )
+}
+
+fn plan_runtime_memory_caps_inner(
+    eff: &mut LlmEffectiveParams,
+    resident_weights_bytes: u64,
+    memory_cap_bytes: u64,
+    per_tok: u64,
+    deltanet_per_slot_bytes: u64,
+    hw: Option<&HardwareProfile>,
+) -> RuntimeMemoryPlan {
     let concurrent = eff.max_concurrent_requests.max(1) as u64;
     let workspace_fixed = BASE_ACTIVATION_SCRATCH_BYTES
         .saturating_add(HOST_OVERHEAD_BYTES)
-        .saturating_add(concurrent.saturating_mul(DELTANET_STATE_PER_SLOT_BYTES));
+        .saturating_add(concurrent.saturating_mul(deltanet_per_slot_bytes));
     let fixed_base = resident_weights_bytes.saturating_add(workspace_fixed);
 
     if memory_cap_bytes > 0 {
@@ -538,7 +793,9 @@ pub fn plan_runtime_memory_caps(
             .unwrap_or(headroom / 2)
             .min(headroom)
     } else {
-        eff.prefix_cache_max_bytes.unwrap_or(0)
+        eff.prefix_cache_max_bytes.unwrap_or_else(|| {
+            default_unbounded_prefix_cap(resident_weights_bytes, active_reserve_bytes, hw)
+        })
     };
 
     RuntimeMemoryPlan {

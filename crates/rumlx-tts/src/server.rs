@@ -33,7 +33,7 @@ use serde_json::{Value, json};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use tokio_stream::wrappers::UnboundedReceiverStream;
 
-use crate::chunking::validate_text;
+use crate::chunking::{validate_speaker_tag, validate_text};
 use crate::codec::FISH_S1_DAC_SAMPLE_RATE;
 use crate::config::{
     DECODE_FRAMES, DEFAULT_MAX_FRAMES, FISH_DRAMA3_BASE_DAC_WORKSPACE_BYTES,
@@ -42,8 +42,9 @@ use crate::config::{
 };
 use crate::model::{
     FishDrama3Model, ReferenceAudioInput, SynthesisOptions, SynthesisStats,
-    validate_reference_audio_limits,
+    decode_reference_audio_bounded,
 };
+use crate::voice_cache::compute_voice_cache_key;
 
 /// `ModelFactory` implementation for TTS checkpoints (`fish-audio-drama-3-4bit`).
 ///
@@ -186,6 +187,12 @@ pub trait TtsBackend: Send + Sync + 'static {
         chunk_tx: mpsc::UnboundedSender<Result<Vec<f32>, TtsError>>,
     ) -> tokio::task::JoinHandle<Result<SynthesisStats, TtsError>>;
 
+    /// Returns `true` if the backend already holds an encoded voice entry for `cache_key`,
+    /// allowing the HTTP layer to bypass reference-audio decoding completely on cache hits.
+    fn has_cached_voice(&self, _cache_key: &str) -> bool {
+        false
+    }
+
     /// Executes synthesis while taking ownership of the concurrency `permit`, holding it until
     /// the underlying GPU task finishes (including streaming responses and client disconnects).
     fn synthesize_with_permit(
@@ -205,6 +212,19 @@ pub trait TtsBackend: Send + Sync + 'static {
                 ))),
             }
         })
+    }
+
+    /// Executes synthesis with optional pre-decoded mono reference audio buffers (avoiding
+    /// double decoding between HTTP limit validation and backend DAC encoding).
+    fn synthesize_with_permit_and_decoded_refs(
+        &self,
+        req: ValidatedSpeechRequest,
+        _decoded_refs: Option<Vec<Vec<f32>>>,
+        server_state: Arc<WorkerServerState>,
+        chunk_tx: mpsc::UnboundedSender<Result<Vec<f32>, TtsError>>,
+        permit: OwnedSemaphorePermit,
+    ) -> tokio::task::JoinHandle<Result<SynthesisStats, TtsError>> {
+        self.synthesize_with_permit(req, server_state, chunk_tx, permit)
     }
 }
 
@@ -228,6 +248,7 @@ impl FishDrama3Backend {
     fn synthesize_inner(
         &self,
         req: ValidatedSpeechRequest,
+        decoded_refs: Option<Vec<Vec<f32>>>,
         server_state: Arc<WorkerServerState>,
         chunk_tx: mpsc::UnboundedSender<Result<Vec<f32>, TtsError>>,
         permit: Option<OwnedSemaphorePermit>,
@@ -253,8 +274,9 @@ impl FishDrama3Backend {
             let outcome: Result<SynthesisStats, TtsError> = executor
                 .run(move || {
                     let mut guard = model.lock();
-                    let res = guard.synthesize_streaming(
+                    let res = guard.synthesize_streaming_with_decoded_refs(
                         &req.options,
+                        decoded_refs,
                         Some(state_for_gpu.trace.as_ref()),
                         Some(state_for_gpu.cancel_flag.as_ref()),
                         |step, total, stage| {
@@ -305,13 +327,19 @@ impl TtsBackend for FishDrama3Backend {
         self.sample_rate
     }
 
+    fn has_cached_voice(&self, cache_key: &str) -> bool {
+        self.model
+            .try_lock()
+            .is_some_and(|guard| guard.voice_cache.peek(cache_key).is_some())
+    }
+
     fn synthesize(
         &self,
         req: ValidatedSpeechRequest,
         server_state: Arc<WorkerServerState>,
         chunk_tx: mpsc::UnboundedSender<Result<Vec<f32>, TtsError>>,
     ) -> tokio::task::JoinHandle<Result<SynthesisStats, TtsError>> {
-        self.synthesize_inner(req, server_state, chunk_tx, None)
+        self.synthesize_inner(req, None, server_state, chunk_tx, None)
     }
 
     fn synthesize_with_permit(
@@ -321,7 +349,18 @@ impl TtsBackend for FishDrama3Backend {
         chunk_tx: mpsc::UnboundedSender<Result<Vec<f32>, TtsError>>,
         permit: OwnedSemaphorePermit,
     ) -> tokio::task::JoinHandle<Result<SynthesisStats, TtsError>> {
-        self.synthesize_inner(req, server_state, chunk_tx, Some(permit))
+        self.synthesize_inner(req, None, server_state, chunk_tx, Some(permit))
+    }
+
+    fn synthesize_with_permit_and_decoded_refs(
+        &self,
+        req: ValidatedSpeechRequest,
+        decoded_refs: Option<Vec<Vec<f32>>>,
+        server_state: Arc<WorkerServerState>,
+        chunk_tx: mpsc::UnboundedSender<Result<Vec<f32>, TtsError>>,
+        permit: OwnedSemaphorePermit,
+    ) -> tokio::task::JoinHandle<Result<SynthesisStats, TtsError>> {
+        self.synthesize_inner(req, decoded_refs, server_state, chunk_tx, Some(permit))
     }
 }
 
@@ -431,6 +470,7 @@ struct JsonSpeechPayload {
     response_format: Option<String>,
     stream: Option<bool>,
     speed: Option<f32>,
+    instruct: Option<String>,
     temperature: Option<f32>,
     top_p: Option<f32>,
     top_k: Option<usize>,
@@ -558,6 +598,7 @@ async fn parse_multipart_request(
     let mut response_format: Option<String> = None;
     let mut stream = false;
     let mut speed: Option<f32> = None;
+    let mut instruct: Option<String> = None;
     let mut temperature = defaults.temperature;
     let mut top_p = defaults.top_p;
     let mut top_k = defaults.top_k;
@@ -600,6 +641,11 @@ async fn parse_multipart_request(
                 if let Ok(v) = s.trim().parse::<f32>() {
                     speed = Some(v);
                 }
+            }
+            "instruct" => {
+                instruct = Some(field.text().await.map_err(|e| {
+                    json_error_response(StatusCode::BAD_REQUEST, "invalid_multipart", e.to_string())
+                })?);
             }
             "temperature" => {
                 let s = field.text().await.unwrap_or_default();
@@ -683,6 +729,7 @@ async fn parse_multipart_request(
         response_format,
         stream,
         speed,
+        instruct,
         temperature,
         top_p,
         top_k,
@@ -762,6 +809,7 @@ fn parse_json_request(
         payload.response_format,
         payload.stream.unwrap_or(false),
         payload.speed,
+        payload.instruct,
         payload
             .temperature
             .unwrap_or(defaults.temperature)
@@ -792,6 +840,7 @@ fn finalize_request(
     response_format: Option<String>,
     stream: bool,
     speed: Option<f32>,
+    instruct: Option<String>,
     temperature: f32,
     top_p: f32,
     top_k: Option<usize>,
@@ -811,6 +860,14 @@ fn finalize_request(
             StatusCode::BAD_REQUEST,
             "unsupported_speed",
             "Fish Audio Drama 3 does not support speed control (speed must be 1.0)",
+        ));
+    }
+
+    if instruct.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+        return Err(json_error_response(
+            StatusCode::BAD_REQUEST,
+            "unsupported_instruct",
+            "Fish Audio Drama 3 takes delivery cues inline (e.g. [whispers]), not instruct",
         ));
     }
 
@@ -838,6 +895,10 @@ fn finalize_request(
     validate_text(&text, "input")
         .map_err(|e| json_error_response(StatusCode::BAD_REQUEST, "invalid_input", e.to_string()))?;
 
+    let canonical_speaker = validate_speaker_tag(voice.as_deref()).map_err(|e| {
+        json_error_response(StatusCode::BAD_REQUEST, "invalid_speaker_tag", e.to_string())
+    })?;
+
     let format = AudioResponseFormat::parse(response_format.as_deref())
         .map_err(|msg| json_error_response(StatusCode::BAD_REQUEST, "invalid_format", msg))?;
 
@@ -848,7 +909,7 @@ fn finalize_request(
         options: SynthesisOptions {
             text,
             references,
-            speaker_tag: voice,
+            speaker_tag: Some(canonical_speaker),
             temperature,
             top_p,
             top_k,
@@ -933,52 +994,73 @@ async fn speech_handler(State(state): State<Arc<TtsRouterState>>, req: Request) 
 
     let sample_rate = state.backend.sample_rate();
 
-    // Enforce combined reference audio duration/sample cap before returning 200 (streaming) or enqueueing.
-    let validated = if !validated.options.references.is_empty() {
-        let max_ref_samples = state.max_ref_audio_samples;
-        match tokio::task::spawn_blocking(move || {
-            validate_reference_audio_limits(
-                &validated.options.references,
-                sample_rate,
-                max_ref_samples,
-            )
-            .map(|_| validated)
-        })
-        .await
-        {
-            Ok(Ok(v)) => v,
-            Ok(Err(err @ AudioIoError::DurationLimitExceeded { .. })) => {
-                return json_error_response(
-                    StatusCode::BAD_REQUEST,
-                    "ref_audio_too_long",
-                    err.to_string(),
-                );
-            }
-            Ok(Err(err)) => {
-                return json_error_response(
-                    StatusCode::BAD_REQUEST,
-                    "invalid_ref_audio",
-                    err.to_string(),
-                );
-            }
-            Err(join_err) => {
-                return json_error_response(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "ref_audio_validation_failed",
-                    join_err.to_string(),
-                );
+    // Single-decode reference audio handling:
+    // - On voice-cache hit: skip symphonia decoding completely (zero decode overhead).
+    // - On miss: decode + resample ONCE via `decode_reference_audio_bounded`, enforcing the
+    //   combined duration cap AND reusing the resulting PCM buffers directly in the backend.
+    let (validated, predecoded_refs) = if !validated.options.references.is_empty() {
+        let speaker_tag = validated
+            .options
+            .speaker_tag
+            .as_deref()
+            .unwrap_or("<|speaker:0|>");
+        let key_refs: Vec<(&[u8], &str)> = validated
+            .options
+            .references
+            .iter()
+            .map(|r| (r.audio_bytes.as_slice(), r.ref_text.as_str()))
+            .collect();
+        let cache_key = compute_voice_cache_key(&key_refs, speaker_tag);
+
+        if state.backend.has_cached_voice(&cache_key) {
+            (validated, None)
+        } else {
+            let max_ref_samples = state.max_ref_audio_samples;
+            match tokio::task::spawn_blocking(move || {
+                let pcm = decode_reference_audio_bounded(
+                    &validated.options.references,
+                    sample_rate,
+                    max_ref_samples,
+                )?;
+                Ok::<_, AudioIoError>((validated, Some(pcm)))
+            })
+            .await
+            {
+                Ok(Ok(pair)) => pair,
+                Ok(Err(err @ AudioIoError::DurationLimitExceeded { .. })) => {
+                    return json_error_response(
+                        StatusCode::BAD_REQUEST,
+                        "ref_audio_too_long",
+                        err.to_string(),
+                    );
+                }
+                Ok(Err(err)) => {
+                    return json_error_response(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_ref_audio",
+                        err.to_string(),
+                    );
+                }
+                Err(join_err) => {
+                    return json_error_response(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "ref_audio_validation_failed",
+                        join_err.to_string(),
+                    );
+                }
             }
         }
     } else {
-        validated
+        (validated, None)
     };
 
     let format = validated.format;
     let is_streaming = validated.options.stream;
 
     let (chunk_tx, mut chunk_rx) = mpsc::unbounded_channel::<Result<Vec<f32>, TtsError>>();
-    let job = state.backend.synthesize_with_permit(
+    let job = state.backend.synthesize_with_permit_and_decoded_refs(
         validated,
+        predecoded_refs,
         Arc::clone(&state.server_state),
         chunk_tx,
         permit,

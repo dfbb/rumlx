@@ -3,6 +3,7 @@
 //! building blocks for `rumlx` (LLM, Image, TTS, and ASR workers).
 
 pub mod array;
+pub mod compile;
 pub mod error;
 pub mod fast;
 pub mod kernels;
@@ -13,27 +14,45 @@ pub mod quant;
 pub mod runtime;
 
 pub use array::{
-    Dtype, MetalDeviceInfoSummary, MlxArray, Stream, async_eval, clear_cache,
-    device_recommended_max_working_set_size, eval, get_active_memory, get_cache_memory,
-    get_peak_memory, metal_device_info, reset_peak_memory, set_cache_limit, set_memory_limit,
-    set_wired_limit,
+    Dtype, MetalDeviceInfoSummary, MlxArray, Stream, active_memory, async_eval, cache_memory,
+    clear_cache, device_recommended_max_working_set_size, eval, eval_with_retry,
+    get_active_memory, get_cache_memory, get_peak_memory, metal_device_info, peak_memory,
+    reset_peak_memory, safe_clear_cache, safe_clear_cache_on, set_cache_limit,
+    set_chunk_memory_limit, set_memory_limit, set_wired_limit, synchronize_default_gpu_stream,
+};
+pub use compile::{
+    CompileMode, CompiledFn, clear_compile_cache, disable_compile, enable_compile,
+    set_compile_mode,
 };
 pub use error::MlxError;
 pub use fast::{MetalKernel, TemplateArg};
 pub use kernels::{
-    DELTANET_STEP_METAL_SOURCE, fused_gated_delta_step, fused_gated_delta_step_with_trace,
-    gated_delta_recurrence_ops,
+    DELTANET_STEP_METAL_SOURCE, GpuSampleResult, GpuSamplingConfig, HcQuantDecodeOutput,
+    MoeQuantBankView, MoeSharedExpertBundle, QsaTopkSelection, apply_min_p, apply_presence_frequency_penalty,
+    apply_repetition_penalty, apply_top_k, apply_top_p, fused_gated_delta_step,
+    fused_gated_delta_step_with_trace, fused_gdn_decode, fused_gdn_prefill_pipelined,
+    fused_gdn_replay_state, fused_gdn_verify_with_replay, fused_hc_grouped_norm_inject,
+    fused_hc_post_combine, fused_hc_pre_mix, fused_hc_quantized_decode, fused_qk_norm_rope,
+    fused_qk_norm_rope_ex, fused_residual_rmsnorm, fused_snake1d, fused_swiglu,
+    fused_topk_logprobs, gated_delta_recurrence_ops, gpu_sample, gpu_sample_with_density,
+    make_one_expert_view, moe_routed_decode_verify, moe_weighted_sum_tiled, qmv_fast_layout,
+    qsa_indexer_score_topk, quantized_kv_sdpa, quantized_kv_sdpa_with_visible, rht_rotate_forward,
+    rht_rotate_inverse, rht_sign_vector, router_gemv, router_gemv_topk, router_softmax_topk,
+    sparse_gqa_attention,
 };
 pub use metallib::{
     current_metallib_path, default_metallib_cache_dir, embedded_metallib_sha256,
     extract_embedded_metallib_to, init_embedded_mlx_runtime, is_nax_available, metal_is_available,
 };
 pub use nn::{
-    ArraysCache, DeltaNetCache, DeltaNetSpeculativeSnapshot, Embedding, GatedDeltaNetConfig,
-    GatedDeltaNetLayer, KvCache, LayerNorm, Linear, MaybeQuantizedEmbedding, MaybeQuantizedLinear,
-    MoeLayer, MoeOutput, OutputGateAct, QuantizedEmbedding, QuantizedKvCache, QuantizedLinear,
-    QuantizedTensor, RmsNorm, RmsNormConfig, RmsNormGated, SharedMlp, SwitchGlu, SwitchLinear,
-    normalize_conv1d_weight,
+    ArraysCache, BatchKvCache, DeltaNetCache, DeltaNetDeferredVerify, DeltaNetPendingReplay,
+    DeltaNetSpeculativeSnapshot, Embedding, GatedDeltaNetConfig, GatedDeltaNetLayer, KvCache,
+    LayerNorm, Linear, MaybeQuantizedEmbedding, MaybeQuantizedLinear, MoeLayer, MoeOutput,
+    OneExpertQuantViews, OutputGateAct, QuantizedEmbedding, QuantizedKvCache, QuantizedLinear,
+    QuantizedTensor, RmsNorm, RmsNormConfig, RmsNormGated, RotatingKvCache, SharedMlp,
+    StaticPrefixKvCache, SwitchGlu, SwitchLinear, ladder_capacity, normalize_conv1d_weight,
 };
 pub use quant::{LinearWeightKind, QuantConfig, QuantMode, SafetensorsLoader, TensorMeta};
-pub use runtime::{GpuJob, MlxGpuExecutor, probe_hardware_profile};
+pub use runtime::{
+    GpuJob, MlxGpuExecutor, probe_hardware_profile, recommended_safe_wired_limit,
+};
