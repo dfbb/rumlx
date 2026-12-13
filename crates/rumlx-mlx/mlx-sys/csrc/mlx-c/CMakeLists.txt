@@ -32,10 +32,35 @@ set(MLX_BUILD_PYTHON_BINDINGS OFF)
 if(MLX_C_USE_SYSTEM_MLX)
   find_package(MLX REQUIRED)
 else()
+  set(_RUMLX_MLX_EXPECTED_COMMIT "cfc675e9e59cb6ee29a647cf8fe87ef844eff879")
+  set(_RUMLX_MLX_SRC_DIR "${CMAKE_BINARY_DIR}/_deps/mlx-src")
+  if(EXISTS "${_RUMLX_MLX_SRC_DIR}/.git")
+    execute_process(
+      COMMAND git -C "${_RUMLX_MLX_SRC_DIR}" rev-parse HEAD
+      OUTPUT_VARIABLE _RUMLX_MLX_CURRENT_COMMIT
+      OUTPUT_STRIP_TRAILING_WHITESPACE
+      ERROR_QUIET)
+    if(NOT _RUMLX_MLX_CURRENT_COMMIT STREQUAL _RUMLX_MLX_EXPECTED_COMMIT)
+      # Clean any prior local patches before FetchContent checks out v0.32.5.
+      execute_process(
+        COMMAND git -C "${_RUMLX_MLX_SRC_DIR}" checkout -- .
+        ERROR_QUIET)
+    else()
+      # Re-run idempotent patch when reusing an already-fetched v0.32.5 checkout
+      # (FetchContent skips PATCH_COMMAND when GIT_TAG already matches HEAD).
+      execute_process(
+        COMMAND ${CMAKE_COMMAND}
+                "-DMLX_SRC_DIR=${_RUMLX_MLX_SRC_DIR}"
+                -P "${CMAKE_CURRENT_LIST_DIR}/../patch_mlx_nax.cmake"
+        COMMAND_ERROR_IS_FATAL ANY)
+    endif()
+  endif()
+
   FetchContent_Declare(
     mlx
     GIT_REPOSITORY "https://github.com/ml-explore/mlx.git"
-    GIT_TAG v0.32.0)
+    GIT_TAG v0.32.5
+    PATCH_COMMAND ${CMAKE_COMMAND} -P "${CMAKE_CURRENT_LIST_DIR}/../patch_mlx_nax.cmake")
   FetchContent_MakeAvailable(mlx)
 endif()
 
@@ -67,7 +92,8 @@ set(mlxc-src
     ${CMAKE_CURRENT_LIST_DIR}/mlx/c/transforms_impl.cpp
     ${CMAKE_CURRENT_LIST_DIR}/mlx/c/vector.cpp
     ${CMAKE_CURRENT_LIST_DIR}/mlx/c/version.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/../metallib_shim.cpp)
+    ${CMAKE_CURRENT_LIST_DIR}/../metallib_shim.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/../rumlx_primitives.cpp)
 
 add_library(mlxc ${mlxc-src})
 

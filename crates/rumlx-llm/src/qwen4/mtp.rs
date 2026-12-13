@@ -473,6 +473,7 @@ pub(crate) fn load_moe_layer(
                 weight,
                 scales,
                 biases,
+                global_scale,
                 group_size,
                 bits,
                 mode,
@@ -490,8 +491,24 @@ pub(crate) fn load_moe_layer(
                     None => (None, None),
                 };
                 SwitchGlu {
-                    gate_proj: SwitchLinear::from_quantized(gw, gs, gb, group_size, bits, mode),
-                    up_proj: SwitchLinear::from_quantized(uw, us, ub, group_size, bits, mode),
+                    gate_proj: SwitchLinear::from_quantized_with_global_scale(
+                        gw,
+                        gs,
+                        gb,
+                        global_scale.clone(),
+                        group_size,
+                        bits,
+                        mode,
+                    ),
+                    up_proj: SwitchLinear::from_quantized_with_global_scale(
+                        uw,
+                        us,
+                        ub,
+                        global_scale,
+                        group_size,
+                        bits,
+                        mode,
+                    ),
                     down_proj: down_sw,
                 }
             }

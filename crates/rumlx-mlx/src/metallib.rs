@@ -10,13 +10,55 @@ use tracing::{debug, info};
 use crate::array::{set_cache_limit, set_memory_limit};
 use crate::error::{MlxError, check_status, clear_last_error, ensure_error_handler_installed};
 
+/// Embedded `mlx.metallib` built alongside `libmlx.a`.
+pub const MLX_METALLIB_BYTES: &[u8] = mlx_sys::MLX_METALLIB_BYTES;
+
+/// Embedded Metal 3.2 custom MLX shader library (`rumlx_mlx_base.metallib`, macOS 15.0+).
+pub const RUMLX_MLX_BASE_METALLIB_BYTES: &[u8] = mlx_sys::RUMLX_MLX_BASE_METALLIB_BYTES;
+
+/// Embedded Metal 4.0 NAX custom MLX shader library (`rumlx_mlx_nax.metallib`, macOS 26.2+).
+pub const RUMLX_MLX_NAX_METALLIB_BYTES: &[u8] = mlx_sys::RUMLX_MLX_NAX_METALLIB_BYTES;
+
 static INITIALIZED_METALLIB_PATH: OnceLock<PathBuf> = OnceLock::new();
+static METALLIB_INVENTORY: OnceLock<MetallibInventory> = OnceLock::new();
+
+/// Extracted on-disk metadata for a single embedded `.metallib` artifact.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MetallibArtifact {
+    pub name: String,
+    pub path: PathBuf,
+    pub cache_dir: PathBuf,
+    pub sha256: String,
+    pub bytes: usize,
+}
+
+/// Complete inventory of all three embedded MLX-side `.metallib` libraries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MetallibInventory {
+    pub mlx: MetallibArtifact,
+    pub rumlx_mlx_base: MetallibArtifact,
+    pub rumlx_mlx_nax: MetallibArtifact,
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    hex::encode(hasher.finalize())
+}
 
 /// Computes the lowercase hex SHA-256 digest of the embedded `mlx.metallib` bytes.
 pub fn embedded_metallib_sha256() -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(mlx_sys::MLX_METALLIB_BYTES);
-    hex::encode(hasher.finalize())
+    sha256_hex(MLX_METALLIB_BYTES)
+}
+
+/// Computes the lowercase hex SHA-256 digest of the embedded `rumlx_mlx_base.metallib` bytes.
+pub fn embedded_mlx_base_metallib_sha256() -> String {
+    sha256_hex(RUMLX_MLX_BASE_METALLIB_BYTES)
+}
+
+/// Computes the lowercase hex SHA-256 digest of the embedded `rumlx_mlx_nax.metallib` bytes.
+pub fn embedded_mlx_nax_metallib_sha256() -> String {
+    sha256_hex(RUMLX_MLX_NAX_METALLIB_BYTES)
 }
 
 /// Returns the default cache root `~/Library/Caches/rumlx/metallib`.
@@ -33,26 +75,35 @@ pub fn default_metallib_cache_dir() -> PathBuf {
     std::env::temp_dir().join("rumlx").join("metallib")
 }
 
-/// Atomically extracts the embedded `mlx.metallib` into
-/// `<cache_root>/<sha256>/mlx.metallib` if missing or size-mismatched.
-pub fn extract_embedded_metallib_to(cache_root: &Path) -> Result<PathBuf, MlxError> {
-    let bytes = mlx_sys::MLX_METALLIB_BYTES;
+/// Atomically extracts an embedded metallib byte slice into
+/// `<cache_root>/<sha256>/<filename>` if missing or size-mismatched.
+fn extract_named_metallib_to(
+    cache_root: &Path,
+    filename: &str,
+    bytes: &[u8],
+) -> Result<MetallibArtifact, MlxError> {
     if bytes.is_empty() {
-        return Err(MlxError::Metallib(
-            "embedded MLX_METALLIB_BYTES is empty".into(),
-        ));
+        return Err(MlxError::Metallib(format!(
+            "embedded {filename} bytes are empty"
+        )));
     }
 
-    let sha256 = embedded_metallib_sha256();
+    let sha256 = sha256_hex(bytes);
     let dir = cache_root.join(&sha256);
-    let target = dir.join("mlx.metallib");
+    let target = dir.join(filename);
 
     // Fast path: already extracted with matching byte length.
     if let Ok(meta) = fs::metadata(&target)
         && meta.is_file()
         && meta.len() == bytes.len() as u64
     {
-        return Ok(target);
+        return Ok(MetallibArtifact {
+            name: filename.to_string(),
+            path: target,
+            cache_dir: dir,
+            sha256,
+            bytes: bytes.len(),
+        });
     }
 
     fs::create_dir_all(&dir)?;
@@ -62,7 +113,7 @@ pub fn extract_embedded_metallib_to(cache_root: &Path) -> Result<PathBuf, MlxErr
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let tmp = dir.join(format!(".mlx.metallib.tmp.{pid}.{nanos}"));
+    let tmp = dir.join(format!(".{filename}.tmp.{pid}.{nanos}"));
 
     {
         let mut f = fs::File::create(&tmp)?;
@@ -71,7 +122,13 @@ pub fn extract_embedded_metallib_to(cache_root: &Path) -> Result<PathBuf, MlxErr
     }
 
     match fs::rename(&tmp, &target) {
-        Ok(()) => Ok(target),
+        Ok(()) => Ok(MetallibArtifact {
+            name: filename.to_string(),
+            path: target,
+            cache_dir: dir,
+            sha256,
+            bytes: bytes.len(),
+        }),
         Err(rename_err) => {
             let _ = fs::remove_file(&tmp);
             // Another worker process may have won the race and atomically placed the file.
@@ -79,7 +136,13 @@ pub fn extract_embedded_metallib_to(cache_root: &Path) -> Result<PathBuf, MlxErr
                 && meta.is_file()
                 && meta.len() == bytes.len() as u64
             {
-                Ok(target)
+                Ok(MetallibArtifact {
+                    name: filename.to_string(),
+                    path: target,
+                    cache_dir: dir,
+                    sha256,
+                    bytes: bytes.len(),
+                })
             } else {
                 Err(MlxError::Metallib(format!(
                     "atomic rename to {} failed: {rename_err}",
@@ -88,6 +151,32 @@ pub fn extract_embedded_metallib_to(cache_root: &Path) -> Result<PathBuf, MlxErr
             }
         }
     }
+}
+
+/// Atomically extracts the embedded `mlx.metallib` into
+/// `<cache_root>/<sha256>/mlx.metallib` if missing or size-mismatched.
+pub fn extract_embedded_metallib_to(cache_root: &Path) -> Result<PathBuf, MlxError> {
+    extract_named_metallib_to(cache_root, "mlx.metallib", MLX_METALLIB_BYTES).map(|a| a.path)
+}
+
+/// Atomically extracts all three embedded MLX-side metallibs into `cache_root`.
+pub fn extract_all_metallibs_to(cache_root: &Path) -> Result<MetallibInventory, MlxError> {
+    let mlx = extract_named_metallib_to(cache_root, "mlx.metallib", MLX_METALLIB_BYTES)?;
+    let rumlx_mlx_base = extract_named_metallib_to(
+        cache_root,
+        "rumlx_mlx_base.metallib",
+        RUMLX_MLX_BASE_METALLIB_BYTES,
+    )?;
+    let rumlx_mlx_nax = extract_named_metallib_to(
+        cache_root,
+        "rumlx_mlx_nax.metallib",
+        RUMLX_MLX_NAX_METALLIB_BYTES,
+    )?;
+    Ok(MetallibInventory {
+        mlx,
+        rumlx_mlx_base,
+        rumlx_mlx_nax,
+    })
 }
 
 /// Initializes the embedded MLX runtime for a standalone single-binary process.
@@ -125,7 +214,7 @@ pub fn init_embedded_mlx_runtime(
 
         info!(
             metallib = %extracted.display(),
-            bytes = mlx_sys::MLX_METALLIB_BYTES.len(),
+            bytes = MLX_METALLIB_BYTES.len(),
             "Initialized embedded MLX metallib runtime"
         );
         let _ = INITIALIZED_METALLIB_PATH.set(extracted.clone());
@@ -134,14 +223,72 @@ pub fn init_embedded_mlx_runtime(
 
     if let Some(mem_cap) = memory_cap_bytes {
         let prev = set_memory_limit(mem_cap)?;
-        debug!(memory_cap_bytes = mem_cap, prev_limit = prev, "Set MLX advisory memory limit");
+        debug!(
+            memory_cap_bytes = mem_cap,
+            prev_limit = prev,
+            "Set MLX advisory memory limit"
+        );
     }
     if let Some(cache_cap) = cache_cap_bytes {
         let prev = set_cache_limit(cache_cap)?;
-        debug!(cache_cap_bytes = cache_cap, prev_limit = prev, "Set MLX cache limit");
+        debug!(
+            cache_cap_bytes = cache_cap,
+            prev_limit = prev,
+            "Set MLX cache limit"
+        );
     }
 
     Ok(path)
+}
+
+/// Atomically extracts `mlx.metallib`, `rumlx_mlx_base.metallib`, and
+/// `rumlx_mlx_nax.metallib` by SHA-256, registers custom metallib directories
+/// with the C++ `RumlxMetalPrimitive` bridge, and preloads `rumlx_mlx_base`
+/// (plus `rumlx_mlx_nax` only when [`crate::runtime::has_metal4_nax`] is `true`).
+pub fn ensure_all_metallibs_loaded() -> Result<MetallibInventory, MlxError> {
+    if let Some(inv) = METALLIB_INVENTORY.get() {
+        return Ok(inv.clone());
+    }
+
+    // Ensure `mlx.metallib` path override is registered BEFORE touching MLX Metal device.
+    let _ = init_embedded_mlx_runtime(None, None)?;
+
+    let cache_root = default_metallib_cache_dir();
+    let inv = extract_all_metallibs_to(&cache_root)?;
+
+    let c_base_dir = CString::new(inv.rumlx_mlx_base.cache_dir.to_string_lossy().as_bytes())
+        .map_err(|e| MlxError::Metallib(format!("base metallib dir contains NUL: {e}")))?;
+    let c_nax_dir = CString::new(inv.rumlx_mlx_nax.cache_dir.to_string_lossy().as_bytes())
+        .map_err(|e| MlxError::Metallib(format!("nax metallib dir contains NUL: {e}")))?;
+
+    clear_last_error();
+    let rc = unsafe {
+        mlx_sys::rumlx_primitives_set_metallib_dirs(c_base_dir.as_ptr(), c_nax_dir.as_ptr())
+    };
+    check_status(rc, "rumlx_primitives_set_metallib_dirs")?;
+
+    let c_base_name = CString::new("rumlx_mlx_base").unwrap();
+    clear_last_error();
+    let rc = unsafe { mlx_sys::rumlx_primitives_preload_library(c_base_name.as_ptr()) };
+    check_status(rc, "rumlx_primitives_preload_library(rumlx_mlx_base)")?;
+
+    if crate::runtime::has_metal4_nax() {
+        let c_nax_name = CString::new("rumlx_mlx_nax").unwrap();
+        clear_last_error();
+        let rc = unsafe { mlx_sys::rumlx_primitives_preload_library(c_nax_name.as_ptr()) };
+        check_status(rc, "rumlx_primitives_preload_library(rumlx_mlx_nax)")?;
+    }
+
+    info!(
+        mlx_sha256 = %inv.mlx.sha256,
+        base_sha256 = %inv.rumlx_mlx_base.sha256,
+        nax_sha256 = %inv.rumlx_mlx_nax.sha256,
+        nax_preloaded = crate::runtime::has_metal4_nax(),
+        "Loaded embedded MLX and rumlx custom metallib inventory"
+    );
+
+    let _ = METALLIB_INVENTORY.set(inv.clone());
+    Ok(inv)
 }
 
 /// Returns the override path currently registered with MLX's Metal backend.
@@ -163,9 +310,9 @@ pub fn metal_is_available() -> bool {
     rc == 0 && avail
 }
 
-/// Returns `true` when MLX Metal 4 NAX acceleration is enabled and available on
-/// this Apple Silicon GPU and macOS version.
+/// Returns `true` when MLX's native `mlx::core::metal::is_nax_available()` reports
+/// Metal 4 NAX acceleration is enabled and available on this Apple Silicon GPU and macOS version.
 pub fn is_nax_available() -> bool {
     // SAFETY: Pure C++ query returning bool.
-    unsafe { mlx_sys::rumlx_mlx_is_nax_available() }
+    unsafe { mlx_sys::mlx_metal_is_nax_available() }
 }

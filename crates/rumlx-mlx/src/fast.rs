@@ -141,28 +141,51 @@ pub fn scaled_dot_product_attention(
     mask_arr: Option<&MlxArray>,
     sinks: Option<&MlxArray>,
 ) -> Result<MlxArray, MlxError> {
+    scaled_dot_product_attention_ex(
+        queries, keys, values, scale, mask_mode, mask_arr, sinks, None, false,
+    )
+}
+
+/// Extended Fused Scaled Dot-Product Attention (`mlx_fast_scaled_dot_product_attention_ex`,
+/// MLX v0.32.5) supporting sliding-window attention (`window_size`, pass `None` for no window)
+/// and `force_fused`.
+#[allow(clippy::too_many_arguments)]
+pub fn scaled_dot_product_attention_ex(
+    queries: &MlxArray,
+    keys: &MlxArray,
+    values: &MlxArray,
+    scale: f32,
+    mask_mode: &str,
+    mask_arr: Option<&MlxArray>,
+    sinks: Option<&MlxArray>,
+    window_size: Option<i32>,
+    force_fused: bool,
+) -> Result<MlxArray, MlxError> {
     let c_mode = CString::new(mask_mode)
         .map_err(|e| MlxError::InvalidArg(format!("mask_mode contains NUL: {e}")))?;
     let mask_raw = mask_arr
         .map(MlxArray::raw)
         .unwrap_or_else(MlxArray::null_raw);
     let sinks_raw = sinks.map(MlxArray::raw).unwrap_or_else(MlxArray::null_raw);
+    let win = window_size.unwrap_or(-1);
     let mut res = MlxArray::new_empty_raw();
     clear_last_error();
     let rc = unsafe {
-        mlx_sys::mlx_fast_scaled_dot_product_attention(
+        mlx_sys::mlx_fast_scaled_dot_product_attention_ex(
             &mut res,
             queries.raw(),
             keys.raw(),
             values.raw(),
             scale,
+            win,
             c_mode.as_ptr(),
             mask_raw,
             sinks_raw,
+            force_fused,
             default_gpu_stream(),
         )
     };
-    if let Err(e) = check_status(rc, "mlx_fast_scaled_dot_product_attention") {
+    if let Err(e) = check_status(rc, "mlx_fast_scaled_dot_product_attention_ex") {
         unsafe { mlx_sys::mlx_array_free(res) };
         return Err(e);
     }

@@ -654,6 +654,11 @@ fn cmd_doctor(args: DoctorArgs) -> anyhow::Result<()> {
     let margin = safety_margin_bytes(total_ram_bytes);
 
     let mlx_sha = rumlx_mlx::embedded_metallib_sha256();
+    let mlx_len = rumlx_mlx::MLX_METALLIB_BYTES.len();
+    let mlx_base_sha = rumlx_mlx::embedded_mlx_base_metallib_sha256();
+    let mlx_base_len = rumlx_mlx::RUMLX_MLX_BASE_METALLIB_BYTES.len();
+    let mlx_nax_sha = rumlx_mlx::embedded_mlx_nax_metallib_sha256();
+    let mlx_nax_len = rumlx_mlx::RUMLX_MLX_NAX_METALLIB_BYTES.len();
     let base_sha = rumlx_metal::base_metallib_sha256();
     let nax_sha = rumlx_metal::nax_metallib_sha256();
     let base_len = rumlx_metal::BASE_METALLIB_BYTES.len();
@@ -671,7 +676,9 @@ fn cmd_doctor(args: DoctorArgs) -> anyhow::Result<()> {
             "metal_wired_limit_bytes": wired_limit,
             "metal_wired_cap_90_bytes": wired_cap_90,
             "embedded_metallibs": {
-                "mlx_metallib": { "sha256": mlx_sha },
+                "mlx_metallib": { "sha256": mlx_sha, "bytes": mlx_len },
+                "rumlx_mlx_base_metallib": { "sha256": mlx_base_sha, "bytes": mlx_base_len },
+                "rumlx_mlx_nax_metallib": { "sha256": mlx_nax_sha, "bytes": mlx_nax_len },
                 "rumlx_base_metallib": { "sha256": base_sha, "bytes": base_len },
                 "rumlx_nax_metallib": { "sha256": nax_sha, "bytes": nax_len },
             }
@@ -701,9 +708,11 @@ fn cmd_doctor(args: DoctorArgs) -> anyhow::Result<()> {
     );
     println!();
     println!("Embedded Metallibs (Single-Binary Integrity)");
-    println!("  mlx.metallib       : sha256:{mlx_sha}");
-    println!("  rumlx_base.metallib: sha256:{base_sha} ({base_len} bytes)");
-    println!("  rumlx_nax.metallib : sha256:{nax_sha} ({nax_len} bytes)");
+    println!("  mlx.metallib           : sha256:{mlx_sha} ({mlx_len} bytes)");
+    println!("  rumlx_mlx_base.metallib: sha256:{mlx_base_sha} ({mlx_base_len} bytes)");
+    println!("  rumlx_mlx_nax.metallib : sha256:{mlx_nax_sha} ({mlx_nax_len} bytes)");
+    println!("  rumlx_base.metallib    : sha256:{base_sha} ({base_len} bytes)");
+    println!("  rumlx_nax.metallib     : sha256:{nax_sha} ({nax_len} bytes)");
 
     Ok(())
 }

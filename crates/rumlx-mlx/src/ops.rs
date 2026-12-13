@@ -1455,27 +1455,45 @@ pub fn hadamard_transform(a: &MlxArray, scale: Option<f32>) -> Result<MlxArray, 
 /// Quantizes `w` along its last dimension.
 ///
 /// Returns `(quantized_weight, scales, Option<biases>)`. Affine quantization
-/// returns `Some(biases)`, whereas symmetric modes like `mxfp4` return `None`.
+/// returns `Some(biases)`, whereas symmetric modes like `mxfp4`, `nvfp4`, and
+/// `mxfp8` return `None`.
 pub fn quantize(
     w: &MlxArray,
     group_size: Option<i32>,
     bits: Option<i32>,
     mode: &str,
 ) -> Result<(MlxArray, MlxArray, Option<MlxArray>), MlxError> {
+    quantize_with_global_scale(w, group_size, bits, mode, None)
+}
+
+/// Quantizes `w` along its last dimension with an optional `global_scale`
+/// (float32 scalar, supported only for `mode == "nvfp4"`; pass `None` for
+/// `"affine"`, `"mxfp4"`, and `"mxfp8"`).
+pub fn quantize_with_global_scale(
+    w: &MlxArray,
+    group_size: Option<i32>,
+    bits: Option<i32>,
+    mode: &str,
+    global_scale: Option<&MlxArray>,
+) -> Result<(MlxArray, MlxArray, Option<MlxArray>), MlxError> {
     let c_mode = cstring(mode, "quantize mode")?;
+    let gs_raw = global_scale
+        .map(MlxArray::raw)
+        .unwrap_or_else(MlxArray::null_raw);
     let mut out = RawArrayVec::new_empty();
     clear_last_error();
     let rc = unsafe {
-        mlx_sys::mlx_quantize(
+        mlx_sys::mlx_quantize_with_global_scale(
             out.raw_mut(),
             w.raw(),
             opt_int(group_size),
             opt_int(bits),
             c_mode.as_ptr(),
+            gs_raw,
             default_gpu_stream(),
         )
     };
-    check_status(rc, "mlx_quantize")?;
+    check_status(rc, "mlx_quantize_with_global_scale")?;
     let mut arrays = out.to_arrays()?;
     match arrays.len() {
         2 => {
@@ -1490,7 +1508,7 @@ pub fn quantize(
             Ok((weight, scales, Some(biases)))
         }
         n => Err(MlxError::CApi(format!(
-            "mlx_quantize returned unexpected {n} arrays"
+            "mlx_quantize_with_global_scale returned unexpected {n} arrays"
         ))),
     }
 }
@@ -1504,12 +1522,31 @@ pub fn dequantize(
     mode: &str,
     dtype: Option<Dtype>,
 ) -> Result<MlxArray, MlxError> {
+    dequantize_with_global_scale(w, scales, biases, group_size, bits, mode, None, dtype)
+}
+
+/// Dequantizes a matrix produced by [`quantize_with_global_scale`].
+/// `global_scale` is only valid for `mode == "nvfp4"`.
+#[allow(clippy::too_many_arguments)]
+pub fn dequantize_with_global_scale(
+    w: &MlxArray,
+    scales: &MlxArray,
+    biases: Option<&MlxArray>,
+    group_size: Option<i32>,
+    bits: Option<i32>,
+    mode: &str,
+    global_scale: Option<&MlxArray>,
+    dtype: Option<Dtype>,
+) -> Result<MlxArray, MlxError> {
     let c_mode = cstring(mode, "dequantize mode")?;
     let biases_raw = biases.map(MlxArray::raw).unwrap_or_else(MlxArray::null_raw);
+    let gs_raw = global_scale
+        .map(MlxArray::raw)
+        .unwrap_or_else(MlxArray::null_raw);
     let mut res = MlxArray::new_empty_raw();
     clear_last_error();
     let rc = unsafe {
-        mlx_sys::mlx_dequantize(
+        mlx_sys::mlx_dequantize_with_global_scale(
             &mut res,
             w.raw(),
             scales.raw(),
@@ -1517,11 +1554,12 @@ pub fn dequantize(
             opt_int(group_size),
             opt_int(bits),
             c_mode.as_ptr(),
+            gs_raw,
             opt_dtype(dtype),
             default_gpu_stream(),
         )
     };
-    if let Err(e) = check_status(rc, "mlx_dequantize") {
+    if let Err(e) = check_status(rc, "mlx_dequantize_with_global_scale") {
         unsafe { mlx_sys::mlx_array_free(res) };
         return Err(e);
     }
@@ -1611,6 +1649,39 @@ pub fn gather_qmm(
     mode: &str,
     sorted_indices: bool,
 ) -> Result<MlxArray, MlxError> {
+    gather_qmm_with_global_scale(
+        x,
+        w,
+        scales,
+        biases,
+        lhs_indices,
+        rhs_indices,
+        transpose,
+        group_size,
+        bits,
+        mode,
+        None,
+        sorted_indices,
+    )
+}
+
+/// Matrix-level gathered quantized matmul with optional per-expert `global_scale`
+/// (float32 `[E]` matching the expert batch dims of `w`; supported only for `mode == "nvfp4"`).
+#[allow(clippy::too_many_arguments)]
+pub fn gather_qmm_with_global_scale(
+    x: &MlxArray,
+    w: &MlxArray,
+    scales: &MlxArray,
+    biases: Option<&MlxArray>,
+    lhs_indices: Option<&MlxArray>,
+    rhs_indices: Option<&MlxArray>,
+    transpose: bool,
+    group_size: Option<i32>,
+    bits: Option<i32>,
+    mode: &str,
+    global_scale: Option<&MlxArray>,
+    sorted_indices: bool,
+) -> Result<MlxArray, MlxError> {
     let c_mode = cstring(mode, "gather_qmm mode")?;
     let biases_raw = biases.map(MlxArray::raw).unwrap_or_else(MlxArray::null_raw);
     let lhs_raw = lhs_indices
@@ -1619,10 +1690,13 @@ pub fn gather_qmm(
     let rhs_raw = rhs_indices
         .map(MlxArray::raw)
         .unwrap_or_else(MlxArray::null_raw);
+    let gs_raw = global_scale
+        .map(MlxArray::raw)
+        .unwrap_or_else(MlxArray::null_raw);
     let mut res = MlxArray::new_empty_raw();
     clear_last_error();
     let rc = unsafe {
-        mlx_sys::mlx_gather_qmm(
+        mlx_sys::mlx_gather_qmm_with_global_scale(
             &mut res,
             x.raw(),
             w.raw(),
@@ -1634,11 +1708,12 @@ pub fn gather_qmm(
             opt_int(group_size),
             opt_int(bits),
             c_mode.as_ptr(),
+            gs_raw,
             sorted_indices,
             default_gpu_stream(),
         )
     };
-    if let Err(e) = check_status(rc, "mlx_gather_qmm") {
+    if let Err(e) = check_status(rc, "mlx_gather_qmm_with_global_scale") {
         unsafe { mlx_sys::mlx_array_free(res) };
         return Err(e);
     }

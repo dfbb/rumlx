@@ -10,6 +10,7 @@ pub mod kernels;
 pub mod metallib;
 pub mod nn;
 pub mod ops;
+pub mod primitives;
 pub mod quant;
 pub mod runtime;
 
@@ -41,8 +42,11 @@ pub use kernels::{
     router_gemv, router_gemv_topk, router_softmax_topk, sparse_gqa_attention,
 };
 pub use metallib::{
-    current_metallib_path, default_metallib_cache_dir, embedded_metallib_sha256,
-    extract_embedded_metallib_to, init_embedded_mlx_runtime, is_nax_available, metal_is_available,
+    MLX_METALLIB_BYTES, MetallibArtifact, MetallibInventory, RUMLX_MLX_BASE_METALLIB_BYTES,
+    RUMLX_MLX_NAX_METALLIB_BYTES, current_metallib_path, default_metallib_cache_dir,
+    embedded_metallib_sha256, embedded_mlx_base_metallib_sha256, embedded_mlx_nax_metallib_sha256,
+    ensure_all_metallibs_loaded, extract_all_metallibs_to, extract_embedded_metallib_to,
+    init_embedded_mlx_runtime, is_nax_available, metal_is_available,
 };
 pub use nn::{
     ArraysCache, BatchKvCache, DeltaNetCache, DeltaNetDeferredVerify, DeltaNetPendingReplay,
@@ -54,5 +58,5 @@ pub use nn::{
 };
 pub use quant::{LinearWeightKind, QuantConfig, QuantMode, SafetensorsLoader, TensorMeta};
 pub use runtime::{
-    GpuJob, MlxGpuExecutor, probe_hardware_profile, recommended_safe_wired_limit,
+    GpuJob, MlxGpuExecutor, has_metal4_nax, probe_hardware_profile, recommended_safe_wired_limit,
 };

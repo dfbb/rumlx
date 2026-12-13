@@ -689,3 +689,561 @@ fn test_kv_cache_collect_eval_arrays_and_physical_max_capacity() {
     assert_eq!(qkv.offset, 8);
     assert_eq!(qkv.capacity(), 10);
 }
+
+struct EnvRestoreGuard {
+    key: &'static str,
+    prev: Option<String>,
+}
+
+impl EnvRestoreGuard {
+    fn set(key: &'static str, val: &str) -> Self {
+        let prev = std::env::var(key).ok();
+        // SAFETY: serialized by `MLX_TEST_LOCK` in this integration test binary.
+        unsafe { std::env::set_var(key, val) };
+        Self { key, prev }
+    }
+}
+
+impl Drop for EnvRestoreGuard {
+    fn drop(&mut self) {
+        // SAFETY: serialized by `MLX_TEST_LOCK` in this integration test binary.
+        unsafe {
+            match &self.prev {
+                Some(v) => std::env::set_var(self.key, v),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
+}
+
+#[test]
+fn test_mlx_v0325_nvfp4_mxfp8_global_scale_and_window_sdpa() {
+    use rumlx_mlx::{QuantizedLinear, SwitchLinear};
+
+    let _guard = init_test_mlx();
+    ops::random_seed(2026).unwrap();
+
+    // 1. QuantMode::Nvfp4 with scalar F32 global_scale (quantize / dequantize / QuantizedLinear)
+    let w = ops::random_normal(&[32, 64], Dtype::Float32, 0.0, 0.25, None).unwrap();
+    let gs = w.abs().unwrap().max_all().unwrap().astype(Dtype::Float32).unwrap();
+    let (w_q, w_s, w_b) = ops::quantize_with_global_scale(
+        &w,
+        Some(16),
+        Some(4),
+        QuantMode::Nvfp4.as_str(),
+        Some(&gs),
+    )
+    .unwrap();
+    assert!(w_b.is_none(), "nvfp4 must not emit biases");
+    assert_eq!(w_s.dtype(), Dtype::UInt8);
+
+    let w_hat = ops::dequantize_with_global_scale(
+        &w_q,
+        &w_s,
+        None,
+        Some(16),
+        Some(4),
+        QuantMode::Nvfp4.as_str(),
+        Some(&gs),
+        Some(Dtype::Float32),
+    )
+    .unwrap();
+    let x = ops::random_normal(&[4, 64], Dtype::Float32, 0.0, 1.0, None).unwrap();
+    let y_ref = x.matmul(&w_hat.transpose().unwrap()).unwrap();
+
+    let ql = QuantizedLinear::from_parts_with_global_scale(
+        w_q.clone(),
+        w_s.clone(),
+        None,
+        None,
+        Some(gs.clone()),
+        16,
+        4,
+        QuantMode::Nvfp4,
+    );
+    assert!(ql.global_scale.is_some());
+    let y_ql = ql.forward(&x).unwrap();
+    let diff_ql = max_abs_diff(&y_ql, &y_ref);
+    assert!(
+        diff_ql < 1e-2,
+        "Nvfp4 QuantizedLinear with global_scale mismatch: max_abs_diff={diff_ql}"
+    );
+
+    // 2. [E] F32 gather_qmm_with_global_scale & SwitchLinear::Quantized (no double scaling!)
+    let num_experts = 4i32;
+    let mut exp_wq = Vec::new();
+    let mut exp_ws = Vec::new();
+    let mut exp_gs = Vec::new();
+    let mut exp_what = Vec::new();
+    for e in 0..num_experts {
+        let factor = [1.0f32, 2.0, 4.0, 8.0][e as usize];
+        let we = ops::random_normal(&[32, 64], Dtype::Float32, 0.0, 0.25 * factor, None).unwrap();
+        let gse = we
+            .abs()
+            .unwrap()
+            .max_all()
+            .unwrap()
+            .astype(Dtype::Float32)
+            .unwrap();
+        let (qe, se, _) = ops::quantize_with_global_scale(
+            &we,
+            Some(16),
+            Some(4),
+            QuantMode::Nvfp4.as_str(),
+            Some(&gse),
+        )
+        .unwrap();
+        let he = ops::dequantize_with_global_scale(
+            &qe,
+            &se,
+            None,
+            Some(16),
+            Some(4),
+            QuantMode::Nvfp4.as_str(),
+            Some(&gse),
+            Some(Dtype::Float32),
+        )
+        .unwrap();
+        exp_wq.push(qe);
+        exp_ws.push(se);
+        exp_gs.push(gse);
+        exp_what.push(he);
+    }
+    let wq_refs: Vec<&MlxArray> = exp_wq.iter().collect();
+    let ws_refs: Vec<&MlxArray> = exp_ws.iter().collect();
+    let gs_refs: Vec<&MlxArray> = exp_gs.iter().collect();
+    let wh_refs: Vec<&MlxArray> = exp_what.iter().collect();
+    let bank_wq = ops::stack(&wq_refs, 0).unwrap();
+    let bank_ws = ops::stack(&ws_refs, 0).unwrap();
+    let bank_gs = ops::stack(&gs_refs, 0).unwrap();
+    let bank_wh = ops::stack(&wh_refs, 0).unwrap();
+    assert_eq!(bank_gs.shape(), vec![num_experts]);
+
+    let x_moe = ops::random_normal(&[3, 1, 64], Dtype::Float32, 0.0, 1.0, None).unwrap();
+    let rhs_idx = MlxArray::from_slice_u32(&[3, 0, 2], &[3]).unwrap();
+    let y_gqmm = ops::gather_qmm_with_global_scale(
+        &x_moe,
+        &bank_wq,
+        &bank_ws,
+        None,
+        None,
+        Some(&rhs_idx),
+        true,
+        Some(16),
+        Some(4),
+        QuantMode::Nvfp4.as_str(),
+        Some(&bank_gs),
+        false,
+    )
+    .unwrap();
+    let sw = SwitchLinear::from_quantized_with_global_scale(
+        bank_wq.clone(),
+        bank_ws.clone(),
+        None,
+        Some(bank_gs.clone()),
+        16,
+        4,
+        QuantMode::Nvfp4,
+    );
+    let y_sw = sw.apply(&x_moe, &rhs_idx, false).unwrap();
+
+    let gathered_w = ops::take_axis(&bank_wh, &rhs_idx, 0).unwrap();
+    let y_moe_ref = x_moe.matmul(&gathered_w.swapaxes(-1, -2).unwrap()).unwrap();
+    let diff_gqmm = max_abs_diff(&y_gqmm, &y_moe_ref);
+    let diff_sw = max_abs_diff(&y_sw, &y_moe_ref);
+    assert!(
+        diff_gqmm < 1e-2,
+        "gather_qmm_with_global_scale mismatch: max_abs_diff={diff_gqmm}"
+    );
+    assert!(
+        diff_sw < 1e-2,
+        "SwitchLinear::Quantized Nvfp4 global_scale mismatch (double scale?): max_abs_diff={diff_sw}"
+    );
+
+    // 3. QuantMode::Mxfp8 (gs=32, bits=8, global_scale=None)
+    let w_mx = ops::random_normal(&[32, 64], Dtype::Float32, 0.0, 0.5, None).unwrap();
+    let (mx_q, mx_s, mx_b) = ops::quantize_with_global_scale(
+        &w_mx,
+        Some(32),
+        Some(8),
+        QuantMode::Mxfp8.as_str(),
+        None,
+    )
+    .unwrap();
+    assert!(mx_b.is_none());
+    let mx_hat = ops::dequantize_with_global_scale(
+        &mx_q,
+        &mx_s,
+        None,
+        Some(32),
+        Some(8),
+        QuantMode::Mxfp8.as_str(),
+        None,
+        Some(Dtype::Float32),
+    )
+    .unwrap();
+    let ql_mx = QuantizedLinear::from_parts(
+        mx_q.clone(),
+        mx_s.clone(),
+        None,
+        None,
+        32,
+        8,
+        QuantMode::Mxfp8,
+    );
+    assert!(ql_mx.global_scale.is_none());
+    let y_mx = ql_mx.forward(&x).unwrap();
+    let y_mx_ref = x.matmul(&mx_hat.transpose().unwrap()).unwrap();
+    let diff_mx = max_abs_diff(&y_mx, &y_mx_ref);
+    assert!(
+        diff_mx < 1e-2,
+        "Mxfp8 QuantizedLinear mismatch: max_abs_diff={diff_mx}"
+    );
+
+    // 4. SafetensorsLoader detection of gs=16 (Nvfp4 + .global_scale) and gs=32,bits=8 (Mxfp8)
+    eval(&[&w_q, &w_s, &gs, &mx_q, &mx_s, &bank_wq, &bank_ws, &bank_gs]).unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let st_path = tmp.path().join("model.safetensors");
+    let cfg_path = tmp.path().join("config.json");
+    // Mixed config: default nvfp4 while mx_layer is mxfp8 without per-module override
+    std::fs::write(
+        &cfg_path,
+        r#"{"quantization": {"group_size": 16, "bits": 4, "mode": "nvfp4"}}"#,
+    )
+    .unwrap();
+
+    let wq_bytes: Vec<u8> = w_q
+        .to_vec_u32()
+        .unwrap()
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    let ws_bytes = w_s.to_vec_u8().unwrap();
+    let gs_bytes: Vec<u8> = gs
+        .reshape(&[1])
+        .unwrap()
+        .to_vec_f32()
+        .unwrap()
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    let mxq_bytes: Vec<u8> = mx_q
+        .to_vec_u32()
+        .unwrap()
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    let mxs_bytes = mx_s.to_vec_u8().unwrap();
+    let bwq_bytes: Vec<u8> = bank_wq
+        .to_vec_u32()
+        .unwrap()
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    let bws_bytes = bank_ws.to_vec_u8().unwrap();
+    let bgs_bytes: Vec<u8> = bank_gs
+        .to_vec_f32()
+        .unwrap()
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+
+    let wq_shape: Vec<usize> = w_q.shape().iter().map(|&d| d as usize).collect();
+    let ws_shape: Vec<usize> = w_s.shape().iter().map(|&d| d as usize).collect();
+    let mxq_shape: Vec<usize> = mx_q.shape().iter().map(|&d| d as usize).collect();
+    let mxs_shape: Vec<usize> = mx_s.shape().iter().map(|&d| d as usize).collect();
+    let bwq_shape: Vec<usize> = bank_wq.shape().iter().map(|&d| d as usize).collect();
+    let bws_shape: Vec<usize> = bank_ws.shape().iter().map(|&d| d as usize).collect();
+
+    let views = [
+        (
+            "nv_layer.weight",
+            safetensors::tensor::TensorView::new(
+                safetensors::Dtype::U32,
+                wq_shape,
+                &wq_bytes,
+            )
+            .unwrap(),
+        ),
+        (
+            "nv_layer.scales",
+            safetensors::tensor::TensorView::new(
+                safetensors::Dtype::U8,
+                ws_shape,
+                &ws_bytes,
+            )
+            .unwrap(),
+        ),
+        (
+            "nv_layer.global_scale",
+            safetensors::tensor::TensorView::new(
+                safetensors::Dtype::F32,
+                vec![1],
+                &gs_bytes,
+            )
+            .unwrap(),
+        ),
+        (
+            "mx_layer.weight",
+            safetensors::tensor::TensorView::new(
+                safetensors::Dtype::U32,
+                mxq_shape,
+                &mxq_bytes,
+            )
+            .unwrap(),
+        ),
+        (
+            "mx_layer.scales",
+            safetensors::tensor::TensorView::new(
+                safetensors::Dtype::U8,
+                mxs_shape,
+                &mxs_bytes,
+            )
+            .unwrap(),
+        ),
+        (
+            "moe.experts.weight",
+            safetensors::tensor::TensorView::new(
+                safetensors::Dtype::U32,
+                bwq_shape,
+                &bwq_bytes,
+            )
+            .unwrap(),
+        ),
+        (
+            "moe.experts.scales",
+            safetensors::tensor::TensorView::new(
+                safetensors::Dtype::U8,
+                bws_shape,
+                &bws_bytes,
+            )
+            .unwrap(),
+        ),
+        (
+            "moe.experts.global_scale",
+            safetensors::tensor::TensorView::new(
+                safetensors::Dtype::F32,
+                vec![num_experts as usize],
+                &bgs_bytes,
+            )
+            .unwrap(),
+        ),
+    ];
+    let serialized = safetensors::serialize(views, None).unwrap();
+    std::fs::write(&st_path, serialized).unwrap();
+
+    let loader = SafetensorsLoader::open(tmp.path()).unwrap();
+    match loader.inspect_linear("nv_layer").unwrap() {
+        LinearWeightKind::Quantized {
+            bits,
+            group_size,
+            mode,
+            has_biases,
+            has_global_scale,
+            ..
+        } => {
+            assert_eq!(bits, 4);
+            assert_eq!(group_size, 16);
+            assert_eq!(mode, QuantMode::Nvfp4);
+            assert!(!has_biases);
+            assert!(has_global_scale);
+        }
+        other => panic!("expected Nvfp4 for nv_layer, got {other:?}"),
+    }
+    match loader.inspect_linear("mx_layer").unwrap() {
+        LinearWeightKind::Quantized {
+            bits,
+            group_size,
+            mode,
+            has_biases,
+            has_global_scale,
+            ..
+        } => {
+            assert_eq!(bits, 8);
+            assert_eq!(group_size, 32);
+            assert_eq!(mode, QuantMode::Mxfp8);
+            assert!(!has_biases);
+            assert!(!has_global_scale);
+        }
+        other => panic!("expected Mxfp8 for mx_layer, got {other:?}"),
+    }
+
+    let loaded_nv = loader.load_linear("nv_layer").unwrap();
+    let diff_loaded_nv = max_abs_diff(&loaded_nv.forward(&x).unwrap(), &y_ref);
+    assert!(diff_loaded_nv < 1e-2, "loaded nv_layer diff={diff_loaded_nv}");
+
+    let loaded_mx = loader.load_linear("mx_layer").unwrap();
+    let diff_loaded_mx = max_abs_diff(&loaded_mx.forward(&x).unwrap(), &y_mx_ref);
+    assert!(diff_loaded_mx < 1e-2, "loaded mx_layer diff={diff_loaded_mx}");
+
+    let loaded_sw = loader.load_switch_linear("moe.experts").unwrap();
+    let diff_loaded_sw = max_abs_diff(&loaded_sw.apply(&x_moe, &rhs_idx, false).unwrap(), &y_moe_ref);
+    assert!(diff_loaded_sw < 1e-2, "loaded SwitchLinear nvfp4 diff={diff_loaded_sw}");
+
+    // 5. fast::scaled_dot_product_attention_ex with window_size = Some(4)
+    let (b, h, l, d) = (1i32, 2i32, 12i32, 64i32);
+    let q = ops::random_normal(&[b, h, l, d], Dtype::Float32, 0.0, 0.5, None).unwrap();
+    let k = ops::random_normal(&[b, h, l, d], Dtype::Float32, 0.0, 0.5, None).unwrap();
+    let v = ops::random_normal(&[b, h, l, d], Dtype::Float32, 0.0, 0.5, None).unwrap();
+    let scale = (d as f32).powf(-0.5);
+
+    let y_win = fast::scaled_dot_product_attention_ex(
+        &q,
+        &k,
+        &v,
+        scale,
+        "causal",
+        None,
+        None,
+        Some(4),
+        false,
+    )
+    .unwrap();
+
+    // Reference: explicit causal + sliding window mask (0 <= i - j < 4)
+    let mut mask_vals = vec![-1e9f32; (l * l) as usize];
+    for i in 0..l {
+        for j in 0..l {
+            if j <= i && (i - j) < 4 {
+                mask_vals[(i * l + j) as usize] = 0.0;
+            }
+        }
+    }
+    let mask_arr = MlxArray::from_slice_f32(&mask_vals, &[1, 1, l, l]).unwrap();
+    let y_win_ref = fast::scaled_dot_product_attention(
+        &q,
+        &k,
+        &v,
+        scale,
+        "array",
+        Some(&mask_arr),
+        None,
+    )
+    .unwrap();
+    let diff_win = max_abs_diff(&y_win, &y_win_ref);
+    assert!(
+        diff_win < 1e-4,
+        "window_size=4 SDPA mismatch: max_abs_diff={diff_win}"
+    );
+}
+
+#[test]
+fn test_mlx_nax_enabled_on_m5_with_macos15_deployment_target_and_disable_override() {
+    use rumlx_mlx::{CompiledFn, metallib, primitives, runtime};
+
+    let _guard = init_test_mlx();
+
+    // 1. All 3 embedded metallibs extracted with valid non-empty SHA-256 & exact sizes
+    let inv = metallib::ensure_all_metallibs_loaded().expect("ensure_all_metallibs_loaded");
+    for art in [&inv.mlx, &inv.rumlx_mlx_base, &inv.rumlx_mlx_nax] {
+        assert_eq!(
+            art.sha256.len(),
+            64,
+            "metallib {} sha256 must be 64 hex chars",
+            art.name
+        );
+        assert!(art.bytes > 0, "metallib {} must be non-empty", art.name);
+        assert!(
+            art.path.is_file(),
+            "metallib {} missing at {}",
+            art.name,
+            art.path.display()
+        );
+        assert_eq!(
+            std::fs::metadata(&art.path).unwrap().len() as usize,
+            art.bytes,
+            "metallib {} on-disk size mismatch",
+            art.name
+        );
+    }
+
+    // 2. On Apple M5/M6 host: BOTH independent has_metal4_nax() and native is_nax_available() are true
+    let chip = rumlx_core::read_chip_name();
+    let is_m5_or_newer = chip.contains("M5") || chip.contains("M6");
+    if is_m5_or_newer {
+        assert!(
+            runtime::has_metal4_nax(),
+            "independent host Metal 4 NAX probe must be true on {chip}"
+        );
+        assert!(
+            runtime::is_nax_available(),
+            "native MLX mlx::core::metal::is_nax_available() must be true on {chip} even with deployment_target=15.0"
+        );
+    }
+
+    // 3. C++ RumlxMetalPrimitive smoke add on base metallib (including non-contiguous input!)
+    let a = MlxArray::from_slice_f32(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0], &[2, 3]).unwrap();
+    let b = MlxArray::from_slice_f32(&[10.0, 20.0, 30.0, 40.0, 50.0, 60.0], &[2, 3]).unwrap();
+    let a_t = a.transpose().unwrap(); // non-contiguous [3, 2]
+    let b_t = b.transpose().unwrap();
+    let expected_t = a_t.add(&b_t).unwrap();
+
+    let base_out = primitives::smoke_add_explicit(&a_t, &b_t, false).unwrap();
+    assert!(
+        max_abs_diff(&base_out, &expected_t) < 1e-6,
+        "RumlxMetalPrimitive base smoke_add mismatch"
+    );
+
+    if is_m5_or_newer {
+        let nax_out = primitives::smoke_add_explicit(&a_t, &b_t, true).unwrap();
+        assert!(
+            max_abs_diff(&nax_out, &expected_t) < 1e-6,
+            "RumlxMetalPrimitive NAX smoke_add mismatch"
+        );
+    }
+
+    // 4. CompiledFn integration (shapeless=true exercises output_shapes + is_equivalent inside mlx_compile)
+    let compiled = CompiledFn::new(true, |inputs: &[MlxArray]| {
+        let scaled = inputs[0].mul(&MlxArray::from_f32(2.0))?;
+        let sum = primitives::smoke_add(&scaled, &inputs[1])?;
+        sum.add(&MlxArray::from_f32(1.0)).map(|y| vec![y])
+    })
+    .unwrap();
+    let c_out = &compiled.call(&[&a, &b]).unwrap()[0];
+    let c_ref = a
+        .mul(&MlxArray::from_f32(2.0))
+        .unwrap()
+        .add(&b)
+        .unwrap()
+        .add(&MlxArray::from_f32(1.0))
+        .unwrap();
+    assert!(
+        max_abs_diff(c_out, &c_ref) < 1e-6,
+        "RumlxMetalPrimitive inside CompiledFn mismatch"
+    );
+    // Re-invoke compiled graph on a different shape to verify shapeless output_shapes()!
+    let a2 = MlxArray::from_slice_f32(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0], &[4, 2]).unwrap();
+    let b2 = MlxArray::from_slice_f32(&[8.0, 7.0, 6.0, 5.0, 4.0, 3.0, 2.0, 1.0], &[4, 2]).unwrap();
+    let c_out2 = &compiled.call(&[&a2, &b2]).unwrap()[0];
+    let c_ref2 = a2
+        .mul(&MlxArray::from_f32(2.0))
+        .unwrap()
+        .add(&b2)
+        .unwrap()
+        .add(&MlxArray::from_f32(1.0))
+        .unwrap();
+    assert!(
+        max_abs_diff(c_out2, &c_ref2) < 1e-6,
+        "RumlxMetalPrimitive shapeless CompiledFn second-shape mismatch"
+    );
+
+    // 5. RUMLX_FORCE_DISABLE_NAX=1 override forces has_metal4_nax() == false & safe base fallback
+    {
+        let _disable_guard = EnvRestoreGuard::set("RUMLX_FORCE_DISABLE_NAX", "1");
+        assert!(
+            !runtime::has_metal4_nax(),
+            "RUMLX_FORCE_DISABLE_NAX=1 must force has_metal4_nax() == false"
+        );
+        let fallback_out = primitives::smoke_add(&a, &b).unwrap();
+        assert!(
+            max_abs_diff(&fallback_out, &a.add(&b).unwrap()) < 1e-6,
+            "smoke_add fallback under RUMLX_FORCE_DISABLE_NAX=1 mismatch"
+        );
+    }
+    if is_m5_or_newer {
+        assert!(
+            runtime::has_metal4_nax(),
+            "has_metal4_nax() must restore to true after removing RUMLX_FORCE_DISABLE_NAX"
+        );
+    }
+}

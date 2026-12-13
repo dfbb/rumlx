@@ -104,13 +104,36 @@ impl Linear {
         bits: i32,
         mode: QuantMode,
     ) -> Result<QuantizedLinear, MlxError> {
-        let (w_q, scales, biases) =
-            ops::quantize(&self.weight, Some(group_size), Some(bits), mode.as_str())?;
+        self.quantize_with_global_scale(group_size, bits, mode, None)
+    }
+
+    /// Quantizes this dense linear layer into a [`QuantizedLinear`] with an
+    /// optional `global_scale` (float32 scalar, valid only for [`QuantMode::Nvfp4`]).
+    pub fn quantize_with_global_scale(
+        &self,
+        group_size: i32,
+        bits: i32,
+        mode: QuantMode,
+        global_scale: Option<MlxArray>,
+    ) -> Result<QuantizedLinear, MlxError> {
+        let gs_opt = if mode == QuantMode::Nvfp4 {
+            global_scale
+        } else {
+            None
+        };
+        let (w_q, scales, biases) = ops::quantize_with_global_scale(
+            &self.weight,
+            Some(group_size),
+            Some(bits),
+            mode.as_str(),
+            gs_opt.as_ref(),
+        )?;
         Ok(QuantizedLinear {
             weight: w_q,
             scales,
             biases,
             bias: self.bias.clone(),
+            global_scale: gs_opt,
             group_size,
             bits,
             mode,
@@ -118,13 +141,21 @@ impl Linear {
     }
 }
 
-/// Quantized linear projection backed by MLX `quantized_matmul` (4/6/8-bit affine or mxfp4).
+/// NVFP4 tensor-level scale normalization divisor (`F8E4M3_MAX * F4E2M1_MAX = 448.0 * 6.0`).
+const NVFP4_GLOBAL_SCALE_DIVISOR: f32 = 2688.0;
+
+/// Quantized linear projection backed by MLX `quantized_matmul`
+/// (affine / mxfp4 / nvfp4 / mxfp8).
 #[derive(Debug, Clone)]
 pub struct QuantizedLinear {
     pub weight: MlxArray,
     pub scales: MlxArray,
     pub biases: Option<MlxArray>,
     pub bias: Option<MlxArray>,
+    /// Optional float32 scalar tensor scale for [`QuantMode::Nvfp4`].
+    /// Native `mlx::core::quantized_matmul` does not accept `global_scale`,
+    /// so [`Self::forward`] applies `global_scale / 2688.0` scaling in Rust.
+    pub global_scale: Option<MlxArray>,
     pub group_size: i32,
     pub bits: i32,
     pub mode: QuantMode,
@@ -140,15 +171,46 @@ impl QuantizedLinear {
         bits: i32,
         mode: QuantMode,
     ) -> Self {
+        Self::from_parts_with_global_scale(
+            weight, scales, biases, bias, None, group_size, bits, mode,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_parts_with_global_scale(
+        weight: MlxArray,
+        scales: MlxArray,
+        biases: Option<MlxArray>,
+        bias: Option<MlxArray>,
+        global_scale: Option<MlxArray>,
+        group_size: i32,
+        bits: i32,
+        mode: QuantMode,
+    ) -> Self {
+        let global_scale = if mode == QuantMode::Nvfp4 {
+            global_scale
+        } else {
+            None
+        };
         Self {
             weight,
             scales,
             biases,
             bias,
+            global_scale,
             group_size,
             bits,
             mode,
         }
+    }
+
+    pub fn with_global_scale(mut self, global_scale: Option<MlxArray>) -> Self {
+        self.global_scale = if self.mode == QuantMode::Nvfp4 {
+            global_scale
+        } else {
+            None
+        };
+        self
     }
 
     pub fn out_features(&self) -> i32 {
@@ -160,7 +222,7 @@ impl QuantizedLinear {
     }
 
     pub fn forward(&self, x: &MlxArray) -> Result<MlxArray, MlxError> {
-        let out = ops::quantized_matmul(
+        let raw_out = ops::quantized_matmul(
             x,
             &self.weight,
             &self.scales,
@@ -170,6 +232,28 @@ impl QuantizedLinear {
             Some(self.bits),
             self.mode.as_str(),
         )?;
+        // Native `mlx::core::quantized_matmul` in MLX v0.32.5 has no `global_scale`
+        // parameter; apply NVFP4 output scaling `global_scale / 2688.0` here.
+        let out = if self.mode == QuantMode::Nvfp4 {
+            if let Some(gs) = &self.global_scale {
+                let scale = gs
+                    .astype(Dtype::Float32)?
+                    .div(&MlxArray::from_f32(NVFP4_GLOBAL_SCALE_DIVISOR))?;
+                let out_dtype = raw_out.dtype();
+                if out_dtype == Dtype::Float32 {
+                    raw_out.mul(&scale)?
+                } else {
+                    raw_out
+                        .astype(Dtype::Float32)?
+                        .mul(&scale)?
+                        .astype(out_dtype)?
+                }
+            } else {
+                raw_out
+            }
+        } else {
+            raw_out
+        };
         match &self.bias {
             Some(b) => {
                 if b.dtype() == out.dtype() {
@@ -201,6 +285,7 @@ impl QuantizedLinear {
                 || l.in_features() != first.in_features()
                 || l.biases.is_some() != has_biases
                 || l.bias.is_some() != has_bias
+                || l.global_scale.is_some()
             {
                 return Err(MlxError::InvalidArg(format!(
                     "QuantizedLinear::concat_out_features incompatible layer {i}"
@@ -228,6 +313,7 @@ impl QuantizedLinear {
             scales,
             biases,
             bias,
+            global_scale: None,
             group_size: first.group_size,
             bits: first.bits,
             mode: first.mode,
@@ -236,13 +322,19 @@ impl QuantizedLinear {
 
     /// Dequantizes the packed weight matrix back into a dense float tensor.
     pub fn dequantize(&self, dtype: Option<Dtype>) -> Result<MlxArray, MlxError> {
-        ops::dequantize(
+        let gs = if self.mode == QuantMode::Nvfp4 {
+            self.global_scale.as_ref()
+        } else {
+            None
+        };
+        ops::dequantize_with_global_scale(
             &self.weight,
             &self.scales,
             self.biases.as_ref(),
             Some(self.group_size),
             Some(self.bits),
             self.mode.as_str(),
+            gs,
             dtype,
         )
     }

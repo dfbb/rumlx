@@ -10,7 +10,32 @@ pub use crate::array::{
 };
 use crate::array::device_recommended_max_working_set_size;
 use crate::error::MlxError;
-use crate::metallib::{init_embedded_mlx_runtime, is_nax_available};
+use crate::metallib::init_embedded_mlx_runtime;
+pub use crate::metallib::is_nax_available;
+
+fn is_nax_force_disabled() -> bool {
+    std::env::var("RUMLX_FORCE_DISABLE_NAX")
+        .ok()
+        .is_some_and(|v| {
+            let trimmed = v.trim();
+            trimmed == "1"
+                || trimmed.eq_ignore_ascii_case("true")
+                || trimmed.eq_ignore_ascii_case("yes")
+        })
+}
+
+/// Independent host Metal 4 NAX capability probe (`macOS >= 26.2`, `MTLGPUFamilyMetal4`,
+/// and `MTLGPUFamilyApple10`), decoupled from MLX compile-time macros.
+///
+/// Respects runtime override `RUMLX_FORCE_DISABLE_NAX=1` (returning `false` so
+/// M1–M4 fallback paths can be verified deterministically on M5/M6 hardware).
+pub fn has_metal4_nax() -> bool {
+    if is_nax_force_disabled() {
+        return false;
+    }
+    // SAFETY: Pure cached Metal/OS capability query returning bool.
+    unsafe { mlx_sys::rumlx_host_has_metal4_nax() }
+}
 
 type GpuTask = Box<dyn FnOnce() + Send + 'static>;
 
@@ -123,7 +148,7 @@ pub fn probe_hardware_profile() -> Result<HardwareProfile, MlxError> {
     let chip_name = read_chip_name();
     let total_ram_bytes = read_total_ram_bytes()?;
     let metal_wired_limit_bytes = device_recommended_max_working_set_size();
-    let has_metal4_nax = is_nax_available();
+    let has_metal4_nax = has_metal4_nax();
     Ok(HardwareProfile {
         chip_name,
         total_ram_bytes,

@@ -40,6 +40,99 @@ fn find_file_recursive(root: &Path, target_name: &str) -> Option<PathBuf> {
     None
 }
 
+fn emit_rerun_for_dir(dir: &Path) {
+    println!("cargo:rerun-if-changed={}", dir.display());
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    paths.sort();
+    for path in paths {
+        if path.is_dir() {
+            emit_rerun_for_dir(&path);
+        } else {
+            println!("cargo:rerun-if-changed={}", path.display());
+        }
+    }
+}
+
+fn compile_metal_dir_to_metallib(
+    src_dir: &Path,
+    air_dir: &Path,
+    metallib_out: &Path,
+    std_flag: &str,
+    min_macos: &str,
+    label: &str,
+) {
+    fs::create_dir_all(air_dir).expect("Failed to create air output directory");
+
+    let mut metal_files: Vec<PathBuf> = fs::read_dir(src_dir)
+        .unwrap_or_else(|e| panic!("Failed to read metal dir {}: {e}", src_dir.display()))
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_file() && p.extension().is_some_and(|ext| ext == "metal"))
+        .collect();
+    metal_files.sort();
+    assert!(
+        !metal_files.is_empty(),
+        "No .metal files found in {} for {label}",
+        src_dir.display()
+    );
+
+    let inc_s = src_dir.to_str().expect("valid utf8 metal include dir");
+    let min_flag = format!("-mmacosx-version-min={min_macos}");
+    let mut air_paths = Vec::with_capacity(metal_files.len());
+
+    for src in &metal_files {
+        let stem = src
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .expect("valid utf8 metal filename");
+        let air = air_dir.join(format!("{stem}.air"));
+        let status = Command::new("xcrun")
+            .args([
+                "-sdk",
+                "macosx",
+                "metal",
+                std_flag,
+                &min_flag,
+                "-O2",
+                "-fno-fast-math",
+                "-I",
+                inc_s,
+                "-c",
+                src.to_str().expect("valid utf8 metal src path"),
+                "-o",
+                air.to_str().expect("valid utf8 air output path"),
+            ])
+            .status()
+            .unwrap_or_else(|e| panic!("Failed to invoke xcrun metal for {}: {e}", src.display()));
+        assert!(
+            status.success(),
+            "xcrun metal ({std_flag} {min_flag}) failed on {}",
+            src.display()
+        );
+        air_paths.push(air);
+    }
+
+    let mut link_args: Vec<String> = vec!["-sdk".into(), "macosx".into(), "metallib".into()];
+    for air in &air_paths {
+        link_args.push(air.to_string_lossy().into_owned());
+    }
+    link_args.push("-o".into());
+    link_args.push(metallib_out.to_string_lossy().into_owned());
+
+    let status = Command::new("xcrun")
+        .args(&link_args)
+        .status()
+        .unwrap_or_else(|e| panic!("Failed to invoke xcrun metallib for {label}: {e}"));
+    assert!(
+        status.success(),
+        "xcrun metallib link failed for {label} ({})",
+        metallib_out.display()
+    );
+}
+
 fn build_mlx_from_source(out_dir: &Path, deployment_target: &str) -> PathBuf {
     let build_dir = out_dir.join("cmake-build");
     fs::create_dir_all(&build_dir).expect("Failed to create cmake build dir");
@@ -53,7 +146,7 @@ fn build_mlx_from_source(out_dir: &Path, deployment_target: &str) -> PathBuf {
     // Enable Metal JIT by default so MLX compiles its base `mlx.metallib` for
     // macOS 15.0+ (M1–M6 compatible) while keeping all Metal 4 NAX kernels
     // active (not `MLX_METAL_NO_NAX`) on M5/M6 macOS 26.2+ via runtime
-    // `__builtin_available(macOS 26.2, *)`.
+    // `__builtin_available(macOS 26.2, *)` and our decoupled NAX CMake patch.
     let metal_jit = env::var("RUMLX_MLX_METAL_JIT").unwrap_or_else(|_| "ON".to_string());
 
     let cmake_args = vec![
@@ -151,11 +244,26 @@ fn generate_bindings(out_dir: &Path) {
 }
 
 fn main() {
+    let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
+    let metal_base_dir = manifest_dir.join("metal/base");
+    let metal_nax_dir = manifest_dir.join("metal/nax");
+
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=csrc/metallib_shim.cpp");
+    println!("cargo:rerun-if-changed=csrc/rumlx_primitives.h");
+    println!("cargo:rerun-if-changed=csrc/rumlx_primitives.cpp");
+    println!("cargo:rerun-if-changed=csrc/patch_mlx_nax.cmake");
     println!("cargo:rerun-if-changed=csrc/mlx-c/CMakeLists.txt");
     println!("cargo:rerun-if-changed=csrc/mlx-c/mlx/c/mlx.h");
+    println!("cargo:rerun-if-changed=csrc/mlx-c/mlx/c/compile.cpp");
+    println!("cargo:rerun-if-changed=csrc/mlx-c/mlx/c/fast.h");
+    println!("cargo:rerun-if-changed=csrc/mlx-c/mlx/c/fast.cpp");
+    println!("cargo:rerun-if-changed=csrc/mlx-c/mlx/c/ops.h");
+    println!("cargo:rerun-if-changed=csrc/mlx-c/mlx/c/ops.cpp");
+    emit_rerun_for_dir(&metal_base_dir);
+    emit_rerun_for_dir(&metal_nax_dir);
     println!("cargo:rerun-if-env-changed=MLX_MACOSX_DEPLOYMENT_TARGET");
+    println!("cargo:rerun-if-env-changed=MACOSX_DEPLOYMENT_TARGET");
     println!("cargo:rerun-if-env-changed=RUMLX_MLX_METAL_JIT");
 
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
@@ -165,10 +273,34 @@ fn main() {
     );
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
-    let deployment_target =
-        env::var("MLX_MACOSX_DEPLOYMENT_TARGET").unwrap_or_else(|_| "15.0".to_string());
+    let deployment_target = env::var("MLX_MACOSX_DEPLOYMENT_TARGET")
+        .or_else(|_| env::var("MACOSX_DEPLOYMENT_TARGET"))
+        .unwrap_or_else(|_| "15.0".to_string());
 
     let metallib_path = build_mlx_from_source(&out_dir, &deployment_target);
+
+    // Offline-compile rumlx custom MLX Metal libraries:
+    // 1. `rumlx_mlx_base.metallib`: Metal 3.2 / macOS 15.0 (universal M1–M6)
+    // 2. `rumlx_mlx_nax.metallib`: Metal 4.0 / macOS 26.2 (M5/M6 plural execution_simdgroups<N>)
+    let base_metallib_path = out_dir.join("rumlx_mlx_base.metallib");
+    compile_metal_dir_to_metallib(
+        &metal_base_dir,
+        &out_dir.join("metal-air-base"),
+        &base_metallib_path,
+        "-std=metal3.2",
+        "15.0",
+        "rumlx_mlx_base.metallib",
+    );
+
+    let nax_metallib_path = out_dir.join("rumlx_mlx_nax.metallib");
+    compile_metal_dir_to_metallib(
+        &metal_nax_dir,
+        &out_dir.join("metal-air-nax"),
+        &nax_metallib_path,
+        "-std=metal4.0",
+        "26.2",
+        "rumlx_mlx_nax.metallib",
+    );
 
     // Explicitly link clang_rt.osx so `__builtin_available(macOS 26.2, *)`
     // (`___isPlatformVersionAtLeast`) links cleanly at deployment_target=15.0
@@ -177,18 +309,27 @@ fn main() {
     println!("cargo:rustc-link-search=native={}", clang_rt_dir.display());
     println!("cargo:rustc-link-lib=static=clang_rt.osx");
 
-    // macOS system libraries & frameworks required by MLX
+    // macOS system libraries & frameworks required by MLX v0.32.5
     println!("cargo:rustc-link-lib=c++");
     println!("cargo:rustc-link-lib=dylib=objc");
     println!("cargo:rustc-link-lib=framework=Foundation");
     println!("cargo:rustc-link-lib=framework=Metal");
     println!("cargo:rustc-link-lib=framework=QuartzCore");
     println!("cargo:rustc-link-lib=framework=Accelerate");
+    println!("cargo:rustc-link-lib=framework=IOKit");
 
-    // Export metallib path for compile-time embedding inside `mlx-sys/src/lib.rs`
+    // Export metallib paths for compile-time embedding inside `mlx-sys/src/lib.rs`
     println!(
         "cargo:rustc-env=RUMLX_MLX_METALLIB_PATH={}",
         metallib_path.display()
+    );
+    println!(
+        "cargo:rustc-env=RUMLX_MLX_BASE_METALLIB_PATH={}",
+        base_metallib_path.display()
+    );
+    println!(
+        "cargo:rustc-env=RUMLX_MLX_NAX_METALLIB_PATH={}",
+        nax_metallib_path.display()
     );
 
     generate_bindings(&out_dir);

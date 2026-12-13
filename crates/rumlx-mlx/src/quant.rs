@@ -34,7 +34,7 @@ const MACOS_MADV_SEQUENTIAL: std::ffi::c_int = 2;
 const MACOS_MADV_DONTNEED: std::ffi::c_int = 4;
 
 #[cfg(target_os = "macos")]
-fn set_fd_nocache(file: &File) {
+pub(crate) fn set_fd_nocache(file: &File) {
     // Best-effort hint; ignore non-fatal errors (e.g. virtual filesystems).
     unsafe {
         let _ = fcntl(file.as_raw_fd(), MACOS_F_NOCACHE, 1 as std::ffi::c_int);
@@ -42,7 +42,7 @@ fn set_fd_nocache(file: &File) {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn set_fd_nocache(_file: &File) {}
+pub(crate) fn set_fd_nocache(_file: &File) {}
 
 #[cfg(target_os = "macos")]
 fn advise_mmap(mmap: &Mmap, advice: std::ffi::c_int) {
@@ -60,13 +60,15 @@ use crate::nn::{
     QuantizedLinear, SwitchLinear,
 };
 
-/// Quantization scheme supported by MLX (`affine`, `mxfp4`, etc.).
+/// Quantization scheme supported by MLX v0.32.5 (`affine`, `mxfp4`, `nvfp4`, `mxfp8`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum QuantMode {
     #[default]
     Affine,
     Mxfp4,
+    Nvfp4,
+    Mxfp8,
 }
 
 impl QuantMode {
@@ -74,6 +76,8 @@ impl QuantMode {
         match self {
             Self::Affine => "affine",
             Self::Mxfp4 => "mxfp4",
+            Self::Nvfp4 => "nvfp4",
+            Self::Mxfp8 => "mxfp8",
         }
     }
 
@@ -81,6 +85,8 @@ impl QuantMode {
         match s.to_ascii_lowercase().as_str() {
             "affine" => Ok(Self::Affine),
             "mxfp4" => Ok(Self::Mxfp4),
+            "nvfp4" => Ok(Self::Nvfp4),
+            "mxfp8" => Ok(Self::Mxfp8),
             other => Err(MlxError::InvalidArg(format!(
                 "unsupported quantization mode: {other}"
             ))),
@@ -132,6 +138,7 @@ pub enum LinearWeightKind {
         packed_shape: Vec<i32>,
         scales_shape: Vec<i32>,
         has_biases: bool,
+        has_global_scale: bool,
         has_linear_bias: bool,
     },
 }
@@ -375,6 +382,7 @@ impl SafetensorsLoader {
         let scales_key = format!("{prefix}.scales");
         if let Some(s_meta) = self.tensor_meta(&scales_key) {
             let has_biases = self.contains(&format!("{prefix}.biases"));
+            let has_global_scale = self.contains(&format!("{prefix}.global_scale"));
             let qcfg = self.resolve_quant_config(prefix, w_meta, s_meta, has_biases)?;
             Ok(LinearWeightKind::Quantized {
                 bits: qcfg.bits,
@@ -383,6 +391,7 @@ impl SafetensorsLoader {
                 packed_shape: w_meta.shape.clone(),
                 scales_shape: s_meta.shape.clone(),
                 has_biases,
+                has_global_scale,
                 has_linear_bias,
             })
         } else {
@@ -414,6 +423,7 @@ impl SafetensorsLoader {
                 group_size,
                 mode,
                 has_biases,
+                has_global_scale,
                 has_linear_bias,
                 ..
             } => {
@@ -424,14 +434,28 @@ impl SafetensorsLoader {
                 } else {
                     None
                 };
+                let global_scale = if mode == QuantMode::Nvfp4 && has_global_scale {
+                    Some(self.load_tensor(&format!("{prefix}.global_scale"))?)
+                } else {
+                    None
+                };
                 let bias = if has_linear_bias {
                     Some(self.load_tensor(&format!("{prefix}.bias"))?)
                 } else {
                     None
                 };
-                Ok(MaybeQuantizedLinear::Quantized(QuantizedLinear::from_parts(
-                    weight, scales, biases, bias, group_size, bits, mode,
-                )))
+                Ok(MaybeQuantizedLinear::Quantized(
+                    QuantizedLinear::from_parts_with_global_scale(
+                        weight,
+                        scales,
+                        biases,
+                        bias,
+                        global_scale,
+                        group_size,
+                        bits,
+                        mode,
+                    ),
+                ))
             }
         }
     }
@@ -449,6 +473,7 @@ impl SafetensorsLoader {
                 group_size,
                 mode,
                 has_biases,
+                has_global_scale,
                 ..
             } => {
                 let weight = self.load_tensor(&format!("{prefix}.weight"))?;
@@ -458,8 +483,19 @@ impl SafetensorsLoader {
                 } else {
                     None
                 };
-                Ok(SwitchLinear::from_quantized(
-                    weight, scales, biases, group_size, bits, mode,
+                let global_scale = if mode == QuantMode::Nvfp4 && has_global_scale {
+                    Some(self.load_tensor(&format!("{prefix}.global_scale"))?)
+                } else {
+                    None
+                };
+                Ok(SwitchLinear::from_quantized_with_global_scale(
+                    weight,
+                    scales,
+                    biases,
+                    global_scale,
+                    group_size,
+                    bits,
+                    mode,
                 ))
             }
         }
@@ -530,20 +566,73 @@ impl SafetensorsLoader {
             .lookup_per_module_quant(prefix)
             .or(self.default_quant);
 
+        if !has_biases {
+            // Symmetric floating-point quantization (`nvfp4`, `mxfp4`, `mxfp8`):
+            // all three have mutually exclusive `bits_per_group = group_size * bits`:
+            //   - nvfp4: gs=16, bits=4  -> 64
+            //   - mxfp4: gs=32, bits=4  -> 128
+            //   - mxfp8: gs=32, bits=8  -> 256
+            if let Some(hint) = cfg_hint {
+                let expected = (hint.group_size as i64) * (hint.bits as i64);
+                let mode_valid = match hint.mode {
+                    QuantMode::Nvfp4 => hint.group_size == 16 && hint.bits == 4,
+                    QuantMode::Mxfp4 => hint.group_size == 32 && hint.bits == 4,
+                    QuantMode::Mxfp8 => hint.group_size == 32 && hint.bits == 8,
+                    QuantMode::Affine => false,
+                };
+                if mode_valid && expected == bits_per_group {
+                    return Ok(hint);
+                }
+            }
+            match bits_per_group {
+                64 => {
+                    return Ok(QuantConfig {
+                        bits: 4,
+                        group_size: 16,
+                        mode: QuantMode::Nvfp4,
+                    });
+                }
+                128 => {
+                    return Ok(QuantConfig {
+                        bits: 4,
+                        group_size: 32,
+                        mode: QuantMode::Mxfp4,
+                    });
+                }
+                256 => {
+                    return Ok(QuantConfig {
+                        bits: 8,
+                        group_size: 32,
+                        mode: QuantMode::Mxfp8,
+                    });
+                }
+                _ => {}
+            }
+        }
+
         if let Some(hint) = cfg_hint {
             let expected = (hint.group_size as i64) * (hint.bits as i64);
+            let mode = if has_biases {
+                QuantMode::Affine
+            } else {
+                hint.mode
+            };
             if expected == bits_per_group {
-                return Ok(hint);
+                return Ok(QuantConfig {
+                    bits: hint.bits,
+                    group_size: hint.group_size,
+                    mode,
+                });
             }
-            // Group size matches, infer exact bit width for mixed-precision layer
+            // Group size matches, infer exact bit width for mixed-precision affine layer
             // (including 5-bit used extensively by oQ4e / oQ6e checkpoints).
-            if hint.group_size > 0 && bits_per_group % (hint.group_size as i64) == 0 {
+            if has_biases && hint.group_size > 0 && bits_per_group % (hint.group_size as i64) == 0 {
                 let inferred_bits = (bits_per_group / (hint.group_size as i64)) as i32;
                 if matches!(inferred_bits, 2 | 3 | 4 | 5 | 6 | 8) {
                     return Ok(QuantConfig {
                         bits: inferred_bits,
                         group_size: hint.group_size,
-                        mode: hint.mode,
+                        mode: QuantMode::Affine,
                     });
                 }
             }
@@ -695,7 +784,13 @@ fn parse_quant_object(
         .get("mode")
         .and_then(|v| v.as_str())
         .and_then(|s| QuantMode::parse(s).ok())
-        .unwrap_or(QuantMode::Affine);
+        .unwrap_or_else(|| {
+            if top_gs == Some(16) && top_bits == Some(4) {
+                QuantMode::Nvfp4
+            } else {
+                QuantMode::Affine
+            }
+        });
 
     if let (Some(bits), Some(group_size)) = (top_bits, top_gs) {
         *default_quant = Some(QuantConfig {
@@ -721,7 +816,13 @@ fn parse_quant_object(
                 .get("mode")
                 .and_then(|x| x.as_str())
                 .and_then(|s| QuantMode::parse(s).ok())
-                .unwrap_or(top_mode);
+                .unwrap_or_else(|| {
+                    if group_size == Some(16) && bits == Some(4) {
+                        QuantMode::Nvfp4
+                    } else {
+                        top_mode
+                    }
+                });
             if let (Some(bits), Some(group_size)) = (bits, group_size) {
                 per_module.insert(
                     k.clone(),

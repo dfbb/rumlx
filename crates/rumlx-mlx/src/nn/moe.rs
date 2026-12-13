@@ -73,6 +73,9 @@ pub enum SwitchLinear {
         weight: MlxArray,
         scales: MlxArray,
         biases: Option<MlxArray>,
+        /// Optional per-expert float32 `[num_experts]` scale for [`QuantMode::Nvfp4`].
+        /// Forwarded directly to native `mlx::core::gather_qmm` without double scaling.
+        global_scale: Option<MlxArray>,
         group_size: i32,
         bits: i32,
         mode: QuantMode,
@@ -83,6 +86,7 @@ pub enum SwitchLinear {
         weight: MlxArray,
         scales: MlxArray,
         biases: Option<MlxArray>,
+        global_scale: Option<MlxArray>,
         views: OneExpertQuantViews,
         group_size: i32,
         bits: i32,
@@ -123,10 +127,28 @@ impl SwitchLinear {
         bits: i32,
         mode: QuantMode,
     ) -> Self {
+        Self::from_quantized_with_global_scale(weight, scales, biases, None, group_size, bits, mode)
+    }
+
+    pub fn from_quantized_with_global_scale(
+        weight: MlxArray,
+        scales: MlxArray,
+        biases: Option<MlxArray>,
+        global_scale: Option<MlxArray>,
+        group_size: i32,
+        bits: i32,
+        mode: QuantMode,
+    ) -> Self {
+        let global_scale = if mode == QuantMode::Nvfp4 {
+            global_scale
+        } else {
+            None
+        };
         Self::Quantized {
             weight,
             scales,
             biases,
+            global_scale,
             group_size,
             bits,
             mode,
@@ -141,6 +163,7 @@ impl SwitchLinear {
                 weight,
                 scales,
                 biases,
+                global_scale,
                 group_size,
                 bits,
                 mode,
@@ -148,6 +171,7 @@ impl SwitchLinear {
                 weight.clone(),
                 scales.clone(),
                 biases.clone(),
+                global_scale.clone(),
                 *group_size,
                 *bits,
                 *mode,
@@ -155,7 +179,7 @@ impl SwitchLinear {
             Self::QuantizedWithViews { .. } => return Ok(true),
             _ => None,
         };
-        let Some((weight, scales, biases, group_size, bits, mode)) = taken else {
+        let Some((weight, scales, biases, global_scale, group_size, bits, mode)) = taken else {
             return Ok(false);
         };
         let w_c = weight.contiguous()?;
@@ -164,9 +188,16 @@ impl SwitchLinear {
             Some(b) => Some(b.contiguous()?),
             None => None,
         };
+        let gs_c = match global_scale {
+            Some(g) => Some(g.contiguous()?),
+            None => None,
+        };
         let mut to_eval: Vec<&MlxArray> = vec![&w_c, &s_c];
         if let Some(b) = &b_c {
             to_eval.push(b);
+        }
+        if let Some(g) = &gs_c {
+            to_eval.push(g);
         }
         eval(&to_eval)?;
         let weight_view1 = make_one_expert_view(&w_c)?;
@@ -179,6 +210,7 @@ impl SwitchLinear {
             weight: w_c,
             scales: s_c,
             biases: b_c,
+            global_scale: gs_c,
             views: OneExpertQuantViews {
                 weight_view1,
                 scales_view1,
@@ -223,6 +255,7 @@ impl SwitchLinear {
                 group_size,
                 bits,
                 mode,
+                ..
             } if *mode == QuantMode::Affine => {
                 let biases_view = biases.as_ref()?;
                 let out_dims = weight.dim(1);
@@ -260,6 +293,7 @@ impl SwitchLinear {
                 weight,
                 scales,
                 biases,
+                global_scale,
                 group_size,
                 bits,
                 mode,
@@ -268,23 +302,32 @@ impl SwitchLinear {
                 weight,
                 scales,
                 biases,
+                global_scale,
                 group_size,
                 bits,
                 mode,
                 ..
-            } => ops::gather_qmm(
-                x,
-                weight,
-                scales,
-                biases.as_ref(),
-                None,
-                Some(indices),
-                true,
-                Some(*group_size),
-                Some(*bits),
-                mode.as_str(),
-                sorted_indices,
-            ),
+            } => {
+                let gs_opt = if *mode == QuantMode::Nvfp4 {
+                    global_scale.as_ref()
+                } else {
+                    None
+                };
+                ops::gather_qmm_with_global_scale(
+                    x,
+                    weight,
+                    scales,
+                    biases.as_ref(),
+                    None,
+                    Some(indices),
+                    true,
+                    Some(*group_size),
+                    Some(*bits),
+                    mode.as_str(),
+                    gs_opt,
+                    sorted_indices,
+                )
+            }
             Self::FusedIntoGate => Err(MlxError::InvalidArg(
                 "SwitchLinear::apply called directly on FusedIntoGate placeholder".into(),
             )),
@@ -371,6 +414,7 @@ impl SwitchGlu {
                     weight: gw,
                     scales: gs,
                     biases: gb,
+                    global_scale: g_gscale,
                     group_size: g_gs,
                     bits: g_bits,
                     mode: g_mode,
@@ -379,6 +423,7 @@ impl SwitchGlu {
                     weight: uw,
                     scales: us,
                     biases: ub,
+                    global_scale: u_gscale,
                     group_size: u_gs,
                     bits: u_bits,
                     mode: u_mode,
@@ -388,6 +433,8 @@ impl SwitchGlu {
                     || g_bits != u_bits
                     || g_mode != u_mode
                     || gb.is_some() != ub.is_some()
+                    || g_gscale.is_some()
+                    || u_gscale.is_some()
                     || gw.shape() != uw.shape()
                 {
                     return Ok(false);
@@ -418,6 +465,7 @@ impl SwitchGlu {
                     weight,
                     scales,
                     biases,
+                    global_scale: None,
                     views: OneExpertQuantViews {
                         weight_view1,
                         scales_view1,

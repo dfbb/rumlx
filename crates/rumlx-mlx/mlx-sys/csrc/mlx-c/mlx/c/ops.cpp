@@ -1054,7 +1054,7 @@ extern "C" int mlx_depends(
   }
   return 0;
 }
-extern "C" int mlx_dequantize(
+extern "C" int mlx_dequantize_with_global_scale(
     mlx_array* res,
     const mlx_array w,
     const mlx_array scales,
@@ -1062,6 +1062,7 @@ extern "C" int mlx_dequantize(
     mlx_optional_int group_size,
     mlx_optional_int bits,
     const char* mode,
+    const mlx_array global_scale /* may be null */,
     mlx_optional_dtype dtype,
     const mlx_stream s) {
   try {
@@ -1077,7 +1078,8 @@ extern "C" int mlx_dequantize(
             (bits.has_value ? std::make_optional<int>(bits.value)
                             : std::nullopt),
             std::string(mode),
-            /* global_scale (added in MLX 0.32) */ std::nullopt,
+            (global_scale.ctx ? std::make_optional(mlx_array_get_(global_scale))
+                              : std::nullopt),
             (dtype.has_value ? std::make_optional<mlx::core::Dtype>(
                                    mlx_dtype_to_cpp(dtype.value))
                              : std::nullopt),
@@ -1087,6 +1089,20 @@ extern "C" int mlx_dequantize(
     return 1;
   }
   return 0;
+}
+extern "C" int mlx_dequantize(
+    mlx_array* res,
+    const mlx_array w,
+    const mlx_array scales,
+    const mlx_array biases /* may be null */,
+    mlx_optional_int group_size,
+    mlx_optional_int bits,
+    const char* mode,
+    mlx_optional_dtype dtype,
+    const mlx_stream s) {
+  mlx_array null_gs = {nullptr};
+  return mlx_dequantize_with_global_scale(
+      res, w, scales, biases, group_size, bits, mode, null_gs, dtype, s);
 }
 extern "C" int
 mlx_diag(mlx_array* res, const mlx_array a, int k, const mlx_stream s) {
@@ -1448,7 +1464,7 @@ extern "C" int mlx_gather_mm(
   }
   return 0;
 }
-extern "C" int mlx_gather_qmm(
+extern "C" int mlx_gather_qmm_with_global_scale(
     mlx_array* res,
     const mlx_array x,
     const mlx_array w,
@@ -1460,6 +1476,7 @@ extern "C" int mlx_gather_qmm(
     mlx_optional_int group_size,
     mlx_optional_int bits,
     const char* mode,
+    const mlx_array global_scale /* may be null */,
     bool sorted_indices,
     const mlx_stream s) {
   try {
@@ -1481,6 +1498,8 @@ extern "C" int mlx_gather_qmm(
             (bits.has_value ? std::make_optional<int>(bits.value)
                             : std::nullopt),
             std::string(mode),
+            (global_scale.ctx ? std::make_optional(mlx_array_get_(global_scale))
+                              : std::nullopt),
             sorted_indices,
             mlx_stream_get_(s)));
   } catch (std::exception& e) {
@@ -1488,6 +1507,37 @@ extern "C" int mlx_gather_qmm(
     return 1;
   }
   return 0;
+}
+extern "C" int mlx_gather_qmm(
+    mlx_array* res,
+    const mlx_array x,
+    const mlx_array w,
+    const mlx_array scales,
+    const mlx_array biases /* may be null */,
+    const mlx_array lhs_indices /* may be null */,
+    const mlx_array rhs_indices /* may be null */,
+    bool transpose,
+    mlx_optional_int group_size,
+    mlx_optional_int bits,
+    const char* mode,
+    bool sorted_indices,
+    const mlx_stream s) {
+  mlx_array null_gs = {nullptr};
+  return mlx_gather_qmm_with_global_scale(
+      res,
+      x,
+      w,
+      scales,
+      biases,
+      lhs_indices,
+      rhs_indices,
+      transpose,
+      group_size,
+      bits,
+      mode,
+      null_gs,
+      sorted_indices,
+      s);
 }
 extern "C" int mlx_greater(
     mlx_array* res,
@@ -2512,12 +2562,13 @@ extern "C" int mlx_qqmm(
   }
   return 0;
 }
-extern "C" int mlx_quantize(
+extern "C" int mlx_quantize_with_global_scale(
     mlx_vector_array* res,
     const mlx_array w,
     mlx_optional_int group_size,
     mlx_optional_int bits,
     const char* mode,
+    const mlx_array global_scale /* may be null */,
     const mlx_stream s) {
   try {
     mlx_vector_array_set_(
@@ -2529,13 +2580,25 @@ extern "C" int mlx_quantize(
             (bits.has_value ? std::make_optional<int>(bits.value)
                             : std::nullopt),
             std::string(mode),
-            /* global_scale (added in MLX 0.32) */ std::nullopt,
+            (global_scale.ctx ? std::make_optional(mlx_array_get_(global_scale))
+                              : std::nullopt),
             mlx_stream_get_(s)));
   } catch (std::exception& e) {
     mlx_error(e.what());
     return 1;
   }
   return 0;
+}
+extern "C" int mlx_quantize(
+    mlx_vector_array* res,
+    const mlx_array w,
+    mlx_optional_int group_size,
+    mlx_optional_int bits,
+    const char* mode,
+    const mlx_stream s) {
+  mlx_array null_gs = {nullptr};
+  return mlx_quantize_with_global_scale(
+      res, w, group_size, bits, mode, null_gs, s);
 }
 extern "C" int mlx_quantized_matmul(
     mlx_array* res,

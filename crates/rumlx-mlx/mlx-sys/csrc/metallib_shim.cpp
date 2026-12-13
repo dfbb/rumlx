@@ -1,12 +1,17 @@
-// Custom C ABI shim bridging MLX C++ metallib path injection and Metal 4 NAX
-// capability inspection into `rumlx-mlx`.
+// Custom C ABI shim bridging MLX C++ metallib path injection, native MLX
+// `is_nax_available()`, and an independent host Metal 4 NAX capability probe
+// into `rumlx-mlx`.
 //
-// Upstream `mlx-c` does not expose `mlx::core::metal::set_metallib_path`, which
-// is required for a standalone relocatable single-binary `rumlx` executable.
+// Upstream `mlx-c` does not expose `mlx::core::metal::set_metallib_path` or
+// `mlx::core::metal::is_nax_available`, which are required for a standalone
+// relocatable single-binary `rumlx` executable.
 
 #include "mlx/backend/metal/device.h"
 #include "mlx/backend/metal/metal.h"
 #include "mlx/c/error.h"
+
+#include <Foundation/Foundation.hpp>
+#include <Metal/Metal.hpp>
 
 #include <cstddef>
 #include <cstring>
@@ -47,10 +52,34 @@ extern "C" int rumlx_mlx_get_metallib_path(char* buf, size_t buf_len) {
   }
 }
 
-extern "C" bool rumlx_mlx_is_nax_available(void) {
+extern "C" bool mlx_metal_is_nax_available(void) {
   try {
     return mlx::core::metal::is_nax_available();
   } catch (...) {
     return false;
   }
+}
+
+extern "C" bool rumlx_mlx_is_nax_available(void) {
+  return mlx_metal_is_nax_available();
+}
+
+extern "C" bool rumlx_host_has_metal4_nax(void) {
+  static bool cached = []() -> bool {
+    try {
+      if (__builtin_available(macOS 26.2, *)) {
+        auto pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
+        auto dev = NS::TransferPtr(MTL::CreateSystemDefaultDevice());
+        if (!dev) {
+          return false;
+        }
+        return dev->supportsFamily(MTL::GPUFamilyMetal4) &&
+            dev->supportsFamily(MTL::GPUFamilyApple10);
+      }
+      return false;
+    } catch (...) {
+      return false;
+    }
+  }();
+  return cached;
 }
