@@ -6325,6 +6325,7 @@ async fn test_qwen4_real_dual_request_concurrent_mtp_and_prefix_cache() {
         "ple_mode": "auto",
         "language_only": false,
         "max_context": 32768,
+        "prefill_chunk_size": 256,
         "kv_bits": null,
         "max_concurrent_requests": 2,
         "mtp_enabled": true,
@@ -6377,9 +6378,16 @@ async fn test_qwen4_real_dual_request_concurrent_mtp_and_prefix_cache() {
     assert!(_trace_stream.status().is_success());
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
 
+    // Must exceed one 256-token BlockPagedPrefixCache block so shared prefix caching triggers.
     let shared_system = "You are a systems architect specializing in Apple Silicon Metal GPU kernels, \
         unified memory bandwidth optimization, speculative decoding verification, and zero-copy KV caches. \
-        Always answer accurately and concisely in plain technical prose.";
+        Always answer accurately and concisely in plain technical prose. \
+        Background specification for prefix-cache verification across concurrent requests: \
+        1. Unified memory eliminates PCIe transfers between CPU and GPU by exposing a single shared physical address pool to both compute domains. \
+        2. Metal command encoders batch matrix multiplications, rotary embeddings, gated delta-net recurrences, and sparse attention kernels into asynchronous GPU pipelines. \
+        3. Block-paged prefix caches store fixed-size 256-token blocks for shared system prompts so subsequent requests skip redundant prefill computation while maintaining bit-exact KV, GDN recurrent state, QSA indexer summaries, and PLE n-gram history snapshots at block boundaries. \
+        4. Lightning MTP continuous batching verifies multiple concurrent requests in a single shared forward pass with independent per-request acceptance lengths and exact state rollbacks whenever draft tokens diverge from target model logits. \
+        5. Always verify that quantized projections, attention sinks, and Mixture-of-Experts routing tables preserve deterministic greedy decoding outputs across both single-request and batched execution paths without hidden synchronization stalls or cross-request memory contamination.";
 
     let run_chat = |user_msg: String| {
         let c = client.clone();
@@ -6441,8 +6449,9 @@ async fn test_qwen4_real_dual_request_concurrent_mtp_and_prefix_cache() {
         .json()
         .await
         .unwrap();
-    let prefix_hit_rate = stats["extra"]["prefix_cache_hit_rate"]
+    let prefix_hit_rate = stats["prefix_cache_hit_rate"]
         .as_f64()
+        .or_else(|| stats["extra"]["prefix_hit_rate"].as_f64())
         .unwrap_or(0.0);
     assert!(
         prefix_hit_rate > 0.0,

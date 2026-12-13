@@ -1267,6 +1267,11 @@ impl LlmEngine {
             .unwrap_or(DEFAULT_VISION_CACHE_SSD_BYTES);
         let mut ple_layer_ids: Vec<usize> = model.ple_layers.keys().copied().collect();
         ple_layer_ids.sort_unstable();
+        let sidecar_dtype = if params.row_exact_verify {
+            DeltaNetSidecarDtype::Float32
+        } else {
+            DeltaNetSidecarDtype::BFloat16
+        };
         let prefix_cache = BlockPagedPrefixCache::new_with_ple_layers(
             &model_name,
             &model.config.text_config,
@@ -1274,7 +1279,7 @@ impl LlmEngine {
             params.effective_kv_k_bits(),
             params.effective_kv_v_bits(),
             params.kv_rht,
-            DeltaNetSidecarDtype::BFloat16,
+            sidecar_dtype,
             ssd_prefix_dir,
             ssd_prefix_cap,
             &ple_layer_ids,
