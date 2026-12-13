@@ -1,5 +1,6 @@
 pub mod deltanet;
 pub mod elementwise;
+pub mod gguf;
 pub mod hc;
 pub mod moe;
 pub mod qsa;
@@ -14,6 +15,11 @@ pub use deltanet::{
 };
 pub use elementwise::{
     fused_qk_norm_rope, fused_qk_norm_rope_ex, fused_residual_rmsnorm, fused_snake1d, fused_swiglu,
+};
+pub use gguf::{
+    GgufDispatchCounts, GgufKernelKind, gguf_embed_gather, gguf_kernel_dispatch_count,
+    gguf_kernel_dispatch_counts, gguf_kernel_last_dispatched, gguf_linear_forward,
+    moe_gguf_switch_apply, reset_gguf_kernel_dispatch_stats,
 };
 pub use hc::{
     HcQuantDecodeOutput, fused_hc_grouped_norm_inject, fused_hc_post_combine, fused_hc_pre_mix,

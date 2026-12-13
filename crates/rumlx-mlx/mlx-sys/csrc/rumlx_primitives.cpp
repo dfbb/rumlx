@@ -724,10 +724,32 @@ class RumlxMetalPrimitive : public mlx::core::Primitive {
     return d.get_kernel(kernel_name, lib);
   }
 
+  MTL::ComputePipelineState* get_kernel_fc(
+      const std::string& lib_name,
+      const std::string& base_name,
+      const std::string& hash_name,
+      const mlx::core::metal::MTLFCList& func_consts) {
+    auto& d = metal_device();
+    auto* lib = get_library(lib_name);
+    return d.get_kernel(base_name, lib, hash_name, func_consts);
+  }
+
   mlx::core::array ensure_row_contiguous(
       const mlx::core::array& x,
       mlx::core::metal::CommandEncoder& enc) {
     if (x.flags().row_contiguous) {
+      return x;
+    }
+    mlx::core::array tmp(x.shape(), x.dtype(), nullptr, {});
+    mlx::core::copy_gpu(x, tmp, mlx::core::CopyType::General, stream());
+    enc.add_temporary(tmp);
+    return tmp;
+  }
+
+  mlx::core::array ensure_row_contiguous_aligned16(
+      const mlx::core::array& x,
+      mlx::core::metal::CommandEncoder& enc) {
+    if (x.flags().row_contiguous && (x.offset() >= 0) && ((x.offset() % 16) == 0)) {
       return x;
     }
     mlx::core::array tmp(x.shape(), x.dtype(), nullptr, {});
@@ -3935,6 +3957,740 @@ class RumlxGgufRepackPrimitive final : public RumlxMetalPrimitive {
   uint32_t src_row_bytes_;
 };
 
+// ============================================================================
+// 17. On-the-fly GGUF MDGG0001 Linear Compute Primitives (Task 6)
+//     mode 0: gguf_column          (Metal 3.2 base, M=1..=2)
+//     mode 1: gguf_sgmatrix        (Metal 3.2 base, universal M1-M6)
+//     mode 2: gguf_staged_nax      (Metal 4.0 NAX plural execution_simdgroups<4>)
+//     mode 3: gguf_staged_nax_int8 (Metal 4.0 NAX INT8 Prefill, STRICT whitelist)
+// ============================================================================
+
+struct RumlxGgufLinearParamsHost {
+  uint32_t rows;
+  uint32_t input_size;
+  uint32_t output_size;
+  uint32_t _pad;
+};
+static_assert(sizeof(RumlxGgufLinearParamsHost) == 16, "RumlxGgufLinearParamsHost must be 16 bytes");
+
+struct RumlxMoeGgufScanParamsHost {
+  uint32_t m_sorted;
+  uint32_t num_experts;
+  uint32_t tile_m;
+  uint32_t max_tiles;
+};
+static_assert(sizeof(RumlxMoeGgufScanParamsHost) == 16, "RumlxMoeGgufScanParamsHost must be 16 bytes");
+
+struct RumlxMoeGgufParamsHost {
+  uint32_t m_sorted;
+  uint32_t num_experts;
+  uint32_t input_size;
+  uint32_t output_size;
+  uint64_t expert_stride_p0;
+  uint64_t expert_stride_p1;
+  uint64_t expert_stride_meta;
+  uint32_t x_rows;
+  uint32_t _pad;
+};
+static_assert(sizeof(RumlxMoeGgufParamsHost) == 48, "RumlxMoeGgufParamsHost must be 48 bytes");
+
+struct RumlxGgufEmbedParamsHost {
+  uint32_t rows;
+  uint32_t vocab_size;
+  uint32_t embed_dim;
+  uint32_t row_bytes;
+};
+static_assert(sizeof(RumlxGgufEmbedParamsHost) == 16, "RumlxGgufEmbedParamsHost must be 16 bytes");
+
+static bool is_gguf_int8_prefill_whitelisted(uint32_t fmt) {
+  // Strictly Q8_0 (6), AF4G64 (26), AF5G64 (29), AF8G64 (35).
+  return fmt == 6u || fmt == 26u || fmt == 29u || fmt == 35u;
+}
+
+static void check_non_negative_strides(const mlx::core::array& arr, const char* tag, const char* ctx) {
+  for (auto st : arr.strides()) {
+    if (st < 0) {
+      throw std::invalid_argument(std::string(ctx) + ": negative stride in " + tag);
+    }
+  }
+  if (arr.offset() < 0) {
+    throw std::invalid_argument(std::string(ctx) + ": negative offset in " + tag);
+  }
+}
+
+static uint32_t validate_gguf_linear_inputs(
+    const mlx::core::array& x,
+    const mlx::core::array& plane0,
+    const mlx::core::array& plane1,
+    const mlx::core::array& meta,
+    const mlx::core::array& bias,
+    uint32_t out_features,
+    uint32_t in_features,
+    uint32_t fmt,
+    bool has_bias,
+    int mode,
+    const char* ctx) {
+  if (fmt >= kGgufFmtCount) {
+    throw std::invalid_argument(std::string(ctx) + ": unsupported GGUF format id");
+  }
+  if (mode < 0 || mode > 3) {
+    throw std::invalid_argument(std::string(ctx) + ": invalid gguf linear mode (expected 0..3)");
+  }
+  if (mode == 3 && !is_gguf_int8_prefill_whitelisted(fmt)) {
+    throw std::invalid_argument(
+        std::string(ctx) +
+        ": INT8 Prefill is strictly whitelisted for Q8_0/AF4G64/AF5G64/AF8G64 only");
+  }
+  if (x.ndim() < 1) {
+    throw std::invalid_argument(std::string(ctx) + ": x must have ndim >= 1 (0-D forbidden)");
+  }
+  (void)metal_float_dtype_tag(x.dtype());
+  check_non_negative_strides(x, "x", ctx);
+  check_non_negative_strides(plane0, "plane0", ctx);
+  check_non_negative_strides(plane1, "plane1", ctx);
+  check_non_negative_strides(meta, "meta", ctx);
+
+  if (out_features == 0 || (out_features % kGgufTileRows) != 0) {
+    throw std::invalid_argument(
+        std::string(ctx) + ": out_features must be a positive multiple of 64");
+  }
+  const RumlxGgufFormatHost& f = kGgufFormatsHost[fmt];
+  if (in_features == 0 || (in_features % 32u) != 0 || (in_features % f.block_elements) != 0) {
+    throw std::invalid_argument(
+        std::string(ctx) + ": in_features must be positive and divisible by 32 and block_elements");
+  }
+  if (mode == 3 && (in_features % 64u) != 0) {
+    throw std::invalid_argument(std::string(ctx) + ": INT8 Prefill requires in_features % 64 == 0");
+  }
+  const uint32_t groups = in_features / 32u;
+  if ((groups % f.meta_groups) != 0) {
+    throw std::invalid_argument(
+        std::string(ctx) + ": in_features / 32 must be divisible by meta_groups");
+  }
+  if (x.shape(-1) != static_cast<int>(in_features)) {
+    throw std::invalid_argument(std::string(ctx) + ": x.shape(-1) != in_features");
+  }
+
+  const uint64_t m_u64 = static_cast<uint64_t>(x.size()) / static_cast<uint64_t>(in_features);
+  if (m_u64 > static_cast<uint64_t>(std::numeric_limits<uint32_t>::max())) {
+    throw std::invalid_argument(std::string(ctx) + ": M overflows uint32");
+  }
+  const uint32_t M = static_cast<uint32_t>(m_u64);
+  if (mode == 0 && M > 2u) {
+    throw std::invalid_argument(std::string(ctx) + ": gguf_column only supports M <= 2");
+  }
+
+  const int tiles = static_cast<int>(out_features / kGgufTileRows);
+  const int g_int = static_cast<int>(groups);
+  const int mu_int = static_cast<int>(groups / f.meta_groups);
+  if (plane0.ndim() != 4 || plane0.dtype() != mlx::core::uint8 ||
+      plane0.shape(0) != tiles || plane0.shape(1) != g_int ||
+      plane0.shape(2) != static_cast<int>(kGgufTileRows) ||
+      plane0.shape(3) != static_cast<int>(f.plane0_bytes)) {
+    throw std::invalid_argument(std::string(ctx) + ": plane0 shape/dtype mismatch");
+  }
+  if (f.plane1_bytes > 0u) {
+    if (plane1.ndim() != 4 || plane1.dtype() != mlx::core::uint8 ||
+        plane1.shape(0) != tiles || plane1.shape(1) != g_int ||
+        plane1.shape(2) != static_cast<int>(kGgufTileRows) ||
+        plane1.shape(3) != static_cast<int>(f.plane1_bytes)) {
+      throw std::invalid_argument(std::string(ctx) + ": plane1 shape/dtype mismatch");
+    }
+  }
+  if (meta.ndim() != 4 || meta.dtype() != mlx::core::uint8 ||
+      meta.shape(0) != tiles || meta.shape(1) != mu_int ||
+      meta.shape(2) != static_cast<int>(kGgufTileRows) ||
+      meta.shape(3) != static_cast<int>(f.meta_bytes)) {
+    throw std::invalid_argument(std::string(ctx) + ": meta shape/dtype mismatch");
+  }
+  if (has_bias) {
+    check_non_negative_strides(bias, "bias", ctx);
+    if (bias.ndim() != 1 || bias.dtype() != x.dtype() ||
+        bias.shape(0) != static_cast<int>(out_features)) {
+      throw std::invalid_argument(
+          std::string(ctx) + ": bias must be 1-D [out_features] matching x.dtype()");
+    }
+  }
+  return M;
+}
+
+class RumlxGgufLinearPrimitive final : public RumlxMetalPrimitive {
+ public:
+  RumlxGgufLinearPrimitive(
+      mlx::core::Stream stream,
+      uint32_t out_features,
+      uint32_t in_features,
+      uint32_t fmt,
+      bool has_bias,
+      int mode)
+      : RumlxMetalPrimitive(stream),
+        out_features_(out_features),
+        in_features_(in_features),
+        fmt_(fmt),
+        has_bias_(has_bias),
+        mode_(mode) {}
+
+  const char* name() const override {
+    return "RumlxGgufLinear";
+  }
+
+  std::vector<mlx::core::Shape> output_shapes(
+      const std::vector<mlx::core::array>& inputs) override {
+    auto s = inputs[0].shape();
+    s.back() = static_cast<int>(out_features_);
+    return {std::move(s)};
+  }
+
+  bool is_equivalent(const mlx::core::Primitive& other) const override {
+    const auto* o = dynamic_cast<const RumlxGgufLinearPrimitive*>(&other);
+    return o != nullptr && out_features_ == o->out_features_ &&
+           in_features_ == o->in_features_ && fmt_ == o->fmt_ &&
+           has_bias_ == o->has_bias_ && mode_ == o->mode_;
+  }
+
+  void eval_gpu(
+      const std::vector<mlx::core::array>& inputs,
+      std::vector<mlx::core::array>& outputs) override {
+    const uint32_t M = validate_gguf_linear_inputs(
+        inputs[0], inputs[1], inputs[2], inputs[3], inputs[4],
+        out_features_, in_features_, fmt_, has_bias_, mode_, "[RumlxGgufLinear]");
+
+    auto& enc = command_encoder();
+    auto& out = outputs[0];
+    allocate_output(out);
+    if (M == 0u) {
+      return;
+    }
+
+    // Prepare ALL contiguous / 16-byte aligned inputs BEFORE binding PSO!
+    auto x = ensure_row_contiguous_aligned16(inputs[0], enc);
+    auto p0 = ensure_row_contiguous_aligned16(inputs[1], enc);
+    const RumlxGgufFormatHost& f = kGgufFormatsHost[fmt_];
+    auto p1 = (f.plane1_bytes > 0u) ? ensure_row_contiguous_aligned16(inputs[2], enc) : p0;
+    auto meta = ensure_row_contiguous_aligned16(inputs[3], enc);
+    auto bias = has_bias_ ? ensure_row_contiguous(inputs[4], enc) : x;
+
+    const char* dt_tag = metal_float_dtype_tag(x.dtype());
+    const char* lib_name = (mode_ >= 2) ? "rumlx_mlx_nax" : "rumlx_mlx_base";
+    std::string base_name;
+    if (mode_ == 0) {
+      base_name = std::string("rumlx_gguf_column_") + dt_tag;
+    } else if (mode_ == 1) {
+      base_name = std::string("rumlx_gguf_sgmatrix_") + dt_tag;
+    } else if (mode_ == 2) {
+      base_name = std::string(M < 32u ? "rumlx_gguf_staged_nax_m16_" : "rumlx_gguf_staged_nax_m32_") + dt_tag;
+    } else {
+      base_name = std::string("rumlx_gguf_staged_nax_int8_") + dt_tag;
+    }
+
+    const uint32_t fmt_val = fmt_;
+    const bool bias_val = has_bias_;
+    const std::string hash_name =
+        base_name + "_f" + std::to_string(fmt_val) + (bias_val ? "_b1" : "_b0");
+    mlx::core::metal::MTLFCList fcs = {
+        {&fmt_val, MTL::DataTypeUInt, 0},
+        {&bias_val, MTL::DataTypeBool, 1},
+    };
+    auto* kernel = get_kernel_fc(lib_name, base_name, hash_name, fcs);
+
+    RumlxGgufLinearParamsHost p{};
+    p.rows = M;
+    p.input_size = in_features_;
+    p.output_size = out_features_;
+    p._pad = 0u;
+
+    enc.set_compute_pipeline_state(kernel);
+    enc.set_input_array(x, 0);
+    enc.set_input_array(p0, 1);
+    enc.set_input_array(p1, 2);
+    enc.set_input_array(meta, 3);
+    enc.set_input_array(bias, 4);
+    enc.set_output_array(out, 5);
+    enc.set_bytes(p, 6);
+
+    if (mode_ == 0) {
+      const NS::UInteger gx = static_cast<NS::UInteger>(out_features_ / 32u);
+      enc.dispatch_threadgroups(MTL::Size(gx, 1, 1), MTL::Size(256, 1, 1));
+    } else if (mode_ == 1) {
+      const NS::UInteger gx = static_cast<NS::UInteger>(out_features_ / 64u);
+      const NS::UInteger gy = static_cast<NS::UInteger>((M + 15u) / 16u);
+      enc.dispatch_threadgroups(MTL::Size(gx, gy, 1), MTL::Size(128, 1, 1));
+    } else if (mode_ == 2) {
+      const uint32_t tm = (M < 32u) ? 16u : 32u;
+      const NS::UInteger gx = static_cast<NS::UInteger>(out_features_ / 64u);
+      const NS::UInteger gy = static_cast<NS::UInteger>((M + tm - 1u) / tm);
+      enc.dispatch_threadgroups(MTL::Size(gx, gy, 1), MTL::Size(128, 1, 1));
+    } else {
+      const NS::UInteger gx = static_cast<NS::UInteger>(out_features_ / 64u);
+      const NS::UInteger gy = static_cast<NS::UInteger>((M + 31u) / 32u);
+      enc.dispatch_threadgroups(MTL::Size(gx, gy, 1), MTL::Size(128, 1, 1));
+    }
+  }
+
+ private:
+  uint32_t out_features_;
+  uint32_t in_features_;
+  uint32_t fmt_;
+  bool has_bias_;
+  int mode_;
+};
+
+// ============================================================================
+// 18. On-the-fly GGUF MoE 16-Row Single-Expert Primitive (Task 6)
+//     Zero-copy 1-expert views (`GgufOneExpertViews`) bypass 50 MiB Flush!
+// ============================================================================
+
+static void validate_moe_gguf_inputs(
+    const mlx::core::array& x,
+    const mlx::core::array& p0_view,
+    const mlx::core::array& p1_view,
+    const mlx::core::array& meta_view,
+    const mlx::core::array& sorted_indices,
+    const mlx::core::array& row_map,
+    uint32_t num_experts,
+    uint32_t out_features,
+    uint32_t in_features,
+    uint32_t fmt,
+    uint64_t expert_stride_p0,
+    uint64_t expert_stride_p1,
+    uint64_t expert_stride_meta,
+    bool use_row_map,
+    const char* ctx,
+    uint32_t* out_m_sorted,
+    uint32_t* out_x_rows) {
+  if (fmt >= kGgufFmtCount) {
+    throw std::invalid_argument(std::string(ctx) + ": unsupported GGUF format id");
+  }
+  if (num_experts == 0u) {
+    throw std::invalid_argument(std::string(ctx) + ": num_experts must be > 0");
+  }
+  if (out_features == 0u || (out_features % kGgufTileRows) != 0u) {
+    throw std::invalid_argument(std::string(ctx) + ": out_features must be a positive multiple of 64");
+  }
+  const RumlxGgufFormatHost& f = kGgufFormatsHost[fmt];
+  if (in_features == 0u || (in_features % 32u) != 0u || (in_features % f.block_elements) != 0u) {
+    throw std::invalid_argument(
+        std::string(ctx) + ": in_features must be positive and divisible by 32 and block_elements");
+  }
+  const uint32_t groups = in_features / 32u;
+  if ((groups % f.meta_groups) != 0u) {
+    throw std::invalid_argument(std::string(ctx) + ": in_features / 32 not divisible by meta_groups");
+  }
+  if (x.ndim() < 1) {
+    throw std::invalid_argument(std::string(ctx) + ": x must have ndim >= 1");
+  }
+  (void)metal_float_dtype_tag(x.dtype());
+  check_non_negative_strides(x, "x", ctx);
+  if (x.shape(-1) != static_cast<int>(in_features)) {
+    throw std::invalid_argument(std::string(ctx) + ": x.shape(-1) != in_features");
+  }
+
+  if (sorted_indices.ndim() != 1 || sorted_indices.dtype() != mlx::core::uint32) {
+    throw std::invalid_argument(std::string(ctx) + ": sorted_indices must be 1-D uint32");
+  }
+  check_non_negative_strides(sorted_indices, "sorted_indices", ctx);
+  const uint32_t m_sorted = static_cast<uint32_t>(sorted_indices.shape(0));
+  const uint64_t x_rows_u64 = static_cast<uint64_t>(x.size()) / static_cast<uint64_t>(in_features);
+  if (x_rows_u64 > static_cast<uint64_t>(std::numeric_limits<uint32_t>::max())) {
+    throw std::invalid_argument(std::string(ctx) + ": x_rows overflows uint32");
+  }
+  const uint32_t x_rows = static_cast<uint32_t>(x_rows_u64);
+  if (m_sorted > 0u && x_rows == 0u) {
+    throw std::invalid_argument(std::string(ctx) + ": x_rows == 0 while m_sorted > 0");
+  }
+  if (use_row_map) {
+    if (row_map.ndim() != 1 || row_map.dtype() != mlx::core::uint32 ||
+        static_cast<uint32_t>(row_map.shape(0)) != m_sorted) {
+      throw std::invalid_argument(std::string(ctx) + ": row_map must be 1-D uint32 [m_sorted]");
+    }
+    check_non_negative_strides(row_map, "row_map", ctx);
+  } else if (m_sorted > x_rows) {
+    throw std::invalid_argument(std::string(ctx) + ": m_sorted > x_rows without row_map");
+  }
+
+  const uint64_t exp_p0 = static_cast<uint64_t>(out_features) * static_cast<uint64_t>(groups) *
+                          static_cast<uint64_t>(f.plane0_bytes);
+  const uint64_t exp_p1 = static_cast<uint64_t>(out_features) * static_cast<uint64_t>(groups) *
+                          static_cast<uint64_t>(f.plane1_bytes);
+  const uint64_t exp_meta = static_cast<uint64_t>(out_features) *
+                            static_cast<uint64_t>(groups / f.meta_groups) *
+                            static_cast<uint64_t>(f.meta_bytes);
+  if (expert_stride_p0 != exp_p0 || expert_stride_p1 != exp_p1 || expert_stride_meta != exp_meta) {
+    throw std::invalid_argument(std::string(ctx) + ": expert stride mismatch");
+  }
+
+  auto check_view = [&](const mlx::core::array& v, uint64_t stride, const char* tag) {
+    if (v.dtype() != mlx::core::uint8) {
+      throw std::invalid_argument(std::string(ctx) + ": " + tag + " must be uint8");
+    }
+    if (!v.flags().row_contiguous) {
+      throw std::invalid_argument(std::string(ctx) + ": " + tag + " must be row-contiguous");
+    }
+    check_non_negative_strides(v, tag, ctx);
+    if ((v.offset() % 16) != 0) {
+      throw std::invalid_argument(std::string(ctx) + ": " + tag + " offset must be 16-byte aligned");
+    }
+    if (stride > 0u && static_cast<uint64_t>(num_experts) >
+                           (std::numeric_limits<uint64_t>::max() / stride)) {
+      throw std::invalid_argument(std::string(ctx) + ": backing byte size overflow for " + tag);
+    }
+    const uint64_t need = static_cast<uint64_t>(num_experts) * stride;
+    const size_t off = static_cast<size_t>(v.offset());
+    const size_t bsz = v.buffer_size();
+    if (off > bsz || static_cast<uint64_t>(bsz - off) < need) {
+      throw std::invalid_argument(
+          std::string(ctx) + ": 1-expert view backing buffer too small for " + tag);
+    }
+  };
+  check_view(p0_view, expert_stride_p0, "p0_view");
+  if (f.plane1_bytes > 0u) {
+    check_view(p1_view, expert_stride_p1, "p1_view");
+  }
+  check_view(meta_view, expert_stride_meta, "meta_view");
+
+  if (out_m_sorted) *out_m_sorted = m_sorted;
+  if (out_x_rows) *out_x_rows = x_rows;
+}
+
+class RumlxMoeGgufPrimitive final : public RumlxMetalPrimitive {
+ public:
+  RumlxMoeGgufPrimitive(
+      mlx::core::Stream stream,
+      uint32_t num_experts,
+      uint32_t out_features,
+      uint32_t in_features,
+      uint32_t fmt,
+      uint64_t expert_stride_p0,
+      uint64_t expert_stride_p1,
+      uint64_t expert_stride_meta,
+      bool use_row_map,
+      bool use_nax)
+      : RumlxMetalPrimitive(stream),
+        num_experts_(num_experts),
+        out_features_(out_features),
+        in_features_(in_features),
+        fmt_(fmt),
+        expert_stride_p0_(expert_stride_p0),
+        expert_stride_p1_(expert_stride_p1),
+        expert_stride_meta_(expert_stride_meta),
+        use_row_map_(use_row_map),
+        use_nax_(use_nax) {}
+
+  const char* name() const override {
+    return use_nax_ ? "RumlxMoeGgufNax" : "RumlxMoeGgufBase";
+  }
+
+  std::vector<mlx::core::Shape> output_shapes(
+      const std::vector<mlx::core::array>& inputs) override {
+    const int m_sorted = inputs[4].shape(0);
+    return {mlx::core::Shape{m_sorted, 1, static_cast<int>(out_features_)}};
+  }
+
+  bool is_equivalent(const mlx::core::Primitive& other) const override {
+    const auto* o = dynamic_cast<const RumlxMoeGgufPrimitive*>(&other);
+    return o != nullptr && num_experts_ == o->num_experts_ &&
+           out_features_ == o->out_features_ && in_features_ == o->in_features_ &&
+           fmt_ == o->fmt_ && expert_stride_p0_ == o->expert_stride_p0_ &&
+           expert_stride_p1_ == o->expert_stride_p1_ &&
+           expert_stride_meta_ == o->expert_stride_meta_ &&
+           use_row_map_ == o->use_row_map_ && use_nax_ == o->use_nax_;
+  }
+
+  void eval_gpu(
+      const std::vector<mlx::core::array>& inputs,
+      std::vector<mlx::core::array>& outputs) override {
+    uint32_t m_sorted = 0u, x_rows = 0u;
+    validate_moe_gguf_inputs(
+        inputs[0], inputs[1], inputs[2], inputs[3], inputs[4], inputs[5],
+        num_experts_, out_features_, in_features_, fmt_,
+        expert_stride_p0_, expert_stride_p1_, expert_stride_meta_,
+        use_row_map_, "[RumlxMoeGguf]", &m_sorted, &x_rows);
+
+    auto& enc = command_encoder();
+    auto& out = outputs[0];
+    allocate_output(out);
+    if (m_sorted == 0u) {
+      return;
+    }
+
+    // Prepare contiguous buffers BEFORE binding PSO. NEVER copy 1-expert views!
+    auto x = ensure_row_contiguous_aligned16(inputs[0], enc);
+    const auto& p0_view = inputs[1];
+    const RumlxGgufFormatHost& f = kGgufFormatsHost[fmt_];
+    const auto& p1_view = (f.plane1_bytes > 0u) ? inputs[2] : p0_view;
+    const auto& meta_view = inputs[3];
+    auto sorted_indices = ensure_row_contiguous(inputs[4], enc);
+    auto row_map = use_row_map_ ? ensure_row_contiguous(inputs[5], enc) : sorted_indices;
+
+    const uint32_t tile_m = 16u;
+    const uint32_t max_tiles = (m_sorted + tile_m - 1u) / tile_m +
+                               std::min(num_experts_, m_sorted);
+
+    // Allocate temporary GPU tile descriptor and tile_count buffers.
+    mlx::core::array tiles(
+        mlx::core::Shape{static_cast<int>(max_tiles * 4u)},
+        mlx::core::uint32,
+        nullptr,
+        {});
+    tiles.set_data(mlx::core::allocator::malloc(tiles.nbytes()));
+    enc.add_temporary(tiles);
+
+    mlx::core::array tile_count(
+        mlx::core::Shape{1}, mlx::core::uint32, nullptr, {});
+    tile_count.set_data(mlx::core::allocator::malloc(tile_count.nbytes()));
+    enc.add_temporary(tile_count);
+
+    // Pass 1: 16-row single-expert tile scan (`rumlx_mlx_base.metallib`)
+    auto* scan_kernel = get_kernel("rumlx_mlx_base", "rumlx_moe_gguf_tile_scan");
+    RumlxMoeGgufScanParamsHost sp{};
+    sp.m_sorted = m_sorted;
+    sp.num_experts = num_experts_;
+    sp.tile_m = tile_m;
+    sp.max_tiles = max_tiles;
+
+    enc.set_compute_pipeline_state(scan_kernel);
+    enc.set_input_array(sorted_indices, 0);
+    enc.set_output_array(tiles, 1);
+    enc.set_output_array(tile_count, 2);
+    enc.set_bytes(sp, 3);
+    enc.dispatch_threads(MTL::Size(1, 1, 1), MTL::Size(1, 1, 1));
+
+    // Pass 2: Segmented MoE GGUF GEMM (`moe_gguf_nax` or `moe_gguf_base`)
+    const char* dt_tag = metal_float_dtype_tag(x.dtype());
+    const char* lib_name = use_nax_ ? "rumlx_mlx_nax" : "rumlx_mlx_base";
+    const std::string base_name =
+        std::string(use_nax_ ? "rumlx_moe_gguf_nax_" : "rumlx_moe_gguf_base_") + dt_tag;
+    const uint32_t fmt_val = fmt_;
+    const bool rmap_val = use_row_map_;
+    const std::string hash_name =
+        base_name + "_f" + std::to_string(fmt_val) + (rmap_val ? "_m1" : "_m0");
+    mlx::core::metal::MTLFCList fcs = {
+        {&fmt_val, MTL::DataTypeUInt, 0},
+        {&rmap_val, MTL::DataTypeBool, 2},
+    };
+    auto* moe_kernel = get_kernel_fc(lib_name, base_name, hash_name, fcs);
+
+    RumlxMoeGgufParamsHost mp{};
+    mp.m_sorted = m_sorted;
+    mp.num_experts = num_experts_;
+    mp.input_size = in_features_;
+    mp.output_size = out_features_;
+    mp.expert_stride_p0 = expert_stride_p0_;
+    mp.expert_stride_p1 = expert_stride_p1_;
+    mp.expert_stride_meta = expert_stride_meta_;
+    mp.x_rows = x_rows;
+    mp._pad = 0u;
+
+    enc.set_compute_pipeline_state(moe_kernel);
+    enc.set_input_array(x, 0);
+    enc.set_input_array(p0_view, 1);
+    enc.set_input_array(p1_view, 2);
+    enc.set_input_array(meta_view, 3);
+    enc.set_input_array(tiles, 4);
+    enc.set_input_array(tile_count, 5);
+    enc.set_input_array(row_map, 6);
+    enc.set_output_array(out, 7);
+    enc.set_bytes(mp, 8);
+
+    const NS::UInteger gx = static_cast<NS::UInteger>(out_features_ / 64u);
+    const NS::UInteger gy = static_cast<NS::UInteger>(max_tiles);
+    enc.dispatch_threadgroups(MTL::Size(gx, gy, 1), MTL::Size(128, 1, 1));
+  }
+
+ private:
+  uint32_t num_experts_;
+  uint32_t out_features_;
+  uint32_t in_features_;
+  uint32_t fmt_;
+  uint64_t expert_stride_p0_;
+  uint64_t expert_stride_p1_;
+  uint64_t expert_stride_meta_;
+  bool use_row_map_;
+  bool use_nax_;
+};
+
+// ============================================================================
+// 19. On-the-fly Native GGML Row Embedding Gather Primitive (Task 6)
+// ============================================================================
+
+static bool ggml_embed_type_layout(uint32_t ggml_type, uint32_t* out_be, uint32_t* out_bb) {
+  uint32_t be = 0u, bb = 0u;
+  switch (ggml_type) {
+    case 0u:   be = 1u;   bb = 4u;   break; // F32
+    case 1u:   be = 1u;   bb = 2u;   break; // F16
+    case 30u:  be = 1u;   bb = 2u;   break; // BF16
+    case 2u:   be = 32u;  bb = 18u;  break; // Q4_0
+    case 3u:   be = 32u;  bb = 20u;  break; // Q4_1
+    case 6u:   be = 32u;  bb = 22u;  break; // Q5_0
+    case 7u:   be = 32u;  bb = 24u;  break; // Q5_1
+    case 8u:   be = 32u;  bb = 34u;  break; // Q8_0
+    case 10u:  be = 256u; bb = 84u;  break; // Q2_K
+    case 11u:  be = 256u; bb = 110u; break; // Q3_K
+    case 12u:  be = 256u; bb = 144u; break; // Q4_K
+    case 13u:  be = 256u; bb = 176u; break; // Q5_K
+    case 14u:  be = 256u; bb = 210u; break; // Q6_K
+    case 16u:  be = 256u; bb = 66u;  break; // IQ2_XXS
+    case 17u:  be = 256u; bb = 74u;  break; // IQ2_XS
+    case 18u:  be = 256u; bb = 98u;  break; // IQ3_XXS
+    case 19u:  be = 256u; bb = 50u;  break; // IQ1_S
+    case 20u:  be = 32u;  bb = 18u;  break; // IQ4_NL
+    case 21u:  be = 256u; bb = 110u; break; // IQ3_S
+    case 22u:  be = 256u; bb = 82u;  break; // IQ2_S
+    case 23u:  be = 256u; bb = 136u; break; // IQ4_XS
+    case 29u:  be = 256u; bb = 56u;  break; // IQ1_M
+    case 39u:  be = 32u;  bb = 17u;  break; // MXFP4
+    case 40u:  be = 64u;  bb = 36u;  break; // NVFP4 (native llama.cpp block_nvfp4)
+    case 42u:  be = 64u;  bb = 18u;  break; // Q2_0
+    case 142u: be = 128u; bb = 34u;  break; // PQ2_0
+    default: return false;
+  }
+  if (out_be) *out_be = be;
+  if (out_bb) *out_bb = bb;
+  return true;
+}
+
+static mlx::core::Dtype gguf_embed_out_dtype(int out_dtype, const char* ctx) {
+  switch (out_dtype) {
+    case 0: return mlx::core::bfloat16;
+    case 1: return mlx::core::float16;
+    case 2: return mlx::core::float32;
+    default:
+      throw std::invalid_argument(std::string(ctx) + ": invalid out_dtype (expected 0=bf16, 1=fp16, 2=f32)");
+  }
+}
+
+static uint32_t validate_gguf_embed_gather_inputs(
+    const mlx::core::array& tokens,
+    const mlx::core::array& raw_rows,
+    uint32_t ggml_type,
+    uint32_t vocab_size,
+    uint32_t embed_dim,
+    uint32_t row_bytes,
+    int out_dtype,
+    const char* ctx) {
+  (void)gguf_embed_out_dtype(out_dtype, ctx);
+  uint32_t be = 0u, bb = 0u;
+  if (!ggml_embed_type_layout(ggml_type, &be, &bb)) {
+    throw std::invalid_argument(std::string(ctx) + ": unsupported GGML embedding type");
+  }
+  if (tokens.ndim() < 1) {
+    throw std::invalid_argument(std::string(ctx) + ": tokens must have ndim >= 1 (0-D forbidden)");
+  }
+  if (tokens.dtype() != mlx::core::uint32 && tokens.dtype() != mlx::core::int32) {
+    throw std::invalid_argument(std::string(ctx) + ": tokens dtype must be int32 or uint32");
+  }
+  check_non_negative_strides(tokens, "tokens", ctx);
+  check_non_negative_strides(raw_rows, "raw_rows", ctx);
+
+  if (vocab_size == 0u || embed_dim == 0u || (embed_dim % be) != 0u) {
+    throw std::invalid_argument(
+        std::string(ctx) + ": vocab_size/embed_dim must be positive and divisible by block_elements");
+  }
+  const uint64_t expected_rb = static_cast<uint64_t>(embed_dim / be) * static_cast<uint64_t>(bb);
+  if (expected_rb != static_cast<uint64_t>(row_bytes)) {
+    throw std::invalid_argument(std::string(ctx) + ": row_bytes mismatch for ggml_type/embed_dim");
+  }
+  if (raw_rows.ndim() != 2 || raw_rows.dtype() != mlx::core::uint8 ||
+      static_cast<uint32_t>(raw_rows.shape(0)) != vocab_size ||
+      static_cast<uint32_t>(raw_rows.shape(1)) != row_bytes) {
+    throw std::invalid_argument(std::string(ctx) + ": raw_rows must be 2-D uint8 [vocab_size, row_bytes]");
+  }
+  const uint64_t rows_u64 = static_cast<uint64_t>(tokens.size());
+  if (rows_u64 > static_cast<uint64_t>(std::numeric_limits<uint32_t>::max()) ||
+      (rows_u64 * static_cast<uint64_t>(embed_dim)) >
+          static_cast<uint64_t>(std::numeric_limits<uint32_t>::max())) {
+    throw std::invalid_argument(std::string(ctx) + ": total gather elements overflow uint32");
+  }
+  return static_cast<uint32_t>(rows_u64);
+}
+
+class RumlxGgufEmbedGatherPrimitive final : public RumlxMetalPrimitive {
+ public:
+  RumlxGgufEmbedGatherPrimitive(
+      mlx::core::Stream stream,
+      uint32_t ggml_type,
+      uint32_t vocab_size,
+      uint32_t embed_dim,
+      uint32_t row_bytes,
+      int out_dtype)
+      : RumlxMetalPrimitive(stream),
+        ggml_type_(ggml_type),
+        vocab_size_(vocab_size),
+        embed_dim_(embed_dim),
+        row_bytes_(row_bytes),
+        out_dtype_(out_dtype) {}
+
+  const char* name() const override {
+    return "RumlxGgufEmbedGather";
+  }
+
+  std::vector<mlx::core::Shape> output_shapes(
+      const std::vector<mlx::core::array>& inputs) override {
+    auto s = inputs[0].shape();
+    s.push_back(static_cast<int>(embed_dim_));
+    return {std::move(s)};
+  }
+
+  bool is_equivalent(const mlx::core::Primitive& other) const override {
+    const auto* o = dynamic_cast<const RumlxGgufEmbedGatherPrimitive*>(&other);
+    return o != nullptr && ggml_type_ == o->ggml_type_ &&
+           vocab_size_ == o->vocab_size_ && embed_dim_ == o->embed_dim_ &&
+           row_bytes_ == o->row_bytes_ && out_dtype_ == o->out_dtype_;
+  }
+
+  void eval_gpu(
+      const std::vector<mlx::core::array>& inputs,
+      std::vector<mlx::core::array>& outputs) override {
+    const uint32_t rows = validate_gguf_embed_gather_inputs(
+        inputs[0], inputs[1], ggml_type_, vocab_size_, embed_dim_, row_bytes_, out_dtype_,
+        "[RumlxGgufEmbedGather]");
+
+    auto& enc = command_encoder();
+    auto& out = outputs[0];
+    allocate_output(out);
+    if (rows == 0u) {
+      return;
+    }
+
+    auto tokens = ensure_row_contiguous(inputs[0], enc);
+    auto table = ensure_row_contiguous(inputs[1], enc);
+
+    const char* dt_tag =
+        metal_float_dtype_tag(gguf_embed_out_dtype(out_dtype_, "[RumlxGgufEmbedGather]"));
+    const std::string base_name = std::string("rumlx_gguf_embed_gather_") + dt_tag;
+    const uint32_t gt_val = ggml_type_;
+    const std::string hash_name = base_name + "_gt" + std::to_string(gt_val);
+    mlx::core::metal::MTLFCList fcs = {
+        {&gt_val, MTL::DataTypeUInt, 3},
+    };
+    auto* kernel = get_kernel_fc("rumlx_mlx_base", base_name, hash_name, fcs);
+
+    RumlxGgufEmbedParamsHost p{};
+    p.rows = rows;
+    p.vocab_size = vocab_size_;
+    p.embed_dim = embed_dim_;
+    p.row_bytes = row_bytes_;
+
+    enc.set_compute_pipeline_state(kernel);
+    enc.set_input_array(tokens, 0);
+    enc.set_input_array(table, 1);
+    enc.set_output_array(out, 2);
+    enc.set_bytes(p, 3);
+
+    const NS::UInteger total =
+        static_cast<NS::UInteger>(rows) * static_cast<NS::UInteger>(embed_dim_);
+    const NS::UInteger tg = std::min<NS::UInteger>(256, total);
+    enc.dispatch_threads(MTL::Size(total, 1, 1), MTL::Size(tg, 1, 1));
+  }
+
+ private:
+  uint32_t ggml_type_;
+  uint32_t vocab_size_;
+  uint32_t embed_dim_;
+  uint32_t row_bytes_;
+  int out_dtype_;
+};
+
 } // namespace rumlx
 
 extern "C" int rumlx_prim_gdn_step_fused(
@@ -4447,6 +5203,146 @@ extern "C" int rumlx_prim_gguf_repack(
     return 1;
   } catch (...) {
     mlx_error("rumlx_prim_gguf_repack: unknown C++ exception");
+    return 1;
+  }
+}
+
+extern "C" int rumlx_prim_gguf_linear(
+    mlx_array* res,
+    const mlx_array x,
+    const mlx_array plane0,
+    const mlx_array plane1,
+    const mlx_array meta,
+    const mlx_array bias,
+    uint32_t out_features,
+    uint32_t in_features,
+    uint32_t fmt,
+    bool has_bias,
+    int mode,
+    const mlx_stream s) {
+  try {
+    if (res == nullptr) {
+      throw std::invalid_argument("[rumlx_prim_gguf_linear] null output handle");
+    }
+    const auto& ax = mlx_array_get_(x);
+    const auto& ap0 = mlx_array_get_(plane0);
+    const auto& ap1 = mlx_array_get_(plane1);
+    const auto& ameta = mlx_array_get_(meta);
+    const auto& abias = mlx_array_get_(bias);
+    (void)rumlx::validate_gguf_linear_inputs(
+        ax, ap0, ap1, ameta, abias, out_features, in_features, fmt, has_bias, mode,
+        "[rumlx_prim_gguf_linear]");
+    auto stream = mlx_stream_get_(s);
+
+    auto out_shape = ax.shape();
+    out_shape.back() = static_cast<int>(out_features);
+    auto prim = std::make_shared<rumlx::RumlxGgufLinearPrimitive>(
+        stream, out_features, in_features, fmt, has_bias, mode);
+    auto outputs = mlx::core::array::make_arrays(
+        {std::move(out_shape)}, {ax.dtype()}, prim, {ax, ap0, ap1, ameta, abias});
+
+    mlx_array_set_(*res, std::move(outputs[0]));
+    return 0;
+  } catch (const std::exception& e) {
+    mlx_error(e.what());
+    return 1;
+  } catch (...) {
+    mlx_error("rumlx_prim_gguf_linear: unknown C++ exception");
+    return 1;
+  }
+}
+
+extern "C" int rumlx_prim_moe_gguf(
+    mlx_array* res,
+    const mlx_array x,
+    const mlx_array p0_view,
+    const mlx_array p1_view,
+    const mlx_array meta_view,
+    const mlx_array sorted_indices,
+    const mlx_array row_map,
+    uint32_t num_experts,
+    uint32_t out_features,
+    uint32_t in_features,
+    uint32_t fmt,
+    uint64_t expert_stride_p0,
+    uint64_t expert_stride_p1,
+    uint64_t expert_stride_meta,
+    bool use_row_map,
+    bool use_nax,
+    const mlx_stream s) {
+  try {
+    if (res == nullptr) {
+      throw std::invalid_argument("[rumlx_prim_moe_gguf] null output handle");
+    }
+    const auto& ax = mlx_array_get_(x);
+    const auto& ap0 = mlx_array_get_(p0_view);
+    const auto& ap1 = mlx_array_get_(p1_view);
+    const auto& ameta = mlx_array_get_(meta_view);
+    const auto& aidx = mlx_array_get_(sorted_indices);
+    const auto& armap = mlx_array_get_(row_map);
+    uint32_t m_sorted = 0u;
+    rumlx::validate_moe_gguf_inputs(
+        ax, ap0, ap1, ameta, aidx, armap,
+        num_experts, out_features, in_features, fmt,
+        expert_stride_p0, expert_stride_p1, expert_stride_meta,
+        use_row_map, "[rumlx_prim_moe_gguf]", &m_sorted, nullptr);
+    auto stream = mlx_stream_get_(s);
+
+    mlx::core::Shape out_shape{static_cast<int>(m_sorted), 1, static_cast<int>(out_features)};
+    auto prim = std::make_shared<rumlx::RumlxMoeGgufPrimitive>(
+        stream, num_experts, out_features, in_features, fmt,
+        expert_stride_p0, expert_stride_p1, expert_stride_meta,
+        use_row_map, use_nax);
+    auto outputs = mlx::core::array::make_arrays(
+        {std::move(out_shape)}, {ax.dtype()}, prim, {ax, ap0, ap1, ameta, aidx, armap});
+
+    mlx_array_set_(*res, std::move(outputs[0]));
+    return 0;
+  } catch (const std::exception& e) {
+    mlx_error(e.what());
+    return 1;
+  } catch (...) {
+    mlx_error("rumlx_prim_moe_gguf: unknown C++ exception");
+    return 1;
+  }
+}
+
+extern "C" int rumlx_prim_gguf_embed_gather(
+    mlx_array* res,
+    const mlx_array tokens,
+    const mlx_array raw_rows,
+    uint32_t ggml_type,
+    uint32_t vocab_size,
+    uint32_t embed_dim,
+    uint32_t row_bytes,
+    int out_dtype,
+    const mlx_stream s) {
+  try {
+    if (res == nullptr) {
+      throw std::invalid_argument("[rumlx_prim_gguf_embed_gather] null output handle");
+    }
+    const auto& atok = mlx_array_get_(tokens);
+    const auto& araw = mlx_array_get_(raw_rows);
+    (void)rumlx::validate_gguf_embed_gather_inputs(
+        atok, araw, ggml_type, vocab_size, embed_dim, row_bytes, out_dtype,
+        "[rumlx_prim_gguf_embed_gather]");
+    auto stream = mlx_stream_get_(s);
+
+    auto out_shape = atok.shape();
+    out_shape.push_back(static_cast<int>(embed_dim));
+    auto dt = rumlx::gguf_embed_out_dtype(out_dtype, "[rumlx_prim_gguf_embed_gather]");
+    auto prim = std::make_shared<rumlx::RumlxGgufEmbedGatherPrimitive>(
+        stream, ggml_type, vocab_size, embed_dim, row_bytes, out_dtype);
+    auto outputs = mlx::core::array::make_arrays(
+        {std::move(out_shape)}, {dt}, prim, {atok, araw});
+
+    mlx_array_set_(*res, std::move(outputs[0]));
+    return 0;
+  } catch (const std::exception& e) {
+    mlx_error(e.what());
+    return 1;
+  } catch (...) {
+    mlx_error("rumlx_prim_gguf_embed_gather: unknown C++ exception");
     return 1;
   }
 }

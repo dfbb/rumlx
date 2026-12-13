@@ -2373,6 +2373,7 @@ fn test_verify_qmm_msg_sg8_nax_skinny_and_grouped_row_exact_parity() {
         .map(|l| match l {
             MaybeQuantizedLinear::Dense(d) => d.forward(&x4).unwrap(),
             MaybeQuantizedLinear::Quantized(q) => stock_qmm_ref(q, &x4),
+            MaybeQuantizedLinear::Gguf(g) => g.forward(&x4).unwrap(),
         })
         .collect();
     let ref_refs: Vec<&MlxArray> = ref_mixed.iter().collect();

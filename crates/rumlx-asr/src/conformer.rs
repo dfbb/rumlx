@@ -27,24 +27,7 @@ pub(crate) fn collect_linear_eval_arrays<'a>(
     linear: &'a MaybeQuantizedLinear,
     out: &mut Vec<&'a MlxArray>,
 ) {
-    match linear {
-        MaybeQuantizedLinear::Dense(l) => {
-            out.push(&l.weight);
-            if let Some(b) = &l.bias {
-                out.push(b);
-            }
-        }
-        MaybeQuantizedLinear::Quantized(ql) => {
-            out.push(&ql.weight);
-            out.push(&ql.scales);
-            if let Some(b) = &ql.biases {
-                out.push(b);
-            }
-            if let Some(b) = &ql.bias {
-                out.push(b);
-            }
-        }
-    }
+    linear.collect_eval_arrays(out);
 }
 
 /// Builds `[seq_len, head_dim / 2]` Float32 RoPE `(cos, sin)` tables matching

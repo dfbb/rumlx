@@ -16,5 +16,7 @@ pub use linear::{
     Embedding, Linear, MaybeQuantizedEmbedding, MaybeQuantizedLinear, QuantizedEmbedding,
     QuantizedLinear,
 };
-pub use moe::{MoeLayer, MoeOutput, OneExpertQuantViews, SharedMlp, SwitchGlu, SwitchLinear};
+pub use moe::{
+    GgufSwitchLinear, MoeLayer, MoeOutput, OneExpertQuantViews, SharedMlp, SwitchGlu, SwitchLinear,
+};
 pub use norm::{LayerNorm, OutputGateAct, RmsNorm, RmsNormConfig, RmsNormGated};

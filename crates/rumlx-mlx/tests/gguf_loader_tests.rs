@@ -880,3 +880,618 @@ fn test_gguf_repack_all_11_quant_formats_lossless_roundtrip() {
     }
     assert_eq!(got_small, ref_small);
 }
+
+// ============================================================================
+// Test 3 (Task 6 TDD): Real-Time GGUF Metal 3.2 & Metal 4.0 NAX Kernels,
+// MoE 512E/10A SwitchLinear::Gguf, Native Row Embedding Gather & NAX Fallback
+// ============================================================================
+
+/// Generates deterministic, well-conditioned GGML block bytes whose dequantized
+/// weights stay within realistic neural-network magnitudes (no FP16 overflow).
+fn make_gemm_ggml_bytes(ggml_type: GgmlType, rows: usize, cols: usize, seed: u64) -> Vec<u8> {
+    let mut rng = Rng(seed ^ 0xD1B5_4A32_D192_ED03);
+    let be = ggml_type.block_elements() as usize;
+    let bb = ggml_type.block_bytes() as usize;
+    assert_eq!(cols % be, 0);
+    let blocks_per_row = cols / be;
+    let total_blocks = rows * blocks_per_row;
+    let mut out = vec![0u8; total_blocks * bb];
+
+    let next_small_f16 = |r: &mut Rng, max_mag: f32, signed: bool| -> u16 {
+        let sign = if signed && (r.next_u64() & 1) == 1 {
+            -1.0f32
+        } else {
+            1.0f32
+        };
+        let mag = 0.001f32 + ((r.next_u64() % 1000) as f32) * (max_mag / 1000.0f32);
+        f16::from_f32(sign * mag).to_bits()
+    };
+
+    for b in 0..total_blocks {
+        let blk = &mut out[b * bb..(b + 1) * bb];
+        for byte in blk.iter_mut() {
+            *byte = rng.next_u8();
+        }
+        match ggml_type {
+            GgmlType::Q4K | GgmlType::Q5K => {
+                blk[0..2].copy_from_slice(&next_small_f16(&mut rng, 0.02, false).to_le_bytes());
+                blk[2..4].copy_from_slice(&next_small_f16(&mut rng, 0.02, false).to_le_bytes());
+            }
+            GgmlType::Q6K => {
+                blk[208..210].copy_from_slice(&next_small_f16(&mut rng, 0.01, true).to_le_bytes());
+            }
+            GgmlType::Q8_0 => {
+                blk[0..2].copy_from_slice(&next_small_f16(&mut rng, 0.03, true).to_le_bytes());
+            }
+            GgmlType::IQ4NL => {
+                blk[0..2].copy_from_slice(&next_small_f16(&mut rng, 0.03, true).to_le_bytes());
+            }
+            GgmlType::IQ3S => {
+                blk[0..2].copy_from_slice(&next_small_f16(&mut rng, 0.015, true).to_le_bytes());
+            }
+            GgmlType::IQ3XXS | GgmlType::IQ2S => {
+                blk[0..2].copy_from_slice(&next_small_f16(&mut rng, 0.04, true).to_le_bytes());
+            }
+            GgmlType::MXFP4 => {
+                // E8M0 exponent in [118..=129] -> scale in [2^-10, 2^1]
+                blk[0] = 118 + (rng.next_u8() % 12);
+            }
+            GgmlType::NVFP4 => {
+                // block_nvfp4 (64 elems, 36B): 4 positive E4M3 scales in [0.0625, 4.0]
+                for sc in blk.iter_mut().take(4) {
+                    *sc = 0x18 + (rng.next_u8() % 0x30);
+                }
+            }
+            GgmlType::BF16 => {
+                let v = (((rng.next_u64() % 2001) as f32) - 1000.0) * 0.002;
+                blk[0..2].copy_from_slice(&bf16::from_f32(v).to_bits().to_le_bytes());
+            }
+            other => {
+                let fallback = make_valid_ggml_bytes(other, 1, be, seed ^ (b as u64));
+                blk.copy_from_slice(&fallback);
+            }
+        }
+    }
+    out
+}
+
+fn ref_gemm_bf16_f32(x_bf16: &[f32], w_f32: &[f32], m: usize, n: usize, k: usize) -> Vec<f32> {
+    let mut out = vec![0.0f32; m * n];
+    for r in 0..m {
+        for c in 0..n {
+            let mut acc = 0.0f64;
+            for j in 0..k {
+                acc += f64::from(x_bf16[r * k + j]) * f64::from(w_f32[c * k + j]);
+            }
+            out[r * n + c] = acc as f32;
+        }
+    }
+    out
+}
+
+fn relative_l2_err(got: &[f32], expected: &[f32]) -> f32 {
+    assert_eq!(got.len(), expected.len());
+    let mut num = 0.0f64;
+    let mut den = 0.0f64;
+    for (&g, &e) in got.iter().zip(expected.iter()) {
+        assert!(g.is_finite(), "non-finite GPU output {g} (expected {e})");
+        let d = f64::from(g) - f64::from(e);
+        num += d * d;
+        den += f64::from(e) * f64::from(e);
+    }
+    (num.sqrt() / den.sqrt().max(1e-6)) as f32
+}
+
+#[test]
+fn test_gguf_realtime_kernels_match_dequant_reference_across_m_and_nax_fallback() {
+    use rumlx_mlx::gguf::{GgufEmbedding, GgufRawEmbedTable};
+    use rumlx_mlx::nn::{GgufSwitchLinear, MaybeQuantizedEmbedding, MaybeQuantizedLinear, SwitchLinear};
+    use rumlx_mlx::{
+        GgufKernelKind, MlxArray, gguf_kernel_dispatch_count, gguf_kernel_last_dispatched,
+        has_metal4_nax, reset_gguf_kernel_dispatch_stats,
+    };
+
+    init_embedded_mlx_runtime(None, None).expect("init embedded MLX runtime");
+    let nax_enabled = has_metal4_nax();
+
+    // ------------------------------------------------------------------------
+    // Part A: MaybeQuantizedLinear::Gguf across all 11 formats & M in {1,2,3,4,8,64}
+    // ------------------------------------------------------------------------
+    let formats = [
+        GgmlType::IQ3XXS,
+        GgmlType::IQ4NL,
+        GgmlType::Q4K,
+        GgmlType::Q5K,
+        GgmlType::Q6K,
+        GgmlType::Q8_0,
+        GgmlType::IQ2S,
+        GgmlType::IQ3S,
+        GgmlType::BF16,
+        GgmlType::MXFP4,
+        GgmlType::NVFP4,
+    ];
+    let n_out = 128usize;
+    let k_in = 256usize;
+    let m_values = [1usize, 2, 3, 4, 8, 64];
+
+    for (fmt_idx, &ggml_type) in formats.iter().enumerate() {
+        let raw = make_gemm_ggml_bytes(ggml_type, n_out, k_in, 0xA11C_E000 + fmt_idx as u64);
+        let row_bytes = (k_in / ggml_type.block_elements() as usize) * ggml_type.block_bytes() as usize;
+        let mut w_ref = vec![0.0f32; n_out * k_in];
+        for r in 0..n_out {
+            dequantize_ggml_row_f32(
+                ggml_type,
+                &raw[r * row_bytes..(r + 1) * row_bytes],
+                k_in,
+                &mut w_ref[r * k_in..(r + 1) * k_in],
+            )
+            .unwrap();
+        }
+        let (gguf_lin, _stats) = repack_raw_rows_to_mdgg(
+            &raw,
+            ggml_type,
+            k_in,
+            n_out,
+            MAX_GGUF_STAGING_BYTES,
+        )
+        .expect("repack MDGG");
+        let is_int8_whitelisted = gguf_lin.fmt.is_int8_prefill_whitelisted();
+        let lin = MaybeQuantizedLinear::Gguf(gguf_lin);
+        lin.eval_weights().expect("eval GGUF weights");
+        assert_eq!(lin.in_features(), k_in as i32);
+        assert_eq!(lin.out_features(), n_out as i32);
+        assert_eq!(lin.activation_dtype(), Dtype::BFloat16);
+
+        let mut eval_arrs = Vec::new();
+        lin.collect_eval_arrays(&mut eval_arrs);
+        assert!(eval_arrs.len() >= 2);
+
+        let mut rng = Rng(0x1234_5678 + fmt_idx as u64);
+        for &m in &m_values {
+            let mut x_f32 = Vec::with_capacity(m * k_in);
+            let mut x_bf16_rounded = Vec::with_capacity(m * k_in);
+            for _ in 0..(m * k_in) {
+                let v = (((rng.next_u64() % 2001) as f32) - 1000.0) * 0.0015;
+                let bv = bf16::from_f32(v).to_f32();
+                x_f32.push(v);
+                x_bf16_rounded.push(bv);
+            }
+            let x = MlxArray::from_slice_f32(&x_f32, &[m as i32, k_in as i32])
+                .unwrap()
+                .astype(Dtype::BFloat16)
+                .unwrap();
+            x.eval().unwrap();
+
+            reset_gguf_kernel_dispatch_stats();
+            let y = lin.forward(&x).expect("MaybeQuantizedLinear::Gguf forward");
+            y.eval().unwrap();
+            assert_eq!(y.shape(), vec![m as i32, n_out as i32]);
+            assert_eq!(y.dtype(), Dtype::BFloat16);
+
+            // Hard-assert exact kernel dispatch routing + INT8 Prefill whitelist!
+            let expected_kind = if m <= 2 {
+                GgufKernelKind::Column
+            } else if nax_enabled && m >= 4 {
+                if m >= 32 && is_int8_whitelisted {
+                    GgufKernelKind::StagedNaxInt8
+                } else {
+                    GgufKernelKind::StagedNax
+                }
+            } else {
+                GgufKernelKind::SgMatrix
+            };
+            assert_eq!(
+                gguf_kernel_last_dispatched(),
+                Some(expected_kind),
+                "format={} M={m} nax={nax_enabled} expected {:?}, got {:?}",
+                ggml_type.name(),
+                expected_kind,
+                gguf_kernel_last_dispatched()
+            );
+            assert_eq!(gguf_kernel_dispatch_count(expected_kind), 1);
+            if !is_int8_whitelisted {
+                assert_eq!(
+                    gguf_kernel_dispatch_count(GgufKernelKind::StagedNaxInt8),
+                    0,
+                    "non-whitelisted format {} MUST NEVER enter INT8 Prefill!",
+                    ggml_type.name()
+                );
+            }
+
+            let got = y.astype(Dtype::Float32).unwrap().to_vec_f32().unwrap();
+            let expected = ref_gemm_bf16_f32(&x_bf16_rounded, &w_ref, m, n_out, k_in);
+            let rel = relative_l2_err(&got, &expected);
+            assert!(
+                rel < 1.5e-2,
+                "format={} M={m} nax={nax_enabled} kind={:?}: relative L2 error {rel:.5} >= 1.5e-2",
+                ggml_type.name(),
+                expected_kind
+            );
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Part B: SwitchLinear::Gguf MoE 512E/10A + 1-expert view data_size() check
+    // ------------------------------------------------------------------------
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let moe_gguf_path = tmp.path().join("moe_512e_iq4nl.gguf");
+    let num_experts = 512usize;
+    let moe_n = 64usize;
+    let moe_k = 256usize;
+    let top_k = 10usize;
+    let moe_raw = make_gemm_ggml_bytes(GgmlType::IQ4NL, num_experts * moe_n, moe_k, 0x512E_0010);
+    let moe_row_bytes =
+        (moe_k / GgmlType::IQ4NL.block_elements() as usize) * GgmlType::IQ4NL.block_bytes() as usize;
+
+    write_synthetic_gguf(
+        &moe_gguf_path,
+        3,
+        32,
+        &[kv_str("general.architecture", "qwen4exp")],
+        &[SynthTensor {
+            name: "blk.0.ffn_down_exps.weight".into(),
+            dims: vec![moe_k as u64, moe_n as u64, num_experts as u64],
+            ggml_type: GgmlType::IQ4NL,
+            data: moe_raw.clone(),
+        }],
+    );
+    let moe_arch = GgufArchive::open(&moe_gguf_path).expect("open 512E MoE GGUF");
+    let experts = match moe_arch
+        .load_tensor("blk.0.ffn_down_exps.weight")
+        .expect("load 512E GgufExperts")
+    {
+        GgufLoadedTensor::MdggExperts(exps) => exps,
+        other => panic!("expected MdggExperts, got {other:?}"),
+    };
+    assert_eq!(experts.num_experts, num_experts);
+    // Verify 1-expert views shrink MLX data_size() by 1/512 to bypass 50 MiB auto-flush!
+    assert_eq!(
+        experts.one_expert_views.plane0_view.size() * num_experts,
+        experts.plane0.size(),
+        "plane0_view must shrink data_size() to 1/E"
+    );
+    assert_eq!(
+        experts.one_expert_views.meta_view.size() * num_experts,
+        experts.meta.size(),
+        "meta_view must shrink data_size() to 1/E"
+    );
+
+    let sw = SwitchLinear::Gguf(GgufSwitchLinear::from_experts(experts));
+
+    // Test both decode (M=1, 10 routes) and prefill (M=32, 320 routes with skewed hot experts
+    // having > 16 routes and cold experts having 1..2 routes so BOTH column and 16-row tiles run!)
+    let mut rng_moe = Rng(0x70E_512A);
+    for &m_tokens in &[1usize, 32usize] {
+        let mut x_vals = Vec::with_capacity(m_tokens * moe_k);
+        let mut x_bf16 = Vec::with_capacity(m_tokens * moe_k);
+        for _ in 0..(m_tokens * moe_k) {
+            let v = (((rng_moe.next_u64() % 2001) as f32) - 1000.0) * 0.002;
+            x_vals.push(v);
+            x_bf16.push(bf16::from_f32(v).to_f32());
+        }
+        let mut route_ids = Vec::with_capacity(m_tokens * top_k);
+        for t in 0..m_tokens {
+            for r in 0..top_k {
+                let eid = if r < 2 {
+                    // Skewed hot experts (0 and 511) get >= 32 routes each -> tests multi-tile 16-row NAX!
+                    if r == 0 { 0u32 } else { (num_experts - 1) as u32 }
+                } else {
+                    ((t * 17 + r * 53) % num_experts) as u32
+                };
+                route_ids.push(eid as i32);
+            }
+        }
+        let x_arr = MlxArray::from_slice_f32(&x_vals, &[1, m_tokens as i32, 1, 1, moe_k as i32])
+            .unwrap()
+            .astype(Dtype::BFloat16)
+            .unwrap();
+        let idx_arr = MlxArray::from_slice_i32(&route_ids, &[1, m_tokens as i32, top_k as i32])
+            .unwrap();
+        x_arr.eval().unwrap();
+        idx_arr.eval().unwrap();
+
+        reset_gguf_kernel_dispatch_stats();
+        let out = sw
+            .apply(&x_arr, &idx_arr, false)
+            .expect("SwitchLinear::Gguf apply");
+        out.eval().unwrap();
+        assert_eq!(out.shape(), vec![1, m_tokens as i32, top_k as i32, 1, moe_n as i32]);
+
+        let expected_moe_kind = if nax_enabled {
+            GgufKernelKind::MoeNax
+        } else {
+            GgufKernelKind::MoeBase
+        };
+        assert_eq!(
+            gguf_kernel_last_dispatched(),
+            Some(expected_moe_kind),
+            "MoE 512E/10A M={m_tokens} nax={nax_enabled} expected {:?}",
+            expected_moe_kind
+        );
+
+        let got = out.astype(Dtype::Float32).unwrap().to_vec_f32().unwrap();
+        let mut expected = vec![0.0f32; m_tokens * top_k * moe_n];
+        let mut w_exp = vec![0.0f32; moe_n * moe_k];
+        for t in 0..m_tokens {
+            for r in 0..top_k {
+                let e = route_ids[t * top_k + r] as usize;
+                let e_base = e * moe_n * moe_row_bytes;
+                for row in 0..moe_n {
+                    dequantize_ggml_row_f32(
+                        GgmlType::IQ4NL,
+                        &moe_raw[e_base + row * moe_row_bytes..e_base + (row + 1) * moe_row_bytes],
+                        moe_k,
+                        &mut w_exp[row * moe_k..(row + 1) * moe_k],
+                    )
+                    .unwrap();
+                }
+                let y_ref = ref_gemm_bf16_f32(
+                    &x_bf16[t * moe_k..(t + 1) * moe_k],
+                    &w_exp,
+                    1,
+                    moe_n,
+                    moe_k,
+                );
+                let dst_off = (t * top_k + r) * moe_n;
+                expected[dst_off..dst_off + moe_n].copy_from_slice(&y_ref);
+            }
+        }
+        let rel = relative_l2_err(&got, &expected);
+        assert!(
+            rel < 1.5e-2,
+            "MoE 512E/10A M={m_tokens} nax={nax_enabled}: relative L2 error {rel:.5} >= 1.5e-2"
+        );
+    }
+
+    // ------------------------------------------------------------------------
+    // Part C: MaybeQuantizedEmbedding::Gguf (IQ3_S & IQ4_NL & Q6_K/Q8_0/NVFP4)
+    // ------------------------------------------------------------------------
+    let vocab = 64usize;
+    let dim = 256usize;
+    let token_ids = [0i32, 7, 19, 63, 12, 0];
+    let tok_arr = MlxArray::from_slice_i32(&token_ids, &[2, 3]).unwrap();
+    tok_arr.eval().unwrap();
+
+    for (idx, &emb_type) in [
+        GgmlType::IQ3S,
+        GgmlType::IQ4NL,
+        GgmlType::Q6K,
+        GgmlType::Q8_0,
+        GgmlType::IQ2S,
+        GgmlType::IQ3XXS,
+        GgmlType::Q4K,
+        GgmlType::Q5K,
+        GgmlType::MXFP4,
+        GgmlType::NVFP4,
+        GgmlType::BF16,
+    ]
+    .iter()
+    .enumerate()
+    {
+        let raw = make_gemm_ggml_bytes(emb_type, vocab, dim, 0xE3B0_0000 + idx as u64);
+        let row_bytes = (dim / emb_type.block_elements() as usize) * emb_type.block_bytes() as usize;
+        let raw_arr = MlxArray::from_slice_u8(&raw, &[vocab as i32, row_bytes as i32]).unwrap();
+        raw_arr.eval().unwrap();
+
+        let table = GgufRawEmbedTable {
+            raw_rows: raw_arr,
+            ggml_type: emb_type,
+            vocab_size: vocab,
+            embed_dim: dim,
+            row_bytes,
+        };
+        let emb = MaybeQuantizedEmbedding::Gguf(
+            GgufEmbedding::from_raw_table(table).with_dtype(Dtype::Float32),
+        );
+        emb.eval_weights().expect("eval GGUF embedding");
+        assert_eq!(emb.activation_dtype(), Dtype::Float32);
+
+        reset_gguf_kernel_dispatch_stats();
+        let gathered = emb.forward(&tok_arr).expect("MaybeQuantizedEmbedding::Gguf forward");
+        gathered.eval().unwrap();
+        assert_eq!(gathered.shape(), vec![2, 3, dim as i32]);
+        assert_eq!(gathered.dtype(), Dtype::Float32);
+        assert_eq!(gguf_kernel_last_dispatched(), Some(GgufKernelKind::EmbedGather));
+        assert_eq!(gguf_kernel_dispatch_count(GgufKernelKind::EmbedGather), 1);
+
+        let got = gathered.to_vec_f32().unwrap();
+        let mut expected = vec![0.0f32; token_ids.len() * dim];
+        for (row_i, &tok) in token_ids.iter().enumerate() {
+            let t = tok as usize;
+            dequantize_ggml_row_f32(
+                emb_type,
+                &raw[t * row_bytes..(t + 1) * row_bytes],
+                dim,
+                &mut expected[row_i * dim..(row_i + 1) * dim],
+            )
+            .unwrap();
+        }
+        let rel = relative_l2_err(&got, &expected);
+        assert!(
+            rel < 1e-3,
+            "MaybeQuantizedEmbedding::Gguf ({}) gather relative L2 error {rel:.6} >= 1e-3",
+            emb_type.name()
+        );
+    }
+
+    // Also test default BF16 output gather + tied `as_linear` on IQ3_S embedding.
+    {
+        let raw_iq3s = make_gemm_ggml_bytes(GgmlType::IQ3S, 64, dim, 0x1035_BF16);
+        let rb = (dim / GgmlType::IQ3S.block_elements() as usize) * GgmlType::IQ3S.block_bytes() as usize;
+        let raw_arr = MlxArray::from_slice_u8(&raw_iq3s, &[64, rb as i32]).unwrap();
+        raw_arr.eval().unwrap();
+        let (tied_lin, _) =
+            repack_raw_rows_to_mdgg(&raw_iq3s, GgmlType::IQ3S, dim, 64, MAX_GGUF_STAGING_BYTES)
+                .unwrap();
+        let emb_bf16 = MaybeQuantizedEmbedding::Gguf(
+            GgufEmbedding::from_raw_table(GgufRawEmbedTable {
+                raw_rows: raw_arr,
+                ggml_type: GgmlType::IQ3S,
+                vocab_size: 64,
+                embed_dim: dim,
+                row_bytes: rb,
+            })
+            .with_tied_linear(tied_lin),
+        );
+        assert_eq!(emb_bf16.activation_dtype(), Dtype::BFloat16);
+        let h_emb = emb_bf16.forward(&tok_arr).expect("BF16 IQ3_S embed gather");
+        let logits = emb_bf16.as_linear(&h_emb).expect("BF16 IQ3_S tied as_linear");
+        logits.eval().unwrap();
+        assert_eq!(logits.shape(), vec![2, 3, 64]);
+        assert_eq!(logits.dtype(), Dtype::BFloat16);
+    }
+
+    // ------------------------------------------------------------------------
+    // Part D: Bias addition, concat_out_features, & C++ INT8 Prefill Whitelist Guard
+    // ------------------------------------------------------------------------
+    {
+        let raw_a = make_gemm_ggml_bytes(GgmlType::Q4K, 64, 256, 0xC0CA_0001);
+        let raw_b = make_gemm_ggml_bytes(GgmlType::Q4K, 64, 256, 0xC0CA_0002);
+        let (mut la, _) =
+            repack_raw_rows_to_mdgg(&raw_a, GgmlType::Q4K, 256, 64, MAX_GGUF_STAGING_BYTES)
+                .unwrap();
+        let (mut lb, _) =
+            repack_raw_rows_to_mdgg(&raw_b, GgmlType::Q4K, 256, 64, MAX_GGUF_STAGING_BYTES)
+                .unwrap();
+        let bias_a: Vec<f32> = (0..64).map(|i| (i as f32 - 32.0) * 0.01).collect();
+        let bias_b: Vec<f32> = (0..64).map(|i| (32.0 - i as f32) * 0.01).collect();
+        la.bias = Some(
+            MlxArray::from_slice_f32(&bias_a, &[64])
+                .unwrap()
+                .astype(Dtype::BFloat16)
+                .unwrap(),
+        );
+        lb.bias = Some(
+            MlxArray::from_slice_f32(&bias_b, &[64])
+                .unwrap()
+                .astype(Dtype::BFloat16)
+                .unwrap(),
+        );
+        let ma = MaybeQuantizedLinear::Gguf(la);
+        let mb = MaybeQuantizedLinear::Gguf(lb);
+        let fused = MaybeQuantizedLinear::concat_out_features(&[&ma, &mb])
+            .expect("concat homogeneous GgufLinear layers");
+        assert_eq!(fused.out_features(), 128);
+        assert_eq!(fused.in_features(), 256);
+
+        let x_vec: Vec<f32> = (0..4 * 256).map(|i| ((i % 29) as f32 - 14.0) * 0.01).collect();
+        let x4 = MlxArray::from_slice_f32(&x_vec, &[4, 256])
+            .unwrap()
+            .astype(Dtype::BFloat16)
+            .unwrap();
+        let ya = ma.forward(&x4).unwrap().astype(Dtype::Float32).unwrap();
+        let yb = mb.forward(&x4).unwrap().astype(Dtype::Float32).unwrap();
+        let yf = fused.forward(&x4).unwrap().astype(Dtype::Float32).unwrap();
+        let y_cat = rumlx_mlx::ops::concatenate(&[&ya, &yb], -1).unwrap();
+        y_cat.eval().unwrap();
+        yf.eval().unwrap();
+        let rel = relative_l2_err(&yf.to_vec_f32().unwrap(), &y_cat.to_vec_f32().unwrap());
+        assert!(rel < 1e-4, "concat_out_features GGUF mismatch: rel={rel}");
+
+        // Verify C++ primitive hard-rejects non-whitelisted Q4_K on INT8 Prefill (mode=3).
+        if let MaybeQuantizedLinear::Gguf(gl) = &ma {
+            let err = rumlx_mlx::gguf_linear_prim(
+                &x4,
+                &gl.plane0,
+                gl.plane1.as_ref(),
+                &gl.meta,
+                gl.bias.as_ref(),
+                64,
+                256,
+                gl.fmt.id(),
+                3,
+            );
+            assert!(
+                err.is_err(),
+                "non-whitelisted Q4_K MUST be rejected by C++ INT8 Prefill guard"
+            );
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Part E: AF4G64 / AF5G64 / AF8G64 INT8 Prefill Whitelist End-to-End Verification
+    // ------------------------------------------------------------------------
+    {
+        for &af_fmt in &[
+            GgufQuantFormat::Af4G64,
+            GgufQuantFormat::Af5G64,
+            GgufQuantFormat::Af8G64,
+        ] {
+            assert!(af_fmt.is_int8_prefill_whitelisted());
+            let rows = 64usize;
+            let cols = 128usize;
+            let bb = af_fmt.block_bytes();
+            let blocks_per_row = cols / 64;
+            let mut rng = Rng(0xAF64_0000 + af_fmt.id() as u64);
+            let mut raw = vec![0u8; rows * blocks_per_row * bb];
+            for b in 0..(rows * blocks_per_row) {
+                let blk = &mut raw[b * bb..(b + 1) * bb];
+                let s = bf16::from_f32(0.015 + ((rng.next_u64() % 100) as f32) * 0.0002);
+                let z = bf16::from_f32(-0.1 + ((rng.next_u64() % 100) as f32) * 0.002);
+                blk[0..2].copy_from_slice(&s.to_bits().to_le_bytes());
+                blk[2..4].copy_from_slice(&z.to_bits().to_le_bytes());
+                for byte in blk[4..].iter_mut() {
+                    *byte = rng.next_u8();
+                }
+            }
+            let src_arr =
+                MlxArray::from_slice_u8(&raw, &[rows as i32, (blocks_per_row * bb) as i32])
+                    .unwrap();
+            let (p0, p1, meta) = rumlx_mlx::gguf_repack_prim(
+                &src_arr,
+                rows as u32,
+                cols as u32,
+                af_fmt.id(),
+                af_fmt.plane1_bytes() > 0,
+            )
+            .expect("repack AF*G64 to MDGG");
+            let gl = rumlx_mlx::GgufLinear {
+                plane0: p0,
+                plane1: p1,
+                meta,
+                fmt: af_fmt,
+                in_features: cols,
+                out_features: rows,
+                bias: None,
+            };
+            gl.eval_weights().unwrap();
+            let w_ref = dequantize_mdgg_linear_f32(&gl).unwrap();
+
+            let m = 64usize;
+            let mut x_f32 = Vec::with_capacity(m * cols);
+            let mut x_bf16 = Vec::with_capacity(m * cols);
+            for _ in 0..(m * cols) {
+                let v = (((rng.next_u64() % 2001) as f32) - 1000.0) * 0.002;
+                x_f32.push(v);
+                x_bf16.push(bf16::from_f32(v).to_f32());
+            }
+            let x = MlxArray::from_slice_f32(&x_f32, &[m as i32, cols as i32])
+                .unwrap()
+                .astype(Dtype::BFloat16)
+                .unwrap();
+            x.eval().unwrap();
+
+            reset_gguf_kernel_dispatch_stats();
+            let y = MaybeQuantizedLinear::Gguf(gl).forward(&x).unwrap();
+            y.eval().unwrap();
+            let expected_kind = if nax_enabled {
+                GgufKernelKind::StagedNaxInt8
+            } else {
+                GgufKernelKind::SgMatrix
+            };
+            assert_eq!(gguf_kernel_last_dispatched(), Some(expected_kind));
+            let got = y.astype(Dtype::Float32).unwrap().to_vec_f32().unwrap();
+            let expected = ref_gemm_bf16_f32(&x_bf16, &w_ref, m, rows, cols);
+            let rel = relative_l2_err(&got, &expected);
+            assert!(
+                rel < 1.5e-2,
+                "INT8 Prefill {:?} M=64 nax={nax_enabled}: rel={rel:.5} >= 1.5e-2",
+                af_fmt
+            );
+        }
+    }
+
+    println!(
+        "[Task 6 GGUF Kernels] PASS (has_metal4_nax={nax_enabled}): 11 GGML formats x 6 M values + AF4/5/8G64 INT8 whitelist + MoE 512E/10A (1-expert views) + 11-format RawEmbedRows gather all verified"
+    );
+}

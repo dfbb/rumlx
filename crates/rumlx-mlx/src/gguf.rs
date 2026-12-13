@@ -75,6 +75,9 @@ pub enum GgufQuantFormat {
     Q4_1 = 16,
     Mxfp4 = 17,
     Pq2_0 = 18,
+    Af4G64 = 26,
+    Af5G64 = 29,
+    Af8G64 = 35,
     Nvfp4 = 37,
     Q5_0 = 39,
     Q5_1 = 40,
@@ -104,7 +107,7 @@ impl GgufQuantFormat {
             | Self::Q5_1
             | Self::Mxfp4
             | Self::Mxfp8 => 32,
-            Self::Q2_0 | Self::Nvfp464 | Self::Bf1664 | Self::F1664 => 64,
+            Self::Q2_0 | Self::Af4G64 | Self::Af5G64 | Self::Af8G64 | Self::Nvfp464 | Self::Bf1664 | Self::F1664 => 64,
             Self::Pq2_0 => 128,
             Self::Q4K
             | Self::Iq4Xs
@@ -135,10 +138,13 @@ impl GgufQuantFormat {
             Self::Q5_1 => 24,
             Self::Mxfp8 => 33,
             Self::Q8_0 | Self::Pq2_0 => 34,
+            Self::Af4G64 => 36,
             Self::Nvfp464 => 40,
+            Self::Af5G64 => 44,
             Self::Iq1S => 50,
             Self::Iq1M => 56,
             Self::Iq2Xxs => 66,
+            Self::Af8G64 => 68,
             Self::Iq2Xs => 74,
             Self::Iq2S => 82,
             Self::Q2K => 84,
@@ -177,9 +183,11 @@ impl GgufQuantFormat {
             | Self::Q5_0
             | Self::Q5_1
             | Self::Mxfp4
+            | Self::Af4G64
+            | Self::Af5G64
             | Self::Nvfp4
             | Self::Nvfp464 => 16,
-            Self::Q8_0 | Self::Mxfp8 => 32,
+            Self::Q8_0 | Self::Af8G64 | Self::Mxfp8 => 32,
             Self::Bf16 | Self::F16 | Self::Bf1664 | Self::F1664 => 64,
         }
     }
@@ -189,7 +197,7 @@ impl GgufQuantFormat {
         match self {
             Self::Iq2Xs => 1,
             Self::Iq2S | Self::Iq1S | Self::Iq1M => 2,
-            Self::Q5K | Self::Q3K | Self::Iq3Xxs | Self::Q5_0 | Self::Q5_1 => 4,
+            Self::Q5K | Self::Q3K | Self::Iq3Xxs | Self::Q5_0 | Self::Q5_1 | Self::Af5G64 => 4,
             Self::Q6K => 8,
             _ => 0,
         }
@@ -213,6 +221,9 @@ impl GgufQuantFormat {
             | Self::Q2_0 => 2,
             Self::Q4_1
             | Self::Q5_1
+            | Self::Af4G64
+            | Self::Af5G64
+            | Self::Af8G64
             | Self::Bf16
             | Self::F16
             | Self::Bf1664
@@ -234,7 +245,7 @@ impl GgufQuantFormat {
             | Self::Q5_1
             | Self::Mxfp4
             | Self::Mxfp8 => 1,
-            Self::Q2_0 | Self::Nvfp464 | Self::Bf1664 | Self::F1664 => 2,
+            Self::Q2_0 | Self::Af4G64 | Self::Af5G64 | Self::Af8G64 | Self::Nvfp464 | Self::Bf1664 | Self::F1664 => 2,
             Self::Pq2_0 => 4,
             Self::Q4K
             | Self::Iq4Xs
@@ -277,6 +288,9 @@ impl GgufQuantFormat {
             Self::Q4_1 => "q41",
             Self::Mxfp4 => "mxfp4",
             Self::Pq2_0 => "pq20",
+            Self::Af4G64 => "af4g64",
+            Self::Af5G64 => "af5g64",
+            Self::Af8G64 => "af8g64",
             Self::Nvfp4 => "nvfp4",
             Self::Q5_0 => "q50",
             Self::Q5_1 => "q51",
@@ -288,6 +302,15 @@ impl GgufQuantFormat {
             Self::Bf1664 => "bf1664",
             Self::F1664 => "f1664",
         }
+    }
+
+    /// Returns `true` iff this format is in the strict INT8 Prefill whitelist
+    /// (`Q8_0`, `AF4G64`, `AF5G64`, `AF8G64`). All other formats (including
+    /// `IQ3_XXS`, `IQ4_NL`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ2_S`, `IQ3_S`, `BF16`,
+    /// `MXFP4`, `NVFP4`) MUST stay on the exact BF16/FP16 dequantized path and
+    /// NEVER undergo secondary INT8 quantization.
+    pub const fn is_int8_prefill_whitelisted(self) -> bool {
+        matches!(self, Self::Q8_0 | Self::Af4G64 | Self::Af5G64 | Self::Af8G64)
     }
 
     /// Resolves the `MDGG0001` format for a GGML tensor type and row width `in_features`.
@@ -394,6 +417,103 @@ pub struct GgufLinear {
     pub bias: Option<MlxArray>,
 }
 
+impl GgufLinear {
+    /// Real-time Metal 3.2 / Metal 4.0 NAX forward projection `y = x @ W^T [+ bias]`.
+    pub fn forward(&self, x: &MlxArray) -> Result<MlxArray, MlxError> {
+        crate::kernels::gguf::gguf_linear_forward(self, x)
+    }
+
+    pub fn in_features(&self) -> i32 {
+        self.in_features as i32
+    }
+
+    pub fn out_features(&self) -> i32 {
+        self.out_features as i32
+    }
+
+    /// Collects all underlying MLX weight/bias arrays for batched load-time `eval()`.
+    pub fn collect_eval_arrays<'a>(&'a self, out: &mut Vec<&'a MlxArray>) {
+        out.push(&self.plane0);
+        if let Some(p1) = &self.plane1 {
+            out.push(p1);
+        }
+        out.push(&self.meta);
+        if let Some(b) = &self.bias {
+            out.push(b);
+        }
+    }
+
+    /// Evaluates all underlying MLX weight/bias arrays.
+    pub fn eval_weights(&self) -> Result<(), MlxError> {
+        let mut arrs = Vec::with_capacity(4);
+        self.collect_eval_arrays(&mut arrs);
+        eval(&arrs)
+    }
+
+    /// Returns the preferred activation dtype (matches bias dtype if present, else `BFloat16`).
+    pub fn activation_dtype(&self) -> Dtype {
+        self.bias
+            .as_ref()
+            .map(MlxArray::dtype)
+            .unwrap_or(Dtype::BFloat16)
+    }
+
+    /// Concatenates homogeneous `GgufLinear` layers (same `fmt`, `in_features`, and bias presence)
+    /// along `axis=0` (output tile dimension).
+    pub fn concat_out_features(layers: &[&GgufLinear]) -> Result<Self, MlxError> {
+        if layers.is_empty() {
+            return Err(MlxError::InvalidArg(
+                "GgufLinear::concat_out_features requires at least one layer".into(),
+            ));
+        }
+        let first = layers[0];
+        let has_bias = first.bias.is_some();
+        let has_p1 = first.plane1.is_some();
+        let mut total_out = 0usize;
+        for l in layers {
+            if l.fmt != first.fmt
+                || l.in_features != first.in_features
+                || l.bias.is_some() != has_bias
+                || l.plane1.is_some() != has_p1
+            {
+                return Err(MlxError::InvalidArg(
+                    "GgufLinear::concat_out_features requires homogeneous fmt, in_features, plane1, and bias"
+                        .into(),
+                ));
+            }
+            total_out += l.out_features;
+        }
+        let p0_refs: Vec<&MlxArray> = layers.iter().map(|l| &l.plane0).collect();
+        let plane0 = ops::concatenate(&p0_refs, 0)?.contiguous()?;
+        let plane1 = if has_p1 {
+            let p1_refs: Vec<&MlxArray> = layers
+                .iter()
+                .map(|l| l.plane1.as_ref().unwrap())
+                .collect();
+            Some(ops::concatenate(&p1_refs, 0)?.contiguous()?)
+        } else {
+            None
+        };
+        let meta_refs: Vec<&MlxArray> = layers.iter().map(|l| &l.meta).collect();
+        let meta = ops::concatenate(&meta_refs, 0)?.contiguous()?;
+        let bias = if has_bias {
+            let b_refs: Vec<&MlxArray> = layers.iter().map(|l| l.bias.as_ref().unwrap()).collect();
+            Some(ops::concatenate(&b_refs, 0)?.contiguous()?)
+        } else {
+            None
+        };
+        Ok(Self {
+            plane0,
+            plane1,
+            meta,
+            fmt: first.fmt,
+            in_features: first.in_features,
+            out_features: total_out,
+            bias,
+        })
+    }
+}
+
 /// Zero-copy 1-expert view over a stacked 3D [`GgufExperts`] bank, shrinking
 /// MLX `data_size()` to a single expert to prevent 50 MiB command-buffer auto-flushes.
 #[derive(Debug, Clone)]
@@ -479,6 +599,73 @@ pub struct GgufRawEmbedTable {
     pub vocab_size: usize,
     pub embed_dim: usize,
     pub row_bytes: usize,
+}
+
+/// Real-time GGUF token embedding carrier backed by [`GgufRawEmbedTable`] (`RawEmbedRows`),
+/// performing on-the-fly Metal 3.2 row dequantization (`gguf_embed_gather`) without
+/// ever materializing a dense `[vocab_size, embed_dim]` table in GPU memory.
+#[derive(Debug, Clone)]
+pub struct GgufEmbedding {
+    pub table: GgufRawEmbedTable,
+    /// Output activation dtype produced by [`Self::forward`] (defaults to `Dtype::BFloat16`).
+    pub out_dtype: Dtype,
+    /// Optional tied `MDGG0001` linear carrier for [`Self::as_linear`].
+    pub tied_linear: Option<GgufLinear>,
+}
+
+impl GgufEmbedding {
+    /// Wraps a [`GgufRawEmbedTable`] with default `BFloat16` output activations.
+    pub fn from_raw_table(table: GgufRawEmbedTable) -> Self {
+        Self {
+            table,
+            out_dtype: Dtype::BFloat16,
+            tied_linear: None,
+        }
+    }
+
+    /// Configures the output activation dtype (`BFloat16`, `Float16`, or `Float32`).
+    pub fn with_dtype(mut self, out_dtype: Dtype) -> Self {
+        self.out_dtype = out_dtype;
+        self
+    }
+
+    /// Attaches a tied `MDGG0001` linear projection carrier for [`Self::as_linear`].
+    pub fn with_tied_linear(mut self, linear: GgufLinear) -> Self {
+        self.tied_linear = Some(linear);
+        self
+    }
+
+    pub fn forward(&self, indices: &MlxArray) -> Result<MlxArray, MlxError> {
+        crate::kernels::gguf::gguf_embed_gather(&self.table, indices, self.out_dtype)
+    }
+
+    pub fn as_linear(&self, x: &MlxArray) -> Result<MlxArray, MlxError> {
+        if let Some(lin) = &self.tied_linear {
+            lin.forward(x)
+        } else {
+            Err(MlxError::InvalidArg(
+                "GgufEmbedding::as_linear requires a tied GgufLinear carrier (attach via with_tied_linear)"
+                    .into(),
+            ))
+        }
+    }
+
+    pub fn activation_dtype(&self) -> Dtype {
+        self.out_dtype
+    }
+
+    pub fn collect_eval_arrays<'a>(&'a self, out: &mut Vec<&'a MlxArray>) {
+        out.push(&self.table.raw_rows);
+        if let Some(lin) = &self.tied_linear {
+            lin.collect_eval_arrays(out);
+        }
+    }
+
+    pub fn eval_weights(&self) -> Result<(), MlxError> {
+        let mut arrs = Vec::with_capacity(5);
+        self.collect_eval_arrays(&mut arrs);
+        eval(&arrs)
+    }
 }
 
 /// `SsdStreamingRows`: disk-resident GGML table (e.g., 26.822 GiB `per_layer_token_embd.weight`)
@@ -2660,6 +2847,24 @@ pub fn dequantize_mdgg_linear_f32(linear: &GgufLinear) -> Result<Vec<f32>, MlxEr
                     for e in 0..32 {
                         let q = read_packed_bits_slot(p0, 2, quant_slot(e)) as i32;
                         dst[e] = ((q - 1) as f32) * d;
+                    }
+                }
+                GgufQuantFormat::Af4G64 | GgufQuantFormat::Af5G64 | GgufQuantFormat::Af8G64 => {
+                    let s = bf16::from_bits(read_le_u16(mt, 0)).to_f32();
+                    let z = bf16::from_bits(read_le_u16(mt, 2)).to_f32();
+                    for e in 0..32 {
+                        let slot = quant_slot(e);
+                        let q = match fmt {
+                            GgufQuantFormat::Af4G64 => read_pair_4bit_slot(p0, slot),
+                            GgufQuantFormat::Af5G64 => {
+                                let lo = read_pair_4bit_slot(p0, slot);
+                                let hi = read_packed_bits_slot(p1, 1, slot);
+                                lo | (hi << 4)
+                            }
+                            GgufQuantFormat::Af8G64 => u32::from(p0[slot]),
+                            _ => unreachable!(),
+                        };
+                        dst[e] = (q as f32).mul_add(s, z);
                     }
                 }
             }

@@ -58,6 +58,7 @@ fn emit_rerun_for_dir(dir: &Path) {
 
 fn compile_metal_dir_to_metallib(
     src_dir: &Path,
+    common_inc_dir: &Path,
     air_dir: &Path,
     metallib_out: &Path,
     std_flag: &str,
@@ -80,6 +81,9 @@ fn compile_metal_dir_to_metallib(
     );
 
     let inc_s = src_dir.to_str().expect("valid utf8 metal include dir");
+    let common_inc_s = common_inc_dir
+        .to_str()
+        .expect("valid utf8 metal common include dir");
     let min_flag = format!("-mmacosx-version-min={min_macos}");
     let mut air_paths = Vec::with_capacity(metal_files.len());
 
@@ -100,6 +104,8 @@ fn compile_metal_dir_to_metallib(
                 "-fno-fast-math",
                 "-I",
                 inc_s,
+                "-I",
+                common_inc_s,
                 "-c",
                 src.to_str().expect("valid utf8 metal src path"),
                 "-o",
@@ -245,6 +251,7 @@ fn generate_bindings(out_dir: &Path) {
 
 fn main() {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
+    let metal_common_dir = manifest_dir.join("metal/common");
     let metal_base_dir = manifest_dir.join("metal/base");
     let metal_nax_dir = manifest_dir.join("metal/nax");
     let metal_nax_jit_dir = manifest_dir.join("metal/nax_jit_src");
@@ -261,6 +268,7 @@ fn main() {
     println!("cargo:rerun-if-changed=csrc/mlx-c/mlx/c/fast.cpp");
     println!("cargo:rerun-if-changed=csrc/mlx-c/mlx/c/ops.h");
     println!("cargo:rerun-if-changed=csrc/mlx-c/mlx/c/ops.cpp");
+    emit_rerun_for_dir(&metal_common_dir);
     emit_rerun_for_dir(&metal_base_dir);
     emit_rerun_for_dir(&metal_nax_dir);
     emit_rerun_for_dir(&metal_nax_jit_dir);
@@ -287,6 +295,7 @@ fn main() {
     let base_metallib_path = out_dir.join("rumlx_mlx_base.metallib");
     compile_metal_dir_to_metallib(
         &metal_base_dir,
+        &metal_common_dir,
         &out_dir.join("metal-air-base"),
         &base_metallib_path,
         "-std=metal3.2",
@@ -297,6 +306,7 @@ fn main() {
     let nax_metallib_path = out_dir.join("rumlx_mlx_nax.metallib");
     compile_metal_dir_to_metallib(
         &metal_nax_dir,
+        &metal_common_dir,
         &out_dir.join("metal-air-nax"),
         &nax_metallib_path,
         "-std=metal4.0",

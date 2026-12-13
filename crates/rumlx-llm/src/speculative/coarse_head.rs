@@ -115,6 +115,9 @@ impl CoarseDraftHead {
                     }
                 }
             }
+            MaybeQuantizedLinear::Gguf(_) => {
+                return Ok(None);
+            }
         }
 
         let mut w_parts: Vec<MlxArray> = Vec::new();
@@ -150,6 +153,7 @@ impl CoarseDraftHead {
                         None,
                     )?
                 }
+                MaybeQuantizedLinear::Gguf(_) => return Ok(None),
             };
 
             let (cw, cs, cb_opt) = ops::quantize(
@@ -346,6 +350,11 @@ impl CoarseDraftHead {
                     }
                     COARSE_RESCORE_QUANTIZED_COUNT.with(|c| c.set(c.get() + 1));
                     out.astype(Dtype::Float32)?
+                }
+                MaybeQuantizedLinear::Gguf(_) => {
+                    return Err(MlxError::InvalidArg(
+                        "CoarseDraftHead::rescore_topk does not support GGUF linear weights".into(),
+                    ));
                 }
             };
             rescored_rows.push(exact_row);

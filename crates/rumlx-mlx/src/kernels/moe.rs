@@ -1471,6 +1471,7 @@ pub fn moe_routed_decode_verify(
                         dummy_t.clone(),
                     )
                 }
+                Some(MaybeQuantizedLinear::Gguf(_)) => return Ok(None),
             };
 
         let s_fast = i32::from(qmv_fast_layout(H, sh.gate_proj.bits));
@@ -1801,6 +1802,7 @@ pub fn moe_routed_decode_verify_inline_router(
                         dummy_t.clone(),
                     )
                 }
+                Some(MaybeQuantizedLinear::Gguf(_)) => return Ok(None),
             };
 
         let s_fast = i32::from(qmv_fast_layout(H, sh.gate_proj.bits));

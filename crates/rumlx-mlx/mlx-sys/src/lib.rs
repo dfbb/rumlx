@@ -340,4 +340,51 @@ unsafe extern "C" {
         fmt: u32,
         s: mlx_stream,
     ) -> c_int;
+
+    pub fn rumlx_prim_gguf_linear(
+        res: *mut mlx_array,
+        x: mlx_array,
+        plane0: mlx_array,
+        plane1: mlx_array,
+        meta: mlx_array,
+        bias: mlx_array,
+        out_features: u32,
+        in_features: u32,
+        fmt: u32,
+        has_bias: bool,
+        mode: c_int,
+        s: mlx_stream,
+    ) -> c_int;
+
+    pub fn rumlx_prim_moe_gguf(
+        res: *mut mlx_array,
+        x: mlx_array,
+        p0_view: mlx_array,
+        p1_view: mlx_array,
+        meta_view: mlx_array,
+        sorted_indices: mlx_array,
+        row_map: mlx_array,
+        num_experts: u32,
+        out_features: u32,
+        in_features: u32,
+        fmt: u32,
+        expert_stride_p0: u64,
+        expert_stride_p1: u64,
+        expert_stride_meta: u64,
+        use_row_map: bool,
+        use_nax: bool,
+        s: mlx_stream,
+    ) -> c_int;
+
+    pub fn rumlx_prim_gguf_embed_gather(
+        res: *mut mlx_array,
+        tokens: mlx_array,
+        raw_rows: mlx_array,
+        ggml_type: u32,
+        vocab_size: u32,
+        embed_dim: u32,
+        row_bytes: u32,
+        out_dtype: c_int,
+        s: mlx_stream,
+    ) -> c_int;
 }

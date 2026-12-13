@@ -402,5 +402,8 @@ pub fn bake_lora_into_linear(
                 ql.mode,
             )))
         }
+        MaybeQuantizedLinear::Gguf(_) => Err(MlxError::InvalidArg(
+            "rumlx-image LoRA weight merging does not support GGUF linear weights".into(),
+        )),
     }
 }

@@ -1,5 +1,6 @@
-use crate::array::{Dtype, MlxArray};
+use crate::array::{Dtype, MlxArray, eval};
 use crate::error::MlxError;
+use crate::gguf::{GgufEmbedding, GgufLinear};
 use crate::kernels::verify_qmm::{
     grouped_linear_forward, quantized_linear_forward_dispatched, swiglu_mlp_forward_dispatched,
 };
@@ -395,11 +396,13 @@ impl QuantizedLinear {
     }
 }
 
-/// Polymorphic linear layer wrapping either dense [`Linear`] or [`QuantizedLinear`].
+/// Polymorphic linear layer wrapping dense [`Linear`], MLX [`QuantizedLinear`],
+/// or on-the-fly GGUF `MDGG0001` [`GgufLinear`].
 #[derive(Debug, Clone)]
 pub enum MaybeQuantizedLinear {
     Dense(Linear),
     Quantized(QuantizedLinear),
+    Gguf(GgufLinear),
 }
 
 impl MaybeQuantizedLinear {
@@ -407,13 +410,14 @@ impl MaybeQuantizedLinear {
         match self {
             Self::Dense(l) => l.forward(x),
             Self::Quantized(ql) => ql.forward(x),
+            Self::Gguf(gl) => gl.forward(x),
         }
     }
 
     /// Projects `x` through multiple linear layers sharing the same input,
     /// fusing compatible quantized subsets into a single Metal launch
     /// (`row_exact_qmv` or `vk_group_sg8`) while safely handling mixed carriers
-    /// (e.g. Dense + Quantized or heterogeneous bit-widths / group sizes).
+    /// (e.g. Dense + Quantized + Gguf or heterogeneous bit-widths / group sizes).
     pub fn grouped_forward(
         layers: &[&MaybeQuantizedLinear],
         x: &MlxArray,
@@ -433,13 +437,14 @@ impl MaybeQuantizedLinear {
     }
 
     pub fn is_quantized(&self) -> bool {
-        matches!(self, Self::Quantized(_))
+        matches!(self, Self::Quantized(_) | Self::Gguf(_))
     }
 
     pub fn in_features(&self) -> i32 {
         match self {
             Self::Dense(l) => l.in_features(),
             Self::Quantized(ql) => ql.in_features(),
+            Self::Gguf(gl) => gl.in_features(),
         }
     }
 
@@ -447,10 +452,53 @@ impl MaybeQuantizedLinear {
         match self {
             Self::Dense(l) => l.out_features(),
             Self::Quantized(ql) => ql.out_features(),
+            Self::Gguf(gl) => gl.out_features(),
         }
     }
 
-    /// Concatenates homogeneous dense or quantized layers along `axis=0` (out_features).
+    /// Collects all underlying MLX weight/scale/bias arrays for batched load-time `eval()`.
+    pub fn collect_eval_arrays<'a>(&'a self, out: &mut Vec<&'a MlxArray>) {
+        match self {
+            Self::Dense(l) => {
+                out.push(&l.weight);
+                if let Some(b) = &l.bias {
+                    out.push(b);
+                }
+            }
+            Self::Quantized(ql) => {
+                out.push(&ql.weight);
+                out.push(&ql.scales);
+                if let Some(b) = &ql.biases {
+                    out.push(b);
+                }
+                if let Some(gs) = &ql.global_scale {
+                    out.push(gs);
+                }
+                if let Some(b) = &ql.bias {
+                    out.push(b);
+                }
+            }
+            Self::Gguf(gl) => gl.collect_eval_arrays(out),
+        }
+    }
+
+    /// Evaluates all underlying MLX weight/scale/bias arrays.
+    pub fn eval_weights(&self) -> Result<(), MlxError> {
+        let mut refs = Vec::with_capacity(5);
+        self.collect_eval_arrays(&mut refs);
+        eval(&refs)
+    }
+
+    /// Returns the preferred activation dtype for this linear carrier.
+    pub fn activation_dtype(&self) -> Dtype {
+        match self {
+            Self::Dense(l) => l.weight.dtype(),
+            Self::Quantized(ql) => ql.scales.dtype(),
+            Self::Gguf(gl) => gl.activation_dtype(),
+        }
+    }
+
+    /// Concatenates homogeneous dense, quantized, or GGUF layers along `axis=0` (out_features).
     pub fn concat_out_features(layers: &[&MaybeQuantizedLinear]) -> Result<Self, MlxError> {
         if layers.is_empty() {
             return Err(MlxError::InvalidArg(
@@ -463,9 +511,9 @@ impl MaybeQuantizedLinear {
                 for l in layers {
                     match l {
                         Self::Dense(d) => dense.push(d),
-                        Self::Quantized(_) => {
+                        Self::Quantized(_) | Self::Gguf(_) => {
                             return Err(MlxError::InvalidArg(
-                                "cannot concat mixed Dense and Quantized linear layers".into(),
+                                "cannot concat mixed Dense and Quantized/GGUF linear layers".into(),
                             ));
                         }
                     }
@@ -477,14 +525,28 @@ impl MaybeQuantizedLinear {
                 for l in layers {
                     match l {
                         Self::Quantized(q) => quant.push(q),
-                        Self::Dense(_) => {
+                        Self::Dense(_) | Self::Gguf(_) => {
                             return Err(MlxError::InvalidArg(
-                                "cannot concat mixed Dense and Quantized linear layers".into(),
+                                "cannot concat mixed Quantized and Dense/GGUF linear layers".into(),
                             ));
                         }
                     }
                 }
                 Ok(Self::Quantized(QuantizedLinear::concat_out_features(&quant)?))
+            }
+            Self::Gguf(_) => {
+                let mut gguf = Vec::with_capacity(layers.len());
+                for l in layers {
+                    match l {
+                        Self::Gguf(g) => gguf.push(g),
+                        Self::Dense(_) | Self::Quantized(_) => {
+                            return Err(MlxError::InvalidArg(
+                                "cannot concat mixed GGUF and Dense/Quantized linear layers".into(),
+                            ));
+                        }
+                    }
+                }
+                Ok(Self::Gguf(GgufLinear::concat_out_features(&gguf)?))
             }
         }
     }
@@ -618,11 +680,13 @@ impl QuantizedEmbedding {
     }
 }
 
-/// Polymorphic token embedding table supporting dense or quantized weights.
+/// Polymorphic token embedding table supporting dense, MLX-quantized, or native
+/// GGUF `RawEmbedRows` ([`GgufEmbedding`]) weights.
 #[derive(Debug, Clone)]
 pub enum MaybeQuantizedEmbedding {
     Dense(Embedding),
     Quantized(QuantizedEmbedding),
+    Gguf(GgufEmbedding),
 }
 
 impl MaybeQuantizedEmbedding {
@@ -630,6 +694,7 @@ impl MaybeQuantizedEmbedding {
         match self {
             Self::Dense(e) => e.forward(indices),
             Self::Quantized(qe) => qe.forward(indices),
+            Self::Gguf(ge) => ge.forward(indices),
         }
     }
 
@@ -637,6 +702,41 @@ impl MaybeQuantizedEmbedding {
         match self {
             Self::Dense(e) => e.as_linear(x),
             Self::Quantized(qe) => qe.as_linear(x),
+            Self::Gguf(ge) => ge.as_linear(x),
+        }
+    }
+
+    /// Collects all underlying MLX weight/scale/raw arrays for batched load-time `eval()`.
+    pub fn collect_eval_arrays<'a>(&'a self, out: &mut Vec<&'a MlxArray>) {
+        match self {
+            Self::Dense(e) => out.push(&e.weight),
+            Self::Quantized(qe) => {
+                out.push(&qe.weight);
+                out.push(&qe.scales);
+                if let Some(b) = &qe.biases {
+                    out.push(b);
+                }
+                if let Some(gs) = &qe.global_scale {
+                    out.push(gs);
+                }
+            }
+            Self::Gguf(ge) => ge.collect_eval_arrays(out),
+        }
+    }
+
+    /// Evaluates all underlying MLX arrays for this embedding table.
+    pub fn eval_weights(&self) -> Result<(), MlxError> {
+        let mut refs = Vec::with_capacity(5);
+        self.collect_eval_arrays(&mut refs);
+        eval(&refs)
+    }
+
+    /// Returns the activation dtype produced by [`Self::forward`].
+    pub fn activation_dtype(&self) -> Dtype {
+        match self {
+            Self::Dense(e) => e.weight.dtype(),
+            Self::Quantized(qe) => qe.scales.dtype(),
+            Self::Gguf(ge) => ge.activation_dtype(),
         }
     }
 }

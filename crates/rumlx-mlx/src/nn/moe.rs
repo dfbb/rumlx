@@ -2,7 +2,9 @@ use rumlx_core::TraceRegistry;
 
 use crate::array::{Dtype, MlxArray, eval};
 use crate::error::MlxError;
+use crate::gguf::{GgufExperts, GgufOneExpertViews, GgufQuantFormat};
 use crate::kernels::elementwise::fused_swiglu;
+use crate::kernels::gguf::moe_gguf_switch_apply;
 use crate::kernels::moe::{
     MoeQuantBankView, MoeSharedExpertBundle, make_one_expert_view, moe_routed_decode_verify,
     moe_routed_decode_verify_inline_router, moe_weighted_sum_tiled, router_gemv, router_gemv_topk,
@@ -65,9 +67,56 @@ pub struct OneExpertQuantViews {
     pub biases_view1: Option<MlxArray>,
 }
 
-/// Stacked per-expert linear projection supporting both dense (`gather_mm`) and
-/// quantized affine/mxfp4 (`gather_qmm`), as well as load-time fused `gate_up_proj`
-/// and verified 1-expert view binding.
+/// GGUF `MDGG0001` 3D MoE expert stack strongly owning [`GgufExperts`] and its
+/// zero-copy 1-expert views (`one_expert_views`) for flush-free `moe_gguf_nax`
+/// and `moe_gguf_base` dispatch.
+#[derive(Debug, Clone)]
+pub struct GgufSwitchLinear {
+    pub experts: GgufExperts,
+}
+
+impl GgufSwitchLinear {
+    pub fn from_experts(experts: GgufExperts) -> Self {
+        Self { experts }
+    }
+
+    pub fn experts(&self) -> &GgufExperts {
+        &self.experts
+    }
+
+    pub fn one_expert_views(&self) -> &GgufOneExpertViews {
+        &self.experts.one_expert_views
+    }
+
+    pub fn num_experts(&self) -> usize {
+        self.experts.num_experts
+    }
+
+    pub fn in_features(&self) -> usize {
+        self.experts.in_features
+    }
+
+    pub fn out_features(&self) -> usize {
+        self.experts.out_features
+    }
+
+    pub fn fmt(&self) -> GgufQuantFormat {
+        self.experts.fmt
+    }
+
+    pub fn apply(
+        &self,
+        x: &MlxArray,
+        indices: &MlxArray,
+        sorted_indices: bool,
+    ) -> Result<MlxArray, MlxError> {
+        moe_gguf_switch_apply(&self.experts, x, indices, sorted_indices)
+    }
+}
+
+/// Stacked per-expert linear projection supporting dense (`gather_mm`),
+/// MLX-quantized (`gather_qmm`), GGUF `MDGG0001` (`moe_gguf_nax`/`moe_gguf_base`),
+/// load-time fused `gate_up_proj`, and verified 1-expert view binding.
 #[derive(Debug, Clone)]
 pub enum SwitchLinear {
     /// Pre-transposed `[num_experts, in_dims, out_dims]` dense weight for `gather_mm`.
@@ -97,6 +146,8 @@ pub enum SwitchLinear {
         mode: QuantMode,
         is_gate_up: bool,
     },
+    /// GGUF `MDGG0001` expert bank with zero-copy 1-expert views (`moe_gguf_nax`/`moe_gguf_base`).
+    Gguf(GgufSwitchLinear),
     /// Fused dense `[num_experts, in_dims, 2 * intermediate]` `gate_up` weight.
     FusedDenseGateUp { weight_t: MlxArray },
     /// Placeholder placed in `SwitchGlu::up_proj` after [`SwitchGlu::fuse_gate_up`]
@@ -121,6 +172,11 @@ impl SwitchLinear {
     pub fn from_dense_weight(weight: MlxArray) -> Result<Self, MlxError> {
         let weight_t = weight.swapaxes(-1, -2)?;
         Ok(Self::Dense { weight_t })
+    }
+
+    /// Wraps a [`GgufExperts`] `MDGG0001` expert bank with precomputed 1-expert views.
+    pub fn from_gguf_experts(experts: GgufExperts) -> Self {
+        Self::Gguf(GgufSwitchLinear::from_experts(experts))
     }
 
     pub fn from_quantized(
@@ -180,7 +236,7 @@ impl SwitchLinear {
                 *bits,
                 *mode,
             )),
-            Self::QuantizedWithViews { .. } => return Ok(true),
+            Self::QuantizedWithViews { .. } | Self::Gguf(_) => return Ok(true),
             _ => None,
         };
         let Some((weight, scales, biases, global_scale, group_size, bits, mode)) = taken else {
@@ -332,6 +388,7 @@ impl SwitchLinear {
                     sorted_indices,
                 )
             }
+            Self::Gguf(g) => g.apply(x, indices, sorted_indices),
             Self::FusedIntoGate => Err(MlxError::InvalidArg(
                 "SwitchLinear::apply called directly on FusedIntoGate placeholder".into(),
             )),
@@ -878,6 +935,7 @@ impl MoeLayer {
                 }
                 MaybeQuantizedLinear::Dense(lin) => lin.forward(x)?,
                 MaybeQuantizedLinear::Quantized(ql) => ql.forward(x)?,
+                MaybeQuantizedLinear::Gguf(gl) => gl.forward(x)?,
             };
 
             if self.shared_expert.is_none() || shared_bundle.is_some() {
@@ -931,6 +989,10 @@ impl MoeLayer {
             }
             MaybeQuantizedLinear::Quantized(ql) => {
                 let logits = ql.forward(x)?;
+                router_softmax_topk(&logits, self.top_k, self.norm_topk_prob)?
+            }
+            MaybeQuantizedLinear::Gguf(gl) => {
+                let logits = gl.forward(x)?;
                 router_softmax_topk(&logits, self.top_k, self.norm_topk_prob)?
             }
         };

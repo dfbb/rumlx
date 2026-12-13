@@ -1943,25 +1943,7 @@ fn build_joint_block_causal_padding_mask(
 }
 
 fn eval_linear_weights(linear: &MaybeQuantizedLinear) -> Result<(), MlxError> {
-    match linear {
-        MaybeQuantizedLinear::Dense(l) => {
-            let mut refs = vec![&l.weight];
-            if let Some(ref b) = l.bias {
-                refs.push(b);
-            }
-            eval(&refs)
-        }
-        MaybeQuantizedLinear::Quantized(ql) => {
-            let mut refs = vec![&ql.weight, &ql.scales];
-            if let Some(ref bs) = ql.biases {
-                refs.push(bs);
-            }
-            if let Some(ref b) = ql.bias {
-                refs.push(b);
-            }
-            eval(&refs)
-        }
-    }
+    linear.eval_weights()
 }
 
 /// Casts dense linear weights (or quantized scales/biases/bias) once at load time to match
@@ -2015,6 +1997,9 @@ fn cast_linear_for_compute_precision(
             eval_linear_weights(&out)?;
             Ok(out)
         }
+        MaybeQuantizedLinear::Gguf(_) => Err(MlxError::InvalidArg(
+            "rumlx-image compute precision casting does not support GGUF linear weights".into(),
+        )),
     }
 }
 

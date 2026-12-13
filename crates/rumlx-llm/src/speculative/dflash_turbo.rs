@@ -247,6 +247,37 @@ impl DraftVocabulary {
                     );
                     sliced_ql.forward(&h_in)
                 }
+                MaybeQuantizedLinear::Gguf(gl) => {
+                    let t0 = start / 64;
+                    let t1 = (end + 63) / 64;
+                    let p0_sl = gl.plane0.slice_axis(0, t0, t1)?;
+                    let p1_sl = match &gl.plane1 {
+                        Some(p1) => Some(p1.slice_axis(0, t0, t1)?),
+                        None => None,
+                    };
+                    let meta_sl = gl.meta.slice_axis(0, t0, t1)?;
+                    let bias_sl = match &gl.bias {
+                        Some(b) => Some(b.slice_axis(0, t0 * 64, t1 * 64)?),
+                        None => None,
+                    };
+                    let sliced_gl = rumlx_mlx::GgufLinear {
+                        plane0: p0_sl,
+                        plane1: p1_sl,
+                        meta: meta_sl,
+                        fmt: gl.fmt,
+                        in_features: gl.in_features,
+                        out_features: ((t1 - t0) * 64) as usize,
+                        bias: bias_sl,
+                    };
+                    let full = sliced_gl.forward(hidden)?;
+                    let rel_start = start - t0 * 64;
+                    let rel_end = end - t0 * 64;
+                    if rel_start == 0 && rel_end == (t1 - t0) * 64 {
+                        Ok(full)
+                    } else {
+                        full.slice_axis(-1, rel_start, rel_end)
+                    }
+                }
             }
         };
 

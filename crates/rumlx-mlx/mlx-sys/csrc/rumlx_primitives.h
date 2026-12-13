@@ -388,6 +388,71 @@ int rumlx_prim_gguf_repack(
     uint32_t fmt,
     const mlx_stream s);
 
+/**
+ * On-the-fly GGUF MDGG0001 linear projection (`y = x @ W^T [+ bias]`):
+ *   mode = 0 -> `gguf_column`          (`rumlx_mlx_base.metallib`, M in 1..=2)
+ *   mode = 1 -> `gguf_sgmatrix`        (`rumlx_mlx_base.metallib`, universal M1-M6)
+ *   mode = 2 -> `gguf_staged_nax`      (`rumlx_mlx_nax.metallib`, M5/M6 BF16/FP16 exact)
+ *   mode = 3 -> `gguf_staged_nax_int8` (`rumlx_mlx_nax.metallib`, M5/M6 INT8 Prefill,
+ *                                       strictly whitelisted: Q8_0/AF4G64/AF5G64/AF8G64)
+ */
+int rumlx_prim_gguf_linear(
+    mlx_array* res,
+    const mlx_array x,
+    const mlx_array plane0,
+    const mlx_array plane1,
+    const mlx_array meta,
+    const mlx_array bias,
+    uint32_t out_features,
+    uint32_t in_features,
+    uint32_t fmt,
+    bool has_bias,
+    int mode,
+    const mlx_stream s);
+
+/**
+ * On-the-fly GGUF MDGG0001 segmented 16-row single-expert MoE GEMM using
+ * zero-copy 1-expert views (`GgufOneExpertViews`) to shrink MLX `data_size()`
+ * and avoid MLX's 50 MiB command-buffer auto-flush:
+ *   use_nax = true  -> `moe_gguf_nax`  (`rumlx_mlx_nax.metallib`, M5/M6 plural execution_simdgroups<4>)
+ *   use_nax = false -> `moe_gguf_base` (`rumlx_mlx_base.metallib`, M1-M6 Metal 3.2 fallback)
+ */
+int rumlx_prim_moe_gguf(
+    mlx_array* res,
+    const mlx_array x,
+    const mlx_array p0_view,
+    const mlx_array p1_view,
+    const mlx_array meta_view,
+    const mlx_array sorted_indices,
+    const mlx_array row_map,
+    uint32_t num_experts,
+    uint32_t out_features,
+    uint32_t in_features,
+    uint32_t fmt,
+    uint64_t expert_stride_p0,
+    uint64_t expert_stride_p1,
+    uint64_t expert_stride_meta,
+    bool use_row_map,
+    bool use_nax,
+    const mlx_stream s);
+
+/**
+ * Metal 3.2 on-the-fly native GGML row gather (`rumlx_mlx_base.metallib`):
+ *   `tokens`   : integer `[...]` (int32 or uint32)
+ *   `raw_rows` : uint8 `[vocab_size, row_bytes]`
+ *   `out_dtype`: 0 = BFloat16, 1 = Float16, 2 = Float32
+ */
+int rumlx_prim_gguf_embed_gather(
+    mlx_array* res,
+    const mlx_array tokens,
+    const mlx_array raw_rows,
+    uint32_t ggml_type,
+    uint32_t vocab_size,
+    uint32_t embed_dim,
+    uint32_t row_bytes,
+    int out_dtype,
+    const mlx_stream s);
+
 #ifdef __cplusplus
 }
 #endif

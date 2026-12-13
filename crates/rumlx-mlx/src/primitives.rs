@@ -998,3 +998,151 @@ pub fn gguf_repack_prim(
     let meta = unsafe { MlxArray::from_raw(out_meta) };
     Ok((p0, p1, meta))
 }
+
+/// On-the-fly GGUF `MDGG0001` linear projection primitive (`y = x @ W^T [+ bias]`):
+/// - `mode = 0`: `gguf_column` (`rumlx_mlx_base.metallib`, `M in 1..=2`)
+/// - `mode = 1`: `gguf_sgmatrix` (`rumlx_mlx_base.metallib`, universal M1–M6)
+/// - `mode = 2`: `gguf_staged_nax` (`rumlx_mlx_nax.metallib`, M5/M6 BF16/FP16 exact)
+/// - `mode = 3`: `gguf_staged_nax_int8` (`rumlx_mlx_nax.metallib`, M5/M6 INT8 Prefill,
+///   strictly whitelisted for `Q8_0`/`AF4G64`/`AF5G64`/`AF8G64`)
+#[allow(clippy::too_many_arguments)]
+pub fn gguf_linear_prim(
+    x: &MlxArray,
+    plane0: &MlxArray,
+    plane1: Option<&MlxArray>,
+    meta: &MlxArray,
+    bias: Option<&MlxArray>,
+    out_features: u32,
+    in_features: u32,
+    fmt: u32,
+    mode: i32,
+) -> Result<MlxArray, MlxError> {
+    let _ = ensure_all_metallibs_loaded()?;
+    if mode >= 2 && !has_metal4_nax() {
+        return Err(MlxError::InvalidArg(format!(
+            "gguf_linear_prim(mode={mode}) requires Metal 4 NAX which is unavailable or disabled"
+        )));
+    }
+    let p1 = plane1.unwrap_or(plane0);
+    let b = bias.unwrap_or(x);
+    let mut res = MlxArray::new_empty_raw();
+    clear_last_error();
+    let rc = unsafe {
+        mlx_sys::rumlx_prim_gguf_linear(
+            &mut res,
+            x.raw(),
+            plane0.raw(),
+            p1.raw(),
+            meta.raw(),
+            b.raw(),
+            out_features,
+            in_features,
+            fmt,
+            bias.is_some(),
+            mode as c_int,
+            default_gpu_stream(),
+        )
+    };
+    if let Err(e) = check_status(rc, "rumlx_prim_gguf_linear") {
+        unsafe { mlx_sys::mlx_array_free(res) };
+        return Err(e);
+    }
+    Ok(unsafe { MlxArray::from_raw(res) })
+}
+
+/// On-the-fly GGUF `MDGG0001` segmented 16-row single-expert MoE primitive binding
+/// zero-copy 1-expert views (`GgufOneExpertViews`) to prevent MLX's 50 MiB command-buffer
+/// auto-flush:
+/// - `use_nax = true`: `moe_gguf_nax` (`rumlx_mlx_nax.metallib`, M5/M6 plural `execution_simdgroups<4>`)
+/// - `use_nax = false`: `moe_gguf_base` (`rumlx_mlx_base.metallib`, M1–M6 Metal 3.2 fallback)
+#[allow(clippy::too_many_arguments)]
+pub fn moe_gguf_prim(
+    x: &MlxArray,
+    p0_view: &MlxArray,
+    p1_view: Option<&MlxArray>,
+    meta_view: &MlxArray,
+    sorted_indices: &MlxArray,
+    row_map: Option<&MlxArray>,
+    num_experts: u32,
+    out_features: u32,
+    in_features: u32,
+    fmt: u32,
+    expert_stride_p0: u64,
+    expert_stride_p1: u64,
+    expert_stride_meta: u64,
+    use_nax: bool,
+) -> Result<MlxArray, MlxError> {
+    let _ = ensure_all_metallibs_loaded()?;
+    if use_nax && !has_metal4_nax() {
+        return Err(MlxError::InvalidArg(
+            "moe_gguf_prim(use_nax=true) requires Metal 4 NAX which is unavailable or disabled"
+                .into(),
+        ));
+    }
+    let p1 = p1_view.unwrap_or(p0_view);
+    let rmap = row_map.unwrap_or(sorted_indices);
+    let mut res = MlxArray::new_empty_raw();
+    clear_last_error();
+    let rc = unsafe {
+        mlx_sys::rumlx_prim_moe_gguf(
+            &mut res,
+            x.raw(),
+            p0_view.raw(),
+            p1.raw(),
+            meta_view.raw(),
+            sorted_indices.raw(),
+            rmap.raw(),
+            num_experts,
+            out_features,
+            in_features,
+            fmt,
+            expert_stride_p0,
+            expert_stride_p1,
+            expert_stride_meta,
+            row_map.is_some(),
+            use_nax,
+            default_gpu_stream(),
+        )
+    };
+    if let Err(e) = check_status(rc, "rumlx_prim_moe_gguf") {
+        unsafe { mlx_sys::mlx_array_free(res) };
+        return Err(e);
+    }
+    Ok(unsafe { MlxArray::from_raw(res) })
+}
+
+/// Metal 3.2 on-the-fly native GGML row gather primitive (`rumlx_mlx_base.metallib`):
+/// dequantizes rows of `raw_rows [vocab_size, row_bytes]` indexed by `tokens [...]`
+/// directly into `out_dtype` (`0 = BF16`, `1 = FP16`, `2 = F32`).
+#[allow(clippy::too_many_arguments)]
+pub fn gguf_embed_gather_prim(
+    tokens: &MlxArray,
+    raw_rows: &MlxArray,
+    ggml_type: u32,
+    vocab_size: u32,
+    embed_dim: u32,
+    row_bytes: u32,
+    out_dtype: i32,
+) -> Result<MlxArray, MlxError> {
+    let _ = ensure_all_metallibs_loaded()?;
+    let mut res = MlxArray::new_empty_raw();
+    clear_last_error();
+    let rc = unsafe {
+        mlx_sys::rumlx_prim_gguf_embed_gather(
+            &mut res,
+            tokens.raw(),
+            raw_rows.raw(),
+            ggml_type,
+            vocab_size,
+            embed_dim,
+            row_bytes,
+            out_dtype as c_int,
+            default_gpu_stream(),
+        )
+    };
+    if let Err(e) = check_status(rc, "rumlx_prim_gguf_embed_gather") {
+        unsafe { mlx_sys::mlx_array_free(res) };
+        return Err(e);
+    }
+    Ok(unsafe { MlxArray::from_raw(res) })
+}

@@ -13,31 +13,13 @@ use rumlx_mlx::nn::{
     Embedding, KvCache, Linear, MaybeQuantizedEmbedding, MaybeQuantizedLinear, RmsNorm,
     RmsNormConfig,
 };
-use rumlx_mlx::{Dtype, MlxArray, MlxError, SafetensorsLoader, eval, fast, ops};
+use rumlx_mlx::{Dtype, MlxArray, MlxError, SafetensorsLoader, fast, ops};
 
 use crate::config::TowerConfig;
 use crate::fused::{compiled_attn_sigmoid_gate, fused_residual_rmsnorm_preshifted};
 
 fn eval_linear_weights(lin: &MaybeQuantizedLinear) -> Result<(), MlxError> {
-    match lin {
-        MaybeQuantizedLinear::Dense(l) => {
-            let mut arrs: Vec<&MlxArray> = vec![&l.weight];
-            if let Some(b) = &l.bias {
-                arrs.push(b);
-            }
-            eval(&arrs)
-        }
-        MaybeQuantizedLinear::Quantized(ql) => {
-            let mut arrs: Vec<&MlxArray> = vec![&ql.weight, &ql.scales];
-            if let Some(b) = &ql.biases {
-                arrs.push(b);
-            }
-            if let Some(b) = &ql.bias {
-                arrs.push(b);
-            }
-            eval(&arrs)
-        }
-    }
+    lin.eval_weights()
 }
 
 /// Gated GQA attention inside a tower block.
