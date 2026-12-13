@@ -40,9 +40,9 @@ pub use qwen4::dflash::{
 };
 pub use qwen4::hc::{GatedResidual, expand_streams, inject_residual};
 pub use qwen4::model::{
-    AttentionBlock, BatchLayerCache, BatchQwen4Cache, DecoderLayer, DeltaNetLayerCache,
-    ForwardOutput, LayerCache, LogitsMode, Qwen4Cache, Qwen4GraphNodeIds, Qwen4Model,
-    build_qwen4_graph_spec,
+    AttentionBlock, BatchLayerCache, BatchQsaCache, BatchQwen4Cache, DecoderLayer,
+    DeltaNetLayerCache, ForwardOutput, LayerCache, LogitsMode, Qwen4Cache, Qwen4GraphNodeIds,
+    Qwen4Model, build_qwen4_graph_spec,
 };
 pub use qwen4::mtp::{MtpStep0Snapshot, Qwen4MtpLayer, Qwen4MtpModule};
 pub use qwen4::ple::{

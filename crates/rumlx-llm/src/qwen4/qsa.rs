@@ -630,10 +630,22 @@ impl QsaCache {
                     )));
                 }
             }
-            self.kv.truncate(kv_snap.prefix_len);
-            let k_acc = ops::take_axis(&kv_snap.raw_k_window, &path_idx, 2)?.contiguous()?;
-            let v_acc = ops::take_axis(&kv_snap.raw_v_window, &path_idx, 2)?.contiguous()?;
-            let _ = self.kv.update_and_fetch(&k_acc, &v_acc)?;
+            let is_contiguous_prefix = accepted_rows.iter().enumerate().all(|(i, &r)| r == i);
+            if is_contiguous_prefix {
+                self.kv.truncate(kv_snap.prefix_len + accepted_rows.len());
+            } else {
+                self.kv.truncate(kv_snap.prefix_len);
+                let k_acc = ops::take_axis(&kv_snap.raw_k_window, &path_idx, 2)?.contiguous()?;
+                let v_acc = ops::take_axis(&kv_snap.raw_v_window, &path_idx, 2)?.contiguous()?;
+                match &mut self.kv {
+                    QsaKvStorage::Full(kv) => {
+                        let _ = kv.update_and_fetch(&k_acc, &v_acc)?;
+                    }
+                    QsaKvStorage::Quantized(q_kv) => {
+                        let _ = q_kv.update_and_fetch_quantized(&k_acc, &v_acc)?;
+                    }
+                }
+            }
         }
 
         // 2. Compact QSA Indexer: restore pre-verify state and ingest ONLY accepted rows
@@ -1014,9 +1026,58 @@ impl QsaIndexer {
         )
     }
 
-    /// Extended indexer forward supporting `defer_tree_ingest`: when `true` (non-linear
-    /// [`VerifyTree`]), captures the pre-verify snapshot & `raw_k_window` WITHOUT feeding
-    /// sibling tree rows into `compress_ratio = 4` compressed blocks or `tail`!
+    /// Applies `q_layernorm` + RoPE to projected indexer queries `[B, S, n_heads, head_dim]`,
+    /// returning `[B, n_heads, S, head_dim]`.
+    #[allow(non_snake_case)]
+    fn prepare_queries(
+        &self,
+        q_raw: &MlxArray,
+        rope_input: QsaRopeInput<'_>,
+        B: i32,
+        S: i32,
+    ) -> Result<MlxArray, MlxError> {
+        let q_normed = self
+            .q_layernorm
+            .forward(q_raw)?
+            .transpose_axes(&[0, 2, 1, 3])?; // [B, n_heads, S, D]
+        match rope_input {
+            QsaRopeInput::Offset(pos_offset) => fast::rope(
+                &q_normed,
+                self.rotary_dim,
+                false,
+                Some(self.rope_theta),
+                1.0,
+                pos_offset,
+                None,
+            ),
+            QsaRopeInput::Positions(positions) => {
+                let half_dim = self.rotary_dim / 2;
+                let inv_vals: Vec<f32> = (0..half_dim)
+                    .map(|i| {
+                        let exp = (2 * i) as f64 / (self.rotary_dim as f64);
+                        (1.0 / (self.rope_theta as f64).powf(exp)) as f32
+                    })
+                    .collect();
+                let inv = MlxArray::from_slice_f32(&inv_vals, &[1, 1, half_dim])?;
+                let pos_f = positions.astype(Dtype::Float32)?.reshape(&[B, S, 1])?;
+                let half_ang = pos_f.mul(&inv)?;
+                let ang = ops::concatenate(&[&half_ang, &half_ang], -1)?;
+                let (q_rot, _) =
+                    apply_partial_mrope(&q_normed, None, &ops::cos(&ang)?, &ops::sin(&ang)?)?;
+                Ok(q_rot)
+            }
+            QsaRopeInput::MRope { cos, sin } => {
+                let (q_rot, _) = apply_partial_mrope(&q_normed, None, cos, sin)?;
+                Ok(q_rot)
+            }
+        }
+    }
+
+    /// Extended indexer forward supporting `defer_tree_ingest`: when `true` ([`VerifyTree`]),
+    /// captures the pre-verify snapshot & `raw_k_window` WITHOUT mutating compressed blocks
+    /// or `tail`, while still executing sparse block retrieval (`qsa_indexer_score_topk`) over
+    /// committed history + per-node ancestor-chain cross-boundary blocks whenever visible
+    /// length exceeds `self.token_budget`.
     #[allow(non_snake_case, clippy::too_many_arguments)]
     pub fn forward_from_projected_ex(
         &self,
@@ -1028,8 +1089,37 @@ impl QsaIndexer {
         capture_snapshot: bool,
         defer_tree_ingest: bool,
     ) -> Result<Option<QsaSelection>, MlxError> {
+        self.forward_from_projected_with_tree(
+            q_raw,
+            raw_k,
+            cache,
+            rope_input,
+            rope_pos_delta,
+            capture_snapshot,
+            defer_tree_ingest,
+            None,
+        )
+    }
+
+    /// Full tree-aware indexer forward: when `defer_tree_ingest == true`, skips mutating
+    /// `cache` (`self.ingest_raw_keys`) so sibling branches never contaminate `compress_ratio = 4`
+    /// blocks, yet still runs `qsa_indexer_score_topk` over committed history blocks plus
+    /// temporary ancestor-chain cross-boundary blocks when visible length `> self.token_budget`,
+    /// returning exact physical KV indices (history + tree ancestors) for direct-index sparse SDPA.
+    #[allow(non_snake_case, clippy::too_many_arguments)]
+    pub fn forward_from_projected_with_tree(
+        &self,
+        q_raw: &MlxArray,
+        raw_k: &MlxArray,
+        cache: &mut QsaIndexerCache,
+        rope_input: QsaRopeInput<'_>,
+        rope_pos_delta: i32,
+        capture_snapshot: bool,
+        defer_tree_ingest: bool,
+        verify_tree: Option<&VerifyTree>,
+    ) -> Result<Option<QsaSelection>, MlxError> {
         let shape = raw_k.shape();
-        let (B, _S) = (shape[0], shape[1]);
+        let (B, S) = (shape[0], shape[1]);
         cache.speculative_snapshot = None;
 
         // 1. Capture pre-verify snapshot if requested, then ingest raw keys (skipped when
@@ -1053,9 +1143,16 @@ impl QsaIndexer {
             });
         }
         if defer_tree_ingest {
-            // Do NOT ingest sibling rows into compressed blocks or tail during tree verify!
-            // Keep dense `verify_sdpa_fused` with 32-bit `ancestors` mask active.
-            return Ok(None);
+            return self.select_sparse_deferred_tree(
+                q_raw,
+                raw_k,
+                cache,
+                rope_input,
+                rope_pos_delta,
+                verify_tree,
+                B,
+                S,
+            );
         }
 
         let mrope_cs = match rope_input {
@@ -1075,40 +1172,7 @@ impl QsaIndexer {
             MlxError::InvalidArg("QsaIndexer expected compressed blocks when kv_len > budget".into())
         })?;
 
-        let q_normed = self
-            .q_layernorm
-            .forward(q_raw)?
-            .transpose_axes(&[0, 2, 1, 3])?; // [B, n_heads, S, D]
-        let q = match rope_input {
-            QsaRopeInput::Offset(pos_offset) => fast::rope(
-                &q_normed,
-                self.rotary_dim,
-                false,
-                Some(self.rope_theta),
-                1.0,
-                pos_offset,
-                None,
-            )?,
-            QsaRopeInput::Positions(positions) => {
-                let half_dim = self.rotary_dim / 2;
-                let inv_vals: Vec<f32> = (0..half_dim)
-                    .map(|i| {
-                        let exp = (2 * i) as f64 / (self.rotary_dim as f64);
-                        (1.0 / (self.rope_theta as f64).powf(exp)) as f32
-                    })
-                    .collect();
-                let inv = MlxArray::from_slice_f32(&inv_vals, &[1, 1, half_dim])?;
-                let pos_f = positions.astype(Dtype::Float32)?.reshape(&[B, _S, 1])?;
-                let half_ang = pos_f.mul(&inv)?;
-                let ang = ops::concatenate(&[&half_ang, &half_ang], -1)?;
-                let (q_rot, _) = apply_partial_mrope(&q_normed, None, &ops::cos(&ang)?, &ops::sin(&ang)?)?;
-                q_rot
-            }
-            QsaRopeInput::MRope { cos, sin } => {
-                let (q_rot, _) = apply_partial_mrope(&q_normed, None, cos, sin)?;
-                q_rot
-            }
-        };
+        let q = self.prepare_queries(q_raw, rope_input, B, S)?;
 
         let q_offsets = vec![offset; B as usize];
         let topk = qsa_indexer_score_topk(
@@ -1129,6 +1193,401 @@ impl QsaIndexer {
             token_indices: topk.token_indices,
             valid_mask,
             token_counts: Some(topk.token_counts),
+        }))
+    }
+
+    /// Deferred-ingest tree sparse selection: leaves `cache` completely untouched (preventing
+    /// sibling branches from entering `compress_ratio = 4` blocks), yet computes exact Top-K
+    /// sparse selection over committed history blocks + per-node ancestor-chain cross-boundary
+    /// blocks whenever `max_visible_len > self.token_budget`.
+    #[allow(non_snake_case, clippy::too_many_arguments)]
+    fn select_sparse_deferred_tree(
+        &self,
+        q_raw: &MlxArray,
+        raw_k: &MlxArray,
+        cache: &QsaIndexerCache,
+        rope_input: QsaRopeInput<'_>,
+        rope_pos_delta: i32,
+        verify_tree: Option<&VerifyTree>,
+        B: i32,
+        S: i32,
+    ) -> Result<Option<QsaSelection>, MlxError> {
+        let s_usize = S as usize;
+        let mut chains: Vec<Vec<usize>> = Vec::with_capacity(s_usize);
+        if let Some(tree) = verify_tree {
+            tree.validate(s_usize)?;
+            for row in 0..s_usize {
+                let mut chain = Vec::with_capacity(tree.depth[row] as usize + 1);
+                let mut cur = row as i32;
+                while cur >= 0 {
+                    chain.push(cur as usize);
+                    cur = tree.parent[cur as usize];
+                }
+                chain.reverse();
+                chains.push(chain);
+            }
+        } else {
+            for row in 0..s_usize {
+                chains.push((0..=row).collect());
+            }
+        }
+
+        let prefix_len = cache.total_len;
+        let r = self.compress_ratio.max(1);
+        let prev_blocks = cache.num_blocks();
+        let prev_tail_len = cache.tail.as_ref().map(|t| t.dim(1)).unwrap_or(0);
+
+        let visible_lens: Vec<i32> = chains
+            .iter()
+            .map(|ch| prefix_len + ch.len() as i32)
+            .collect();
+        let max_visible_len = visible_lens.iter().copied().max().unwrap_or(prefix_len);
+        if max_visible_len <= self.token_budget {
+            return Ok(None);
+        }
+
+        let n_comps: Vec<i32> = visible_lens.iter().map(|&vl| vl / r).collect();
+        let extra_blocks: Vec<i32> = chains
+            .iter()
+            .map(|ch| (prev_tail_len + ch.len() as i32) / r)
+            .collect();
+        let rem_tails: Vec<i32> = chains
+            .iter()
+            .map(|ch| (prev_tail_len + ch.len() as i32) % r)
+            .collect();
+        let max_extra = extra_blocks.iter().copied().max().unwrap_or(0);
+        let min_n_comp = n_comps.iter().copied().min().unwrap_or(0);
+
+        let phys_pos = |row: usize, logical_p: i32| -> i32 {
+            if logical_p < prefix_len {
+                logical_p
+            } else {
+                let j = (logical_p - prefix_len) as usize;
+                prefix_len + chains[row][j] as i32
+            }
+        };
+
+        let q = self.prepare_queries(q_raw, rope_input, B, S)?;
+
+        let tail_slots = (r - 1).max(0);
+        let max_selected = self.block_topk * r + tail_slots;
+
+        let tail_toks = if tail_slots > 0 {
+            let mut tail_vals = vec![0i32; s_usize * tail_slots as usize];
+            for row in 0..s_usize {
+                let tail_base = n_comps[row] * r;
+                for t in 0..rem_tails[row] {
+                    tail_vals[row * tail_slots as usize + t as usize] =
+                        phys_pos(row, tail_base + t);
+                }
+            }
+            let t_arr = MlxArray::from_slice_i32(&tail_vals, &[1, S, tail_slots])?;
+            if B > 1 {
+                ops::broadcast_to(&t_arr, &[B, S, tail_slots])?
+            } else {
+                t_arr
+            }
+        } else {
+            MlxArray::zeros(&[B, S, 0], Dtype::Int32)?
+        };
+
+        let mut counts_1b = Vec::with_capacity(s_usize);
+        for row in 0..s_usize {
+            let c = (n_comps[row].min(self.block_topk) * r + rem_tails[row]).min(max_selected);
+            counts_1b.push(c);
+        }
+        let mut counts_all = Vec::with_capacity((B as usize) * s_usize);
+        for _ in 0..B {
+            counts_all.extend_from_slice(&counts_1b);
+        }
+        let token_counts = MlxArray::from_slice_i32(&counts_all, &[B, S])?;
+
+        // Stage 1: Score shared committed history blocks `0..prev_blocks` in ONE fused kernel call.
+        let k_hist = prev_blocks.min(self.block_topk);
+        let hist_blocks_opt = cache.active_blocks()?;
+        let hist_topk_opt = if prev_blocks > 0 {
+            let hist_blocks = hist_blocks_opt.as_ref().ok_or_else(|| {
+                MlxError::InvalidArg(
+                    "QsaIndexer expected compressed blocks when prev_blocks > 0".into(),
+                )
+            })?;
+            let hist_offsets = vec![prev_blocks * r; B as usize];
+            Some(qsa_indexer_score_topk(
+                &q,
+                hist_blocks,
+                &hist_offsets,
+                r,
+                self.block_topk,
+                prev_blocks * r,
+            )?)
+        } else {
+            None
+        };
+
+        let token_indices = if max_extra == 0 && min_n_comp >= self.block_topk {
+            // Fast path: no tree node crosses a `compress_ratio` block boundary and all rows
+            // already have `>= block_topk` committed historical blocks.
+            let hist_topk = hist_topk_opt.as_ref().unwrap();
+            let blk_toks = hist_topk
+                .token_indices
+                .slice_axis(2, 0, self.block_topk * r)?;
+            if tail_slots > 0 {
+                ops::concatenate(&[&blk_toks, &tail_toks], 2)?
+            } else {
+                blk_toks
+            }
+        } else {
+            // Build temporary per-row cross-boundary / in-tree compressed blocks along each node's
+            // exact ancestor chain (never mutating `cache`), then run ONE batched Stage-2 Top-K
+            // over `TopK(committed_history) U extra_blocks(row)`.
+            let extra_blk_keys_opt = if max_extra > 0 {
+                let pool_src = match &cache.tail {
+                    Some(prev_tail) => ops::concatenate(&[prev_tail, raw_k], 1)?,
+                    None => raw_k.clone(),
+                };
+                let mut gather_idx = vec![0i32; s_usize * (max_extra as usize) * (r as usize)];
+                for (row, &eb) in extra_blocks.iter().enumerate() {
+                    for e in 0..eb {
+                        for j in 0..r {
+                            let step_in_comb = e * r + j;
+                            let src_idx = if step_in_comb < prev_tail_len {
+                                step_in_comb
+                            } else {
+                                let ch_step = (step_in_comb - prev_tail_len) as usize;
+                                prev_tail_len + chains[row][ch_step] as i32
+                            };
+                            let flat =
+                                ((row * max_extra as usize + e as usize) * r as usize) + j as usize;
+                            gather_idx[flat] = src_idx;
+                        }
+                    }
+                }
+                let idx_arr = MlxArray::from_slice_i32(&gather_idx, &[S * max_extra * r])?;
+                let gathered = ops::take_axis(&pool_src, &idx_arr, 1)?;
+                let complete = gathered.reshape(&[B * S, max_extra, r, self.head_dim])?;
+                let pooled = complete
+                    .astype(Dtype::Float32)?
+                    .mean_axis(2, false)?
+                    .astype(raw_k.dtype())?;
+                let normed = self.k_layernorm.forward(&pooled)?;
+                let normed_4d = normed.reshape(&[B * S, 1, max_extra, self.head_dim])?;
+
+                let roped = if prev_tail_len > 0
+                    && let Some((ref tc, ref ts)) = cache.tail_mrope
+                {
+                    let b0_cos = tc.slice_axis(1, 0, 1)?; // [B, 1, rot]
+                    let b0_sin = ts.slice_axis(1, 0, 1)?;
+                    let (cos_all, sin_all) = if max_extra == 1 {
+                        let c = ops::broadcast_to(
+                            &b0_cos.expand_dims(1)?,
+                            &[B, S, 1, self.rotary_dim],
+                        )?
+                        .reshape(&[B * S, 1, self.rotary_dim])?;
+                        let s = ops::broadcast_to(
+                            &b0_sin.expand_dims(1)?,
+                            &[B, S, 1, self.rotary_dim],
+                        )?
+                        .reshape(&[B * S, 1, self.rotary_dim])?;
+                        (c, s)
+                    } else {
+                        let (rem_c, rem_s) = compute_batched_rope_cos_sin(
+                            &[(prev_blocks + 1) * r + rope_pos_delta],
+                            max_extra - 1,
+                            r,
+                            self.rotary_dim,
+                            self.rope_theta,
+                        )?;
+                        let b0_c_bs = ops::broadcast_to(
+                            &b0_cos.expand_dims(1)?,
+                            &[B, S, 1, self.rotary_dim],
+                        )?
+                        .reshape(&[B * S, 1, self.rotary_dim])?;
+                        let b0_s_bs = ops::broadcast_to(
+                            &b0_sin.expand_dims(1)?,
+                            &[B, S, 1, self.rotary_dim],
+                        )?
+                        .reshape(&[B * S, 1, self.rotary_dim])?;
+                        let rem_c_bs =
+                            ops::broadcast_to(&rem_c, &[B * S, max_extra - 1, self.rotary_dim])?;
+                        let rem_s_bs =
+                            ops::broadcast_to(&rem_s, &[B * S, max_extra - 1, self.rotary_dim])?;
+                        (
+                            ops::concatenate(&[&b0_c_bs, &rem_c_bs], 1)?,
+                            ops::concatenate(&[&b0_s_bs, &rem_s_bs], 1)?,
+                        )
+                    };
+                    let (rot, _) = apply_partial_mrope(&normed_4d, None, &cos_all, &sin_all)?;
+                    rot.reshape(&[B * S, max_extra, self.head_dim])?
+                } else if rope_pos_delta == 0 {
+                    fast::rope(
+                        &normed_4d,
+                        self.rotary_dim,
+                        false,
+                        Some(self.rope_theta),
+                        r as f32,
+                        prev_blocks,
+                        None,
+                    )?
+                    .reshape(&[B * S, max_extra, self.head_dim])?
+                } else if max_extra == 1 {
+                    let start_pos = prev_blocks * r + rope_pos_delta;
+                    fast::rope(
+                        &normed_4d,
+                        self.rotary_dim,
+                        false,
+                        Some(self.rope_theta),
+                        1.0,
+                        start_pos,
+                        None,
+                    )?
+                    .reshape(&[B * S, max_extra, self.head_dim])?
+                } else {
+                    let start_pos = prev_blocks * r + rope_pos_delta;
+                    let (b_cos, b_sin) = compute_batched_rope_cos_sin(
+                        &[start_pos],
+                        max_extra,
+                        r,
+                        self.rotary_dim,
+                        self.rope_theta,
+                    )?;
+                    let b_cos = ops::broadcast_to(&b_cos, &[B * S, max_extra, self.rotary_dim])?;
+                    let b_sin = ops::broadcast_to(&b_sin, &[B * S, max_extra, self.rotary_dim])?;
+                    let (rot, _) = apply_partial_mrope(&normed_4d, None, &b_cos, &b_sin)?;
+                    rot.reshape(&[B * S, max_extra, self.head_dim])?
+                };
+                Some(roped)
+            } else {
+                None
+            };
+
+            let (hist_cand_opt, hist_phys_opt) = if k_hist > 0 {
+                let hist_blocks = hist_blocks_opt.as_ref().unwrap();
+                let hist_blk_ids = hist_topk_opt
+                    .as_ref()
+                    .unwrap()
+                    .block_indices
+                    .slice_axis(2, 0, k_hist)?;
+                let hist_blk_ids_safe = ops::maximum(&hist_blk_ids, &MlxArray::from_i32(0))?;
+                let flat_ids = hist_blk_ids_safe.reshape(&[B, S * k_hist, 1])?;
+                let flat_ids_d = ops::broadcast_to(&flat_ids, &[B, S * k_hist, self.head_dim])?;
+                let hist_cand = ops::take_along_axis(hist_blocks, &flat_ids_d, 1)?
+                    .reshape(&[B * S, k_hist, self.head_dim])?;
+                let r_offs = MlxArray::arange(0.0, r as f64, 1.0, Dtype::Int32)?
+                    .reshape(&[1, 1, 1, r])?;
+                let hist_phys = hist_blk_ids_safe
+                    .expand_dims(-1)?
+                    .mul(&MlxArray::from_i32(r))?
+                    .add(&r_offs)?;
+                (Some(hist_cand), Some(hist_phys))
+            } else {
+                (None, None)
+            };
+
+            let extra_phys_opt = if max_extra > 0 {
+                let mut ep_vals = vec![0i32; s_usize * (max_extra as usize) * (r as usize)];
+                for (row, &eb) in extra_blocks.iter().enumerate() {
+                    for e in 0..eb {
+                        for j in 0..r {
+                            let lp = (prev_blocks + e) * r + j;
+                            let flat =
+                                ((row * max_extra as usize + e as usize) * r as usize) + j as usize;
+                            ep_vals[flat] = phys_pos(row, lp);
+                        }
+                    }
+                }
+                let ep = MlxArray::from_slice_i32(&ep_vals, &[1, S, max_extra, r])?;
+                let ep_b = if B > 1 {
+                    ops::broadcast_to(&ep, &[B, S, max_extra, r])?
+                } else {
+                    ep
+                };
+                Some(ep_b)
+            } else {
+                None
+            };
+
+            let n_cand = k_hist + max_extra;
+            let cand_blocks = match (hist_cand_opt, extra_blk_keys_opt) {
+                (Some(h), Some(e)) => ops::concatenate(&[&h, &e], 1)?,
+                (Some(h), None) => h,
+                (None, Some(e)) => e,
+                (None, None) => unreachable!("max_visible_len > token_budget implies n_cand > 0"),
+            };
+            let cand_phys_toks = match (hist_phys_opt, extra_phys_opt) {
+                (Some(h), Some(e)) => ops::concatenate(&[&h, &e], 2)?,
+                (Some(h), None) => h,
+                (None, Some(e)) => e,
+                (None, None) => unreachable!(),
+            };
+
+            let q_bs = q
+                .transpose_axes(&[0, 2, 1, 3])?
+                .reshape(&[B * S, self.n_heads, 1, self.head_dim])?;
+            let mut stage2_offsets = Vec::with_capacity((B * S) as usize);
+            for _ in 0..B {
+                for &eb in &extra_blocks {
+                    let nc = k_hist + eb;
+                    stage2_offsets.push(if nc > 0 { nc * r - 1 } else { 0 });
+                }
+            }
+            let stage2 = qsa_indexer_score_topk(
+                &q_bs,
+                &cand_blocks,
+                &stage2_offsets,
+                r,
+                self.block_topk,
+                n_cand * r,
+            )?;
+
+            let sel_c = stage2.block_indices.reshape(&[B * S, self.block_topk])?;
+            let sel_c_safe = ops::maximum(&sel_c, &MlxArray::from_i32(0))?;
+            let cand_phys_flat = cand_phys_toks.reshape(&[B * S, n_cand, r])?;
+            let sel_idx_3d = ops::broadcast_to(
+                &sel_c_safe.expand_dims(-1)?,
+                &[B * S, self.block_topk, r],
+            )?;
+            let blk_toks = ops::take_along_axis(&cand_phys_flat, &sel_idx_3d, 1)?
+                .reshape(&[B, S, self.block_topk * r])?;
+            let sparse_toks = if tail_slots > 0 {
+                ops::concatenate(&[&blk_toks, &tail_toks], 2)?
+            } else {
+                blk_toks
+            };
+
+            if min_n_comp < self.block_topk {
+                let mut full_vals = vec![0i32; s_usize * max_selected as usize];
+                let mut full_mask = vec![false; s_usize];
+                for row in 0..s_usize {
+                    if n_comps[row] < self.block_topk {
+                        full_mask[row] = true;
+                        let vl = visible_lens[row].min(max_selected);
+                        for lp in 0..vl {
+                            full_vals[row * max_selected as usize + lp as usize] =
+                                phys_pos(row, lp);
+                        }
+                    }
+                }
+                let full_arr = MlxArray::from_slice_i32(&full_vals, &[1, S, max_selected])?;
+                let full_arr_b = if B > 1 {
+                    ops::broadcast_to(&full_arr, &[B, S, max_selected])?
+                } else {
+                    full_arr
+                };
+                let mask_arr = MlxArray::from_slice_bool(&full_mask, &[1, S, 1])?;
+                ops::where_cond(&mask_arr, &full_arr_b, &sparse_toks)?
+            } else {
+                sparse_toks
+            }
+        };
+
+        let pos_grid = MlxArray::arange(0.0, max_selected as f64, 1.0, Dtype::Int32)?
+            .reshape(&[1, 1, max_selected])?;
+        let valid_mask = ops::less(&pos_grid, &token_counts.expand_dims(-1)?)?;
+
+        Ok(Some(QsaSelection {
+            token_indices,
+            valid_mask,
+            token_counts: Some(token_counts),
         }))
     }
 }
@@ -1479,6 +1938,36 @@ impl QsaAttention {
         ancestors_mask: Option<&MlxArray>,
         defer_tree_indexer: bool,
     ) -> Result<MlxArray, MlxError> {
+        self.attend_from_projected_with_tree(
+            q_proj_out,
+            k_proj_out,
+            v_proj_out,
+            idx_proj_outs,
+            cache,
+            rope_input,
+            rope_pos_delta,
+            capture_snapshot,
+            ancestors_mask,
+            defer_tree_indexer,
+            None,
+        )
+    }
+
+    #[allow(non_snake_case, clippy::too_many_arguments)]
+    fn attend_from_projected_with_tree(
+        &self,
+        q_proj_out: &MlxArray,
+        k_proj_out: &MlxArray,
+        v_proj_out: &MlxArray,
+        idx_proj_outs: Option<(&MlxArray, &MlxArray)>,
+        cache: &mut QsaCache,
+        rope_input: QsaRopeInput<'_>,
+        rope_pos_delta: i32,
+        capture_snapshot: bool,
+        ancestors_mask: Option<&MlxArray>,
+        defer_tree_indexer: bool,
+        verify_tree: Option<&VerifyTree>,
+    ) -> Result<MlxArray, MlxError> {
         let shape = q_proj_out.shape();
         let (B, S) = (shape[0], shape[1]);
         let offset = cache.kv.offset() as i32;
@@ -1526,7 +2015,7 @@ impl QsaAttention {
 
         // 3. Run MQA Lightning Indexer from pre-projected Q/K
         let selection = match (&self.indexer, idx_proj_outs) {
-            (Some(indexer), Some((idx_q, idx_k))) => indexer.forward_from_projected_ex(
+            (Some(indexer), Some((idx_q, idx_k))) => indexer.forward_from_projected_with_tree(
                 idx_q,
                 idx_k,
                 &mut cache.indexer,
@@ -1534,6 +2023,7 @@ impl QsaAttention {
                 rope_pos_delta,
                 capture_snapshot,
                 defer_tree_indexer,
+                verify_tree,
             )?,
             _ => None,
         };
@@ -1665,11 +2155,13 @@ impl QsaAttention {
         }
         let pos_arr = MlxArray::from_slice_i32(&pos_vals, &[B, S])?;
         let anc_arr = MlxArray::from_slice_u32(&tree.ancestors[..S as usize], &[S])?;
-        let non_linear = !tree.is_linear_chain();
 
         let (q_proj_out, k_proj_out, v_proj_out, idx_proj_outs) =
             self.project_qkv_and_indexer(x)?;
-        let gated = self.attend_from_projected(
+        // Always pass `defer_tree_indexer = true` (even when `tree.is_linear_chain()`) so
+        // `QsaKvTreeVerifySnapshot` + `QsaIndexerSpeculativeSnapshot` are ALWAYS captured for
+        // unified compaction in `QsaCache::commit_accepted_path`.
+        let gated = self.attend_from_projected_with_tree(
             &q_proj_out,
             &k_proj_out,
             &v_proj_out,
@@ -1679,7 +2171,8 @@ impl QsaAttention {
             rope_pos_delta,
             true,
             Some(&anc_arr),
-            non_linear,
+            true,
+            Some(tree),
         )?;
         self.o_proj.forward(&gated)
     }
@@ -1695,6 +2188,21 @@ impl QsaAttention {
         batch_kv: &mut BatchKvCache,
         rope_offsets: &[i32],
     ) -> Result<MlxArray, MlxError> {
+        let zeros = vec![0i32; rope_offsets.len()];
+        self.forward_batched_with_indexers(x, batch_kv, None, rope_offsets, &zeros)
+    }
+
+    /// Batched `B >= 1` decode forward backed by [`rumlx_mlx::BatchKvCache`] plus optional
+    /// per-row [`QsaIndexerCache`] ingestion so extracted rows retain exact compressed blocks.
+    #[allow(non_snake_case)]
+    pub fn forward_batched_with_indexers(
+        &self,
+        x: &MlxArray,
+        batch_kv: &mut BatchKvCache,
+        indexers: Option<&mut [QsaIndexerCache]>,
+        rope_offsets: &[i32],
+        mrope_position_deltas: &[i32],
+    ) -> Result<MlxArray, MlxError> {
         let shape = x.shape();
         let (B, S) = (shape[0], shape[1]);
         if rope_offsets.len() != B as usize {
@@ -1703,14 +2211,44 @@ impl QsaAttention {
                 rope_offsets.len()
             )));
         }
+        if mrope_position_deltas.len() != B as usize {
+            return Err(MlxError::ShapeMismatch(format!(
+                "QsaAttention::forward_batched mrope_position_deltas len ({}) != B ({B})",
+                mrope_position_deltas.len()
+            )));
+        }
 
-        let mut outs = MaybeQuantizedLinear::grouped_forward(
-            &[&self.q_proj, &self.k_proj, &self.v_proj],
-            x,
-        )?;
-        let v_proj_out = outs.pop().unwrap();
-        let k_proj_out = outs.pop().unwrap();
-        let q_proj_out = outs.pop().unwrap();
+        let (q_proj_out, k_proj_out, v_proj_out, idx_k_opt) = match (&self.indexer, &indexers) {
+            (Some(_), Some(_)) => {
+                let (q, k, v, idx_qk) = self.project_qkv_and_indexer(x)?;
+                (q, k, v, idx_qk.map(|(_, ik)| ik))
+            }
+            _ => {
+                let mut outs = MaybeQuantizedLinear::grouped_forward(
+                    &[&self.q_proj, &self.k_proj, &self.v_proj],
+                    x,
+                )?;
+                let v = outs.pop().unwrap();
+                let k = outs.pop().unwrap();
+                let q = outs.pop().unwrap();
+                (q, k, v, None)
+            }
+        };
+
+        if let (Some(indexer), Some(idx_caches), Some(idx_k)) =
+            (&self.indexer, indexers, idx_k_opt.as_ref())
+        {
+            if idx_caches.len() != B as usize {
+                return Err(MlxError::ShapeMismatch(format!(
+                    "QsaAttention::forward_batched indexers len ({}) != B ({B})",
+                    idx_caches.len()
+                )));
+            }
+            for (b, idx_cache) in idx_caches.iter_mut().enumerate() {
+                let raw_k_b = idx_k.slice_axis(0, b as i32, b as i32 + 1)?;
+                indexer.ingest_raw_keys(&raw_k_b, idx_cache, None, mrope_position_deltas[b])?;
+            }
+        }
         let v = v_proj_out
             .reshape(&[B, S, self.n_kv_heads, self.head_dim])?
             .transpose_axes(&[0, 2, 1, 3])?;

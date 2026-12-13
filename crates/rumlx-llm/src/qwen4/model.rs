@@ -42,7 +42,7 @@ use crate::qwen4::dflash::DFlash2DraftModel;
 use crate::qwen4::hc::{GatedResidual, expand_streams, inject_residual};
 use crate::qwen4::mtp::{Qwen4MtpModule, load_moe_layer};
 use crate::qwen4::ple::{PleCache, PleConfig, Qwen4PleLayer};
-use crate::qwen4::qsa::{QsaAttention, QsaCache, QsaKvStorage, QsaRopeInput};
+use crate::qwen4::qsa::{QsaAttention, QsaCache, QsaIndexerCache, QsaKvStorage, QsaRopeInput};
 use crate::qwen4::vision::Qwen4VisionTower;
 
 // ============================================================================
@@ -246,6 +246,17 @@ impl DeltaNetLayerCache {
         }
     }
 
+    pub fn new_with_ple_eos(with_ple: bool, ple_eos_token_id: i64) -> Self {
+        Self {
+            deltanet: DeltaNetCache::new(),
+            ple: if with_ple {
+                Some(PleCache::with_eos_token_id(ple_eos_token_id))
+            } else {
+                None
+            },
+        }
+    }
+
     pub fn reset(&mut self) {
         self.deltanet.reset();
         if let Some(p) = &mut self.ple {
@@ -327,9 +338,12 @@ impl Qwen4Cache {
             .into_iter()
             .enumerate()
             .map(|(i, lt)| match lt {
-                LayerType::LinearAttention => {
-                    LayerCache::Linear(DeltaNetLayerCache::new(config.has_ple_on_layer(i)))
-                }
+                LayerType::LinearAttention => LayerCache::Linear(
+                    DeltaNetLayerCache::new_with_ple_eos(
+                        config.has_ple_on_layer(i),
+                        config.effective_ple_eos_token_id(),
+                    ),
+                ),
                 LayerType::FullAttention => {
                     let quantize_this = (k_bits.is_some() || v_bits.is_some())
                         && should_quantize_kv_layer(full_idx, num_full);
@@ -523,21 +537,31 @@ impl Qwen4Cache {
 // Continuous-Batching `BatchQwen4Cache` (`B >= 1`, backed by `BatchKvCache`)
 // ============================================================================
 
+/// Combined batched Full-Attention KV + per-row QSA Indexer caches (`B >= 1`).
+#[derive(Debug, Clone)]
+pub struct BatchQsaCache {
+    pub kv: BatchKvCache,
+    pub indexers: Vec<QsaIndexerCache>,
+}
+
 /// Per-layer batched cache for simultaneous `B > 1` decode (P0-13).
 #[derive(Debug, Clone)]
 #[allow(clippy::large_enum_variant)]
 pub enum BatchLayerCache {
     Linear(DeltaNetLayerCache),
-    Full(BatchKvCache),
+    Full(BatchQsaCache),
 }
 
-/// Multi-request continuous-batching cache combining right-aligned [`BatchKvCache`] for all
-/// Full-Attention layers with batched `[B, ...]` DeltaNet + Layer-1 PLE recurrent states.
+/// Multi-request continuous-batching cache combining right-aligned [`BatchKvCache`] and per-row
+/// [`QsaIndexerCache`]s for all Full-Attention layers with batched `[B, ...]` DeltaNet +
+/// Layer-1 PLE recurrent states, preserving per-row `kv_bits` and `max_context`.
 #[derive(Debug, Clone)]
 pub struct BatchQwen4Cache {
     pub layers: Vec<BatchLayerCache>,
     pub row_offsets: Vec<usize>,
     pub mrope_position_deltas: Vec<i32>,
+    pub kv_bits: Vec<Option<i32>>,
+    pub max_contexts: Vec<Option<usize>>,
 }
 
 impl BatchQwen4Cache {
@@ -565,16 +589,22 @@ impl BatchQwen4Cache {
         let row_offsets: Vec<usize> = caches.iter().map(Qwen4Cache::token_pos).collect();
         let mrope_position_deltas: Vec<i32> =
             caches.iter().map(|c| c.mrope_position_delta).collect();
+        let kv_bits: Vec<Option<i32>> = caches.iter().map(|c| c.kv_bits).collect();
+        let max_contexts: Vec<Option<usize>> = caches.iter().map(|c| c.max_context).collect();
 
         let mut layers = Vec::with_capacity(n_layers);
         for l_idx in 0..n_layers {
             match &caches[0].layers[l_idx] {
                 LayerCache::Full(_) => {
                     let mut singles = Vec::with_capacity(b_cnt);
+                    let mut indexers = Vec::with_capacity(b_cnt);
                     for c in &caches {
                         match &c.layers[l_idx] {
                             LayerCache::Full(qsa) => match &qsa.kv {
-                                QsaKvStorage::Full(kv) => singles.push(kv.clone()),
+                                QsaKvStorage::Full(kv) => {
+                                    singles.push(kv.clone());
+                                    indexers.push(qsa.indexer.clone());
+                                }
                                 QsaKvStorage::Quantized(_) => {
                                     return Err(MlxError::InvalidArg(
                                         "BatchQwen4Cache::merge requires full-precision KvCache"
@@ -589,14 +619,16 @@ impl BatchQwen4Cache {
                             }
                         }
                     }
-                    layers.push(BatchLayerCache::Full(BatchKvCache::merge(singles)?));
+                    layers.push(BatchLayerCache::Full(BatchQsaCache {
+                        kv: BatchKvCache::merge(singles)?,
+                        indexers,
+                    }));
                 }
                 LayerCache::Linear(_) => {
                     let mut states = Vec::with_capacity(b_cnt);
                     let mut convs = Vec::with_capacity(b_cnt);
                     let mut has_ple = false;
-                    let mut ple_hists = Vec::new();
-                    let mut ple_convs = Vec::new();
+                    let mut ple_rows: Vec<Option<&PleCache>> = Vec::with_capacity(b_cnt);
                     let mut max_step = 0i32;
 
                     for c in &caches {
@@ -612,15 +644,10 @@ impl BatchQwen4Cache {
                         if let Some(cv) = &dn.deltanet.conv_state {
                             convs.push(cv.clone());
                         }
-                        if let Some(p) = &dn.ple {
+                        if dn.ple.is_some() {
                             has_ple = true;
-                            if let Some(h) = &p.token_history {
-                                ple_hists.extend_from_slice(h);
-                            }
-                            if let Some(pc) = &p.conv_state {
-                                ple_convs.push(pc.clone());
-                            }
                         }
+                        ple_rows.push(dn.ple.as_ref());
                     }
 
                     let merged_state = if states.len() == b_cnt {
@@ -636,22 +663,152 @@ impl BatchQwen4Cache {
                         None
                     };
                     let merged_ple = if has_ple {
-                        let conv_state = if ple_convs.len() == b_cnt {
-                            let refs: Vec<&MlxArray> = ple_convs.iter().collect();
-                            Some(ops::concatenate(&refs, 0)?)
+                        let ple_eos_opt = ple_rows
+                            .iter()
+                            .flatten()
+                            .find_map(|p| p.eos_token_id);
+                        let fill_eos = ple_eos_opt.unwrap_or(248_044);
+
+                        let mut ctx_len: Option<usize> = None;
+                        let mut any_host = false;
+                        let mut any_gpu = false;
+                        for p in ple_rows.iter().flatten() {
+                            if let Some(gh) = &p.gpu_token_history {
+                                if gh.ndim() != 2 || gh.dim(0) != 1 {
+                                    return Err(MlxError::ShapeMismatch(format!(
+                                        "BatchQwen4Cache::merge expects per-row gpu_token_history [1, ctx_len], got {:?}",
+                                        gh.shape()
+                                    )));
+                                }
+                                let cl = gh.dim(1) as usize;
+                                if let Some(prev) = ctx_len
+                                    && prev != cl
+                                {
+                                    return Err(MlxError::ShapeMismatch(format!(
+                                        "BatchQwen4Cache::merge mismatched PLE ctx_len: {prev} vs {cl}"
+                                    )));
+                                }
+                                ctx_len = Some(cl);
+                                any_gpu = true;
+                            }
+                            if let Some(h) = &p.token_history
+                                && !h.is_empty()
+                            {
+                                let row_b = p.batch_size.max(1);
+                                if row_b != 1 {
+                                    return Err(MlxError::ShapeMismatch(format!(
+                                        "BatchQwen4Cache::merge expects single-row PLE token_history (batch_size=1), got {row_b}"
+                                    )));
+                                }
+                                let cl = h.len();
+                                if let Some(prev) = ctx_len
+                                    && prev != cl
+                                {
+                                    return Err(MlxError::ShapeMismatch(format!(
+                                        "BatchQwen4Cache::merge mismatched PLE ctx_len: {prev} vs {cl}"
+                                    )));
+                                }
+                                ctx_len = Some(cl);
+                                any_host = true;
+                            }
+                        }
+
+                        let merged_gpu_history = if let (Some(cl), true) = (ctx_len, any_gpu) {
+                            let mut gpu_parts = Vec::with_capacity(b_cnt);
+                            for p_opt in &ple_rows {
+                                if let Some(p) = p_opt
+                                    && let Some(gh) = &p.gpu_token_history
+                                {
+                                    gpu_parts.push(if gh.dtype() == Dtype::Int64 {
+                                        gh.clone()
+                                    } else {
+                                        gh.astype(Dtype::Int64)?
+                                    });
+                                } else if let Some(p) = p_opt
+                                    && let Some(h) = &p.token_history
+                                    && h.len() == cl
+                                {
+                                    gpu_parts.push(MlxArray::from_slice_i64(h, &[1, cl as i32])?);
+                                } else {
+                                    gpu_parts.push(MlxArray::from_slice_i64(
+                                        &vec![fill_eos; cl],
+                                        &[1, cl as i32],
+                                    )?);
+                                }
+                            }
+                            if b_cnt == 1 {
+                                Some(gpu_parts.pop().unwrap())
+                            } else {
+                                let refs: Vec<&MlxArray> = gpu_parts.iter().collect();
+                                Some(ops::concatenate(&refs, 0)?)
+                            }
                         } else {
                             None
                         };
-                        Some(PleCache {
-                            token_history: if ple_hists.is_empty() {
-                                None
+
+                        let merged_host_history = if let (Some(cl), true) = (ctx_len, any_host) {
+                            let mut host_all = Vec::with_capacity(b_cnt * cl);
+                            for p_opt in &ple_rows {
+                                if let Some(p) = p_opt
+                                    && let Some(h) = &p.token_history
+                                    && h.len() == cl
+                                {
+                                    host_all.extend_from_slice(h);
+                                } else if let Some(p) = p_opt
+                                    && let Some(gh) = &p.gpu_token_history
+                                {
+                                    let vals = gh.astype(Dtype::Int64)?.to_vec_i64()?;
+                                    if vals.len() != cl {
+                                        return Err(MlxError::ShapeMismatch(format!(
+                                            "BatchQwen4Cache::merge gpu_token_history len {} != {cl}",
+                                            vals.len()
+                                        )));
+                                    }
+                                    host_all.extend_from_slice(&vals);
+                                } else {
+                                    host_all.extend(std::iter::repeat_n(fill_eos, cl));
+                                }
+                            }
+                            Some(host_all)
+                        } else {
+                            None
+                        };
+
+                        let conv_template = ple_rows
+                            .iter()
+                            .flatten()
+                            .find_map(|p| p.conv_state.as_ref());
+                        let conv_state = if let Some(tmpl) = conv_template {
+                            let mut conv_parts = Vec::with_capacity(b_cnt);
+                            let mut shape_1 = tmpl.shape();
+                            shape_1[0] = 1;
+                            let dt = tmpl.dtype();
+                            for p_opt in &ple_rows {
+                                if let Some(p) = p_opt
+                                    && let Some(pc) = &p.conv_state
+                                {
+                                    conv_parts.push(pc.clone());
+                                } else {
+                                    conv_parts.push(MlxArray::zeros(&shape_1, dt)?);
+                                }
+                            }
+                            if b_cnt == 1 {
+                                Some(conv_parts.pop().unwrap())
                             } else {
-                                Some(ple_hists)
-                            },
-                            gpu_token_history: None,
+                                let refs: Vec<&MlxArray> = conv_parts.iter().collect();
+                                Some(ops::concatenate(&refs, 0)?)
+                            }
+                        } else {
+                            None
+                        };
+
+                        Some(PleCache {
+                            token_history: merged_host_history,
+                            gpu_token_history: merged_gpu_history,
                             batch_size: b_cnt,
                             conv_state,
                             speculative_snapshot: None,
+                            eos_token_id: ple_eos_opt,
                         })
                     } else {
                         None
@@ -675,6 +832,8 @@ impl BatchQwen4Cache {
             layers,
             row_offsets,
             mrope_position_deltas,
+            kv_bits,
+            max_contexts,
         })
     }
 
@@ -682,16 +841,21 @@ impl BatchQwen4Cache {
         self.row_offsets.len()
     }
 
-    /// Retains only rows in `keep_indices` across all Full-Attention (`BatchKvCache`)
-    /// and Linear-Attention (DeltaNet + PLE) layers.
+    /// Retains only rows in `keep_indices` across all Full-Attention (`BatchKvCache` + per-row
+    /// `QsaIndexerCache`) and Linear-Attention (DeltaNet + PLE) layers.
     pub fn filter_indices(&mut self, keep_indices: &[usize]) -> Result<(), MlxError> {
         let old_b = self.batch_size();
         if keep_indices.is_empty() {
             self.row_offsets.clear();
             self.mrope_position_deltas.clear();
+            self.kv_bits.clear();
+            self.max_contexts.clear();
             for l in &mut self.layers {
                 match l {
-                    BatchLayerCache::Full(kv) => kv.filter_indices(&[])?,
+                    BatchLayerCache::Full(bq) => {
+                        bq.kv.filter_indices(&[])?;
+                        bq.indexers.clear();
+                    }
                     BatchLayerCache::Linear(dn) => dn.reset(),
                 }
             }
@@ -702,7 +866,13 @@ impl BatchQwen4Cache {
 
         for l in &mut self.layers {
             match l {
-                BatchLayerCache::Full(kv) => kv.filter_indices(keep_indices)?,
+                BatchLayerCache::Full(bq) => {
+                    bq.kv.filter_indices(keep_indices)?;
+                    bq.indexers = keep_indices
+                        .iter()
+                        .map(|&i| bq.indexers[i].clone())
+                        .collect();
+                }
                 BatchLayerCache::Linear(dn) => {
                     if let Some(s) = &dn.deltanet.state {
                         dn.deltanet.state = Some(ops::take_axis(s, &idx_arr, 0)?);
@@ -737,10 +907,14 @@ impl BatchQwen4Cache {
             .iter()
             .map(|&i| self.mrope_position_deltas[i])
             .collect();
+        self.kv_bits = keep_indices.iter().map(|&i| self.kv_bits[i]).collect();
+        self.max_contexts = keep_indices.iter().map(|&i| self.max_contexts[i]).collect();
         Ok(())
     }
 
-    /// Extracts row `idx` back into a standalone single-sequence [`Qwen4Cache`].
+    /// Extracts row `idx` back into a standalone single-sequence [`Qwen4Cache`], faithfully
+    /// preserving its `QsaIndexerCache`, PLE `token_history`/`gpu_token_history`, `kv_bits`,
+    /// and `max_context`.
     pub fn extract_row(&self, idx: usize) -> Result<Qwen4Cache, MlxError> {
         let old_b = self.batch_size();
         if idx >= old_b {
@@ -750,14 +924,16 @@ impl BatchQwen4Cache {
         }
         let i32_idx = idx as i32;
         let row_off = self.row_offsets[idx];
+        let row_max_ctx = self.max_contexts[idx];
         let mut layers = Vec::with_capacity(self.layers.len());
         for l in &self.layers {
             match l {
-                BatchLayerCache::Full(kv) => {
-                    let single_kv = kv.extract_row(idx)?;
+                BatchLayerCache::Full(bq) => {
+                    let mut single_kv = bq.kv.extract_row(idx)?;
+                    single_kv.set_max_capacity(row_max_ctx);
                     layers.push(LayerCache::Full(QsaCache {
                         kv: QsaKvStorage::Full(single_kv),
-                        indexer: crate::qwen4::qsa::QsaIndexerCache::new(),
+                        indexer: bq.indexers[idx].clone(),
                         tree_verify_kv: None,
                     }));
                 }
@@ -796,6 +972,7 @@ impl BatchQwen4Cache {
                                 batch_size: 1,
                                 conv_state: pc,
                                 speculative_snapshot: None,
+                                eos_token_id: p.eos_token_id,
                             })
                         }
                         None => None,
@@ -817,15 +994,20 @@ impl BatchQwen4Cache {
         Ok(Qwen4Cache {
             layers,
             mrope_position_delta: self.mrope_position_deltas[idx],
-            kv_bits: None,
-            max_context: None,
+            kv_bits: self.kv_bits[idx],
+            max_context: row_max_ctx,
         })
     }
 
     pub fn collect_eval_arrays<'a>(&'a self, out: &mut Vec<&'a MlxArray>) {
         for l in &self.layers {
             match l {
-                BatchLayerCache::Full(kv) => kv.collect_eval_arrays(out),
+                BatchLayerCache::Full(bq) => {
+                    bq.kv.collect_eval_arrays(out);
+                    for idx in &bq.indexers {
+                        idx.collect_eval_arrays(out);
+                    }
+                }
                 BatchLayerCache::Linear(dn) => {
                     dn.deltanet.collect_eval_arrays(out);
                     if let Some(p) = &dn.ple {
@@ -1475,6 +1657,7 @@ impl DecoderLayer {
         ple_layer: Option<&Qwen4PleLayer>,
         cache: &mut BatchLayerCache,
         rope_offsets: &[i32],
+        mrope_position_deltas: &[i32],
         trace: Option<&TraceRegistry>,
         layer_node_id: usize,
         ple_node_id: Option<usize>,
@@ -1515,8 +1698,14 @@ impl DecoderLayer {
             (AttentionBlock::Linear(dn), BatchLayerCache::Linear(c)) => {
                 dn.forward_with_snapshot(&attn_in, &mut c.deltanet, false)?
             }
-            (AttentionBlock::Full(qsa), BatchLayerCache::Full(bkv)) => {
-                qsa.forward_batched(&attn_in, bkv, rope_offsets)?
+            (AttentionBlock::Full(qsa), BatchLayerCache::Full(bq)) => {
+                qsa.forward_batched_with_indexers(
+                    &attn_in,
+                    &mut bq.kv,
+                    Some(&mut bq.indexers),
+                    rope_offsets,
+                    mrope_position_deltas,
+                )?
             }
             _ => {
                 return Err(MlxError::InvalidArg(format!(
@@ -2035,6 +2224,20 @@ impl Qwen4Model {
                 self.layers.len()
             )));
         }
+        for (row, (&off, &max_ctx)) in batch_cache
+            .row_offsets
+            .iter()
+            .zip(batch_cache.max_contexts.iter())
+            .enumerate()
+        {
+            if let Some(limit) = max_ctx
+                && off.saturating_add(1) > limit
+            {
+                return Err(MlxError::InvalidArg(format!(
+                    "BatchQwen4Cache row {row} physical capacity exceeded: offset ({off}) + 1 > max_context ({limit})"
+                )));
+            }
+        }
         let arm_verify_fast =
             (2..=48).contains(&b) && current_qmm_dispatch_mode() == QmmDispatchMode::Normal;
         let mut run_batched = || -> Result<ForwardOutput, MlxError> {
@@ -2051,6 +2254,7 @@ impl Qwen4Model {
                 .zip(batch_cache.mrope_position_deltas.iter())
                 .map(|(&off, &delta)| off as i32 + delta)
                 .collect();
+            let mrope_deltas = batch_cache.mrope_position_deltas.clone();
 
             let mut h = expand_streams(&inputs_embeds, self.config.text_config.hc_count)?;
             let mut pending: Option<(MlxArray, MlxArray)> = None;
@@ -2072,6 +2276,7 @@ impl Qwen4Model {
                     ple,
                     layer_cache,
                     &rope_offsets,
+                    &mrope_deltas,
                     trace,
                     node_id,
                     self.graph_ids.ple,
@@ -2388,9 +2593,6 @@ impl Qwen4Model {
     ) -> Result<ForwardOutput, MlxError> {
         let seq_len = token_ids.len();
         tree.validate(seq_len)?;
-        if tree.is_linear_chain() {
-            return self.forward_tokens(token_ids, cache, true, trace);
-        }
         if cache.layers.len() != self.layers.len() {
             return Err(MlxError::InvalidArg(format!(
                 "Qwen4Cache has {} layers, expected {}",

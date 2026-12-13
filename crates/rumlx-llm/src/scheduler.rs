@@ -2786,14 +2786,20 @@ fn step_lightning_mtp_cohort(
                 continue;
             }
             if let DecodeMode::Mtp {
+                mtp_cache,
                 last_hc,
                 pending_draft,
                 pending_catchup,
                 ..
             } = &mut req.mode
             {
-                *pending_draft = None;
-                pending_catchup.push(last_hc.clone(), req.last_tok);
+                if let Some(pd) = pending_draft.take() {
+                    // Roll back pre-launched draft steps 1..draft_k to `offset_after_step0`.
+                    // Anchor `(last_hc, req.last_tok)` is already in `mtp_cache`; do NOT re-queue!
+                    pd.step0_snap.rollback_mtp_cache(mtp_cache);
+                } else {
+                    pending_catchup.push(last_hc.clone(), req.last_tok);
+                }
                 *last_hc = next_hc;
             }
             req.last_tok = tok;
@@ -2820,6 +2826,7 @@ fn step_lightning_mtp_cohort(
     let mut per_req_densities: Vec<Vec<DraftDensityGpu>> = Vec::with_capacity(active.len());
     let mut per_req_step0_snaps: Vec<Option<MtpStep0Snapshot>> = Vec::with_capacity(active.len());
     let mut per_req_from_cc: Vec<bool> = Vec::with_capacity(active.len());
+    let mut per_req_anchor_in_mtp: Vec<bool> = Vec::with_capacity(active.len());
     let mut draft_experts: Vec<(usize, MlxArray)> = Vec::new();
 
     for req in &mut active {
@@ -2844,8 +2851,16 @@ fn step_lightning_mtp_cohort(
         };
 
         if let Some(cc_drafts) = cc_opt {
-            if let DecodeMode::Mtp { pending_draft, .. } = &mut req.mode {
-                *pending_draft = None;
+            let mut anchor_in_mtp = false;
+            if let DecodeMode::Mtp {
+                mtp_cache,
+                pending_draft,
+                ..
+            } = &mut req.mode
+                && let Some(pd) = pending_draft.take()
+            {
+                pd.step0_snap.rollback_mtp_cache(mtp_cache);
+                anchor_in_mtp = true;
             }
             let mut win = Vec::with_capacity(cc_drafts.len() + 1);
             win.push(req.last_tok);
@@ -2871,16 +2886,29 @@ fn step_lightning_mtp_cohort(
             per_req_densities.push(dens);
             per_req_step0_snaps.push(None);
             per_req_from_cc.push(true);
+            per_req_anchor_in_mtp.push(anchor_in_mtp);
             continue;
         }
 
         if req_k == 0 {
+            let mut anchor_in_mtp = false;
+            if let DecodeMode::Mtp {
+                mtp_cache,
+                pending_draft,
+                ..
+            } = &mut req.mode
+                && let Some(pd) = pending_draft.take()
+            {
+                pd.step0_snap.rollback_mtp_cache(mtp_cache);
+                anchor_in_mtp = true;
+            }
             per_req_windows.push(vec![req.last_tok]);
             per_req_draft_toks.push(Vec::new());
             per_req_draft_arrs.push(Vec::new());
             per_req_densities.push(Vec::new());
             per_req_step0_snaps.push(None);
             per_req_from_cc.push(false);
+            per_req_anchor_in_mtp.push(anchor_in_mtp);
             continue;
         }
 
@@ -2892,38 +2920,49 @@ fn step_lightning_mtp_cohort(
                 pending_catchup,
                 ..
             } => {
-                if let Some(pd) = pending_draft.take()
-                    && pd.draft_k <= max_by_ctx
-                {
-                    Ok(pd)
-                } else {
-                    if !pending_catchup.is_empty()
-                        && let Err(e) = pending_catchup.flush_into_mtp(
+                if let Some(mut pd) = pending_draft.take() {
+                    if pd.draft_k > req_k {
+                        pd.draft_tok_arrs.truncate(req_k);
+                        pd.draft_densities.truncate(req_k);
+                        match pd.draft_toks_cat.slice_axis(0, 0, req_k as i32) {
+                            Ok(sliced) => {
+                                pd.draft_toks_cat = sliced;
+                                pd.draft_k = req_k;
+                                Ok(pd)
+                            }
+                            Err(e) => Err(e),
+                        }
+                    } else {
+                        Ok(pd)
+                    }
+                } else if !pending_catchup.is_empty()
+                    && let Err(e) = with_qmm_dispatch_mode(engine.verify_dispatch_mode(), || {
+                        pending_catchup.flush_into_mtp(
                             model,
                             mtp,
                             mtp_cache,
                             req.cache.mrope_position_delta,
                             Some(trace),
                         )
-                    {
-                        Err(e)
-                    } else {
-                        let coarse_guard = engine.coarse_draft_head.lock();
-                        build_gpu_mtp_draft_chain_from_scratch(
-                            model,
-                            mtp,
-                            mtp_cache,
-                            last_hc,
-                            req.last_tok,
-                            req_k,
-                            req.cache.mrope_position_delta,
-                            &req.generated_ids,
-                            &req.sampling,
-                            &mut req.key_gen,
-                            coarse_guard.as_ref(),
-                            trace,
-                        )
-                    }
+                    })
+                {
+                    Err(e)
+                } else {
+                    let coarse_guard = engine.coarse_draft_head.lock();
+                    build_gpu_mtp_draft_chain_from_scratch(
+                        model,
+                        mtp,
+                        mtp_cache,
+                        last_hc,
+                        req.last_tok,
+                        req_k,
+                        req.cache.mrope_position_delta,
+                        &req.generated_ids,
+                        &req.sampling,
+                        &mut req.key_gen,
+                        coarse_guard.as_ref(),
+                        trace,
+                    )
                 }
             }
             _ => unreachable!(),
@@ -2966,6 +3005,7 @@ fn step_lightning_mtp_cohort(
         per_req_densities.push(pd.draft_densities);
         per_req_step0_snaps.push(Some(pd.step0_snap));
         per_req_from_cc.push(false);
+        per_req_anchor_in_mtp.push(true);
     }
 
     // 4. Execute ONE shared Lightning MTP verification forward across all B requests!
@@ -3086,8 +3126,12 @@ fn step_lightning_mtp_cohort(
                     }
                 }
             } else {
-                // ContextCopy or 0-draft round: push exact committed pairs into lazy catchup
-                pending_catchup.push(last_hc.clone(), req.last_tok);
+                // ContextCopy or 0-draft round: push exact committed pairs into lazy catchup.
+                // Skip `(last_hc, req.last_tok)` if a pre-launched draft already rolled `mtp_cache`
+                // back to `offset_after_step0` (preventing duplicate step-0 anchor ingestion).
+                if !per_req_anchor_in_mtp[b] {
+                    pending_catchup.push(last_hc.clone(), req.last_tok);
+                }
                 for (i, &d_tok) in per_req_draft_toks[b][..accepted].iter().enumerate() {
                     if let Ok(h_i) = hc_win.slice_axis(1, i as i32, i as i32 + 1) {
                         pending_catchup.push(h_i, d_tok);
@@ -3318,7 +3362,7 @@ fn execute_context_copy_verify_round(
     model: &Qwen4Model,
     req: &mut ActiveDecodeRequest,
     draft_tokens: &[u32],
-    mut mtp_catchup: Option<(&mut PendingMtpCatchup, &mut MlxArray)>,
+    mut mtp_catchup: Option<(&mut PendingMtpCatchup, &mut MlxArray, bool)>,
     mut dflash_pending_h: Option<&mut Option<MlxArray>>,
 ) -> Result<Option<String>, MlxError> {
     let trace = &engine.base_state.trace;
@@ -3356,9 +3400,11 @@ fn execute_context_copy_verify_round(
 
     model.rollback_backbone_cache(&mut req.cache, accepted, draft_k)?;
 
-    if let Some((catchup, last_hc)) = mtp_catchup.as_mut() {
+    if let Some((catchup, last_hc, anchor_in_mtp)) = mtp_catchup.as_mut() {
         // Queue exact `(hc_hidden, tok)` pairs for lazy batched MTP replay before next MTP round!
-        catchup.push((*last_hc).clone(), req.last_tok);
+        if !*anchor_in_mtp {
+            catchup.push((*last_hc).clone(), req.last_tok);
+        }
         for (i, &d_tok) in draft_tokens[..accepted].iter().enumerate() {
             let h_i = verify_out.hc_hidden.slice_axis(1, i as i32, i as i32 + 1)?;
             catchup.push(h_i, d_tok);
@@ -3510,14 +3556,19 @@ fn step_async_mtp_round(
     if let Some(cc_drafts) = cc_drafts_opt {
         let mut catchup_tmp = PendingMtpCatchup::default();
         let mut hc_tmp = MlxArray::from_f32(0.0);
+        let mut anchor_in_mtp = false;
         if let DecodeMode::Mtp {
+            mtp_cache,
             pending_catchup,
             last_hc,
             pending_draft,
             ..
         } = &mut req.mode
         {
-            *pending_draft = None;
+            if let Some(pd) = pending_draft.take() {
+                pd.step0_snap.rollback_mtp_cache(mtp_cache);
+                anchor_in_mtp = true;
+            }
             std::mem::swap(&mut catchup_tmp, pending_catchup);
             std::mem::swap(&mut hc_tmp, last_hc);
         }
@@ -3526,7 +3577,7 @@ fn step_async_mtp_round(
             model,
             req,
             &cc_drafts,
-            Some((&mut catchup_tmp, &mut hc_tmp)),
+            Some((&mut catchup_tmp, &mut hc_tmp, anchor_in_mtp)),
             None,
         );
         if let DecodeMode::Mtp {
@@ -3551,18 +3602,28 @@ fn step_async_mtp_round(
             pending_draft,
             pending_catchup,
         } => {
-            if let Some(pd) = pending_draft.take() {
+            if let Some(mut pd) = pending_draft.take() {
+                if pd.draft_k > max_draft_by_ctx {
+                    pd.draft_tok_arrs.truncate(max_draft_by_ctx);
+                    pd.draft_densities.truncate(max_draft_by_ctx);
+                    pd.draft_toks_cat = pd
+                        .draft_toks_cat
+                        .slice_axis(0, 0, max_draft_by_ctx as i32)?;
+                    pd.draft_k = max_draft_by_ctx;
+                }
                 pd
             } else {
                 // Flush any lazy ContextCopy/parked catchup in ONE batched MTP forward.
                 if !pending_catchup.is_empty() {
-                    pending_catchup.flush_into_mtp(
-                        model,
-                        mtp,
-                        mtp_cache,
-                        req.cache.mrope_position_delta,
-                        Some(trace),
-                    )?;
+                    with_qmm_dispatch_mode(engine.verify_dispatch_mode(), || {
+                        pending_catchup.flush_into_mtp(
+                            model,
+                            mtp,
+                            mtp_cache,
+                            req.cache.mrope_position_delta,
+                            Some(trace),
+                        )
+                    })?;
                 }
                 let rec_k = depth_ctrl.recommended_depth().max(1);
                 let draft_k = rec_k.min(remaining_budget.max(1)).min(max_draft_by_ctx);
@@ -3749,17 +3810,19 @@ fn step_async_mtp_round(
     {
         if can_prelaunch_next {
             let next_k = next_rec_k.min(next_remaining).min(next_max_ctx);
-            let (step0_mixed, step0_hc_out, next_step0_snap, next_hc, replay_topk) = window
-                .rollback_and_fused_step0_hidden(
-                    model,
-                    &mut req.cache,
-                    mtp,
-                    mtp_cache,
-                    &verify_out,
-                    accepted,
-                    final_tok,
-                    Some(trace),
-                )?;
+            let (step0_mixed, step0_hc_out, next_step0_snap, next_hc, replay_topk) =
+                with_qmm_dispatch_mode(engine.verify_dispatch_mode(), || {
+                    window.rollback_and_fused_step0_hidden(
+                        model,
+                        &mut req.cache,
+                        mtp,
+                        mtp_cache,
+                        &verify_out,
+                        accepted,
+                        final_tok,
+                        Some(trace),
+                    )
+                })?;
             *last_hc = next_hc;
 
             // Build exact post-round history for next round's GPU penalty calculation.
@@ -3786,15 +3849,18 @@ fn step_async_mtp_round(
             *next_pending_slot = Some(pd);
         } else {
             // ContextCopy active, stopping, parked, or hitting context limit: clean rollback only.
-            let (next_hc, replay_topk) = window.rollback_and_resync(
-                model,
-                &mut req.cache,
-                mtp,
-                mtp_cache,
-                &verify_out,
-                accepted,
-                Some(trace),
-            )?;
+            let (next_hc, replay_topk) =
+                with_qmm_dispatch_mode(engine.verify_dispatch_mode(), || {
+                    window.rollback_and_resync(
+                        model,
+                        &mut req.cache,
+                        mtp,
+                        mtp_cache,
+                        &verify_out,
+                        accepted,
+                        Some(trace),
+                    )
+                })?;
             if let (Some(nid), Some(tk)) = (model.graph_ids.mtp, replay_topk) {
                 eval_and_record_experts(&[&next_hc], &[(nid, tk)], trace)?;
             }
@@ -4466,4 +4532,389 @@ fn splice_visual_embeddings(
 
     let refs: Vec<&MlxArray> = segments.iter().collect();
     ops::concatenate(&refs, 1)
+}
+
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy)]
+pub enum CohortPendingDraftScenario {
+    /// Fresh `BatchPolicy` calibration (`policy.needs_standard() == true`) drops `PendingMtpDraft`.
+    Warmup,
+    /// Cohort `ContextCopy` hit drops `PendingMtpDraft`.
+    ContextCopy,
+    /// `max_by_ctx` clamps `req_k` below `pd.draft_k` (`req_k >= 1`), truncating `PendingMtpDraft`.
+    MaxByCtxTruncate { req_k: usize },
+    /// `max_by_ctx == 0` (`req_k == 0`) rolls back `PendingMtpDraft` cleanly with zero draft verify.
+    MaxByCtxZero,
+}
+
+#[doc(hidden)]
+#[derive(Debug, Clone)]
+pub struct CohortPendingDraftProbeResult {
+    pub pre_backbone_pos: usize,
+    pub pre_mtp_offset: usize,
+    pub pre_draft_k: usize,
+    pub post_backbone_pos: usize,
+    pub mtp_offset_before_flush: usize,
+    pub pending_catchup_len: usize,
+    pub mtp_offset_after_flush: usize,
+    pub verified_draft_k: usize,
+    pub survived: bool,
+    pub finish_reason: Option<String>,
+    pub mtp_next_step_max_diff: f32,
+    pub mtp_next_step_argmax_match: bool,
+}
+
+/// Integration-test probe exercising a real pre-launched [`PendingMtpDraft`] (from
+/// `step_async_mtp_round`) entering `step_lightning_mtp_cohort` under Warmup, ContextCopy,
+/// `max_by_ctx` truncation, and `req_k == 0`, verifying exact `mtp_cache.offset()` alignment,
+/// zero duplicate step-0 anchor, and next-step MTP logits parity against a clean reference.
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub fn probe_cohort_pending_draft_transition(
+    executor: MlxGpuExecutor,
+    model: Qwen4Model,
+    tokenizer: Arc<Qwen4Tokenizer>,
+    mut params: LlmEffectiveParams,
+    base_state: Arc<WorkerServerState>,
+    prompt_a: &[u32],
+    prompt_b: &[u32],
+    scenario: CohortPendingDraftScenario,
+) -> Result<CohortPendingDraftProbeResult, MlxError> {
+    use rumlx_mlx::eval;
+
+    params.mtp_enabled = true;
+    params.dflash_enabled = false;
+    params.num_draft_tokens = params.num_draft_tokens.max(4);
+    params.max_concurrent_requests = params.max_concurrent_requests.max(2);
+    params.max_context = params.max_context.max(256);
+
+    let engine_pre = LlmEngine::new(
+        executor,
+        model,
+        Arc::clone(&tokenizer),
+        params.clone(),
+        Arc::clone(&base_state),
+        0,
+    );
+
+    let build_active_req = |eng: &LlmEngine,
+                            m: &Qwen4Model,
+                            uid: u64,
+                            req_id: &str,
+                            prompt: &[u32]|
+     -> Result<(ActiveDecodeRequest, mpsc::UnboundedReceiver<GenerationEvent>), MlxError> {
+        let mtp = m
+            .mtp
+            .as_ref()
+            .ok_or_else(|| MlxError::InvalidArg("probe requires model.mtp".into()))?;
+        let trace = &eng.base_state.trace;
+        let mut cache = m.make_cache(None);
+        let mut mtp_cache = mtp.make_cache(None);
+        let out = m.forward_tokens(prompt, &mut cache, false, Some(trace))?;
+        let _ = prime_mtp_chunk(m, &mut mtp_cache, &out.hc_hidden, prompt, None, None, 0, trace)?;
+        let len = prompt.len() as i32;
+        let last_hc = out.hc_hidden.slice_axis(1, len - 1, len)?;
+        let last_logits = out.logits.slice_axis(1, len - 1, len)?;
+        let first_tok_arr = ops::argmax_axis(&last_logits, -1, false)?;
+        let mut to_eval: Vec<&MlxArray> = vec![&last_hc, &first_tok_arr];
+        cache.collect_eval_arrays(&mut to_eval);
+        for c in &mtp_cache {
+            c.collect_eval_arrays(&mut to_eval);
+        }
+        eval(&to_eval)?;
+        let first_tok = first_tok_arr.item_u32()?;
+
+        let (tx, rx) = mpsc::unbounded_channel();
+        let permit = Arc::clone(&eng.concurrency)
+            .try_acquire_owned()
+            .map_err(|e| MlxError::InvalidArg(format!("semaphore acquire failed: {e}")))?;
+        let mut req = ActiveDecodeRequest {
+            uid,
+            request_id: req_id.to_string(),
+            tx,
+            cancel_flag: Arc::new(AtomicBool::new(false)),
+            _permit: permit,
+            sampling: SamplingParams {
+                temperature: 0.0,
+                max_tokens: 32,
+                ..SamplingParams::default()
+            },
+            stop_ids: Vec::new(),
+            effective_max_tokens: 32,
+            prompt_len: prompt.len(),
+            cached_tokens: 0,
+            pinned_prefix_blocks: Vec::new(),
+            prefill_tok_s: 0.0,
+            ttft_ms: 0.0,
+            t_decode_start: Instant::now(),
+            cache,
+            mode: DecodeMode::Mtp {
+                mtp_cache,
+                last_hc,
+                depth_ctrl: DepthController::new(eng.params.num_draft_tokens),
+                pending_draft: None,
+                pending_catchup: PendingMtpCatchup::default(),
+            },
+            context_copy: ContextCopy::new_wide_15(prompt, ENTER_MATCH, true),
+            pending_context_copy: None,
+            decode_round: 0,
+            key_gen: GpuKeyGen::new(42 + uid),
+            last_tok: first_tok,
+            generated_ids: vec![first_tok],
+            utf8_decoder: IncrementalTokenDecoder::new(),
+            stop_matcher: StopSequenceMatcher::new(Vec::new()),
+            resp_parser: StreamingResponseParser::with_tools(false, Vec::new()),
+            mtp_drafted: 0,
+            mtp_accepted: 0,
+        };
+        req.context_copy.push_token(first_tok);
+        Ok((req, rx))
+    };
+
+    // 1. Prefill A and B; step A once in single-request async MTP so it holds a live `PendingMtpDraft`!
+    let (mut req_a, mut rx_a, req_b, _rx_b, pre_backbone_pos, pre_mtp_offset, pre_draft_k, pre_drafted) = {
+        let model_guard = engine_pre.model.lock();
+        let (mut req_a, rx_a) = build_active_req(&engine_pre, &model_guard, 1, "probe-a", prompt_a)?;
+        let (req_b, rx_b) = build_active_req(&engine_pre, &model_guard, 2, "probe-b", prompt_b)?;
+        let stop_opt = step_async_mtp_round(&engine_pre, &model_guard, &mut req_a)?;
+        if stop_opt.is_some() {
+            return Err(MlxError::InvalidArg(
+                "probe req_a stopped unexpectedly on round 0".into(),
+            ));
+        }
+        let (pre_mtp_offset, pre_draft_k) = match &req_a.mode {
+            DecodeMode::Mtp {
+                mtp_cache,
+                pending_draft: Some(pd),
+                ..
+            } => (mtp_cache[0].offset(), pd.draft_k),
+            _ => {
+                return Err(MlxError::InvalidArg(
+                    "probe req_a failed to pre-launch PendingMtpDraft on round 0".into(),
+                ));
+            }
+        };
+        let pre_backbone_pos = req_a.cache.token_pos();
+        let pre_drafted = req_a.mtp_drafted;
+        (
+            req_a,
+            rx_a,
+            req_b,
+            rx_b,
+            pre_backbone_pos,
+            pre_mtp_offset,
+            pre_draft_k,
+            pre_drafted,
+        )
+    };
+
+    // 2. Reconstruct cohort engine with scenario-specific `max_context` (zero model clone!)
+    let executor = engine_pre.executor;
+    let model = engine_pre.model.into_inner();
+    let mut cohort_params = params;
+    match scenario {
+        CohortPendingDraftScenario::MaxByCtxTruncate { req_k } => {
+            cohort_params.max_context = pre_backbone_pos + 1 + req_k;
+        }
+        CohortPendingDraftScenario::MaxByCtxZero => {
+            cohort_params.max_context = pre_backbone_pos + 1;
+        }
+        CohortPendingDraftScenario::Warmup | CohortPendingDraftScenario::ContextCopy => {}
+    }
+    let engine_cohort = LlmEngine::new(
+        executor,
+        model,
+        tokenizer,
+        cohort_params,
+        base_state,
+        0,
+    );
+    let model_guard = engine_cohort.model.lock();
+    let mtp = model_guard.mtp.as_ref().unwrap();
+    let trace = &engine_cohort.base_state.trace;
+
+    let mut policy = BatchPolicy::new(
+        vec![req_a.uid, req_b.uid],
+        engine_cohort.params.num_draft_tokens,
+        false,
+    );
+    match scenario {
+        CohortPendingDraftScenario::Warmup => {
+            // Keep `policy.needs_standard() == true`!
+        }
+        CohortPendingDraftScenario::ContextCopy => {
+            while policy.needs_standard() {
+                policy.observe_standard(Some(1.0));
+            }
+            req_a.pending_context_copy = Some(vec![7, 11]);
+        }
+        CohortPendingDraftScenario::MaxByCtxTruncate { .. }
+        | CohortPendingDraftScenario::MaxByCtxZero => {
+            while policy.needs_standard() {
+                policy.observe_standard(Some(1.0));
+            }
+            req_a.pending_context_copy = None;
+        }
+    }
+
+    let mut last_depth = None;
+    let mut park_memory = ParkMemory::default();
+    let survivors = step_lightning_mtp_cohort(
+        &engine_cohort,
+        &model_guard,
+        vec![req_a, req_b],
+        &mut policy,
+        &mut last_depth,
+        &mut park_memory,
+    );
+
+    if let Some(mut surv_a) = survivors.into_iter().find(|r| r.uid == 1) {
+        let post_backbone_pos = surv_a.cache.token_pos();
+        let verified_draft_k = (surv_a.mtp_drafted - pre_drafted) as usize;
+
+        let (mtp_offset_before_flush, pending_catchup_len, mtp_offset_after_flush, next_logits_got) =
+            match &mut surv_a.mode {
+                DecodeMode::Mtp {
+                    mtp_cache,
+                    last_hc,
+                    pending_draft,
+                    pending_catchup,
+                    ..
+                } => {
+                    if pending_draft.is_some() {
+                        return Err(MlxError::InvalidArg(
+                            "cohort survivor must not retain stale pending_draft".into(),
+                        ));
+                    }
+                    let off_before = mtp_cache[0].offset();
+                    let catchup_len = pending_catchup.token_ids.len();
+                    if !pending_catchup.is_empty() {
+                        with_qmm_dispatch_mode(engine_cohort.verify_dispatch_mode(), || {
+                            pending_catchup.flush_into_mtp(
+                                &model_guard,
+                                mtp,
+                                mtp_cache,
+                                surv_a.cache.mrope_position_delta,
+                                Some(trace),
+                            )
+                        })?;
+                    }
+                    let off_after = mtp_cache[0].offset();
+                    let tok_arr = MlxArray::from_slice_i32(&[surv_a.last_tok as i32], &[1, 1])?;
+                    let tok_emb = model_guard.embed_tokens(&tok_arr)?;
+                    let (mixed, _, _) = mtp.forward_with_last_only(
+                        last_hc,
+                        &tok_emb,
+                        mtp_cache,
+                        surv_a.cache.mrope_position_delta,
+                        true,
+                        Some(trace),
+                        model_guard.graph_ids.mtp,
+                    )?;
+                    let logits = model_guard.apply_lm_head(&mixed)?;
+                    (off_before, catchup_len, off_after, logits)
+                }
+                _ => unreachable!(),
+            };
+
+        // Build clean single-step reference from scratch over exact committed token sequence!
+        let mut committed = Vec::with_capacity(post_backbone_pos);
+        committed.extend_from_slice(prompt_a);
+        if surv_a.generated_ids.len() > 1 {
+            committed.extend_from_slice(&surv_a.generated_ids[..surv_a.generated_ids.len() - 1]);
+        }
+        if committed.len() != post_backbone_pos {
+            return Err(MlxError::InvalidArg(format!(
+                "committed sequence len ({}) != post_backbone_pos ({post_backbone_pos})",
+                committed.len()
+            )));
+        }
+        let mut ref_cache = model_guard.make_cache(None);
+        let mut ref_mtp_cache = mtp.make_cache(None);
+        let ref_out = model_guard.forward_tokens(&committed, &mut ref_cache, false, None)?;
+        let _ = prime_mtp_chunk(
+            &model_guard,
+            &mut ref_mtp_cache,
+            &ref_out.hc_hidden,
+            &committed,
+            None,
+            None,
+            0,
+            trace,
+        )?;
+        let ref_last_hc = ref_out.hc_hidden.slice_axis(
+            1,
+            (post_backbone_pos - 1) as i32,
+            post_backbone_pos as i32,
+        )?;
+        let tok_arr = MlxArray::from_slice_i32(&[surv_a.last_tok as i32], &[1, 1])?;
+        let tok_emb = model_guard.embed_tokens(&tok_arr)?;
+        let (ref_mixed, _, _) = mtp.forward_with_last_only(
+            &ref_last_hc,
+            &tok_emb,
+            &mut ref_mtp_cache,
+            0,
+            true,
+            None,
+            model_guard.graph_ids.mtp,
+        )?;
+        let ref_logits = model_guard.apply_lm_head(&ref_mixed)?;
+        let diff_arr = ops::abs(
+            &next_logits_got
+                .astype(Dtype::Float32)?
+                .sub(&ref_logits.astype(Dtype::Float32)?)?,
+        )?;
+        let arg_got = ops::argmax_axis(&next_logits_got, -1, false)?;
+        let arg_ref = ops::argmax_axis(&ref_logits, -1, false)?;
+        eval(&[&diff_arr, &arg_got, &arg_ref])?;
+        let max_diff = diff_arr
+            .to_vec_f32()?
+            .into_iter()
+            .fold(0.0f32, f32::max);
+
+        Ok(CohortPendingDraftProbeResult {
+            pre_backbone_pos,
+            pre_mtp_offset,
+            pre_draft_k,
+            post_backbone_pos,
+            mtp_offset_before_flush,
+            pending_catchup_len,
+            mtp_offset_after_flush,
+            verified_draft_k,
+            survived: true,
+            finish_reason: None,
+            mtp_next_step_max_diff: max_diff,
+            mtp_next_step_argmax_match: arg_got.item_u32()? == arg_ref.item_u32()?,
+        })
+    } else {
+        // Finished cleanly (e.g., `MaxByCtxZero` reached `max_context`): inspect Finished event!
+        let mut finish_reason = None;
+        let mut verified_draft_k = 0usize;
+        while let Ok(ev) = rx_a.try_recv() {
+            match ev {
+                GenerationEvent::Finished(sum) => {
+                    finish_reason = Some(sum.finish_reason);
+                    verified_draft_k = (sum.mtp_drafted - pre_drafted) as usize;
+                }
+                GenerationEvent::Error(e) => {
+                    return Err(MlxError::CApi(format!("probe req_a errored: {e}")));
+                }
+                GenerationEvent::Delta(_) => {}
+            }
+        }
+        Ok(CohortPendingDraftProbeResult {
+            pre_backbone_pos,
+            pre_mtp_offset,
+            pre_draft_k,
+            post_backbone_pos: pre_backbone_pos + 1,
+            mtp_offset_before_flush: pre_backbone_pos,
+            pending_catchup_len: 0,
+            mtp_offset_after_flush: pre_backbone_pos,
+            verified_draft_k,
+            survived: false,
+            finish_reason,
+            mtp_next_step_max_diff: 0.0,
+            mtp_next_step_argmax_match: true,
+        })
+    }
 }

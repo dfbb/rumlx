@@ -6429,3 +6429,1163 @@ async fn test_qwen4_real_dual_request_concurrent_mtp_and_prefix_cache() {
     let _ = tokio::time::timeout(std::time::Duration::from_secs(10), worker_handle).await;
     let _ = std::fs::remove_dir_all(&data_dir);
 }
+
+// ============================================================================
+// Carbon Phase 1 Audit Regression Tests (All 5 Fatal LLM Issues)
+// ============================================================================
+
+#[test]
+fn test_carbon_p1_cohort_pending_mtp_draft_rollback_truncate_and_no_dup_anchor() {
+    use rumlx_llm::scheduler::{
+        CohortPendingDraftScenario, probe_cohort_pending_draft_transition,
+    };
+
+    let _guard = mlx_lock();
+    ops::random_seed(5101).unwrap();
+
+    let mut cfg = tiny_qwen4_config(64);
+    cfg.text_config.vocab_size = 300;
+    cfg.text_config.hidden_size = 64;
+    cfg.text_config.num_attention_heads = 4;
+    cfg.text_config.num_key_value_heads = 2;
+    cfg.text_config.head_dim = 32;
+    cfg.text_config.linear_num_key_heads = 2;
+    cfg.text_config.linear_num_value_heads = 4;
+    cfg.text_config.linear_key_head_dim = 32;
+    cfg.text_config.linear_value_head_dim = 32;
+    cfg.text_config.indexer_head_dim = 32;
+    cfg.text_config.bos_token_id = Some(256);
+    cfg.text_config.eos_token_id = Some(rumlx_llm::EosTokenId::Single(257));
+    cfg.eos_token_id = Some(rumlx_llm::EosTokenId::Single(257));
+
+    let mut ranks = std::collections::HashMap::new();
+    for b in 0u8..=255 {
+        ranks.insert(vec![b], b as u32);
+    }
+    let mut specials = std::collections::HashMap::new();
+    specials.insert("<|endoftext|>".to_string(), 256);
+    specials.insert("<|im_end|>".to_string(), 257);
+    specials.insert("<|im_start|>".to_string(), 258);
+    let tokenizer = Arc::new(Qwen4Tokenizer::Tiktoken(Box::new(
+        rumlx_llm::TiktokenBpe::from_parts(ranks, specials).unwrap(),
+    )));
+
+    let prompt_a = [10u32, 20, 30, 40, 50, 60];
+    let prompt_b = [15u32, 25, 35, 45];
+
+    let scenarios = [
+        ("warmup", CohortPendingDraftScenario::Warmup),
+        ("context_copy", CohortPendingDraftScenario::ContextCopy),
+        (
+            "max_by_ctx_truncate",
+            CohortPendingDraftScenario::MaxByCtxTruncate { req_k: 2 },
+        ),
+        ("max_by_ctx_zero", CohortPendingDraftScenario::MaxByCtxZero),
+    ];
+
+    for (idx, (label, scenario)) in scenarios.into_iter().enumerate() {
+        let executor = MlxGpuExecutor::spawn();
+        let seed = 5110u64 + idx as u64;
+        ops::random_seed(seed).unwrap();
+        let model =
+            Qwen4Model::new_synthetic("cohort-pending-draft-probe", cfg.clone(), true, true)
+                .unwrap();
+        let trace = Arc::new(TraceRegistry::new(model.graph_spec.clone()));
+        let base_state = Arc::new(WorkerServerState::new(synthetic_qwen4_entry(), trace));
+        let params = LlmEffectiveParams {
+            language_only: true,
+            mtp_enabled: true,
+            dflash_enabled: false,
+            num_draft_tokens: 4,
+            max_concurrent_requests: 2,
+            max_context: 256,
+            ..LlmEffectiveParams::default()
+        };
+
+        let res = probe_cohort_pending_draft_transition(
+            executor,
+            model,
+            Arc::clone(&tokenizer),
+            params,
+            base_state,
+            &prompt_a,
+            &prompt_b,
+            scenario,
+        )
+        .unwrap_or_else(|e| panic!("scenario {label} failed: {e}"));
+
+        // Confirm round 0 actually pre-launched PendingMtpDraft advancing mtp_cache past step0!
+        assert_eq!(
+            res.pre_draft_k, 4,
+            "{label}: expected pre-launched PendingMtpDraft with draft_k=4"
+        );
+        assert_eq!(
+            res.pre_mtp_offset,
+            res.pre_backbone_pos + res.pre_draft_k - 1,
+            "{label}: pre-launched PendingMtpDraft must advance mtp_cache to backbone_pos + draft_k - 1"
+        );
+
+        match scenario {
+            CohortPendingDraftScenario::Warmup => {
+                assert!(res.survived, "warmup req_a must survive");
+                assert_eq!(
+                    res.mtp_offset_before_flush, res.pre_backbone_pos,
+                    "warmup must roll back mtp_cache to offset_after_step0 (pre_backbone_pos)"
+                );
+                assert_eq!(
+                    res.pending_catchup_len, 0,
+                    "warmup must NOT re-queue duplicate step-0 anchor into pending_catchup"
+                );
+                assert_eq!(
+                    res.mtp_offset_after_flush,
+                    res.post_backbone_pos - 1,
+                    "warmup mtp_cache offset must align exactly with post_backbone_pos - 1"
+                );
+                assert!(
+                    res.mtp_next_step_max_diff < 2e-2 && res.mtp_next_step_argmax_match,
+                    "warmup next-step MTP logits diverged from clean reference: diff={:.4e}",
+                    res.mtp_next_step_max_diff
+                );
+            }
+            CohortPendingDraftScenario::ContextCopy => {
+                assert!(res.survived, "context_copy req_a must survive");
+                assert_eq!(
+                    res.mtp_offset_before_flush, res.pre_backbone_pos,
+                    "ContextCopy hit must roll back mtp_cache to offset_after_step0"
+                );
+                assert_eq!(
+                    res.mtp_offset_before_flush + res.pending_catchup_len,
+                    res.post_backbone_pos - 1,
+                    "ContextCopy must skip duplicate step-0 anchor and queue only 0..accepted slots"
+                );
+                assert_eq!(
+                    res.mtp_offset_after_flush,
+                    res.post_backbone_pos - 1,
+                    "ContextCopy flushed mtp_cache must equal post_backbone_pos - 1"
+                );
+                assert!(
+                    res.mtp_next_step_max_diff < 2e-2 && res.mtp_next_step_argmax_match,
+                    "ContextCopy next-step MTP logits diverged from clean reference: diff={:.4e}",
+                    res.mtp_next_step_max_diff
+                );
+            }
+            CohortPendingDraftScenario::MaxByCtxTruncate { req_k } => {
+                assert_eq!(
+                    res.verified_draft_k, req_k,
+                    "max_by_ctx truncation must truncate PendingMtpDraft from 4 to req_k={req_k}"
+                );
+                if res.survived {
+                    assert_eq!(
+                        res.mtp_offset_before_flush, res.pre_backbone_pos,
+                        "truncated PendingMtpDraft must roll back mtp_cache via preserved step0_snap"
+                    );
+                    assert_eq!(
+                        res.mtp_offset_before_flush + res.pending_catchup_len,
+                        res.post_backbone_pos - 1,
+                        "truncated PendingMtpDraft must align mtp_cache + catchup with backbone - 1"
+                    );
+                    assert_eq!(
+                        res.mtp_offset_after_flush,
+                        res.post_backbone_pos - 1,
+                        "truncated PendingMtpDraft flushed mtp_cache must equal post_backbone_pos - 1"
+                    );
+                    assert!(
+                        res.mtp_next_step_max_diff < 2e-2 && res.mtp_next_step_argmax_match,
+                        "truncated PendingMtpDraft next-step MTP logits diverged: diff={:.4e}",
+                        res.mtp_next_step_max_diff
+                    );
+                }
+            }
+            CohortPendingDraftScenario::MaxByCtxZero => {
+                assert_eq!(
+                    res.verified_draft_k, 0,
+                    "req_k==0 must verify 0 draft tokens without exceeding max_context"
+                );
+                assert_eq!(
+                    res.finish_reason.as_deref(),
+                    Some("length"),
+                    "req_k==0 must finish cleanly at max_context with reason=length"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn test_carbon_p1_verify_tree_linear_chain_partial_accept_qsa_kv_rollback() {
+    use rumlx_llm::LayerType;
+    use rumlx_llm::speculative::LightningMtpCoordinator;
+    use rumlx_mlx::VerifyTree;
+
+    let _guard = mlx_lock();
+    ops::random_seed(5201).unwrap();
+
+    // 12-layer hybrid model containing 10 FullAttention (QSA) layers + 2 LinearAttention layers
+    // (including Layer-1 PLE) to match the 10-QSA-layer Qwen4 rollback invariant directly!
+    let mut cfg = tiny_qwen4_config(64);
+    cfg.text_config.hidden_size = 64;
+    cfg.text_config.num_hidden_layers = 12;
+    cfg.text_config.layer_types = vec![
+        LayerType::LinearAttention,
+        LayerType::LinearAttention, // Layer 1 carries PLE
+        LayerType::FullAttention,
+        LayerType::FullAttention,
+        LayerType::FullAttention,
+        LayerType::FullAttention,
+        LayerType::FullAttention,
+        LayerType::FullAttention,
+        LayerType::FullAttention,
+        LayerType::FullAttention,
+        LayerType::FullAttention,
+        LayerType::FullAttention,
+    ];
+    cfg.text_config.num_attention_heads = 4;
+    cfg.text_config.num_key_value_heads = 2;
+    cfg.text_config.head_dim = 64;
+    cfg.text_config.linear_num_key_heads = 2;
+    cfg.text_config.linear_num_value_heads = 4;
+    cfg.text_config.linear_key_head_dim = 32;
+    cfg.text_config.linear_value_head_dim = 32;
+    cfg.text_config.indexer_head_dim = 64;
+    cfg.text_config.indexer_n_heads = 2;
+    cfg.text_config.indexer_compress_ratio = 4;
+    cfg.text_config.indexer_budget = 64;
+
+    let model = Qwen4Model::new_synthetic("linear-tree-10qsa", cfg, true, false).unwrap();
+
+    let prefix = [3u32, 7, 11, 15, 19, 23];
+    let linear_parents = vec![-1, 0, 1, 2, 3];
+    let tree = VerifyTree::from_parents(linear_parents).unwrap();
+    assert!(
+        tree.is_linear_chain(),
+        "test tree must be a linear chain (is_linear_chain == true)"
+    );
+    let window_tokens = [29u32, 31, 37, 41, 43];
+    let accepted_rows = [0usize, 1]; // Partial acceptance: 2 of 5 accepted, 3 rejected!
+
+    for kv_bits in [None, Some(4)] {
+        let mut cache_tree = model.make_cache(kv_bits);
+        let pre_out = model
+            .forward_tokens(&prefix, &mut cache_tree, false, None)
+            .unwrap();
+        let mut arrs = vec![&pre_out.logits];
+        cache_tree.collect_eval_arrays(&mut arrs);
+        eval(&arrs).unwrap();
+
+        let mut cache_clean = cache_tree.deep_copy().unwrap();
+
+        let tree_out = LightningMtpCoordinator::verify_tree_and_commit(
+            &model,
+            &window_tokens,
+            &mut cache_tree,
+            &tree,
+            &accepted_rows,
+            None,
+        )
+        .unwrap();
+        eval(&[&tree_out.logits]).unwrap();
+
+        for &tok in &window_tokens[..2] {
+            let o = model
+                .forward_tokens(&[tok], &mut cache_clean, false, None)
+                .unwrap();
+            eval(&[&o.logits]).unwrap();
+        }
+
+        let expected_pos = prefix.len() + accepted_rows.len();
+        assert_eq!(cache_tree.token_pos(), expected_pos);
+        assert_eq!(cache_clean.token_pos(), expected_pos);
+
+        // Verify ALL 10 QSA layers + GDN + PLE + Indexer rolled back to exact `expected_pos` (8)!
+        let mut qsa_count = 0usize;
+        for (l_idx, (lt, lc)) in cache_tree
+            .layers
+            .iter()
+            .zip(cache_clean.layers.iter())
+            .enumerate()
+        {
+            match (lt, lc) {
+                (LayerCache::Full(qt), LayerCache::Full(qc)) => {
+                    qsa_count += 1;
+                    assert_eq!(
+                        qt.offset(),
+                        expected_pos,
+                        "kv_bits={kv_bits:?} QSA layer {l_idx} kv.offset() leaked after linear VerifyTree partial accept"
+                    );
+                    assert_eq!(qt.offset(), qc.offset());
+                    assert_eq!(
+                        qt.indexer.total_len as usize, expected_pos,
+                        "QSA layer {l_idx} indexer.total_len mismatch"
+                    );
+                    assert_eq!(qt.indexer.num_blocks(), qc.indexer.num_blocks());
+                }
+                (LayerCache::Linear(dt), LayerCache::Linear(dc)) => {
+                    assert_eq!(dt.deltanet.step as usize, expected_pos);
+                    assert_eq!(dt.deltanet.step, dc.deltanet.step);
+                    if let (Some(pt), Some(pc)) = (&dt.ple, &dc.ple) {
+                        assert_eq!(pt.token_history, pc.token_history);
+                    }
+                }
+                _ => unreachable!(),
+            }
+        }
+        assert_eq!(qsa_count, 10, "must assert all 10 QSA full-attention layers");
+
+        // Advance 3 more single-token decode steps and confirm exact greedy & numerical parity!
+        for (step, &tok) in [47u32, 53, 59].iter().enumerate() {
+            let ot = model
+                .forward_tokens(&[tok], &mut cache_tree, false, None)
+                .unwrap();
+            let oc = model
+                .forward_tokens(&[tok], &mut cache_clean, false, None)
+                .unwrap();
+            eval(&[&ot.logits, &oc.logits]).unwrap();
+            let diff = max_abs_diff(&ot.logits, &oc.logits);
+            // Across 10 stacked QSA layers, GEMM(L=5) vs GEMV(L=1) 1e-4 rounding can cross a
+            // 4-bit quantization bin boundary (~1/15 scale), compounding to ~3-5e-2 over 10 layers.
+            let tol = if kv_bits.is_some() { 1e-1 } else { 1.5e-2 };
+            assert!(
+                diff < tol,
+                "kv_bits={kv_bits:?} post-commit step {step} diverged (diff={diff:.4e})"
+            );
+            let at = ops::argmax_axis(&ot.logits.reshape(&[64]).unwrap(), -1, false)
+                .unwrap()
+                .item_u32()
+                .unwrap();
+            let ac = ops::argmax_axis(&oc.logits.reshape(&[64]).unwrap(), -1, false)
+                .unwrap()
+                .item_u32()
+                .unwrap();
+            assert_eq!(
+                at, ac,
+                "kv_bits={kv_bits:?} post-commit step {step} argmax mismatch"
+            );
+        }
+    }
+}
+
+#[test]
+fn test_carbon_p1_verify_tree_sparse_indexer_above_budget_full_and_quantized_kv() {
+    use rumlx_llm::speculative::commit_accepted_path;
+    use rumlx_llm::{LayerType, QsaKvStorage};
+    use rumlx_mlx::{
+        VerifyTree, qsa_verify_sdpa_fused_dispatch_count, reset_qsa_fused_dispatch_counts,
+    };
+
+    let _guard = mlx_lock();
+    ops::random_seed(5301).unwrap();
+
+    // Small `indexer_budget = 16`, `compress_ratio = 4` (`block_topk = 4`) so `kv_len = 30..34`
+    // and boundary-crossing `kv_len = 14..18` both exercise sparse retrieval under VerifyTree!
+    let mut cfg = tiny_qwen4_config(16);
+    cfg.text_config.hidden_size = 64;
+    cfg.text_config.num_hidden_layers = 4;
+    cfg.text_config.layer_types = vec![
+        LayerType::LinearAttention,
+        LayerType::LinearAttention, // Layer 1 carries PLE
+        LayerType::LinearAttention,
+        LayerType::FullAttention, // Layer 3 carries QSA + sparse Indexer (`budget=16`)
+    ];
+    cfg.text_config.num_attention_heads = 4;
+    cfg.text_config.num_key_value_heads = 2;
+    cfg.text_config.head_dim = 64;
+    cfg.text_config.linear_num_key_heads = 2;
+    cfg.text_config.linear_num_value_heads = 4;
+    cfg.text_config.linear_key_head_dim = 32;
+    cfg.text_config.linear_value_head_dim = 32;
+    cfg.text_config.indexer_compress_ratio = 4;
+    cfg.text_config.indexer_budget = 16;
+    cfg.text_config.indexer_head_dim = 64;
+    cfg.text_config.indexer_n_heads = 2;
+
+    let model = Qwen4Model::new_synthetic("verify-tree-sparse", cfg, true, false).unwrap();
+
+    // 12-node non-contiguous branching tree; accepted path [0, 1, 5, 11] (depths 0..=3)
+    let parents = vec![-1, 0, 0, 1, 1, 1, 2, 2, 3, 5, 5, 5];
+    let tree = VerifyTree::from_parents(parents).unwrap();
+    let tree_tokens: [u32; 12] = [31, 37, 51, 52, 53, 41, 54, 55, 56, 57, 58, 43];
+    let accepted_rows: [usize; 4] = [0, 1, 5, 11];
+    let accepted_tokens: [u32; 4] = [
+        tree_tokens[0],
+        tree_tokens[1],
+        tree_tokens[5],
+        tree_tokens[11],
+    ];
+
+    // Test: (1) Full KV well above budget (prefix=30 -> 7 blocks + 2 tail, crosses block 7!)
+    //       (2) Quantized 4-bit KV well above budget (hits quantized sparse SDPA, zero dense dequant!)
+    //       (3) Full KV straddling budget boundary (prefix=14 < 16, deep rows visible_len=18 > 16!)
+    let cases: [(&str, usize, Option<i32>); 3] = [
+        ("full_kv_above_budget", 30, None),
+        ("quantized_kv_above_budget", 30, Some(4)),
+        ("full_kv_boundary_crossing", 14, None),
+    ];
+
+    for (label, prefix_len, kv_bits) in cases {
+        let prefix: Vec<u32> = (0..prefix_len).map(|i| ((i * 7 + 3) % 60) as u32).collect();
+        let mut cache_tree = model.make_cache(kv_bits);
+        if kv_bits.is_some() {
+            assert!(
+                matches!(
+                    &cache_tree.layers[3],
+                    LayerCache::Full(q) if matches!(q.kv, QsaKvStorage::Quantized(_))
+                ),
+                "{label}: layer 3 must use QuantizedKvCache"
+            );
+        }
+
+        let pre_out = model
+            .forward_tokens(&prefix, &mut cache_tree, false, None)
+            .unwrap();
+        let mut arrs = vec![&pre_out.logits];
+        cache_tree.collect_eval_arrays(&mut arrs);
+        eval(&arrs).unwrap();
+        let mut cache_clean = cache_tree.deep_copy().unwrap();
+
+        let pre_idx_state = match &cache_tree.layers[3] {
+            LayerCache::Full(q) => (q.indexer.num_blocks(), q.indexer.total_len),
+            _ => unreachable!(),
+        };
+
+        reset_qsa_fused_dispatch_counts();
+        let tree_out = model
+            .forward_tokens_with_verify_tree(&tree_tokens, &mut cache_tree, &tree, None)
+            .unwrap();
+        eval(&[&tree_out.logits]).unwrap();
+
+        // Must take sparse attention path (NOT dense `verify_sdpa_fused`!) when visible_len > budget!
+        assert_eq!(
+            qsa_verify_sdpa_fused_dispatch_count(),
+            0,
+            "{label}: kv_len > token_budget MUST hit sparse retrieval instead of dense verify_sdpa_fused"
+        );
+
+        // Must NOT mutate QsaIndexer compressed blocks/total_len with sibling tree branches!
+        let during_idx_state = match &cache_tree.layers[3] {
+            LayerCache::Full(q) => (q.indexer.num_blocks(), q.indexer.total_len),
+            _ => unreachable!(),
+        };
+        assert_eq!(
+            during_idx_state, pre_idx_state,
+            "{label}: VerifyTree sparse retrieval MUST NOT pollute QsaIndexerCache before commit"
+        );
+
+        // Clean single-step reference along accepted path [0, 1, 5, 11]
+        let mut clean_steps = Vec::with_capacity(4);
+        for &tok in &accepted_tokens {
+            let out = model
+                .forward_tokens(&[tok], &mut cache_clean, false, None)
+                .unwrap();
+            eval(&[&out.logits]).unwrap();
+            clean_steps.push(out.logits);
+        }
+        let clean_refs: Vec<&MlxArray> = clean_steps.iter().collect();
+        let clean_logits = ops::concatenate(&clean_refs, 1).unwrap();
+
+        let row_idx = MlxArray::from_slice_i32(&[0, 1, 5, 11], &[4]).unwrap();
+        let tree_acc_logits = ops::take_axis(&tree_out.logits, &row_idx, 1).unwrap();
+        eval(&[&tree_acc_logits, &clean_logits]).unwrap();
+
+        let diff = max_abs_diff(&tree_acc_logits, &clean_logits);
+        let tol = if kv_bits.is_some() { 3e-2 } else { 1.5e-2 };
+        assert!(
+            diff < tol,
+            "{label}: sparse VerifyTree logits along [0,1,5,11] must match clean single-step sequence (diff={diff:.4e})"
+        );
+        let tree_arg = ops::argmax_axis(&tree_acc_logits.reshape(&[4, 64]).unwrap(), -1, false)
+            .unwrap()
+            .to_vec_u32()
+            .unwrap();
+        let clean_arg = ops::argmax_axis(&clean_logits.reshape(&[4, 64]).unwrap(), -1, false)
+            .unwrap()
+            .to_vec_u32()
+            .unwrap();
+        assert_eq!(
+            tree_arg, clean_arg,
+            "{label}: sparse VerifyTree argmax must match clean single-step 100%"
+        );
+
+        // Commit accepted non-contiguous path and verify post-commit state + 3 more sparse steps!
+        commit_accepted_path(&mut cache_tree, &accepted_rows).unwrap();
+        match (&cache_tree.layers[3], &cache_clean.layers[3]) {
+            (LayerCache::Full(qt), LayerCache::Full(qc)) => {
+                assert_eq!(qt.offset(), prefix_len + 4);
+                assert_eq!(qt.offset(), qc.offset());
+                assert_eq!(qt.indexer.total_len, qc.indexer.total_len);
+                assert_eq!(qt.indexer.num_blocks(), qc.indexer.num_blocks());
+                let bt = qt.indexer.active_blocks().unwrap().unwrap();
+                let bc = qc.indexer.active_blocks().unwrap().unwrap();
+                eval(&[&bt, &bc]).unwrap();
+                let b_diff = max_abs_diff(&bt, &bc);
+                assert!(
+                    b_diff < 2e-2,
+                    "{label}: committed QSA Indexer blocks diverged (diff={b_diff:.4e})"
+                );
+            }
+            _ => unreachable!(),
+        }
+
+        for (step, &next_tok) in [13u32, 27, 49].iter().enumerate() {
+            let ot = model
+                .forward_tokens(&[next_tok], &mut cache_tree, false, None)
+                .unwrap();
+            let oc = model
+                .forward_tokens(&[next_tok], &mut cache_clean, false, None)
+                .unwrap();
+            eval(&[&ot.logits, &oc.logits]).unwrap();
+            let step_diff = max_abs_diff(&ot.logits, &oc.logits);
+            assert!(
+                step_diff < tol,
+                "{label}: post-commit sparse decode step {step} diverged (diff={step_diff:.4e})"
+            );
+            let at = ops::argmax_axis(&ot.logits.reshape(&[64]).unwrap(), -1, false)
+                .unwrap()
+                .item_u32()
+                .unwrap();
+            let ac = ops::argmax_axis(&oc.logits.reshape(&[64]).unwrap(), -1, false)
+                .unwrap()
+                .item_u32()
+                .unwrap();
+            assert_eq!(
+                at, ac,
+                "{label}: post-commit sparse decode step {step} argmax mismatch"
+            );
+        }
+    }
+}
+
+#[test]
+fn test_carbon_p1_batch_qwen4_cache_mixed_ple_gpu_history_indexer_and_max_context() {
+    use rumlx_llm::{BatchLayerCache, BatchQwen4Cache, LayerType};
+    use rumlx_mlx::Dtype;
+
+    let _guard = mlx_lock();
+    ops::random_seed(5401).unwrap();
+
+    let mut cfg = tiny_qwen4_config(20);
+    cfg.text_config.hidden_size = 64;
+    cfg.text_config.num_hidden_layers = 4;
+    cfg.text_config.layer_types = vec![
+        LayerType::LinearAttention,
+        LayerType::LinearAttention, // Layer 1 carries PLE
+        LayerType::LinearAttention,
+        LayerType::FullAttention, // Layer 3 carries QSA + compress_ratio=4 Indexer (`budget=20`)
+    ];
+    cfg.text_config.num_attention_heads = 4;
+    cfg.text_config.num_key_value_heads = 2;
+    cfg.text_config.head_dim = 32;
+    cfg.text_config.linear_num_key_heads = 2;
+    cfg.text_config.linear_num_value_heads = 4;
+    cfg.text_config.linear_key_head_dim = 32;
+    cfg.text_config.linear_value_head_dim = 32;
+    cfg.text_config.indexer_compress_ratio = 4;
+    cfg.text_config.indexer_budget = 20;
+    cfg.text_config.indexer_head_dim = 32;
+    cfg.text_config.indexer_n_heads = 2;
+    cfg.text_config.ple_eos_token_id = Some(61);
+
+    let model = Qwen4Model::new_synthetic("batch-cache-ple-indexer", cfg, true, false).unwrap();
+
+    // 1. Prefill 3 distinct heterogeneous-length sequences with distinct `max_context` limits!
+    let prompts: [Vec<u32>; 3] = [
+        vec![3, 5, 7, 11, 13, 17],             // len 6 -> 1 indexer block + 2 tail, PLE hist [13, 17]
+        vec![2, 4, 6, 8, 10, 12, 14, 16, 18],  // len 9 -> 2 indexer blocks + 1 tail, PLE hist [16, 18]
+        vec![21, 23, 25, 27, 29],              // len 5 -> 1 indexer block + 1 tail, PLE hist [27, 29]
+    ];
+    let max_ctxs = [128usize, 256, 512];
+
+    let mut singles = Vec::with_capacity(3);
+    let mut refs = Vec::with_capacity(3);
+    for (i, prompt) in prompts.iter().enumerate() {
+        let mut c = model.make_cache(None);
+        c.set_max_context(max_ctxs[i]);
+        let out = model.forward_tokens(prompt, &mut c, false, None).unwrap();
+        let mut arrs = vec![&out.logits];
+        c.collect_eval_arrays(&mut arrs);
+        eval(&arrs).unwrap();
+        refs.push(c.deep_copy().unwrap());
+        singles.push(c);
+    }
+
+    // Simulate real mixed PLE state:
+    // - Row 0 & Row 2: GPU-resident PLE ONLY (`gpu_token_history = Some([1,2])`, `token_history = None`)
+    // - Row 1: Prefix-cache restored PLE (`token_history = Some([16, 18])`, `gpu_token_history = None`)
+    if let LayerCache::Linear(dn0) = &mut singles[0].layers[1] {
+        let p = dn0.ple.as_mut().unwrap();
+        p.gpu_token_history = Some(MlxArray::from_slice_i64(&[13, 17], &[1, 2]).unwrap());
+        p.token_history = None;
+    }
+    if let LayerCache::Linear(dn1) = &mut singles[1].layers[1] {
+        let p = dn1.ple.as_mut().unwrap();
+        p.token_history = Some(vec![16, 18]);
+        p.gpu_token_history = None;
+    }
+    if let LayerCache::Linear(dn2) = &mut singles[2].layers[1] {
+        let p = dn2.ple.as_mut().unwrap();
+        p.gpu_token_history = Some(MlxArray::from_slice_i64(&[27, 29], &[1, 2]).unwrap());
+        p.token_history = None;
+    }
+
+    // 2. Merge mixed caches into `BatchQwen4Cache` and assert ZERO cross-row PLE corruption!
+    let mut batch_cache = BatchQwen4Cache::merge(singles).unwrap();
+    if let BatchLayerCache::Linear(dn) = &batch_cache.layers[1] {
+        let p = dn.ple.as_ref().unwrap();
+        let gpu_h = p
+            .gpu_token_history
+            .as_ref()
+            .expect("merged BatchQwen4Cache MUST preserve gpu_token_history");
+        assert_eq!(gpu_h.shape(), vec![3, 2]);
+        assert_eq!(
+            gpu_h.astype(Dtype::Int64).unwrap().to_vec_i64().unwrap(),
+            vec![13, 17, 16, 18, 27, 29],
+            "merged gpu_token_history must keep each row's exact PLE history with zero contamination"
+        );
+        assert_eq!(
+            p.token_history.as_deref(),
+            Some(&[13i64, 17, 16, 18, 27, 29][..]),
+            "merged host token_history must backfill from gpu_token_history to exact B*ctx_len"
+        );
+    } else {
+        unreachable!();
+    }
+
+    // 3. Run 3 batched decode steps across all 3 rows and verify exact parity vs clean refs!
+    let step_toks: [[u32; 3]; 3] = [[31, 32, 33], [34, 35, 36], [37, 38, 39]];
+    for (s, toks) in step_toks.iter().enumerate() {
+        let b_out = model
+            .forward_tokens_batched(toks, &mut batch_cache, None)
+            .unwrap();
+        eval(&[&b_out.logits]).unwrap();
+        for (i, &tok) in toks.iter().enumerate() {
+            let r_out = model
+                .forward_tokens(&[tok], &mut refs[i], false, None)
+                .unwrap();
+            eval(&[&r_out.logits]).unwrap();
+            let b_row = b_out.logits.slice_axis(0, i as i32, i as i32 + 1).unwrap();
+            let diff = max_abs_diff(&b_row, &r_out.logits);
+            assert!(
+                diff < 1.5e-2,
+                "batched step {s} row {i} diverged vs single-seq ref (diff={diff:.4e})"
+            );
+        }
+    }
+
+    // 4. Filter out Row 1 (`keep_indices = [0, 2]`), run 2 more batched steps, then extract both rows!
+    batch_cache.filter_indices(&[0, 2]).unwrap();
+    assert_eq!(batch_cache.batch_size(), 2);
+    assert_eq!(batch_cache.max_contexts, vec![Some(128), Some(512)]);
+
+    for (s, toks) in [[41u32, 42], [43, 44]].iter().enumerate() {
+        let b_out = model
+            .forward_tokens_batched(toks, &mut batch_cache, None)
+            .unwrap();
+        eval(&[&b_out.logits]).unwrap();
+        for (slot, (&orig_i, &tok)) in [0usize, 2].iter().zip(toks.iter()).enumerate() {
+            let r_out = model
+                .forward_tokens(&[tok], &mut refs[orig_i], false, None)
+                .unwrap();
+            eval(&[&r_out.logits]).unwrap();
+            let b_row = b_out
+                .logits
+                .slice_axis(0, slot as i32, slot as i32 + 1)
+                .unwrap();
+            let diff = max_abs_diff(&b_row, &r_out.logits);
+            assert!(
+                diff < 1.5e-2,
+                "post-filter step {s} orig_row {orig_i} diverged (diff={diff:.4e})"
+            );
+        }
+    }
+
+    let mut ext_0 = batch_cache.extract_row(0).unwrap();
+    let mut ext_2 = batch_cache.extract_row(1).unwrap();
+
+    // Verify `max_context` & underlying `KvCache::max_capacity` preserved!
+    assert_eq!(ext_0.max_context, Some(128));
+    assert_eq!(ext_2.max_context, Some(512));
+    for (ext, expected_cap, ref_c, label) in [
+        (&ext_0, 128usize, &refs[0], "row0"),
+        (&ext_2, 512usize, &refs[2], "row2"),
+    ] {
+        match (&ext.layers[3], &ref_c.layers[3]) {
+            (LayerCache::Full(qe), LayerCache::Full(qr)) => {
+                assert_eq!(qe.kv.max_capacity(), Some(expected_cap));
+                assert_eq!(qe.offset(), qr.offset());
+                assert_eq!(
+                    qe.indexer.total_len, qr.indexer.total_len,
+                    "{label}: extracted QsaIndexerCache.total_len MUST match single-seq ref"
+                );
+                assert_eq!(
+                    qe.indexer.num_blocks(),
+                    qr.indexer.num_blocks(),
+                    "{label}: extracted QsaIndexerCache.num_blocks MUST match single-seq ref"
+                );
+                let be = qe.indexer.active_blocks().unwrap().unwrap();
+                let br = qr.indexer.active_blocks().unwrap().unwrap();
+                eval(&[&be, &br]).unwrap();
+                let b_diff = max_abs_diff(&be, &br);
+                assert!(
+                    b_diff < 2e-2,
+                    "{label}: extracted QsaIndexerCache compressed blocks diverged (diff={b_diff:.4e})"
+                );
+            }
+            _ => unreachable!(),
+        }
+        match (&ext.layers[1], &ref_c.layers[1]) {
+            (LayerCache::Linear(de), LayerCache::Linear(dr)) => {
+                let pe = de.ple.as_ref().unwrap();
+                let pr = dr.ple.as_ref().unwrap();
+                let he = pe
+                    .gpu_token_history
+                    .as_ref()
+                    .unwrap()
+                    .astype(Dtype::Int64)
+                    .unwrap()
+                    .to_vec_i64()
+                    .unwrap();
+                let hr = pr
+                    .gpu_token_history
+                    .as_ref()
+                    .unwrap()
+                    .astype(Dtype::Int64)
+                    .unwrap()
+                    .to_vec_i64()
+                    .unwrap();
+                assert_eq!(he, hr, "{label}: extracted PLE gpu_token_history mismatch");
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    // 5. Continue decoding extracted rows PAST `indexer_budget = 20` (activating sparse QSA!)
+    //    to prove preserved `QsaIndexerCache` matches clean single-sequence sparse decode!
+    for step in 0..14u32 {
+        let t0 = (step * 3 + 5) % 59;
+        let t2 = (step * 5 + 9) % 59;
+        let oe0 = model.forward_tokens(&[t0], &mut ext_0, false, None).unwrap();
+        let or0 = model
+            .forward_tokens(&[t0], &mut refs[0], false, None)
+            .unwrap();
+        let oe2 = model.forward_tokens(&[t2], &mut ext_2, false, None).unwrap();
+        let or2 = model
+            .forward_tokens(&[t2], &mut refs[2], false, None)
+            .unwrap();
+        eval(&[&oe0.logits, &or0.logits, &oe2.logits, &or2.logits]).unwrap();
+        assert!(
+            max_abs_diff(&oe0.logits, &or0.logits) < 1.5e-2,
+            "extracted row0 sparse post-budget step {step} diverged"
+        );
+        assert!(
+            max_abs_diff(&oe2.logits, &or2.logits) < 1.5e-2,
+            "extracted row2 sparse post-budget step {step} diverged"
+        );
+    }
+
+    // 6. Verify empty-PLE row backfill uses `ple_eos_token_id` (61) without shifting row 0!
+    let mut c_gpu = model.make_cache(None);
+    let mut c_empty = model.make_cache(None);
+    if let LayerCache::Linear(dn) = &mut c_gpu.layers[1] {
+        let p = dn.ple.as_mut().unwrap();
+        p.gpu_token_history = Some(MlxArray::from_slice_i64(&[11, 22], &[1, 2]).unwrap());
+        p.token_history = None;
+    }
+    if let LayerCache::Linear(dn) = &mut c_empty.layers[1] {
+        let p = dn.ple.as_mut().unwrap();
+        p.token_history = None;
+        p.gpu_token_history = None;
+    }
+    let merged_pad = BatchQwen4Cache::merge(vec![c_gpu, c_empty]).unwrap();
+    if let BatchLayerCache::Linear(dn) = &merged_pad.layers[1] {
+        let gh = dn
+            .ple
+            .as_ref()
+            .unwrap()
+            .gpu_token_history
+            .as_ref()
+            .unwrap()
+            .to_vec_i64()
+            .unwrap();
+        assert_eq!(
+            gh,
+            vec![11, 22, 61, 61],
+            "empty PLE row must be padded with [ple_eos_token_id; ctx_len] = [61, 61]"
+        );
+    } else {
+        unreachable!();
+    }
+}
+
+#[test]
+fn test_carbon_p1_dflash2_msg_kernel_nvfp4_global_scale_and_mtp_replay_dispatch() {
+    use rumlx_llm::speculative::{DFlashTurboSession, DraftVocabulary};
+    use rumlx_llm::{LayerType, PendingMtpCatchup};
+    use rumlx_mlx::{
+        Dtype, GpuSamplingConfig, MaybeQuantizedEmbedding, QmmDispatchMode, QuantMode,
+        QuantizedLinear, VerifyQmmKernelKind, reset_verify_qmm_dispatch_stats,
+        verify_qmm_dispatch_count, with_qmm_dispatch_mode,
+    };
+
+    let _guard = mlx_lock();
+    ops::random_seed(5501).unwrap();
+
+    // ------------------------------------------------------------------------
+    // Part A & B: DFlash2 `head.forward` AND `DraftVocabulary::score_logits`
+    //             MUST hit `VerifyQmmKernelKind::Msg` (N >= 16384, M=3, AF4),
+    //             AND `DraftVocabulary::score_logits` MUST preserve NVFP4 `global_scale`!
+    // ------------------------------------------------------------------------
+    let h_dim = 64i32;
+    let lead_end = 16_384usize;
+    let tail_start = 16_512usize;
+    let full_vocab = 16_640i32; // lead=16384 (>=16384 -> hits Msg!), tail=128
+
+    let df_cfg = rumlx_llm::DFlash2Config {
+        hidden_size: h_dim,
+        vocab_size: full_vocab,
+        draft_vocab_size: None,
+        num_hidden_layers: 1,
+        num_attention_heads: 2,
+        num_key_value_heads: 2,
+        head_dim: 32,
+        intermediate_size: 128,
+        rms_norm_eps: 1e-6,
+        rope_theta: 10_000.0,
+        block_size: 4,
+        is_causal: true,
+        sliding_window: 8,
+        use_sliding_window: true,
+        dflash_config: Some(rumlx_llm::config::DFlash2InnerConfig {
+            block_size: 4,
+            target_layer_ids: vec![0],
+            mask_token_id: (full_vocab - 1) as u32,
+            conv_kernel_size: 2,
+            conv_group_size: 16,
+            selector_rank: 32,
+            selector_top_k: 8,
+            output_multiplier: 1.0,
+            final_logit_softcapping: Some(30.0),
+        }),
+    };
+    let mut dflash = rumlx_llm::DFlash2DraftModel::new_synthetic(df_cfg).unwrap();
+    if let Some(ref mut sel) = dflash.candidate_selector {
+        sel.predecessor_codebook = sel.predecessor_codebook.astype(Dtype::BFloat16).unwrap();
+        sel.successor_codebook = sel.successor_codebook.astype(Dtype::BFloat16).unwrap();
+        eval(&[&sel.predecessor_codebook, &sel.successor_codebook]).unwrap();
+    }
+    let _ = dflash.quantize_linear_layers_only_q4().unwrap();
+
+    // 4-bit Affine BF16 lm_head `[16640, 64]` (GS=64)
+    let w_bf16 = ops::random_normal(&[full_vocab, h_dim], Dtype::Float32, 0.0, 0.04, None)
+        .unwrap()
+        .astype(Dtype::BFloat16)
+        .unwrap();
+    let (qw, qs, qb) = ops::quantize(&w_bf16, Some(64), Some(4), "affine").unwrap();
+    let lm_head = MaybeQuantizedLinear::Quantized(QuantizedLinear::from_parts(
+        qw,
+        qs,
+        qb,
+        None,
+        64,
+        4,
+        QuantMode::Affine,
+    ));
+    let emb_w = ops::random_normal(&[full_vocab, h_dim], Dtype::Float32, 0.0, 0.04, None)
+        .unwrap()
+        .astype(Dtype::BFloat16)
+        .unwrap();
+    let embed_tokens = MaybeQuantizedEmbedding::Dense(rumlx_mlx::Embedding::from_weight(emb_w));
+    let target_h = ops::random_normal(&[1, 4, h_dim], Dtype::Float32, 0.0, 0.2, None)
+        .unwrap()
+        .astype(Dtype::BFloat16)
+        .unwrap();
+    let greedy_cfg = GpuSamplingConfig::default();
+
+    // Part A: Full `head.forward(&mask_h)` inside `DFlashTurboSession::draft_step`
+    let mut sess_full = DFlashTurboSession::new(&dflash, None, Dtype::BFloat16).unwrap();
+    reset_verify_qmm_dispatch_stats();
+    let draft_full = sess_full
+        .draft_step(
+            &dflash,
+            &embed_tokens,
+            &lm_head,
+            &target_h,
+            10,
+            3,
+            &[10],
+            &greedy_cfg,
+            None,
+        )
+        .unwrap();
+    eval(&[&draft_full.tokens_cat]).unwrap();
+    assert!(
+        verify_qmm_dispatch_count(VerifyQmmKernelKind::Msg) >= 1,
+        "DFlash2 full lm_head head.forward(&mask_h) MUST hit VerifyQmmKernelKind::Msg"
+    );
+
+    // Part B: Pruned `DraftVocabulary::score_logits` inside `DFlashTurboSession::draft_step`
+    let draft_vocab =
+        DraftVocabulary::from_ranges(full_vocab as usize, lead_end, tail_start).unwrap();
+    let mut sess_pruned =
+        DFlashTurboSession::new(&dflash, Some(draft_vocab.clone()), Dtype::BFloat16).unwrap();
+    reset_verify_qmm_dispatch_stats();
+    let draft_pruned = sess_pruned
+        .draft_step(
+            &dflash,
+            &embed_tokens,
+            &lm_head,
+            &target_h,
+            10,
+            3,
+            &[10],
+            &greedy_cfg,
+            None,
+        )
+        .unwrap();
+    eval(&[&draft_pruned.tokens_cat]).unwrap();
+    assert!(
+        verify_qmm_dispatch_count(VerifyQmmKernelKind::Msg) >= 1,
+        "DFlash2 DraftVocabulary::score_logits MUST route through QuantizedLinear::forward and hit VerifyQmmKernelKind::Msg"
+    );
+
+    // Part B2: `DraftVocabulary::score_logits` on NVFP4 `QuantizedLinear` preserves `global_scale`!
+    let nv_vocab = 256i32;
+    let nv_w = ops::random_normal(&[nv_vocab, h_dim], Dtype::Float32, 0.0, 0.2, None)
+        .unwrap()
+        .astype(Dtype::BFloat16)
+        .unwrap();
+    let (nv_qw, nv_qs, nv_qb) = ops::quantize(&nv_w, Some(16), Some(4), "nvfp4").unwrap();
+    // Non-trivial global_scale (`3.5 * 2688.0`, so `scale = 3.5 != 1.0`)!
+    let gs_tensor = MlxArray::from_slice_f32(&[2688.0 * 3.5], &[1]).unwrap();
+    let nv_head = MaybeQuantizedLinear::Quantized(QuantizedLinear::from_parts_with_global_scale(
+        nv_qw,
+        nv_qs,
+        nv_qb,
+        None,
+        Some(gs_tensor),
+        16,
+        4,
+        QuantMode::Nvfp4,
+    ));
+    let nv_dv = DraftVocabulary::from_ranges(nv_vocab as usize, 128, 192).unwrap();
+    let nv_sel = nv_dv.select(&[1, 200]).unwrap();
+    let nv_h = ops::random_normal(&[1, 3, h_dim], Dtype::Float32, 0.0, 0.25, None)
+        .unwrap()
+        .astype(Dtype::BFloat16)
+        .unwrap();
+    let scored_nv = nv_dv.score_logits(&nv_h, &nv_head, &nv_sel).unwrap();
+    let full_nv = nv_head.forward(&nv_h).unwrap();
+    let ref_lead = full_nv.slice_axis(2, 0, 128).unwrap();
+    let ref_tail = full_nv.slice_axis(2, 192, 256).unwrap();
+    let ref_nv = ops::concatenate(&[&ref_lead, &ref_tail], 2).unwrap();
+    eval(&[&scored_nv, &ref_nv]).unwrap();
+    let nv_diff = max_abs_diff(&scored_nv, &ref_nv);
+    assert!(
+        nv_diff < 1e-2,
+        "NVFP4 DraftVocabulary::score_logits MUST preserve global_scale scaling (diff={nv_diff:.4e})"
+    );
+
+    // ------------------------------------------------------------------------
+    // Part C: MTP multi-step replay (`rollback_and_fused_step0_hidden`,
+    //         `rollback_and_resync`, `flush_into_mtp`) MUST hit `VerifyFast`
+    //         AND `VerifyRowExact` fast kernels!
+    // ------------------------------------------------------------------------
+    let quantize_linear_af4 = |lin: &mut MaybeQuantizedLinear| {
+        if let MaybeQuantizedLinear::Dense(d) = lin {
+            let w_bf16 = d.weight.astype(Dtype::BFloat16).unwrap();
+            let (wq, sq, bq) = ops::quantize(&w_bf16, Some(64), Some(4), "affine").unwrap();
+            *lin = MaybeQuantizedLinear::Quantized(QuantizedLinear::from_parts(
+                wq,
+                sq,
+                bq,
+                d.bias.clone().map(|b| b.astype(Dtype::BFloat16).unwrap()),
+                64,
+                4,
+                QuantMode::Affine,
+            ));
+        }
+    };
+
+    let mut cfg = tiny_qwen4_config(64);
+    // Use H=256 (K=256, not 64/128) so 4-bit Affine hits BOTH VerifyFast (Sg8/VkGroupSg8)
+    // AND VerifyRowExact (RowExactQmv/RowExactQmvGroup)!
+    cfg.text_config.hidden_size = 256;
+    cfg.text_config.num_hidden_layers = 2;
+    cfg.text_config.layer_types = vec![LayerType::LinearAttention, LayerType::FullAttention];
+    cfg.text_config.ple_layer_ids = Vec::new();
+    cfg.text_config.num_attention_heads = 4;
+    cfg.text_config.num_key_value_heads = 2;
+    cfg.text_config.head_dim = 64;
+    cfg.text_config.linear_num_key_heads = 2;
+    cfg.text_config.linear_num_value_heads = 4;
+    cfg.text_config.linear_key_head_dim = 32;
+    cfg.text_config.linear_value_head_dim = 32;
+    cfg.text_config.indexer_head_dim = 64;
+    cfg.text_config.moe_intermediate_size = 256;
+    cfg.text_config.shared_expert_intermediate_size = 256;
+    cfg.text_config.vocab_size = 128;
+
+    let mut model = Qwen4Model::new_synthetic("mtp-dispatch-test", cfg, false, true).unwrap();
+    // Cast embeddings to BF16 so MTP hidden states & embeddings are BF16 (eligible for verify QMM)
+    if let MaybeQuantizedEmbedding::Dense(ref mut emb) = model.embed_tokens {
+        emb.weight = emb.weight.astype(Dtype::BFloat16).unwrap();
+    }
+    if let Some(ref mut mtp) = model.mtp {
+        quantize_linear_af4(&mut mtp.fc_embedding);
+        quantize_linear_af4(&mut mtp.fc_hidden);
+        for layer in &mut mtp.layers {
+            quantize_linear_af4(&mut layer.self_attn.q_proj);
+            quantize_linear_af4(&mut layer.self_attn.k_proj);
+            quantize_linear_af4(&mut layer.self_attn.v_proj);
+            quantize_linear_af4(&mut layer.self_attn.o_proj);
+        }
+    }
+
+    let mtp = model.mtp.as_ref().unwrap();
+    let prefix = [3u32, 7, 11, 15];
+    let mut base_cache = model.make_cache(None);
+    let pre_out = model
+        .forward_tokens(&prefix, &mut base_cache, false, None)
+        .unwrap();
+    let base_mtp = mtp.make_cache(None);
+    let last_h = pre_out.hc_hidden.slice_axis(1, 3, 4).unwrap().astype(Dtype::BFloat16).unwrap();
+    let draft_tokens = vec![17u32, 19, 23];
+
+    // Prepare a real verify pass `[12, 17, 19, 23]` with `capture_verify=true`
+    let mut verify_cache_proto = base_cache.deep_copy().unwrap();
+    let verify_out = model
+        .forward_tokens(&[12, 17, 19, 23], &mut verify_cache_proto, true, None)
+        .unwrap();
+    let mut verify_out_bf16 = verify_out;
+    verify_out_bf16.hc_hidden = verify_out_bf16.hc_hidden.astype(Dtype::BFloat16).unwrap();
+    let step0_snap = MtpStep0Snapshot::capture(&base_mtp);
+    eval(&[&verify_out_bf16.hc_hidden, &last_h]).unwrap();
+
+    let win = Qwen4SpeculativeWindow {
+        num_drafts: 3,
+        draft_tokens: draft_tokens.clone(),
+        mtp_step0_snap: step0_snap,
+    };
+
+    let fast_hits = || {
+        verify_qmm_dispatch_count(VerifyQmmKernelKind::Sg8)
+            + verify_qmm_dispatch_count(VerifyQmmKernelKind::VkGroupSg8)
+            + verify_qmm_dispatch_count(VerifyQmmKernelKind::VkSwigluSg8)
+            + verify_qmm_dispatch_count(VerifyQmmKernelKind::NaxSkinnyQmm)
+    };
+    let row_exact_hits = || {
+        verify_qmm_dispatch_count(VerifyQmmKernelKind::RowExactQmv)
+            + verify_qmm_dispatch_count(VerifyQmmKernelKind::RowExactQmvGroup)
+    };
+
+    // 1. VerifyFast (auto-armed by cache.rs even when called under Normal!)
+    {
+        let mut c1 = verify_cache_proto.clone();
+        let mut mc1 = base_mtp.clone();
+        reset_verify_qmm_dispatch_stats();
+        let (m, _, _, _, _) = win
+            .rollback_and_fused_step0_hidden(
+                &model,
+                &mut c1,
+                mtp,
+                &mut mc1,
+                &verify_out_bf16,
+                3,
+                29,
+                None,
+            )
+            .unwrap();
+        eval(&[&m]).unwrap();
+        assert!(
+            fast_hits() >= 1,
+            "rollback_and_fused_step0_hidden MUST hit VerifyFast kernels"
+        );
+
+        let mut c2 = verify_cache_proto.clone();
+        let mut mc2 = base_mtp.clone();
+        reset_verify_qmm_dispatch_stats();
+        let (nh, _) = win
+            .rollback_and_resync(&model, &mut c2, mtp, &mut mc2, &verify_out_bf16, 3, None)
+            .unwrap();
+        eval(&[&nh]).unwrap();
+        assert!(
+            fast_hits() >= 1,
+            "rollback_and_resync (accepted=3) MUST hit VerifyFast kernels"
+        );
+
+        let mut mc3 = base_mtp.clone();
+        let mut catchup = PendingMtpCatchup::default();
+        for &tok in &[17u32, 19, 23] {
+            catchup.push(last_h.clone(), tok);
+        }
+        reset_verify_qmm_dispatch_stats();
+        catchup
+            .flush_into_mtp(&model, mtp, &mut mc3, 0, None)
+            .unwrap();
+        let mut ev = Vec::new();
+        for c in &mc3 {
+            c.collect_eval_arrays(&mut ev);
+        }
+        eval(&ev).unwrap();
+        assert!(
+            fast_hits() >= 1,
+            "PendingMtpCatchup::flush_into_mtp (len=3) MUST hit VerifyFast kernels"
+        );
+    }
+
+    // 2. VerifyRowExact (when outer scheduler arms `QmmDispatchMode::VerifyRowExact`)
+    {
+        let mut c1 = verify_cache_proto.clone();
+        let mut mc1 = base_mtp.clone();
+        reset_verify_qmm_dispatch_stats();
+        let (m, _, _, _, _) = with_qmm_dispatch_mode(QmmDispatchMode::VerifyRowExact, || {
+            win.rollback_and_fused_step0_hidden(
+                &model,
+                &mut c1,
+                mtp,
+                &mut mc1,
+                &verify_out_bf16,
+                3,
+                29,
+                None,
+            )
+        })
+        .unwrap();
+        eval(&[&m]).unwrap();
+        assert!(
+            row_exact_hits() >= 1,
+            "rollback_and_fused_step0_hidden under VerifyRowExact MUST hit RowExactQmv kernels"
+        );
+
+        let mut c2 = verify_cache_proto.clone();
+        let mut mc2 = base_mtp.clone();
+        reset_verify_qmm_dispatch_stats();
+        let (nh, _) = with_qmm_dispatch_mode(QmmDispatchMode::VerifyRowExact, || {
+            win.rollback_and_resync(&model, &mut c2, mtp, &mut mc2, &verify_out_bf16, 3, None)
+        })
+        .unwrap();
+        eval(&[&nh]).unwrap();
+        assert!(
+            row_exact_hits() >= 1,
+            "rollback_and_resync under VerifyRowExact MUST hit RowExactQmv kernels"
+        );
+
+        let mut mc3 = base_mtp.clone();
+        let mut catchup = PendingMtpCatchup::default();
+        for &tok in &[17u32, 19, 23] {
+            catchup.push(last_h.clone(), tok);
+        }
+        reset_verify_qmm_dispatch_stats();
+        with_qmm_dispatch_mode(QmmDispatchMode::VerifyRowExact, || {
+            catchup.flush_into_mtp(&model, mtp, &mut mc3, 0, None)
+        })
+        .unwrap();
+        let mut ev = Vec::new();
+        for c in &mc3 {
+            c.collect_eval_arrays(&mut ev);
+        }
+        eval(&ev).unwrap();
+        assert!(
+            row_exact_hits() >= 1,
+            "PendingMtpCatchup::flush_into_mtp under VerifyRowExact MUST hit RowExactQmv kernels"
+        );
+    }
+}

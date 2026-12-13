@@ -15,7 +15,7 @@
 
 use rumlx_mlx::{
     Dtype, GpuSamplingConfig, MaybeQuantizedEmbedding, MaybeQuantizedLinear, MlxArray, MlxError,
-    QmmDispatchMode, QuantMode, async_eval, ops, with_qmm_dispatch_mode,
+    QmmDispatchMode, QuantMode, QuantizedLinear, async_eval, ops, with_qmm_dispatch_mode,
 };
 
 use crate::qwen4::dflash::DFlash2DraftModel;
@@ -221,39 +221,28 @@ impl DraftVocabulary {
                         Some(bi) => Some(bi.slice_axis(0, start, end)?),
                         None => None,
                     };
-                    let h_in = if hidden.dtype() == ql.scales.dtype() {
-                        hidden.clone()
-                    } else {
+                    let bias_sl = match &ql.bias {
+                        Some(b) => Some(b.slice_axis(0, start, end)?),
+                        None => None,
+                    };
+                    let h_in = if ql.mode == QuantMode::Affine
+                        && hidden.dtype() != ql.scales.dtype()
+                    {
                         hidden.astype(ql.scales.dtype())?
-                    };
-                    let mut out = if ql.mode == QuantMode::Affine {
-                        ops::quantized_matmul(
-                            &h_in,
-                            &w_sl,
-                            &s_sl,
-                            b_sl.as_ref(),
-                            true,
-                            Some(ql.group_size),
-                            Some(ql.bits),
-                            ql.mode.as_str(),
-                        )?
                     } else {
-                        ops::quantized_matmul(
-                            &h_in,
-                            &w_sl,
-                            &s_sl,
-                            None,
-                            true,
-                            Some(ql.group_size),
-                            Some(ql.bits),
-                            ql.mode.as_str(),
-                        )?
+                        hidden.clone()
                     };
-                    if let Some(bias) = &ql.bias {
-                        let b_sl = bias.slice_axis(0, start, end)?;
-                        out = out.add(&b_sl)?;
-                    }
-                    Ok(out)
+                    let sliced_ql = QuantizedLinear::from_parts_with_global_scale(
+                        w_sl,
+                        s_sl,
+                        b_sl,
+                        bias_sl,
+                        ql.global_scale.clone(),
+                        ql.group_size,
+                        ql.bits,
+                        ql.mode,
+                    );
+                    sliced_ql.forward(&h_in)
                 }
             }
         };
@@ -510,18 +499,6 @@ impl DFlashTurboSession {
         let noise_ids = ops::concatenate(&[&anchor_2d, &mask_ids], 1)?; // [1, draft_k + 1]
         let noise_embeds = embed_tokens.forward(&noise_ids)?;
 
-        let (h_out, ring_update) = with_qmm_dispatch_mode(QmmDispatchMode::VerifyFast, || {
-            model.forward_block_ring(
-                target_hiddens,
-                &noise_embeds,
-                &mut self.ring,
-                commit,
-                lazy_totals,
-            )
-        })?;
-
-        let mask_h = h_out.slice_axis(1, 1, (draft_k + 1) as i32)?;
-
         // Check 60% DraftVocabulary pruning (only active when fused CandidateSelector & explicit lm_head are present)
         let vocab_sel = if model.candidate_selector.is_some() && lm_head.is_some() {
             self.vocabulary
@@ -531,15 +508,27 @@ impl DFlashTurboSession {
             None
         };
 
-        let raw_logits = if let (Some(vocab), Some(sel), Some(head)) =
-            (&self.vocabulary, &vocab_sel, lm_head)
-        {
-            vocab.score_logits(&mask_h, head, sel)?
-        } else if let Some(head) = lm_head {
-            head.forward(&mask_h)?
-        } else {
-            embed_tokens.as_linear(&mask_h)?
-        };
+        let (ring_update, mask_h, raw_logits) =
+            with_qmm_dispatch_mode(QmmDispatchMode::VerifyFast, || {
+                let (h_out, ring_update) = model.forward_block_ring(
+                    target_hiddens,
+                    &noise_embeds,
+                    &mut self.ring,
+                    commit,
+                    lazy_totals,
+                )?;
+                let mask_h = h_out.slice_axis(1, 1, (draft_k + 1) as i32)?;
+                let raw_logits = if let (Some(vocab), Some(sel), Some(head)) =
+                    (&self.vocabulary, &vocab_sel, lm_head)
+                {
+                    vocab.score_logits(&mask_h, head, sel)?
+                } else if let Some(head) = lm_head {
+                    head.forward(&mask_h)?
+                } else {
+                    embed_tokens.as_linear(&mask_h)?
+                };
+                Ok::<_, MlxError>((ring_update, mask_h, raw_logits))
+            })?;
         let draft_logits = model.scale_logits(&raw_logits)?;
 
         let draft = if let Some(selector) = model.candidate_selector.as_ref() {

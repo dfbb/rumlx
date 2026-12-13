@@ -404,11 +404,20 @@ pub struct PleCache {
     pub batch_size: usize,
     pub conv_state: Option<MlxArray>,
     pub speculative_snapshot: Option<PleSpeculativeSnapshot>,
+    /// Dedicated PLE EOS token ID used when padding empty rows during `BatchQwen4Cache::merge`.
+    pub eos_token_id: Option<i64>,
 }
 
 impl PleCache {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn with_eos_token_id(eos_token_id: i64) -> Self {
+        Self {
+            eos_token_id: Some(eos_token_id),
+            ..Self::default()
+        }
     }
 
     pub fn collect_eval_arrays<'a>(&'a self, out: &mut Vec<&'a MlxArray>) {
@@ -441,6 +450,7 @@ impl PleCache {
                 None => None,
             },
             speculative_snapshot: None,
+            eos_token_id: self.eos_token_id,
         })
     }
 
@@ -2387,6 +2397,7 @@ impl Qwen4PleLayer {
             // Clear stale host history so any future snapshot lazily reads the up-to-date GPU history.
             c.token_history = None;
             c.batch_size = batch;
+            c.eos_token_id = Some(self.config.eos_token_id);
         }
 
         let embeddings = if gpu_out.embeddings.dtype() == hidden_states.dtype() {
@@ -2562,6 +2573,7 @@ impl Qwen4PleLayer {
                     c.token_history = next_host_ctx;
                     c.gpu_token_history = Some(gpu_out.next_history);
                     c.batch_size = batch;
+                    c.eos_token_id = Some(self.config.eos_token_id);
                 }
                 let emb = if gpu_out.embeddings.dtype() == hidden_states.dtype() {
                     gpu_out.embeddings
@@ -2587,6 +2599,7 @@ impl Qwen4PleLayer {
                     c.token_history = Some(next_ctx);
                     c.gpu_token_history = None;
                     c.batch_size = batch;
+                    c.eos_token_id = Some(self.config.eos_token_id);
                 }
                 let ngram_indices = compute_ngram_indices(
                     &token_history,
@@ -2812,6 +2825,7 @@ impl Qwen4PleLayer {
 
         // 4. Preserve pre-tree committed state and capture snapshot for `commit_accepted_path`
         if let Some(c) = cache {
+            c.eos_token_id = Some(self.config.eos_token_id);
             c.speculative_snapshot = Some(PleSpeculativeSnapshot {
                 history: prev_ctx,
                 input_ids: host_ids.to_vec(),

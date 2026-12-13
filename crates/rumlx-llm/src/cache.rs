@@ -43,7 +43,10 @@ use lru::LruCache;
 use parking_lot::Mutex;
 use rumlx_core::TraceRegistry;
 use rumlx_mlx::kernels::{rht_rotate_forward, rht_rotate_inverse, rht_sign_vector};
-use rumlx_mlx::{Dtype, MlxArray, MlxError, eval, ops, safe_clear_cache};
+use rumlx_mlx::{
+    Dtype, MlxArray, MlxError, QmmDispatchMode, current_qmm_dispatch_mode, eval, ops,
+    safe_clear_cache, with_qmm_dispatch_mode,
+};
 use safetensors::SafeTensors;
 use safetensors::tensor::TensorView;
 use serde::{Deserialize, Serialize};
@@ -3867,14 +3870,23 @@ impl Qwen4SpeculativeWindow {
                 .collect();
             let sync_toks = MlxArray::from_slice_i32(&sync_ids_i32, &[1, acc_i32])?;
             let sync_emb = model.embed_tokens(&sync_toks)?;
-            let (_, _, topk_opt) = mtp.forward(
-                &sync_h,
-                &sync_emb,
-                mtp_cache,
-                cache.mrope_position_delta,
-                trace,
-                model.graph_ids.mtp,
-            )?;
+            let mut run_replay = || {
+                mtp.forward(
+                    &sync_h,
+                    &sync_emb,
+                    mtp_cache,
+                    cache.mrope_position_delta,
+                    trace,
+                    model.graph_ids.mtp,
+                )
+            };
+            let (_, _, topk_opt) = if accepted >= 2
+                && current_qmm_dispatch_mode() == QmmDispatchMode::Normal
+            {
+                with_qmm_dispatch_mode(QmmDispatchMode::VerifyFast, run_replay)?
+            } else {
+                run_replay()?
+            };
             replay_topk = topk_opt;
         }
 
@@ -3931,16 +3943,26 @@ impl Qwen4SpeculativeWindow {
         let fused_toks = MlxArray::from_slice_i32(&fused_ids, &[1, total_len])?;
         let fused_emb = model.embed_tokens(&fused_toks)?;
 
-        let (step0_mixed, step0_hc_out, topk_opt) = mtp.forward_with_last_only(
-            &fused_h,
-            &fused_emb,
-            mtp_cache,
-            cache.mrope_position_delta,
-            true,
-            trace,
-            model.graph_ids.mtp,
-        )?;
-        let step0_logits = model.apply_lm_head(&step0_mixed)?;
+        let mut run_fused = || -> Result<(MlxArray, MlxArray, Option<MlxArray>), MlxError> {
+            let (step0_mixed, step0_hc_out, topk_opt) = mtp.forward_with_last_only(
+                &fused_h,
+                &fused_emb,
+                mtp_cache,
+                cache.mrope_position_delta,
+                true,
+                trace,
+                model.graph_ids.mtp,
+            )?;
+            let step0_logits = model.apply_lm_head(&step0_mixed)?;
+            Ok((step0_logits, step0_hc_out, topk_opt))
+        };
+        let (step0_logits, step0_hc_out, topk_opt) = if total_len >= 2
+            && current_qmm_dispatch_mode() == QmmDispatchMode::Normal
+        {
+            with_qmm_dispatch_mode(QmmDispatchMode::VerifyFast, run_fused)?
+        } else {
+            run_fused()?
+        };
         let next_step0_snap = MtpStep0Snapshot::capture(mtp_cache);
         let next_idx = accepted as i32;
         let next_hc_hidden = verify_out.hc_hidden.slice_axis(1, next_idx, next_idx + 1)?;
@@ -3988,15 +4010,24 @@ impl Qwen4SpeculativeWindow {
         let fused_toks = MlxArray::from_slice_i32(&fused_ids, &[1, total_len])?;
         let fused_emb = model.embed_tokens(&fused_toks)?;
 
-        let (step0_mixed, step0_hc_out, topk_opt) = mtp.forward_with_last_only(
-            &fused_h,
-            &fused_emb,
-            mtp_cache,
-            cache.mrope_position_delta,
-            true,
-            trace,
-            model.graph_ids.mtp,
-        )?;
+        let mut run_fused = || {
+            mtp.forward_with_last_only(
+                &fused_h,
+                &fused_emb,
+                mtp_cache,
+                cache.mrope_position_delta,
+                true,
+                trace,
+                model.graph_ids.mtp,
+            )
+        };
+        let (step0_mixed, step0_hc_out, topk_opt) = if total_len >= 2
+            && current_qmm_dispatch_mode() == QmmDispatchMode::Normal
+        {
+            with_qmm_dispatch_mode(QmmDispatchMode::VerifyFast, run_fused)?
+        } else {
+            run_fused()?
+        };
         let next_step0_snap = MtpStep0Snapshot::capture(mtp_cache);
         let next_idx = accepted as i32;
         let next_hc_hidden = verify_out.hc_hidden.slice_axis(1, next_idx, next_idx + 1)?;
@@ -4055,15 +4086,22 @@ impl PendingMtpCatchup {
         let len = self.token_ids.len() as i32;
         let toks = MlxArray::from_slice_i32(&self.token_ids, &[1, len])?;
         let emb = model.embed_tokens(&toks)?;
-        let _ = mtp.forward_with_last_only(
-            &h_cat,
-            &emb,
-            mtp_cache,
-            mrope_position_delta,
-            true,
-            trace,
-            model.graph_ids.mtp,
-        )?;
+        let mut run_flush = || {
+            mtp.forward_with_last_only(
+                &h_cat,
+                &emb,
+                mtp_cache,
+                mrope_position_delta,
+                true,
+                trace,
+                model.graph_ids.mtp,
+            )
+        };
+        let _ = if len >= 2 && current_qmm_dispatch_mode() == QmmDispatchMode::Normal {
+            with_qmm_dispatch_mode(QmmDispatchMode::VerifyFast, run_flush)?
+        } else {
+            run_flush()?
+        };
         self.clear();
         Ok(())
     }
