@@ -1,0 +1,160 @@
+use std::fmt;
+use std::str::FromStr;
+
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+use crate::memory::AdmissionError;
+
+/// Inference modality kind and its deterministic port offset (`1..=5`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ModelKind {
+    Llm,
+    Image,
+    Tts,
+    Asr,
+    Video,
+}
+
+impl ModelKind {
+    /// All supported modalities in port-offset order.
+    pub const ALL: [ModelKind; 5] = [
+        ModelKind::Llm,
+        ModelKind::Image,
+        ModelKind::Tts,
+        ModelKind::Asr,
+        ModelKind::Video,
+    ];
+
+    /// Port offset relative to the control-plane serve port (`1..=5`).
+    pub const fn port_offset(&self) -> u16 {
+        match self {
+            ModelKind::Llm => 1,
+            ModelKind::Image => 2,
+            ModelKind::Tts => 3,
+            ModelKind::Asr => 4,
+            ModelKind::Video => 5,
+        }
+    }
+
+    /// Default worker port when control plane runs on `:9000` (`9001..=9005`).
+    pub const fn default_port(&self) -> u16 {
+        9000 + self.port_offset()
+    }
+
+    /// Worker port derived from a custom control-plane port (`serve_port + offset`).
+    pub const fn port_for_serve(&self, serve_port: u16) -> u16 {
+        serve_port.saturating_add(self.port_offset())
+    }
+
+    /// Canonical lowercase string identifier.
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            ModelKind::Llm => "llm",
+            ModelKind::Image => "image",
+            ModelKind::Tts => "tts",
+            ModelKind::Asr => "asr",
+            ModelKind::Video => "video",
+        }
+    }
+}
+
+impl fmt::Display for ModelKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for ModelKind {
+    type Err = CoreError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "llm" => Ok(ModelKind::Llm),
+            "image" => Ok(ModelKind::Image),
+            "tts" => Ok(ModelKind::Tts),
+            "asr" => Ok(ModelKind::Asr),
+            "video" => Ok(ModelKind::Video),
+            other => Err(CoreError::InvalidModelKind(other.to_string())),
+        }
+    }
+}
+
+/// Recognized model architecture families.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArchitectureId {
+    Qwen4Moe,
+    QwenImage21,
+    FishDrama3,
+    CohereAsrV2,
+    MiniMaxH3Fast,
+    Unknown(String),
+}
+
+impl ArchitectureId {
+    pub fn as_str(&self) -> &str {
+        match self {
+            ArchitectureId::Qwen4Moe => "qwen4_moe",
+            ArchitectureId::QwenImage21 => "qwen_image_21",
+            ArchitectureId::FishDrama3 => "fish_drama3",
+            ArchitectureId::CohereAsrV2 => "cohere_asr_v2",
+            ArchitectureId::MiniMaxH3Fast => "minimax_h3_fast",
+            ArchitectureId::Unknown(s) => s.as_str(),
+        }
+    }
+}
+
+impl fmt::Display for ArchitectureId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Advertised capabilities used to gate API routes and Web UI controls.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelCapabilities {
+    pub chat: bool,
+    pub vision_input: bool,
+    pub txt2img: bool,
+    pub img2img: bool,
+    pub tts: bool,
+    pub voice_clone_requires_ref_text: bool,
+    pub asr: bool,
+    pub word_timestamps: bool,
+    pub t2av: bool,
+    pub fl2va: bool,
+    pub ref2va: bool,
+}
+
+/// Core error type shared across `rumlx` crates.
+#[derive(Debug, Error)]
+pub enum CoreError {
+    #[error("invalid model kind: {0}")]
+    InvalidModelKind(String),
+
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
+
+    #[error("json error: {0}")]
+    Json(#[from] serde_json::Error),
+
+    #[error("memory admission denied: {0}")]
+    Admission(#[from] AdmissionError),
+
+    #[error("invalid configuration: {0}")]
+    InvalidConfig(String),
+
+    #[error("unsupported capability: {0}")]
+    UnsupportedCapability(String),
+
+    #[error("system query failed: {0}")]
+    System(String),
+
+    #[error("model not found: {0}")]
+    NotFound(String),
+
+    #[error("{0}")]
+    Other(String),
+}

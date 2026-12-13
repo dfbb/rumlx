@@ -1,0 +1,98 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/rumlx-core",
+    "crates/rumlx-mlx/mlx-sys",
+    "crates/rumlx-mlx",
+    "crates/rumlx-server",
+    "crates/rumlx-audio-io",
+    "crates/rumlx-metal",
+    "crates/rumlx-llm",
+    "crates/rumlx-asr",
+    "crates/rumlx-tts",
+    "crates/rumlx-image",
+    "crates/rumlx-video",
+    "crates/rumlx-ctl",
+    "crates/rumlx-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/dfbb/rumlx"
+
+[workspace.dependencies]
+# Internal workspace crates
+rumlx-core = { path = "crates/rumlx-core" }
+mlx-sys = { path = "crates/rumlx-mlx/mlx-sys" }
+rumlx-mlx = { path = "crates/rumlx-mlx" }
+rumlx-server = { path = "crates/rumlx-server" }
+rumlx-audio-io = { path = "crates/rumlx-audio-io" }
+rumlx-metal = { path = "crates/rumlx-metal" }
+rumlx-llm = { path = "crates/rumlx-llm" }
+rumlx-asr = { path = "crates/rumlx-asr" }
+rumlx-tts = { path = "crates/rumlx-tts" }
+rumlx-image = { path = "crates/rumlx-image" }
+rumlx-video = { path = "crates/rumlx-video" }
+rumlx-ctl = { path = "crates/rumlx-ctl" }
+
+# Core / serialization / async / errors
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+anyhow = "1"
+async-trait = "0.1"
+tokio = { version = "1", features = ["full"] }
+tokio-stream = "0.1"
+futures = "0.3"
+futures-util = "0.3"
+bytes = "1"
+libc = "0.2"
+parking_lot = "0.12"
+lru = "0.12"
+
+# HTTP / CLI / logging / embedded UI
+axum = { version = "0.8", features = ["multipart"] }
+tower = "0.5"
+tower-http = { version = "0.6", features = ["cors", "trace"] }
+http = "1"
+http-body-util = "0.1"
+reqwest = { version = "0.12", features = ["json", "multipart", "stream"] }
+clap = { version = "4", features = ["derive"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+rust-embed = "8"
+
+# Weights / numerics / crypto / media / tokenization
+safetensors = "0.6"
+memmap2 = "0.9"
+half = { version = "2", features = ["bytemuck"] }
+bytemuck = { version = "1", features = ["derive"] }
+sha2 = "0.10"
+hex = "0.4"
+base64 = "0.22"
+uuid = { version = "1", features = ["v4"] }
+chrono = { version = "0.4", features = ["serde"] }
+toml = "0.8"
+rand = "0.9"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+tokenizers = "0.21"
+tiktoken-rs = "0.6"
+symphonia = { version = "0.5", features = ["all"] }
+rubato = "0.16"
+rustfft = "6"
+
+# Build & test tooling
+cc = "1"
+cmake = "0.1"
+bindgen = "0.72"
+tempfile = "3"
+
+[workspace.lints.cargo]
+unused_workspace_dependencies = "allow"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+opt-level = 3
