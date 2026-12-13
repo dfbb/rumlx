@@ -366,6 +366,28 @@ int rumlx_prim_topk_indices(
     int k,
     const mlx_stream s);
 
+/**
+ * Metal 3.2 GGUF native-row -> `MDGG0001` three-plane GPU repacker
+ * (`rumlx_mlx_base.metallib`, universal M1-M6).
+ *
+ * Input `src` must be 2-D `uint8 [rows, src_row_bytes]` with `rows > 0`,
+ * `rows % 64 == 0`, and `input_size % max(32, block_elements) == 0`.
+ * Outputs:
+ *   - `out_plane0`: `uint8 [rows / 64, K / 32, 64, plane0_bytes]`
+ *   - `out_plane1`: `uint8 [rows / 64, K / 32, 64, plane1_bytes]` when
+ *                   `plane1_bytes > 0`, else a 1-byte dummy `[1]` `uint8`
+ *   - `out_meta`:   `uint8 [rows / 64, (K / 32) / meta_groups, 64, meta_bytes]`
+ */
+int rumlx_prim_gguf_repack(
+    mlx_array* out_plane0,
+    mlx_array* out_plane1,
+    mlx_array* out_meta,
+    const mlx_array src,
+    uint32_t rows,
+    uint32_t input_size,
+    uint32_t fmt,
+    const mlx_stream s);
+
 #ifdef __cplusplus
 }
 #endif

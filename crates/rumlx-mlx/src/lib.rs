@@ -6,6 +6,8 @@ pub mod array;
 pub mod compile;
 pub mod error;
 pub mod fast;
+pub mod gguf;
+mod gguf_tables;
 pub mod kernels;
 pub mod metallib;
 pub mod nn;
@@ -27,6 +29,11 @@ pub use compile::{
 };
 pub use error::MlxError;
 pub use fast::{MetalKernel, TemplateArg};
+pub use gguf::{
+    GgufArchive, GgufExperts, GgufLinear, GgufLoadedTensor, GgufOneExpertViews, GgufQuantFormat,
+    GgufRawEmbedTable, GgufSsdTableHandle, GgufStagingStats, GgufTensorClass,
+    MAX_GGUF_STAGING_BYTES,
+};
 pub use kernels::{
     DELTANET_STEP_METAL_SOURCE, GpuSampleResult, GpuSamplingConfig, HcQuantDecodeOutput,
     MoeQuantBankView, MoeSharedExpertBundle, QmmDispatchMode, QsaPrepRope, QsaTopkSelection,
@@ -68,7 +75,7 @@ pub use nn::{
 };
 pub use primitives::{
     dflash_block_attention_dispatch_count, dflash_block_attention_prim,
-    dflash_select_fused_dispatch_count, dflash2_select_prim,
+    dflash_select_fused_dispatch_count, dflash2_select_prim, gguf_repack_prim,
     reset_dflash_block_attention_dispatch_count, reset_dflash_select_fused_dispatch_count,
     reset_topk_indices_dispatch_count, topk_indices_dispatch_count, topk_indices_prim,
 };

@@ -6,6 +6,7 @@
 pub mod config;
 pub mod discovery;
 pub mod engine;
+pub mod gguf_meta;
 pub mod memory;
 pub mod model_kind;
 pub mod trace;
@@ -13,6 +14,10 @@ pub mod trace;
 pub use config::{PersistedState, StateStore, hardware_default_params, merge_params};
 pub use discovery::{ModelEntry, discover_models, inspect_model_dir};
 pub use engine::{EngineStats, ModelFactory, ProgressSnapshot, WorkerEngine, WorkerStatus};
+pub use gguf_meta::{
+    GgmlType, GgufMetadataIndex, GgufModelFiles, GgufShardInfo, GgufSubIndex, GgufTensorClass,
+    GgufTensorInfo, GgufValue, classify_tensor, discover_gguf_models, parse_split_filename,
+};
 pub use memory::{
     ActiveAllocation, AdmissionError, GIB, HardwareProfile, MIB, MachVmStats, MemoryBudget,
     MemorySnapshot, check_admission, compute_effective_available_bytes, metal_wired_cap_bytes,

@@ -329,4 +329,15 @@ unsafe extern "C" {
         k: c_int,
         s: mlx_stream,
     ) -> c_int;
+
+    pub fn rumlx_prim_gguf_repack(
+        out_plane0: *mut mlx_array,
+        out_plane1: *mut mlx_array,
+        out_meta: *mut mlx_array,
+        src: mlx_array,
+        rows: u32,
+        input_size: u32,
+        fmt: u32,
+        s: mlx_stream,
+    ) -> c_int;
 }

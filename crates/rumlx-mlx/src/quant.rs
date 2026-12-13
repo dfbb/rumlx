@@ -11,33 +11,10 @@ use safetensors::SafeTensors;
 use serde::{Deserialize, Serialize};
 
 #[cfg(target_os = "macos")]
-unsafe extern "C" {
-    fn fcntl(fd: std::ffi::c_int, cmd: std::ffi::c_int, ...) -> std::ffi::c_int;
-    fn madvise(
-        addr: *mut std::ffi::c_void,
-        len: usize,
-        advice: std::ffi::c_int,
-    ) -> std::ffi::c_int;
-}
-
-/// macOS `F_NOCACHE` (`<sys/fcntl.h>`): bypass unified buffer cache on cold model reads
-/// so multi-GB weight shards do not evict hot memory or cause 2x UBC+wired RSS peaks.
-#[cfg(target_os = "macos")]
-const MACOS_F_NOCACHE: std::ffi::c_int = 48;
-
-/// macOS `MADV_SEQUENTIAL` (`<sys/mman.h>`).
-#[cfg(target_os = "macos")]
-const MACOS_MADV_SEQUENTIAL: std::ffi::c_int = 2;
-
-/// macOS `MADV_DONTNEED` (`<sys/mman.h>`).
-#[cfg(target_os = "macos")]
-const MACOS_MADV_DONTNEED: std::ffi::c_int = 4;
-
-#[cfg(target_os = "macos")]
 pub(crate) fn set_fd_nocache(file: &File) {
     // Best-effort hint; ignore non-fatal errors (e.g. virtual filesystems).
     unsafe {
-        let _ = fcntl(file.as_raw_fd(), MACOS_F_NOCACHE, 1 as std::ffi::c_int);
+        let _ = libc::fcntl(file.as_raw_fd(), libc::F_NOCACHE, 1 as libc::c_int);
     }
 }
 
@@ -45,10 +22,10 @@ pub(crate) fn set_fd_nocache(file: &File) {
 pub(crate) fn set_fd_nocache(_file: &File) {}
 
 #[cfg(target_os = "macos")]
-fn advise_mmap(mmap: &Mmap, advice: std::ffi::c_int) {
+fn advise_mmap(mmap: &Mmap, advice: libc::c_int) {
     if !mmap.is_empty() {
         unsafe {
-            let _ = madvise(mmap.as_ptr() as *mut std::ffi::c_void, mmap.len(), advice);
+            let _ = libc::madvise(mmap.as_ptr() as *mut libc::c_void, mmap.len(), advice);
         }
     }
 }
@@ -208,7 +185,7 @@ impl SafetensorsLoader {
             // SAFETY: File is opened read-only and immutable during model loading.
             let mmap = unsafe { Mmap::map(&file)? };
             #[cfg(target_os = "macos")]
-            advise_mmap(&mmap, MACOS_MADV_SEQUENTIAL);
+            advise_mmap(&mmap, libc::MADV_SEQUENTIAL);
             let (header_len, metadata) = SafeTensors::read_metadata(&mmap).map_err(|e| {
                 MlxError::Safetensors(format!(
                     "failed to read safetensors header {}: {e}",
@@ -284,7 +261,7 @@ impl SafetensorsLoader {
     pub fn advise_shard_dontneed(&self, shard_idx: usize) {
         #[cfg(target_os = "macos")]
         if let Some(shard) = self.shards.get(shard_idx) {
-            advise_mmap(&shard.mmap, MACOS_MADV_DONTNEED);
+            advise_mmap(&shard.mmap, libc::MADV_DONTNEED);
         }
         #[cfg(not(target_os = "macos"))]
         let _ = shard_idx;

@@ -33,6 +33,7 @@
 #include <cstdint>
 #include <cstring>
 #include <exception>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <sstream>
@@ -3693,6 +3694,247 @@ class RumlxTopkIndicesPrimitive final : public RumlxMetalPrimitive {
   int k_;
 };
 
+// ============================================================================
+// 17. Metal 3.2 GGUF -> MDGG0001 Three-Plane GPU Repacker (Phase 2 Task 5)
+// ============================================================================
+
+struct RumlxGgufFormatHost {
+  uint32_t block_elements;
+  uint32_t block_bytes;
+  uint32_t plane0_bytes;
+  uint32_t plane1_bytes;
+  uint32_t meta_bytes;
+  uint32_t meta_groups;
+};
+
+constexpr uint32_t kGgufFmtCount = 55u;
+constexpr uint32_t kGgufTileRows = 64u;
+
+constexpr RumlxGgufFormatHost kGgufFormatsHost[kGgufFmtCount] = {
+    {256, 144, 16, 0, 16, 8},   // 0: Q4_K
+    {256, 136, 16, 0, 8, 8},    // 1: IQ4_XS
+    {32, 18, 16, 0, 2, 1},      // 2: IQ4_NL
+    {256, 176, 16, 4, 16, 8},   // 3: Q5_K
+    {256, 210, 16, 8, 20, 8},   // 4: Q6_K
+    {256, 110, 8, 4, 16, 8},    // 5: Q3_K
+    {32, 34, 32, 0, 2, 1},      // 6: Q8_0
+    {256, 110, 16, 0, 2, 8},    // 7: IQ3_S
+    {256, 84, 8, 0, 20, 8},     // 8: Q2_K
+    {256, 98, 8, 4, 2, 8},      // 9: IQ3_XXS
+    {256, 66, 8, 0, 2, 8},      // 10: IQ2_XXS
+    {256, 74, 8, 1, 2, 8},      // 11: IQ2_XS
+    {256, 82, 8, 2, 2, 8},      // 12: IQ2_S
+    {256, 50, 4, 2, 2, 8},      // 13: IQ1_S
+    {256, 56, 4, 2, 8, 8},      // 14: IQ1_M
+    {32, 18, 16, 0, 2, 1},      // 15: Q4_0
+    {32, 20, 16, 0, 4, 1},      // 16: Q4_1
+    {32, 17, 16, 0, 1, 1},      // 17: MXFP4
+    {128, 34, 8, 0, 2, 4},      // 18: PQ2_0
+    {32, 12, 8, 0, 4, 1},       // 19: AF2G32
+    {64, 20, 8, 0, 4, 2},       // 20: AF2G64
+    {128, 36, 8, 0, 4, 4},      // 21: AF2G128
+    {32, 16, 8, 4, 4, 1},       // 22: AF3G32
+    {64, 28, 8, 4, 4, 2},       // 23: AF3G64
+    {128, 52, 8, 4, 4, 4},      // 24: AF3G128
+    {32, 20, 16, 0, 4, 1},      // 25: AF4G32
+    {64, 36, 16, 0, 4, 2},      // 26: AF4G64
+    {128, 68, 16, 0, 4, 4},     // 27: AF4G128
+    {32, 24, 16, 4, 4, 1},      // 28: AF5G32
+    {64, 44, 16, 4, 4, 2},      // 29: AF5G64
+    {128, 84, 16, 4, 4, 4},     // 30: AF5G128
+    {32, 28, 16, 8, 4, 1},      // 31: AF6G32
+    {64, 52, 16, 8, 4, 2},      // 32: AF6G64
+    {128, 100, 16, 8, 4, 4},    // 33: AF6G128
+    {32, 36, 32, 0, 4, 1},      // 34: AF8G32
+    {64, 68, 32, 0, 4, 2},      // 35: AF8G64
+    {128, 132, 32, 0, 4, 4},    // 36: AF8G128
+    {256, 148, 16, 0, 20, 8},   // 37: NVFP4
+    {256, 260, 32, 0, 4, 8},    // 38: FP8
+    {32, 22, 16, 4, 2, 1},      // 39: Q5_0
+    {32, 24, 16, 4, 4, 1},      // 40: Q5_1
+    {256, 512, 64, 0, 4, 8},    // 41: BF16
+    {256, 512, 64, 0, 4, 8},    // 42: F16
+    {64, 18, 8, 0, 2, 2},       // 43: Q2_0
+    {64, 40, 16, 0, 8, 2},      // 44: NVFP4_64
+    {32, 33, 32, 0, 1, 1},      // 45: MXFP8
+    {64, 128, 64, 0, 4, 2},     // 46: BF16_64
+    {64, 128, 64, 0, 4, 2},     // 47: F16_64
+    {128, 132, 32, 0, 4, 4},    // 48: FP8_128
+    {32, 20, 16, 0, 4, 1},      // 49: ZP4G32
+    {64, 36, 16, 0, 4, 2},      // 50: ZP4G64
+    {128, 68, 16, 0, 4, 4},     // 51: ZP4G128
+    {32, 36, 32, 0, 4, 1},      // 52: ZP8G32
+    {64, 68, 32, 0, 4, 2},      // 53: ZP8G64
+    {128, 132, 32, 0, 4, 4},    // 54: ZP8G128
+};
+
+struct GgufRepackParamsHost {
+  uint32_t rows;
+  uint32_t input_size;
+  uint32_t fmt;
+  uint32_t src_row_bytes;
+};
+static_assert(sizeof(GgufRepackParamsHost) == 16, "GgufRepackParamsHost must be 16 bytes");
+
+static uint32_t validate_gguf_repack_inputs(
+    const mlx::core::array& src,
+    uint32_t rows,
+    uint32_t input_size,
+    uint32_t fmt,
+    const char* ctx) {
+  if (fmt >= kGgufFmtCount) {
+    throw std::invalid_argument(std::string(ctx) + ": unsupported GGUF format id");
+  }
+  if (src.ndim() != 2) {
+    throw std::invalid_argument(std::string(ctx) + ": src must be 2-D uint8 [rows, src_row_bytes]");
+  }
+  if (src.dtype() != mlx::core::uint8) {
+    throw std::invalid_argument(std::string(ctx) + ": src dtype must be uint8");
+  }
+  if (src.strides()[0] < 0 || src.strides()[1] < 0) {
+    throw std::invalid_argument(std::string(ctx) + ": src strides must be non-negative");
+  }
+  if (rows == 0 || (rows % kGgufTileRows) != 0) {
+    throw std::invalid_argument(std::string(ctx) + ": rows must be a positive multiple of 64");
+  }
+  const RumlxGgufFormatHost& f = kGgufFormatsHost[fmt];
+  if (input_size == 0 || (input_size % 32u) != 0 || (input_size % f.block_elements) != 0) {
+    throw std::invalid_argument(
+        std::string(ctx) + ": input_size must be positive and divisible by 32 and block_elements");
+  }
+  const uint32_t groups = input_size / 32u;
+  if ((groups % f.meta_groups) != 0) {
+    throw std::invalid_argument(
+        std::string(ctx) + ": input_size / 32 must be divisible by meta_groups");
+  }
+  const uint64_t expected_row_bytes_u64 =
+      static_cast<uint64_t>(input_size / f.block_elements) * static_cast<uint64_t>(f.block_bytes);
+  if (expected_row_bytes_u64 == 0 ||
+      expected_row_bytes_u64 > static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) {
+    throw std::invalid_argument(std::string(ctx) + ": src_row_bytes overflow");
+  }
+  const uint32_t expected_row_bytes = static_cast<uint32_t>(expected_row_bytes_u64);
+  if (rows > static_cast<uint32_t>(std::numeric_limits<int32_t>::max()) ||
+      static_cast<uint32_t>(src.shape(0)) != rows ||
+      static_cast<uint32_t>(src.shape(1)) != expected_row_bytes) {
+    throw std::invalid_argument(
+        std::string(ctx) + ": src shape does not match [rows, expected_row_bytes]");
+  }
+  const uint64_t total_threads = static_cast<uint64_t>(rows) * static_cast<uint64_t>(groups);
+  if (total_threads == 0 || total_threads > static_cast<uint64_t>(std::numeric_limits<uint32_t>::max())) {
+    throw std::invalid_argument(std::string(ctx) + ": rows * (input_size / 32) overflows uint32");
+  }
+  const uint64_t p0_bytes = total_threads * static_cast<uint64_t>(f.plane0_bytes);
+  const uint64_t p1_bytes = total_threads * static_cast<uint64_t>(f.plane1_bytes);
+  const uint64_t meta_bytes =
+      (total_threads / static_cast<uint64_t>(f.meta_groups)) * static_cast<uint64_t>(f.meta_bytes);
+  const uint64_t max_buf = static_cast<uint64_t>(std::numeric_limits<size_t>::max() / 2);
+  if (p0_bytes > max_buf || p1_bytes > max_buf || meta_bytes > max_buf) {
+    throw std::invalid_argument(std::string(ctx) + ": output plane byte size overflow");
+  }
+  return expected_row_bytes;
+}
+
+static std::vector<mlx::core::Shape> gguf_repack_output_shapes(
+    uint32_t rows,
+    uint32_t input_size,
+    uint32_t fmt) {
+  const RumlxGgufFormatHost& f = kGgufFormatsHost[fmt];
+  const int tiles = static_cast<int>(rows / kGgufTileRows);
+  const int groups = static_cast<int>(input_size / 32u);
+  const int meta_units = static_cast<int>((input_size / 32u) / f.meta_groups);
+  mlx::core::Shape p0_shape{tiles, groups, static_cast<int>(kGgufTileRows), static_cast<int>(f.plane0_bytes)};
+  mlx::core::Shape p1_shape = (f.plane1_bytes > 0u)
+      ? mlx::core::Shape{tiles, groups, static_cast<int>(kGgufTileRows), static_cast<int>(f.plane1_bytes)}
+      : mlx::core::Shape{1};
+  mlx::core::Shape meta_shape{tiles, meta_units, static_cast<int>(kGgufTileRows), static_cast<int>(f.meta_bytes)};
+  return {std::move(p0_shape), std::move(p1_shape), std::move(meta_shape)};
+}
+
+class RumlxGgufRepackPrimitive final : public RumlxMetalPrimitive {
+ public:
+  RumlxGgufRepackPrimitive(
+      mlx::core::Stream stream,
+      uint32_t rows,
+      uint32_t input_size,
+      uint32_t fmt,
+      uint32_t src_row_bytes)
+      : RumlxMetalPrimitive(stream),
+        rows_(rows),
+        input_size_(input_size),
+        fmt_(fmt),
+        src_row_bytes_(src_row_bytes) {}
+
+  const char* name() const override {
+    return "RumlxGgufRepack";
+  }
+
+  std::vector<mlx::core::Shape> output_shapes(
+      const std::vector<mlx::core::array>& /*inputs*/) override {
+    return gguf_repack_output_shapes(rows_, input_size_, fmt_);
+  }
+
+  bool is_equivalent(const mlx::core::Primitive& other) const override {
+    const auto* o = dynamic_cast<const RumlxGgufRepackPrimitive*>(&other);
+    return o != nullptr && rows_ == o->rows_ && input_size_ == o->input_size_ &&
+           fmt_ == o->fmt_ && src_row_bytes_ == o->src_row_bytes_;
+  }
+
+  void eval_gpu(
+      const std::vector<mlx::core::array>& inputs,
+      std::vector<mlx::core::array>& outputs) override {
+    const uint32_t checked_row_bytes =
+        validate_gguf_repack_inputs(inputs[0], rows_, input_size_, fmt_, "[RumlxGgufRepack]");
+    if (checked_row_bytes != src_row_bytes_) {
+      throw std::invalid_argument("[RumlxGgufRepack] src_row_bytes mismatch");
+    }
+
+    auto& enc = command_encoder();
+    // Ensure 16-byte aligned row-contiguous `src` BEFORE binding PSO/buffers, because
+    // Q4_K/Q5_K kernels perform 32-bit/128-bit word loads and copy_gpu overwrites PSO state.
+    mlx::core::array src = inputs[0];
+    if (!src.flags().row_contiguous || (src.offset() % 16 != 0)) {
+      mlx::core::array tmp(src.shape(), src.dtype(), nullptr, {});
+      mlx::core::copy_gpu(src, tmp, mlx::core::CopyType::General, stream());
+      enc.add_temporary(tmp);
+      src = std::move(tmp);
+    }
+
+    mlx::core::array& out_plane0 = outputs[0];
+    mlx::core::array& out_plane1 = outputs[1];
+    mlx::core::array& out_meta = outputs[2];
+    allocate_output(out_plane0);
+    allocate_output(out_plane1);
+    allocate_output(out_meta);
+
+    auto* kernel = get_kernel("rumlx_mlx_base", "rumlx_gguf_repack");
+
+    GgufRepackParamsHost p{};
+    p.rows = rows_;
+    p.input_size = input_size_;
+    p.fmt = fmt_;
+    p.src_row_bytes = src_row_bytes_;
+
+    enc.set_compute_pipeline_state(kernel);
+    enc.set_input_array(src, 0);
+    enc.set_output_array(out_plane0, 1);
+    enc.set_output_array(out_plane1, 2);
+    enc.set_output_array(out_meta, 3);
+    enc.set_bytes(p, 4);
+
+    const NS::UInteger total_threads =
+        static_cast<NS::UInteger>(rows_) * static_cast<NS::UInteger>(input_size_ / 32u);
+    const NS::UInteger tg = std::min<NS::UInteger>(256, total_threads);
+    enc.dispatch_threads(MTL::Size(total_threads, 1, 1), MTL::Size(tg, 1, 1));
+  }
+
+ private:
+  uint32_t rows_;
+  uint32_t input_size_;
+  uint32_t fmt_;
+  uint32_t src_row_bytes_;
+};
+
 } // namespace rumlx
 
 extern "C" int rumlx_prim_gdn_step_fused(
@@ -4165,6 +4407,46 @@ extern "C" int rumlx_prim_topk_indices(
     return 1;
   } catch (...) {
     mlx_error("rumlx_prim_topk_indices: unknown C++ exception");
+    return 1;
+  }
+}
+
+extern "C" int rumlx_prim_gguf_repack(
+    mlx_array* out_plane0,
+    mlx_array* out_plane1,
+    mlx_array* out_meta,
+    const mlx_array src,
+    uint32_t rows,
+    uint32_t input_size,
+    uint32_t fmt,
+    const mlx_stream s) {
+  try {
+    if (out_plane0 == nullptr || out_plane1 == nullptr || out_meta == nullptr) {
+      throw std::invalid_argument("[rumlx_prim_gguf_repack] null output handle");
+    }
+    const auto& asrc = mlx_array_get_(src);
+    const uint32_t src_row_bytes =
+        rumlx::validate_gguf_repack_inputs(asrc, rows, input_size, fmt, "[rumlx_prim_gguf_repack]");
+    auto stream = mlx_stream_get_(s);
+
+    auto shapes = rumlx::gguf_repack_output_shapes(rows, input_size, fmt);
+    auto prim = std::make_shared<rumlx::RumlxGgufRepackPrimitive>(
+        stream, rows, input_size, fmt, src_row_bytes);
+    auto outputs = mlx::core::array::make_arrays(
+        std::move(shapes),
+        {mlx::core::uint8, mlx::core::uint8, mlx::core::uint8},
+        prim,
+        {asrc});
+
+    mlx_array_set_(*out_plane0, std::move(outputs[0]));
+    mlx_array_set_(*out_plane1, std::move(outputs[1]));
+    mlx_array_set_(*out_meta, std::move(outputs[2]));
+    return 0;
+  } catch (const std::exception& e) {
+    mlx_error(e.what());
+    return 1;
+  } catch (...) {
+    mlx_error("rumlx_prim_gguf_repack: unknown C++ exception");
     return 1;
   }
 }

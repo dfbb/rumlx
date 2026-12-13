@@ -2214,6 +2214,7 @@ dependencies = [
  "bytemuck",
  "half",
  "hex",
+ "libc",
  "memmap2",
  "mlx-sys",
  "rumlx-core",
@@ -2223,6 +2224,7 @@ dependencies = [
  "sha2 0.10.9",
  "tempfile",
  "thiserror",
+ "tokenizers",
  "tracing",
 ]
 

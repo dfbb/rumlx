@@ -946,3 +946,55 @@ pub fn topk_indices_prim(x: &MlxArray, k: i32) -> Result<(MlxArray, MlxArray), M
         )
     })
 }
+
+/// Metal 3.2 GGUF native-row -> `MDGG0001` three-plane GPU repacker
+/// (`rumlx_mlx_base.metallib`, M1-M6 compatible).
+///
+/// Expects `src` to be 2-D `UInt8 [rows, src_row_bytes]` with `rows > 0`,
+/// `rows % 64 == 0`, and `input_size % max(32, fmt.block_elements) == 0`.
+/// Returns `(plane0, Option<plane1>, meta)` where `plane1` is `None` when
+/// `has_plane1` is `false`.
+pub fn gguf_repack_prim(
+    src: &MlxArray,
+    rows: u32,
+    input_size: u32,
+    fmt: u32,
+    has_plane1: bool,
+) -> Result<(MlxArray, Option<MlxArray>, MlxArray), MlxError> {
+    let _ = ensure_all_metallibs_loaded()?;
+    let mut out_p0 = MlxArray::new_empty_raw();
+    let mut out_p1 = MlxArray::new_empty_raw();
+    let mut out_meta = MlxArray::new_empty_raw();
+
+    clear_last_error();
+    let rc = unsafe {
+        mlx_sys::rumlx_prim_gguf_repack(
+            &mut out_p0,
+            &mut out_p1,
+            &mut out_meta,
+            src.raw(),
+            rows,
+            input_size,
+            fmt,
+            default_gpu_stream(),
+        )
+    };
+    if let Err(e) = check_status(rc, "rumlx_prim_gguf_repack") {
+        unsafe {
+            mlx_sys::mlx_array_free(out_p0);
+            mlx_sys::mlx_array_free(out_p1);
+            mlx_sys::mlx_array_free(out_meta);
+        }
+        return Err(e);
+    }
+
+    let p0 = unsafe { MlxArray::from_raw(out_p0) };
+    let p1 = if has_plane1 {
+        Some(unsafe { MlxArray::from_raw(out_p1) })
+    } else {
+        unsafe { mlx_sys::mlx_array_free(out_p1) };
+        None
+    };
+    let meta = unsafe { MlxArray::from_raw(out_meta) };
+    Ok((p0, p1, meta))
+}
