@@ -15,9 +15,8 @@ use std::sync::OnceLock;
 
 use rumlx_mlx::{
     BatchKvCache, CompiledFn, Dtype, KvCache, Linear, MaybeQuantizedLinear, MlxArray, MlxError,
-    QuantizedKvCache, QuantizedTensor, RmsNorm, RmsNormConfig, SafetensorsLoader, fast,
-    ladder_capacity, ops, qsa_indexer_score_topk, rht_rotate_forward, rht_rotate_inverse,
-    rht_sign_vector, sparse_gqa_attention,
+    QuantizedKvCache, RmsNorm, RmsNormConfig, SafetensorsLoader, fast, ladder_capacity, ops,
+    qsa_indexer_score_topk, sparse_gqa_attention,
 };
 
 use crate::config::Qwen4TextConfig;
@@ -1170,12 +1169,15 @@ impl QsaAttention {
                 q_kv.update_and_attend(&q, &k, &v, self.scale, S > 1)?
             }
             // Fast Path 2 (P0-9 + P0-5): Quantized KV WITH sparse QSA selection ->
-            // gather & dequantize ONLY selected packed tokens when sparse set is smaller than `kv_len`.
-            (QsaKvStorage::Quantized(q_kv), Some(sel)) => {
-                let (qk, qv) = q_kv.update_and_fetch_quantized(&k, &v)?;
-                let kv_len = qk.weight.dim(2);
-                self.sparse_quantized_sdpa(&q, &qk, &qv, q_kv, &sel, kv_len)?
-            }
+            // Direct-index 2-pass fused quantized sparse SDPA (ZERO take_axis copy, ZERO full dequantize!)
+            (QsaKvStorage::Quantized(q_kv), Some(sel)) => q_kv.update_and_attend_sparse(
+                &q,
+                &k,
+                &v,
+                &sel.token_indices,
+                sel.token_counts.as_ref(),
+                self.scale,
+            )?,
             // Fast Path 3: Full-precision KV without sparse masking -> stock Metal SDPA
             (QsaKvStorage::Full(kv), None) => {
                 let (keys, values) = kv.update_and_fetch(&k, &v)?;
@@ -1319,136 +1321,6 @@ impl QsaAttention {
             .reshape(&[B, S, self.n_heads * self.head_dim])?;
         let gated = compiled_output_gate_fn()?.call_one(&[&out, &gate])?;
         self.o_proj.forward(&gated)
-    }
-
-    /// Sparse attention over quantized KV storage:
-    /// - For decode / short MTP verify (`S <= 8` and `S * M < kv_len`), gathers ONLY the
-    ///   `M` selected packed tokens (avoiding full-history BF16 dequantization at 32K-128K!).
-    /// - When RHT is enabled, rotates only `Q` (and inverse-rotates output) instead of
-    ///   rotating all `M` K/V rows (exact orthogonal invariance).
-    #[allow(non_snake_case)]
-    fn sparse_quantized_sdpa(
-        &self,
-        q: &MlxArray,
-        qk: &QuantizedTensor,
-        qv: &QuantizedTensor,
-        q_kv: &QuantizedKvCache,
-        sel: &QsaSelection,
-        kv_len: i32,
-    ) -> Result<MlxArray, MlxError> {
-        let dtype = q.dtype();
-        let B = q.dim(0);
-        let S = q.dim(2);
-        let M = sel.token_indices.dim(2);
-        let signs = if q_kv.use_rht {
-            Some(rht_sign_vector(self.head_dim, q_kv.rht_seed)?)
-        } else {
-            None
-        };
-        let q_eff = match &signs {
-            Some(s) => rht_rotate_forward(q, s)?,
-            None => q.clone(),
-        };
-
-        let out_rot = if B == 1 && S <= 8 && (S * M) < kv_len {
-            let mut row_outs = Vec::with_capacity(S as usize);
-            for l in 0..S {
-                let idx_l = sel
-                    .token_indices
-                    .slice_axis(0, 0, 1)?
-                    .squeeze_axis(0)?
-                    .slice_axis(0, l, l + 1)?
-                    .squeeze_axis(0)?; // [M]
-                let mask_l = sel
-                    .valid_mask
-                    .slice_axis(0, 0, 1)?
-                    .squeeze_axis(0)?
-                    .slice_axis(0, l, l + 1)?
-                    .reshape(&[1, 1, 1, M])?;
-                let kw = ops::take_axis(&qk.weight, &idx_l, 2)?;
-                let ks = ops::take_axis(&qk.scales, &idx_l, 2)?;
-                let kb = qk
-                    .biases
-                    .as_ref()
-                    .map(|b| ops::take_axis(b, &idx_l, 2))
-                    .transpose()?;
-                let vw = ops::take_axis(&qv.weight, &idx_l, 2)?;
-                let vs = ops::take_axis(&qv.scales, &idx_l, 2)?;
-                let vb = qv
-                    .biases
-                    .as_ref()
-                    .map(|b| ops::take_axis(b, &idx_l, 2))
-                    .transpose()?;
-                let k_sel = ops::dequantize(
-                    &kw,
-                    &ks,
-                    kb.as_ref(),
-                    Some(q_kv.group_size),
-                    Some(q_kv.k_bits),
-                    q_kv.mode.as_str(),
-                    Some(dtype),
-                )?;
-                let v_sel = ops::dequantize(
-                    &vw,
-                    &vs,
-                    vb.as_ref(),
-                    Some(q_kv.group_size),
-                    Some(q_kv.v_bits),
-                    q_kv.mode.as_str(),
-                    Some(dtype),
-                )?;
-                let q_l = q_eff.slice_axis(2, l, l + 1)?;
-                let o_l = fast::scaled_dot_product_attention(
-                    &q_l,
-                    &k_sel,
-                    &v_sel,
-                    self.scale,
-                    "array",
-                    Some(&mask_l),
-                    None,
-                )?;
-                row_outs.push(o_l);
-            }
-            if row_outs.len() == 1 {
-                row_outs.pop().unwrap()
-            } else {
-                let refs: Vec<&MlxArray> = row_outs.iter().collect();
-                ops::concatenate(&refs, 2)?
-            }
-        } else {
-            let k_deq = ops::dequantize(
-                &qk.weight,
-                &qk.scales,
-                qk.biases.as_ref(),
-                Some(q_kv.group_size),
-                Some(q_kv.k_bits),
-                q_kv.mode.as_str(),
-                Some(dtype),
-            )?;
-            let v_deq = ops::dequantize(
-                &qv.weight,
-                &qv.scales,
-                qv.biases.as_ref(),
-                Some(q_kv.group_size),
-                Some(q_kv.v_bits),
-                q_kv.mode.as_str(),
-                Some(dtype),
-            )?;
-            sparse_gqa_attention(
-                &q_eff,
-                &k_deq,
-                &v_deq,
-                &sel.token_indices,
-                sel.token_counts.as_ref(),
-                self.scale,
-                None,
-            )?
-        };
-
-        match &signs {
-            Some(s) => rht_rotate_inverse(&out_rot, s),
-            None => Ok(out_rot),
-        }
     }
 }
 

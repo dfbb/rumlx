@@ -17,20 +17,20 @@ use rumlx_metal::{
 };
 use rumlx_server::WorkerServerState;
 use rumlx_video::{
-    ADALN_SLOTS, DEFAULT_VSA_MIN_TOKENS, DitComputePrecision, DitModelConfig, DitReloadKey,
-    DitResidencyPolicy, FASTH3_AUDIO_HOP_LENGTH, FASTH3_AUDIO_SAMPLE_RATE, FASTH3_DEFAULT_FPS,
-    FASTH3_DIT_LAYERS, FASTH3_REFINER_LAYERS, FASTH3_TEXT_ENC_LAYERS, FastH3Lora,
-    FastH3SigmaSchedule, MODALITY_COUNT, PackedT2avLayout, QWEN_MAX_TOKENS, Qwen3VlTextEncoder,
-    TextEmbedding, TextEncoderPolicy, VIDEO_VAE_TILE_OVERLAP_MIN, VideoEffectiveParams,
-    VideoFactory, VideoGenerationParams, VideoPipeline, VideoRouterState, VideoVaePrecision,
-    align_frame_count, apply_tail_fade_out, audio_latent_frames, audio_latent_frames_for_fps,
-    build_fasth3_graph_spec, build_video_router, effective_vsa_sparsity, euler_velocity_step,
-    fold_block_modulation_host, fold_post_quant_into_proj_in, map_lora_module, pack_audio,
-    patchify_video, plan_video_vae_tiles, reorder_native_qkv_to_packed,
-    run_audio_bigvgan_stage_gpu, run_dit_fused_kernels_probe_gpu,
-    run_online_multi_lora_nax_probe_gpu, run_text_encoder_gqa_layer_gpu,
-    run_video_vae_fused_attn_gpu, sample_joint_initial_latents, swap_swiglu_halves, unpack_audio,
-    unpatchify_video,
+    ADALN_SLOTS, DEFAULT_VSA_MIN_TOKENS, DefaultLoraCache, DitComputePrecision, DitModelConfig,
+    DitReloadKey, DitResidencyPolicy, FASTH3_AUDIO_HOP_LENGTH, FASTH3_AUDIO_SAMPLE_RATE,
+    FASTH3_DEFAULT_FPS, FASTH3_DIT_LAYERS, FASTH3_MAX_VSA_TILES, FASTH3_REFINER_LAYERS,
+    FASTH3_TEXT_ENC_LAYERS, FastH3Lora, FastH3SigmaSchedule, MODALITY_COUNT, PackedT2avLayout,
+    QWEN_MAX_TOKENS, Qwen3VlTextEncoder, TextEmbedding, TextEncoderPolicy,
+    VIDEO_VAE_TILE_OVERLAP_MIN, VideoEffectiveParams, VideoFactory, VideoGenerationParams,
+    VideoPipeline, VideoRouterState, VideoVaePrecision, align_frame_count, apply_tail_fade_out,
+    audio_latent_frames, audio_latent_frames_for_fps, build_fasth3_graph_spec, build_video_router,
+    effective_vsa_sparsity, euler_velocity_step, fold_block_modulation_host,
+    fold_post_quant_into_proj_in, map_lora_module, pack_audio, patchify_video,
+    plan_video_vae_tiles, reorder_native_qkv_to_packed, run_audio_bigvgan_stage_gpu,
+    run_dit_fused_kernels_probe_gpu, run_online_multi_lora_nax_probe_gpu,
+    run_text_encoder_gqa_layer_gpu, run_video_vae_fused_attn_gpu, sample_joint_initial_latents,
+    swap_swiglu_halves, unpack_audio, unpatchify_video,
 };
 use serde_json::{Value, json};
 use tower::ServiceExt;
@@ -2338,5 +2338,303 @@ fn test_rope_256_spatial_scale_vsa_fallback_and_gpu_bt709_mp4() {
         info.color_primaries,
         info.transfer_function,
         info.ycbcr_matrix
+    );
+}
+
+// ============================================================================
+// Round-2 Audit Fatal Fix Regression Tests (Video)
+// ============================================================================
+
+/// Regression test for R2-8: Non-default low FPS (e.g. `1 fps x 2800 frames`) explodes audio
+/// latent length (`112,000` frames -> ~91.5 GiB AudioVAE scratch + massive DiT/VSA scratch) and
+/// MUST be caught by BOTH `VideoFactory` budget estimation and HTTP `POST /v1/videos/generations`
+/// under a 44 GiB RAM cap — even at minimal `64x64` video spatial dimensions!
+#[tokio::test]
+async fn test_r2_non_default_fps_1fps_2800f_rejected_by_budget_and_http() {
+    let hw_128_nax = HardwareProfile {
+        chip_name: "Apple M5 Max".to_string(),
+        total_ram_bytes: 128 * GIB,
+        metal_wired_limit_bytes: (107.5 * GIB as f64) as u64,
+        has_metal4_nax: true,
+    };
+    let (plan_128, std_budget) = VideoFactory::plan_and_budget(
+        &json!({ "width": 768, "height": 448, "num_frames": 49, "steps": 4, "fps": 24 }),
+        &hw_128_nax,
+    )
+    .expect("std 24fps budget");
+    assert!(std_budget.hard_ram_cap_bytes <= 44 * GIB);
+
+    // 1. Direct budget check: 1 fps x 2800 frames at TINY 64x64 canvas must STILL blow past 44 GiB!
+    let tiny_1fps_budget =
+        VideoFactory::estimate_request_budget_for_fps(plan_128, 64, 64, 2800, 4, 1);
+    assert!(
+        tiny_1fps_budget.hard_ram_cap_bytes > 44 * GIB,
+        "64x64 2800f @ 1fps must exceed 44 GiB RAM budget (AudioVAE + DiT audio tokens), got {:.2} GiB",
+        tiny_1fps_budget.hard_ram_cap_bytes as f64 / GIB as f64
+    );
+    assert!(
+        tiny_1fps_budget.metal_wired_bytes > 44 * GIB,
+        "64x64 2800f @ 1fps must exceed 44 GiB Metal wired budget, got {:.2} GiB",
+        tiny_1fps_budget.metal_wired_bytes as f64 / GIB as f64
+    );
+
+    // Startup `plan_and_budget` must also respect explicit `fps: 1`.
+    let (_, startup_1fps_budget) = VideoFactory::plan_and_budget(
+        &json!({ "width": 64, "height": 64, "num_frames": 2800, "steps": 4, "fps": 1 }),
+        &hw_128_nax,
+    )
+    .expect("startup 1fps budget");
+    assert!(startup_1fps_budget.hard_ram_cap_bytes > 44 * GIB);
+
+    // 768x448 2800f @ 1fps also exceeds the 4096 VSA tile hardware limit.
+    let tiles_1fps = VideoFactory::estimate_vsa_tiles(768, 448, 2800, 1);
+    assert!(
+        tiles_1fps > FASTH3_MAX_VSA_TILES as u64,
+        "expected > 4096 VSA tiles for 768x448x2800 @ 1fps, got {tiles_1fps}"
+    );
+
+    // 2. HTTP endpoint enforcement under a 44 GiB RAM / 44 GiB wired cap.
+    let entry = sample_t2av_entry(false, false);
+    let (graph_spec, _nodes) = build_fasth3_graph_spec(&entry.id, &DitModelConfig::default());
+    let base = Arc::new(WorkerServerState::new(
+        entry,
+        Arc::new(TraceRegistry::new(graph_spec)),
+    ));
+    let defaults = VideoEffectiveParams::from_json(&json!({}), &hw_128_nax);
+    let router = build_video_router(Arc::new(
+        VideoRouterState::without_pipeline(base, defaults).with_budget_caps(
+            plan_128,
+            44 * GIB,
+            44 * GIB,
+        ),
+    ));
+
+    for (w, h) in [(64u32, 64u32), (768u32, 448u32)] {
+        let req_body = json!({
+            "prompt": "ocean waves at 1 fps",
+            "width": w,
+            "height": h,
+            "num_frames": 2800,
+            "steps": 4,
+            "fps": 1,
+        });
+        let resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/videos/generations")
+                    .header("content-type", "application/json")
+                    .body(Body::from(req_body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::BAD_REQUEST,
+            "{w}x{h} 2800f @ 1fps must be rejected with HTTP 400"
+        );
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            body["error"]["code"].as_str(),
+            Some("memory_budget_exceeded"),
+            "expected memory_budget_exceeded, got {body}"
+        );
+    }
+}
+
+/// Regression test for R2-10: When a live `MetalContext` lacks NAX (`actual_has_nax == false`)
+/// after initial probe/admission assumed NAX quantization, `VideoFactory::resolve_plan_for_context`
+/// MUST recompute the exact FP16 fallback plan & budget and reject loading whenever it exceeds
+/// RAM / Metal wired caps — never silently loading 39.5 GiB FP16 DiT!
+#[test]
+fn test_r2_nax_unavailable_rejects_silent_fp16_over_budget() {
+    let std_params = json!({
+        "width": 768,
+        "height": 448,
+        "num_frames": 49,
+        "steps": 4,
+        "fps": 24,
+    });
+
+    // Case 1: 64 GiB Mac admitted on NAX INT8 budget (37.6 GiB RAM / 31.6 GiB wired) with 40 GiB cap;
+    // when NAX fails at runtime (`actual_has_nax = false`), FP16 Resident (~49.3 GiB) MUST be rejected!
+    let hw_64_nax = HardwareProfile {
+        chip_name: "Apple M4 Max".to_string(),
+        total_ram_bytes: 64 * GIB,
+        metal_wired_limit_bytes: 50 * GIB,
+        has_metal4_nax: true,
+    };
+    let (nax_plan_64, nax_budget_64) =
+        VideoFactory::resolve_plan_for_context(&std_params, &hw_64_nax, true, Some(40 * GIB), Some(36 * GIB))
+            .expect("NAX INT8 fits 40 GiB cap on 64 GiB Mac");
+    assert_eq!(nax_plan_64.dit_precision, DitComputePrecision::Metal4NaxInt8);
+    assert!(nax_budget_64.hard_ram_cap_bytes <= 40 * GIB);
+
+    let err_64 = VideoFactory::resolve_plan_for_context(
+        &std_params,
+        &hw_64_nax,
+        false,
+        Some(40 * GIB),
+        Some(36 * GIB),
+    )
+    .expect_err("NAX unavailable fallback to 49 GiB FP16 MUST be rejected under 40 GiB cap");
+    assert!(
+        err_64.to_string().contains("Metal 4 NAX unavailable"),
+        "unexpected error: {err_64}"
+    );
+
+    // Case 2: 128 GiB Mac with 44 GiB worker cap admitted on NAX INT8 (~37.6 GiB);
+    // fallback FP16 Resident (~54.3 GiB) MUST be rejected!
+    let hw_128_nax = HardwareProfile {
+        chip_name: "Apple M5 Max".to_string(),
+        total_ram_bytes: 128 * GIB,
+        metal_wired_limit_bytes: (107.5 * GIB as f64) as u64,
+        has_metal4_nax: true,
+    };
+    assert!(
+        VideoFactory::resolve_plan_for_context(
+            &std_params,
+            &hw_128_nax,
+            false,
+            Some(44 * GIB),
+            Some(44 * GIB),
+        )
+        .is_err(),
+        "NAX fallback on 128 GiB with 44 GiB cap must reject ~54 GiB FP16 Resident"
+    );
+
+    // Case 3: 36 GiB Mac where NAX planned `Staged` INT8 (~23.6 GiB); when NAX is unavailable,
+    // it MUST NOT keep `Staged` (which would load 39.5 GiB FP16!) — it recomputes to
+    // `MpsFp16 + AdaptiveBlockStream` (~20 GiB) when cap allows, and rejects under a tighter cap.
+    let hw_36_nax = HardwareProfile {
+        chip_name: "Apple M4 Pro".to_string(),
+        total_ram_bytes: 36 * GIB,
+        metal_wired_limit_bytes: 27 * GIB,
+        has_metal4_nax: true,
+    };
+    let (fb_plan_36, fb_budget_36) = VideoFactory::resolve_plan_for_context(
+        &std_params,
+        &hw_36_nax,
+        false,
+        Some(24 * GIB),
+        Some(22 * GIB),
+    )
+    .expect("36 GiB fallback AdaptiveBlockStream fits 24 GiB cap");
+    assert_eq!(fb_plan_36.dit_precision, DitComputePrecision::MpsFp16);
+    assert!(
+        matches!(
+            fb_plan_36.dit_residency,
+            DitResidencyPolicy::AdaptiveBlockStream { .. }
+        ),
+        "36 GiB NAX fallback must downgrade residency to AdaptiveBlockStream, got {:?}",
+        fb_plan_36.dit_residency
+    );
+    assert!(fb_budget_36.hard_ram_cap_bytes <= 24 * GIB);
+
+    assert!(
+        VideoFactory::resolve_plan_for_context(
+            &std_params,
+            &hw_36_nax,
+            false,
+            Some(16 * GIB),
+            Some(15 * GIB),
+        )
+        .is_err(),
+        "36 GiB NAX fallback must be rejected when fallback exceeds 16 GiB cap"
+    );
+}
+
+/// Regression test for R2-11: Updating the startup default LoRA file on disk and then changing
+/// `steps` (triggering `DitReloadKey::needs_base_weight_reload`) MUST reload fresh V2 weights from
+/// disk rather than silently reusing the stale startup LoRA while recording the new timestamp.
+#[test]
+fn test_r2_default_lora_updated_on_disk_with_steps_change_never_reuses_stale_weights() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let lora_path = tmp.path().join("default_style.safetensors");
+
+    let write_lora = |path: &std::path::Path, rank: usize, a_val: f32, b_val: f32| {
+        let a = vec![a_val; rank * 8];
+        let b = vec![b_val; 8 * rank];
+        write_f32_safetensors(
+            path,
+            &[
+                ("blocks.0.attn.to_q.lora_A.weight", &[rank, 8], &a),
+                ("blocks.0.attn.to_q.lora_B.weight", &[8, rank], &b),
+            ],
+        );
+    };
+
+    let target_key = "transformer_blocks.0.attn.to_q.weight";
+
+    // 1. Startup loads default LoRA V1 (rank 2, B=2.0) at steps=4.
+    write_lora(&lora_path, 2, 1.0, 2.0);
+    let cache = DefaultLoraCache::load_default(Some(&lora_path), 1.0).expect("load V1 default");
+    let (init_lora_opt, init_stamp) = cache.initial_lora();
+    let init_lora = init_lora_opt.expect("startup default lora loaded");
+    assert!((init_lora.entries[target_key][0].lora_b[0] - 2.0).abs() < 1e-6);
+    let key_step4 = DitReloadKey::new(4, Some(lora_path.clone()), 1.0);
+
+    // 2. Update the default LoRA file on disk to V2 (rank 4, B=7.0).
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    write_lora(&lora_path, 4, 3.0, 7.0);
+
+    // 3. Request changes `steps = 8` with `req_lora_path = None` (uses default LoRA) -> base DiT reload!
+    let key_step8 = DitReloadKey::new(8, Some(lora_path.clone()), 1.0);
+    assert!(DitReloadKey::needs_base_weight_reload(
+        Some(&key_step4),
+        &key_step8
+    ));
+    let resolved_v2 = cache
+        .resolve_for_request(None, 1.0, Some(&key_step4), init_stamp, Some(&init_lora))
+        .expect("resolve updated V2 on steps change");
+    assert!(
+        resolved_v2.reloaded_from_disk,
+        "base reload after disk LoRA update MUST reload from disk instead of reusing stale startup LoRA"
+    );
+    assert_ne!(resolved_v2.loaded_stamp, init_stamp);
+    let lora_v2 = resolved_v2.lora.expect("V2 lora");
+    assert_eq!(lora_v2.entries[target_key][0].rank, 4);
+    assert!(
+        (lora_v2.entries[target_key][0].lora_b[0] - 7.0).abs() < 1e-6,
+        "must load fresh V2 weights (7.0), got {}",
+        lora_v2.entries[target_key][0].lora_b[0]
+    );
+
+    // 4. Subsequent request at `steps = 8` (unchanged file) must cleanly hit cache (0 disk reload).
+    let resolved_v2_hit = cache
+        .resolve_for_request(
+            None,
+            1.0,
+            Some(&key_step8),
+            resolved_v2.loaded_stamp,
+            Some(&lora_v2),
+        )
+        .expect("cached V2 hit");
+    assert!(!resolved_v2_hit.reloaded_from_disk);
+    assert!(
+        (resolved_v2_hit.lora.unwrap().entries[target_key][0].lora_b[0] - 7.0).abs() < 1e-6
+    );
+
+    // 5. Overwrite same-length file on disk with V3 (rank 4, B=11.0) at same steps=8 -> must reload V3!
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    write_lora(&lora_path, 4, 5.0, 11.0);
+    let resolved_v3 = cache
+        .resolve_for_request(
+            None,
+            1.0,
+            Some(&key_step8),
+            resolved_v2.loaded_stamp,
+            Some(&lora_v2),
+        )
+        .expect("resolve V3 after same-length disk overwrite");
+    assert!(resolved_v3.reloaded_from_disk);
+    let lora_v3 = resolved_v3.lora.expect("V3 lora");
+    assert!(
+        (lora_v3.entries[target_key][0].lora_b[0] - 11.0).abs() < 1e-6,
+        "must reload V3 weights (11.0), got {}",
+        lora_v3.entries[target_key][0].lora_b[0]
     );
 }

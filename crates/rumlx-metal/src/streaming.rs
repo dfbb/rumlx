@@ -388,17 +388,24 @@ struct SlotSnapshot {
 }
 
 /// Lightweight scheduler state per ring slot (protected by `Mutex<StreamerState>`).
-/// Never holds the `MetalBuffer` itself, so background IO never blocks on consumer GPU work!
+/// Never holds the `MetalBuffer` itself during consumer GPU work, so background IO never blocks
+/// on consumer GPU execution!
 struct SlotMeta {
     buffer: Arc<MetalBuffer>,
     loaded_block: Option<usize>,
     snapshot: Option<Arc<SlotSnapshot>>,
-    in_use: bool,
+    /// Number of live [`StreamedBlockGuard`] leases referencing this slot (including async GPU
+    /// completion callbacks scheduled via [`StreamedBlockGuard::release_after_stream`]).
+    /// Background IO MUST NOT evict or mark volatile any slot with `active_leases > 0`.
+    active_leases: usize,
     loading: bool,
-    /// `false` once a block is queued/loaded into this slot until a consumer acquires and drops
-    /// its [`StreamedBlockGuard`]; `true` once empty or already consumed. Background IO MUST NOT
-    /// evict a slot where `loaded_block.is_some() && !consumed`.
+    /// `false` once a block is queued/loaded into this slot until all active consumer leases drop;
+    /// `true` once empty or already consumed. Background IO MUST NOT evict a slot where
+    /// `loaded_block.is_some() && !consumed`.
     consumed: bool,
+    /// `true` once `mark_idle_slots_volatile` transitioned this slot to `PurgeableState::Volatile`.
+    /// Any reuse MUST restore `PurgeableState::NonVolatile` and reallocate on `PurgeableState::Empty`.
+    volatile: bool,
     load_error: Option<String>,
 }
 
@@ -406,6 +413,7 @@ struct StreamerState {
     slots: Vec<SlotMeta>,
     pending_queue: VecDeque<usize>,
     shutdown: bool,
+    io_fatal_error: Option<String>,
 }
 
 #[derive(Clone)]
@@ -431,6 +439,24 @@ struct ReadBatch {
 
 impl ReadBatch {
     fn run_worker(&self) {
+        struct WorkerGuard<'a>(&'a ReadBatch);
+        impl Drop for WorkerGuard<'_> {
+            fn drop(&mut self) {
+                if std::thread::panicking() {
+                    let mut err = self.0.first_error.lock();
+                    if err.is_none() {
+                        *err = Some("pread worker thread panicked during block read".to_string());
+                    }
+                }
+                if self.0.remaining_workers.fetch_sub(1, Ordering::AcqRel) == 1 {
+                    let mut done = self.0.done_lock.lock();
+                    *done = true;
+                    self.0.done_cv.notify_all();
+                }
+            }
+        }
+        let _guard = WorkerGuard(self);
+
         loop {
             let idx = self.next_task.fetch_add(1, Ordering::Relaxed);
             if idx >= self.tasks.len() {
@@ -469,11 +495,6 @@ impl ReadBatch {
                 }
                 break;
             }
-        }
-        if self.remaining_workers.fetch_sub(1, Ordering::AcqRel) == 1 {
-            let mut done = self.done_lock.lock();
-            *done = true;
-            self.done_cv.notify_all();
         }
     }
 }
@@ -627,6 +648,7 @@ impl Drop for ParallelPreadPool {
 /// 8-thread concurrent `pread` pool streaming safetensors blocks directly into reusable
 /// `MetalBuffer`s with 100% IO/compute overlap.
 pub struct SsdBlockStreamer {
+    ctx: MetalContext,
     shared: Arc<(Mutex<StreamerState>, Condvar)>,
     blocks_loaded_total: Arc<AtomicU64>,
     worker: Option<JoinHandle<()>>,
@@ -691,7 +713,7 @@ impl SsdBlockStreamer {
         }
         let ring_slots = config.ring_slots.max(DEFAULT_RING_SLOTS);
         let io_threads = config.io_threads.clamp(1, 32);
-        let read_chunk_bytes = config.read_chunk_bytes.max(64 * 1024);
+        let read_chunk_bytes = config.read_chunk_bytes.max(4096);
 
         // Precompute maximum aligned slot size across all blocks.
         let mut max_slot_bytes = 4096usize;
@@ -718,9 +740,10 @@ impl SsdBlockStreamer {
                 buffer,
                 loaded_block: None,
                 snapshot: None,
-                in_use: false,
+                active_leases: 0,
                 loading: false,
                 consumed: true,
+                volatile: false,
                 load_error: None,
             });
         }
@@ -731,6 +754,7 @@ impl SsdBlockStreamer {
                 slots,
                 pending_queue: VecDeque::new(),
                 shutdown: false,
+                io_fatal_error: None,
             }),
             Condvar::new(),
         ));
@@ -739,23 +763,53 @@ impl SsdBlockStreamer {
 
         let shared_bg = Arc::clone(&shared);
         let loaded_bg = Arc::clone(&blocks_loaded_total);
+        let ctx_bg = ctx.clone();
         let block_loras = config.block_loras;
         let worker = thread::Builder::new()
             .name("rumlx-ssd-streamer".to_string())
             .spawn(move || {
-                Self::io_loop(
-                    shared_bg,
-                    loaded_bg,
-                    index,
-                    blocks,
-                    block_loras,
-                    pread_pool,
-                    read_chunk_bytes,
-                );
+                let shared_panic = Arc::clone(&shared_bg);
+                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                    Self::io_loop(
+                        ctx_bg,
+                        shared_bg,
+                        loaded_bg,
+                        index,
+                        blocks,
+                        block_loras,
+                        pread_pool,
+                        read_chunk_bytes,
+                        max_slot_bytes,
+                    );
+                }));
+                if let Err(payload) = res {
+                    let msg = if let Some(s) = payload.downcast_ref::<&str>() {
+                        (*s).to_string()
+                    } else if let Some(s) = payload.downcast_ref::<String>() {
+                        s.clone()
+                    } else {
+                        "unknown panic in SsdBlockStreamer IO thread".to_string()
+                    };
+                    let (lock, cv) = &*shared_panic;
+                    let mut st = lock.lock();
+                    st.io_fatal_error =
+                        Some(format!("SsdBlockStreamer IO thread panicked: {msg}"));
+                    for slot in &mut st.slots {
+                        if slot.loading {
+                            slot.loading = false;
+                            slot.load_error = Some(format!(
+                                "SsdBlockStreamer IO thread panicked during load: {msg}"
+                            ));
+                        }
+                    }
+                    st.shutdown = true;
+                    cv.notify_all();
+                }
             })
             .map_err(|e| MetalError::Streaming(format!("failed to spawn IO thread: {e}")))?;
 
         Ok(Self {
+            ctx: ctx.clone(),
             shared,
             blocks_loaded_total,
             worker: Some(worker),
@@ -790,12 +844,41 @@ impl SsdBlockStreamer {
     /// Marks idle consumed ring slots as `MTLPurgeableStateVolatile` when streaming is paused.
     pub fn mark_idle_slots_volatile(&self) {
         let (lock, _) = &*self.shared;
-        let st = lock.lock();
-        for slot in &st.slots {
-            if !slot.in_use && !slot.loading && slot.consumed {
-                slot.buffer.set_purgeable_state(PurgeableState::Volatile);
+        let mut st = lock.lock();
+        for slot in &mut st.slots {
+            if slot.active_leases == 0 && !slot.loading && slot.consumed {
+                let prev = slot.buffer.set_purgeable_state(PurgeableState::Volatile);
+                slot.volatile = true;
+                if prev == PurgeableState::Empty {
+                    slot.loaded_block = None;
+                    slot.snapshot = None;
+                }
             }
         }
+    }
+
+    /// Restores an idle slot (`active_leases == 0 && !loading`) to `NonVolatile` before reuse.
+    /// Returns `Ok(true)` if the backing pages are still intact, or `Ok(false)` if the OS had
+    /// purged the buffer (`PurgeableState::Empty`), in which case `slot.buffer` has been replaced
+    /// with a fresh allocation and cached metadata cleared so the caller re-queues SSD `pread`.
+    fn restore_slot_non_volatile(
+        ctx: &MetalContext,
+        max_slot_bytes: usize,
+        slot: &mut SlotMeta,
+    ) -> Result<bool, MetalError> {
+        if slot.volatile || slot.active_leases == 0 {
+            let prev = slot.buffer.set_purgeable_state(PurgeableState::NonVolatile);
+            slot.volatile = false;
+            if prev == PurgeableState::Empty {
+                slot.buffer = Arc::new(ctx.alloc_shared_uninit(max_slot_bytes)?);
+                slot.loaded_block = None;
+                slot.snapshot = None;
+                slot.consumed = true;
+                slot.load_error = None;
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// Enqueues asynchronous background disk prefetch for `block_idx` into a free ring slot.
@@ -808,16 +891,27 @@ impl SsdBlockStreamer {
         }
         let (lock, cv) = &*self.shared;
         let mut st = lock.lock();
-        if let Some(slot) = st
+        if let Some(ref fatal) = st.io_fatal_error {
+            return Err(MetalError::Streaming(fatal.clone()));
+        }
+        if let Some(slot_idx) = st
             .slots
-            .iter_mut()
-            .find(|s| s.loaded_block == Some(block_idx) && s.load_error.is_none())
+            .iter()
+            .position(|s| s.loaded_block == Some(block_idx) && s.load_error.is_none())
+            && (st.slots[slot_idx].loading
+                || Self::restore_slot_non_volatile(
+                    &self.ctx,
+                    self.slot_capacity_bytes,
+                    &mut st.slots[slot_idx],
+                )?)
         {
-            // Pin already-resident slot as pending consumption so background IO does not evict it
-            // before `acquire(block_idx)` claims it.
-            slot.consumed = false;
+            // Pin already-resident (and verified NonVolatile) slot as pending consumption so
+            // background IO does not evict it before `acquire(block_idx)` claims it.
+            st.slots[slot_idx].consumed = false;
             return Ok(());
         }
+        // If backing pages were purged (`Empty`), `restore_slot_non_volatile` replaced the slot
+        // buffer and cleared metadata; fall through to re-queue SSD read.
         if !st.pending_queue.contains(&block_idx) {
             st.pending_queue.push_back(block_idx);
             cv.notify_all();
@@ -850,6 +944,15 @@ impl SsdBlockStreamer {
                     cv.notify_all();
                     return Err(MetalError::Streaming(err));
                 }
+                if !Self::restore_slot_non_volatile(
+                    &self.ctx,
+                    self.slot_capacity_bytes,
+                    &mut st.slots[slot_idx],
+                )? {
+                    // Backing pages were reclaimed by macOS (`Empty`) and reallocated; loop back
+                    // to enqueue and reload `block_idx` cleanly from SSD.
+                    continue;
+                }
                 let buffer = Arc::clone(&st.slots[slot_idx].buffer);
                 let snapshot = Arc::clone(
                     st.slots[slot_idx]
@@ -857,7 +960,8 @@ impl SsdBlockStreamer {
                         .as_ref()
                         .expect("loaded slot must have snapshot"),
                 );
-                st.slots[slot_idx].in_use = true;
+                st.slots[slot_idx].active_leases += 1;
+                st.slots[slot_idx].consumed = false;
                 return Ok(StreamedBlockGuard {
                     shared: Arc::clone(&self.shared),
                     buffer,
@@ -865,6 +969,9 @@ impl SsdBlockStreamer {
                     slot_idx,
                     block_index: block_idx,
                 });
+            }
+            if let Some(ref fatal) = st.io_fatal_error {
+                return Err(MetalError::Streaming(fatal.clone()));
             }
             if st.shutdown {
                 return Err(MetalError::Streaming(
@@ -888,11 +995,10 @@ impl SsdBlockStreamer {
 
                 // Deadlock safeguard if a caller prefetched `ring_slots` other blocks, abandoned
                 // them without acquiring, and then requested a different `block_idx`: if no slot
-                // is free/consumed/loading/in_use, explicitly release the oldest unconsumed slot.
-                let any_available_or_active = st
-                    .slots
-                    .iter()
-                    .any(|s| s.in_use || s.loading || s.loaded_block.is_none() || s.consumed);
+                // is free/consumed/loading/leased, explicitly release the oldest unconsumed slot.
+                let any_available_or_active = st.slots.iter().any(|s| {
+                    s.active_leases > 0 || s.loading || s.loaded_block.is_none() || s.consumed
+                });
                 if !any_available_or_active
                     && let Some((evict_idx, _)) = st
                         .slots
@@ -909,7 +1015,9 @@ impl SsdBlockStreamer {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn io_loop(
+        ctx: MetalContext,
         shared: Arc<(Mutex<StreamerState>, Condvar)>,
         blocks_loaded_total: Arc<AtomicU64>,
         index: Arc<SafetensorsIndex>,
@@ -917,6 +1025,7 @@ impl SsdBlockStreamer {
         block_loras: HashMap<usize, Vec<LoraTensorPatch>>,
         pread_pool: ParallelPreadPool,
         read_chunk_bytes: usize,
+        max_slot_bytes: usize,
     ) {
         let (lock, cv) = &*shared;
         loop {
@@ -927,17 +1036,19 @@ impl SsdBlockStreamer {
                         return;
                     }
                     // Look for an empty slot first, otherwise evict ONLY an already-consumed slot
-                    // (never an unconsumed `loaded && !consumed` slot), preferring the consumed
-                    // slot with the smallest `loaded_block` index.
+                    // with zero active leases (never an unconsumed `loaded && !consumed` slot),
+                    // preferring the consumed slot with the smallest `loaded_block` index.
                     let free_slot = st
                         .slots
                         .iter()
-                        .position(|s| !s.in_use && !s.loading && s.loaded_block.is_none())
+                        .position(|s| {
+                            s.active_leases == 0 && !s.loading && s.loaded_block.is_none()
+                        })
                         .or_else(|| {
                             st.slots
                                 .iter()
                                 .enumerate()
-                                .filter(|(_, s)| !s.in_use && !s.loading && s.consumed)
+                                .filter(|(_, s)| s.active_leases == 0 && !s.loading && s.consumed)
                                 .min_by_key(|(_, s)| s.loaded_block.unwrap_or(0))
                                 .map(|(idx, _)| idx)
                         });
@@ -945,18 +1056,45 @@ impl SsdBlockStreamer {
                         (free_slot, st.pending_queue.front().copied())
                     {
                         st.pending_queue.pop_front();
-                        // Skip if another slot already has this block cleanly loaded/loading.
-                        if let Some(existing) = st
+                        // Skip if another slot already has this block cleanly loaded/loading and
+                        // still backed by non-empty pages.
+                        if let Some(existing_idx) = st
                             .slots
-                            .iter_mut()
-                            .find(|s| s.loaded_block == Some(blk_i) && s.load_error.is_none())
+                            .iter()
+                            .position(|s| s.loaded_block == Some(blk_i) && s.load_error.is_none())
                         {
-                            existing.consumed = false;
-                            continue;
+                            if st.slots[existing_idx].loading {
+                                st.slots[existing_idx].consumed = false;
+                                continue;
+                            }
+                            match Self::restore_slot_non_volatile(
+                                &ctx,
+                                max_slot_bytes,
+                                &mut st.slots[existing_idx],
+                            ) {
+                                Ok(true) => {
+                                    st.slots[existing_idx].consumed = false;
+                                    continue;
+                                }
+                                Ok(false) => {
+                                    // Existing slot was purged (`Empty`) and cleared; proceed to
+                                    // reload `blk_i` from SSD into `slot_i`.
+                                }
+                                Err(e) => {
+                                    st.slots[existing_idx].loaded_block = Some(blk_i);
+                                    st.slots[existing_idx].snapshot = None;
+                                    st.slots[existing_idx].load_error = Some(e.to_string());
+                                    st.slots[existing_idx].loading = false;
+                                    st.slots[existing_idx].consumed = false;
+                                    cv.notify_all();
+                                    continue;
+                                }
+                            }
                         }
                         st.slots[slot_i].loaded_block = Some(blk_i);
                         st.slots[slot_i].loading = true;
                         st.slots[slot_i].consumed = false;
+                        st.slots[slot_i].volatile = false;
                         st.slots[slot_i].load_error = None;
                         st.slots[slot_i].snapshot = None;
                         let buf_arc = Arc::clone(&st.slots[slot_i].buffer);
@@ -968,29 +1106,51 @@ impl SsdBlockStreamer {
 
             // Lock is completely released here: 8-thread parallel `pread` runs concurrently with
             // GPU command encoding and execution on other slots!
-            buf_arc.set_purgeable_state(PurgeableState::NonVolatile);
+            let mut load_err: Option<String> = None;
+            let mut replaced_buf: Option<Arc<MetalBuffer>> = None;
+            let active_buf = if buf_arc.set_purgeable_state(PurgeableState::NonVolatile)
+                == PurgeableState::Empty
+            {
+                match ctx.alloc_shared_uninit(max_slot_bytes) {
+                    Ok(fresh) => {
+                        let arc = Arc::new(fresh);
+                        replaced_buf = Some(Arc::clone(&arc));
+                        arc
+                    }
+                    Err(e) => {
+                        load_err = Some(format!(
+                            "failed to reallocate purged MetalBuffer for block {block_idx}: {e}"
+                        ));
+                        buf_arc
+                    }
+                }
+            } else {
+                buf_arc
+            };
+
             let spec = &blocks[block_idx];
             let mut tensors = Vec::with_capacity(spec.tensor_names.len());
             let mut tensor_map = HashMap::with_capacity(spec.tensor_names.len());
             let mut read_tasks = Vec::with_capacity(spec.tensor_names.len() * 2);
-            let mut load_err: Option<String> = None;
 
             // Sort tensors by `(shard_idx, file_offset)` for sequential NVMe/APFS disk reads.
             let mut ordered_entries: Vec<&SafetensorsEntry> =
                 Vec::with_capacity(spec.tensor_names.len());
-            for name in &spec.tensor_names {
-                match index.get(name) {
-                    Some(entry) => ordered_entries.push(entry),
-                    None => {
-                        load_err = Some(format!("missing tensor '{name}' in safetensors index"));
-                        break;
+            if load_err.is_none() {
+                for name in &spec.tensor_names {
+                    match index.get(name) {
+                        Some(entry) => ordered_entries.push(entry),
+                        None => {
+                            load_err = Some(format!("missing tensor '{name}' in safetensors index"));
+                            break;
+                        }
                     }
                 }
+                ordered_entries.sort_by_key(|e| (e.shard_idx, e.file_offset));
             }
-            ordered_entries.sort_by_key(|e| (e.shard_idx, e.file_offset));
 
             if load_err.is_none() {
-                match buf_arc.shared_mut_ptr_raw() {
+                match active_buf.shared_mut_ptr_raw() {
                     Ok((dst_ptr, dst_cap)) => {
                         let mut offset = 0usize;
                         let mut total_bytes = 0usize;
@@ -1018,13 +1178,15 @@ impl SsdBlockStreamer {
                         }
 
                         if load_err.is_none() {
-                            // Choose chunk size so large blocks always fan out across all 8 threads
-                            // (e.g., 16 MiB cap, or smaller when a block has few large tensors).
+                            // Choose chunk size so large blocks always fan out across all IO threads
+                            // while guaranteeing `min_chunk <= max_chunk` even when `read_chunk_bytes < 256 KiB`.
+                            let min_chunk = (256 * 1024).min(read_chunk_bytes).max(4096);
+                            let max_chunk = read_chunk_bytes.max(min_chunk);
                             let adaptive_chunk = if total_bytes >= 512 * 1024 {
                                 (total_bytes / (pread_pool.num_threads * 2))
-                                    .clamp(256 * 1024, read_chunk_bytes)
+                                    .clamp(min_chunk, max_chunk)
                             } else {
-                                read_chunk_bytes
+                                max_chunk
                             };
 
                             for (view, entry) in tensors.iter().zip(ordered_entries.iter()) {
@@ -1065,6 +1227,10 @@ impl SsdBlockStreamer {
             blocks_loaded_total.fetch_add(1, Ordering::Release);
 
             let mut st = lock.lock();
+            if let Some(fresh_buf) = replaced_buf {
+                st.slots[slot_idx].buffer = fresh_buf;
+            }
+            st.slots[slot_idx].volatile = false;
             st.slots[slot_idx].snapshot = Some(snapshot);
             st.slots[slot_idx].load_error = load_err;
             st.slots[slot_idx].loading = false;
@@ -1179,8 +1345,156 @@ impl Drop for StreamedBlockGuard {
     fn drop(&mut self) {
         let (lock, cv) = &*self.shared;
         let mut st = lock.lock();
-        st.slots[self.slot_idx].in_use = false;
-        st.slots[self.slot_idx].consumed = true;
-        cv.notify_all();
+        let slot = &mut st.slots[self.slot_idx];
+        slot.active_leases = slot.active_leases.saturating_sub(1);
+        if slot.active_leases == 0 {
+            slot.consumed = true;
+            cv.notify_all();
+        }
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+
+    fn write_test_safetensors(path: &Path, tensors: &[(&str, Vec<u8>)]) {
+        let mut header = serde_json::Map::new();
+        let mut offset = 0usize;
+        let mut body = Vec::new();
+        for (name, bytes) in tensors {
+            let end = offset + bytes.len();
+            header.insert(
+                (*name).to_string(),
+                serde_json::json!({
+                    "dtype": "U8",
+                    "shape": [bytes.len()],
+                    "data_offsets": [offset, end],
+                }),
+            );
+            body.extend_from_slice(bytes);
+            offset = end;
+        }
+        let header_bytes = serde_json::to_vec(&serde_json::Value::Object(header)).unwrap();
+        let mut file_bytes = Vec::with_capacity(8 + header_bytes.len() + body.len());
+        file_bytes.extend_from_slice(&(header_bytes.len() as u64).to_le_bytes());
+        file_bytes.extend_from_slice(&header_bytes);
+        file_bytes.extend_from_slice(&body);
+        std::fs::write(path, file_bytes).unwrap();
+    }
+
+    #[test]
+    fn test_ssd_streamer_volatile_restore_and_empty_reallocation() {
+        let ctx = MetalContext::new().expect("MetalContext::new");
+        let tmp = tempfile::tempdir().expect("tempdir");
+
+        let mut expected = Vec::new();
+        let mut tensors = Vec::new();
+        for blk in 0..4usize {
+            let payload: Vec<u8> = (0..16384usize)
+                .map(|i| ((blk * 53 + i * 7 + 11) % 251) as u8)
+                .collect();
+            tensors.push((format!("blk.{blk}.w"), payload.clone()));
+            expected.push(payload);
+        }
+        let refs: Vec<(&str, Vec<u8>)> = tensors
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.clone()))
+            .collect();
+        write_test_safetensors(&tmp.path().join("shard.safetensors"), &refs);
+
+        let index = Arc::new(SafetensorsIndex::open_dir(tmp.path()).expect("open_dir"));
+        let blocks: Vec<StreamBlockSpec> = (0..4)
+            .map(|b| StreamBlockSpec {
+                block_index: b,
+                tensor_names: vec![format!("blk.{b}.w")],
+            })
+            .collect();
+        let streamer = SsdBlockStreamer::new(&ctx, index, blocks, 3).expect("streamer");
+
+        // 1. Load block 0, release, mark idle slots volatile, then re-acquire: must restore NonVolatile.
+        let slot0_idx = {
+            let g = streamer.acquire(0).expect("acquire 0");
+            assert_eq!(g.copy_tensor_bytes("blk.0.w").unwrap(), expected[0]);
+            g.slot_index()
+        };
+        streamer.mark_idle_slots_volatile();
+        {
+            let st = streamer.shared.0.lock();
+            assert!(st.slots[slot0_idx].volatile);
+            assert_eq!(
+                st.slots[slot0_idx]
+                    .buffer
+                    .set_purgeable_state(PurgeableState::KeepCurrent),
+                PurgeableState::Volatile
+            );
+        }
+        {
+            let g = streamer.acquire(0).expect("re-acquire 0 after volatile");
+            assert_eq!(
+                g.buffer().set_purgeable_state(PurgeableState::KeepCurrent),
+                PurgeableState::NonVolatile,
+                "acquired slot must be restored to NonVolatile before GPU use"
+            );
+            assert_eq!(g.copy_tensor_bytes("blk.0.w").unwrap(), expected[0]);
+        }
+
+        // 2. Simulate macOS reclaiming a volatile slot (`Empty`) before re-acquiring SAME block 0.
+        streamer.mark_idle_slots_volatile();
+        let old_raw_ptr = {
+            let st = streamer.shared.0.lock();
+            let raw = st.slots[slot0_idx].buffer.raw_ptr() as usize;
+            st.slots[slot0_idx]
+                .buffer
+                .set_purgeable_state(PurgeableState::Empty);
+            raw
+        };
+        let loads_before = streamer.blocks_loaded_count();
+        {
+            let g = streamer
+                .acquire(0)
+                .expect("acquire 0 must recover from Empty");
+            assert_ne!(
+                g.buffer().raw_ptr() as usize,
+                old_raw_ptr,
+                "Empty slot buffer must be replaced with a fresh MetalBuffer allocation"
+            );
+            assert_eq!(
+                g.buffer().set_purgeable_state(PurgeableState::KeepCurrent),
+                PurgeableState::NonVolatile
+            );
+            assert_eq!(g.copy_tensor_bytes("blk.0.w").unwrap(), expected[0]);
+            assert!(
+                streamer.blocks_loaded_count() > loads_before,
+                "purged Empty block must be reloaded from SSD"
+            );
+        }
+
+        // 3. Simulate macOS reclaiming ALL idle slots (`Empty`) before `io_loop` loads a NEW block 3.
+        streamer.mark_idle_slots_volatile();
+        let old_ptrs: Vec<usize> = {
+            let st = streamer.shared.0.lock();
+            st.slots
+                .iter()
+                .map(|s| {
+                    s.buffer.set_purgeable_state(PurgeableState::Empty);
+                    s.buffer.raw_ptr() as usize
+                })
+                .collect()
+        };
+        {
+            let g3 = streamer
+                .acquire(3)
+                .expect("io_loop must reallocate Empty slot for new block 3");
+            assert!(
+                !old_ptrs.contains(&(g3.buffer().raw_ptr() as usize)),
+                "io_loop must replace Empty slot buffer with a fresh allocation"
+            );
+            assert_eq!(
+                g3.buffer().set_purgeable_state(PurgeableState::KeepCurrent),
+                PurgeableState::NonVolatile
+            );
+            assert_eq!(g3.copy_tensor_bytes("blk.3.w").unwrap(), expected[3]);
+        }
     }
 }

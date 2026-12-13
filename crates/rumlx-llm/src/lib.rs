@@ -33,7 +33,10 @@ pub use config::{
     per_token_kv_indexer_bytes, per_token_kv_indexer_bytes_for_config, plan_runtime_memory_caps,
     plan_runtime_memory_caps_for_config, should_quantize_kv_layer,
 };
-pub use qwen4::dflash::{DFlash2DraftModel, DFlashConfidenceSizer};
+pub use qwen4::dflash::{
+    CandidateSelector, DFlash2DraftModel, DFlashConfidenceSizer, DFlashSelectedPosition,
+    GroupedDynamicCausalConv,
+};
 pub use qwen4::hc::{GatedResidual, expand_streams, inject_residual};
 pub use qwen4::model::{
     AttentionBlock, BatchLayerCache, BatchQwen4Cache, DecoderLayer, DeltaNetLayerCache,

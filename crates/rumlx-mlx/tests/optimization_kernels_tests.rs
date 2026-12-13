@@ -14,9 +14,9 @@ use rumlx_mlx::{
     fused_snake1d, fused_swiglu, fused_topk_logprobs, gated_delta_recurrence_ops, gpu_sample,
     gpu_sample_with_density, init_embedded_mlx_runtime, ladder_capacity, make_one_expert_view,
     moe_weighted_sum_tiled, ops, peak_memory, qsa_indexer_score_topk,
-    recommended_safe_wired_limit, rht_rotate_forward, rht_rotate_inverse, rht_sign_vector,
-    router_gemv_topk, safe_clear_cache, safe_clear_cache_on, set_chunk_memory_limit,
-    set_compile_mode, sparse_gqa_attention, synchronize_default_gpu_stream,
+    quantized_kv_sparse_sdpa_with_visible, recommended_safe_wired_limit, rht_rotate_forward,
+    rht_rotate_inverse, rht_sign_vector, router_gemv_topk, safe_clear_cache, safe_clear_cache_on,
+    set_chunk_memory_limit, set_compile_mode, sparse_gqa_attention, synchronize_default_gpu_stream,
 };
 
 static MLX_OPT_TEST_LOCK: Mutex<()> = Mutex::new(());
@@ -1856,4 +1856,215 @@ fn test_kv_cache_suite_batch_rotating_static_prefix() {
     assert!(
         max_abs_diff(&kb.slice(&[0, 0, 8, 0], &[1, 2, 13, 16], &[1, 1, 1, 1]).unwrap(), &sk_b) < 1e-6
     );
+}
+
+#[test]
+fn test_r2_qsa_radix_zero_init_runtime_nmax_and_hc_barrier() {
+    let _guard = init_test_mlx();
+    let mut rng = DetRng::new(0xA11CE);
+
+    // 1. [Astra #01 + #08] QSA Radix Top-K:
+    //    - Unwritten trailing slots when K=512, R=4 (max_selected=2051, tail=0 -> last 3 slots)
+    //      MUST be zero-initialized (`0`), never uninitialized garbage / OOB.
+    //    - Varying `n_blocks` within the same `PER` bucket uses runtime `block_scores_shape[1]`
+    //      without `NMAX_VAL` template specialization and matches exact CPU reference scores!
+    let k_blocks = 512i32;
+    let r = 4i32;
+    let max_sel = k_blocks * r + (r - 1); // 2051
+    for &n_blocks in &[514i32, 515i32, 518i32, 600i32] {
+        let kv_len = n_blocks * r; // tail = 0 => count == 2048, trailing 3 slots unwritten
+        let q = rng.tensor(&[1, 4, 1, 64], -0.5, 0.5, Dtype::BFloat16);
+        let bk = rng.tensor(&[1, n_blocks, 64], -0.5, 0.5, Dtype::BFloat16);
+        let sel = qsa_indexer_score_topk(&q, &bk, &[kv_len - 1], r, k_blocks, kv_len).unwrap();
+        assert_eq!(sel.token_indices.shape(), vec![1, 1, max_sel]);
+        assert_eq!(sel.token_counts.shape(), vec![1, 1]);
+        eval(&[&sel.token_indices, &sel.token_counts, &sel.block_indices]).unwrap();
+
+        let cnt = sel.token_counts.to_vec_i32().unwrap()[0];
+        assert_eq!(cnt, k_blocks * r, "expected exact count=2048 for tail=0 (n_blocks={n_blocks})");
+        let toks = sel.token_indices.to_vec_i32().unwrap();
+        // Verify trailing 3 unwritten slots are strictly zero-initialized (`0`)
+        for (slot, &val) in toks.iter().enumerate().skip(cnt as usize) {
+            assert_eq!(
+                val, 0,
+                "unwritten Radix slot {slot} must be zero-initialized to 0 (got {val}, n_blocks={n_blocks})"
+            );
+        }
+        // Verify all indices are strictly in-bounds `[0..kv_len)`
+        for (slot, &val) in toks.iter().enumerate() {
+            assert!(
+                val >= 0 && val < kv_len,
+                "slot {slot} token index {val} out of bounds [0..{kv_len})"
+            );
+        }
+        // Verify valid prefix contains 512 distinct blocks in ascending order
+        let blks = sel.block_indices.to_vec_i32().unwrap();
+        assert_eq!(blks.len(), k_blocks as usize);
+        for w in blks.windows(2) {
+            assert!(w[0] < w[1], "selected block IDs must be strictly ascending: {w:?}");
+        }
+    }
+
+    // 2. [Astra #02] Fused HC quantized decode with `has_inject = true` (all 8 simdgroups hit
+    //    barrier uniformly with `if (rg == 0)` instead of divergent early return) across multiple rows!
+    for &(bits, gs, rows, dtype) in &[
+        (4i32, 32i32, 1i32, Dtype::BFloat16),
+        (6i32, 64i32, 9i32, Dtype::Float16),
+        (8i32, 64i32, 4i32, Dtype::BFloat16),
+    ] {
+        let (s, h, rank) = (4i32, 256i32, 64i32);
+        let hyper = rng.tensor(&[1, rows, s * h], -0.7, 0.7, dtype);
+        let norm_w = rng.tensor(&[s * h], -0.2, 0.2, dtype);
+        let down_raw = rng.tensor(&[rank, s * h], -0.2, 0.2, dtype);
+        let up_raw = rng.tensor(&[s * h, rank], -0.2, 0.2, dtype);
+        let inj_raw = rng.tensor(&[s, s * h], -0.2, 0.2, dtype);
+
+        let mk_q = |raw: &MlxArray| -> QuantizedLinear {
+            let (qw, qs, qb) = ops::quantize(raw, Some(gs), Some(bits), "affine").unwrap();
+            QuantizedLinear::from_parts(qw, qs, qb, None, gs, bits, QuantMode::Affine)
+        };
+        let down_q = mk_q(&down_raw);
+        let up_q = mk_q(&up_raw);
+        let inj_q = mk_q(&inj_raw);
+
+        let (_mixed, beta_opt, _updated_opt) = fused_hc_quantized_decode(
+            &hyper,
+            &norm_w,
+            &down_q,
+            &up_q,
+            Some(&inj_q),
+            1e-6,
+            true,
+            None,
+            None,
+        )
+        .unwrap()
+        .expect("fused_hc_quantized_decode must execute Metal path");
+        let inj_got = beta_opt.expect("inject_weights must be computed");
+        assert_eq!(inj_got.shape(), vec![1, rows, s]);
+
+        // Reference injection weights: `2 * sigmoid((normed @ inj_deq^T) / 4)`
+        let (normed_ref, _) =
+            fused_hc_grouped_norm_inject(&hyper, &norm_w, s, 1e-6, true, None, None).unwrap();
+        let inj_deq = inj_q.dequantize(Some(Dtype::Float32)).unwrap();
+        let inj_lin = normed_ref
+            .astype(Dtype::Float32)
+            .unwrap()
+            .matmul(&inj_deq.transpose().unwrap())
+            .unwrap()
+            .mul(&MlxArray::from_f32(0.25))
+            .unwrap();
+        let inj_ref = ops::sigmoid(&inj_lin)
+            .unwrap()
+            .mul(&MlxArray::from_f32(2.0))
+            .unwrap();
+        let diff = max_abs_diff(&inj_got, &inj_ref);
+        assert!(
+            diff < 2e-2,
+            "HC quantized decode inject mismatch (bits={bits}, rows={rows}, dtype={dtype:?}): diff={diff}"
+        );
+    }
+}
+
+#[test]
+fn test_r2_quantized_kv_sparse_sdpa_above_2048() {
+    let _guard = init_test_mlx();
+    let mut rng = DetRng::new(0x5A17);
+
+    // [Carbon #02] Direct-index 2-pass sparse quantized KV SDPA for `kv_len = 2560 > 2048`
+    // across Decode (`S=1`), MTP Verify (`S=9`), Chunked Prefill (`S=64`, and tiled `S=70`),
+    // for BOTH standard quantized KV and RHT-rotated asymmetric quantized KV!
+    let (b, hq, hkv, d) = (1i32, 8i32, 2i32, 128i32);
+    let scale = (d as f32).sqrt().recip();
+    let base_kv_len = 2560i32;
+
+    for use_rht in [false, true] {
+        let mut cache = if use_rht {
+            QuantizedKvCache::new_asymmetric(64, 4, 4).with_rht(0xC0FFEE)
+        } else {
+            QuantizedKvCache::new_asymmetric(64, 4, 4)
+        };
+        let k_hist = rng.tensor(&[b, hkv, base_kv_len, d], -0.4, 0.4, Dtype::BFloat16);
+        let v_hist = rng.tensor(&[b, hkv, base_kv_len, d], -0.4, 0.4, Dtype::BFloat16);
+        let _ = cache.update_and_fetch_quantized(&k_hist, &v_hist).unwrap();
+
+        for &s_rows in &[1i32, 9i32, 64i32, 70i32] {
+            let mut cache_case = cache.clone();
+            let q = rng.tensor(&[b, hq, s_rows, d], -0.4, 0.4, Dtype::BFloat16);
+            let k_new = rng.tensor(&[b, hkv, s_rows, d], -0.4, 0.4, Dtype::BFloat16);
+            let v_new = rng.tensor(&[b, hkv, s_rows, d], -0.4, 0.4, Dtype::BFloat16);
+            let total_kv = base_kv_len + s_rows;
+
+            // Build per-row sparse token selections with `M = 259` slots and variable valid counts
+            // (including trailing zero-padded unused slots just like QSA Radix output!)
+            let m_slots = 259i32;
+            let mut idx_vec = Vec::with_capacity((b * s_rows * m_slots) as usize);
+            let mut cnt_vec = Vec::with_capacity((b * s_rows) as usize);
+            for qr in 0..s_rows {
+                let valid = 256 - (qr % 5); // test varying counts + unwritten trailing slots
+                cnt_vec.push(valid);
+                for slot in 0..m_slots {
+                    if slot < valid {
+                        let pos = ((slot * 9 + qr * 7) % (base_kv_len + qr + 1)).min(total_kv - 1);
+                        idx_vec.push(pos);
+                    } else {
+                        idx_vec.push(0); // zero-initialized trailing slot
+                    }
+                }
+            }
+            let idx_i32 = MlxArray::from_slice_i32(&idx_vec, &[b, s_rows, m_slots]).unwrap();
+            let cnt_i32 = MlxArray::from_slice_i32(&cnt_vec, &[b, s_rows]).unwrap();
+
+            // Also verify UInt32 indices/counts acceptance on S=9
+            let (idx_in, cnt_in) = if s_rows == 9 {
+                (
+                    idx_i32.astype(Dtype::UInt32).unwrap(),
+                    cnt_i32.astype(Dtype::UInt32).unwrap(),
+                )
+            } else {
+                (idx_i32.clone(), cnt_i32.clone())
+            };
+
+            let got = cache_case
+                .update_and_attend_sparse(&q, &k_new, &v_new, &idx_in, Some(&cnt_in), scale)
+                .unwrap();
+            assert_eq!(got.shape(), vec![b, hq, s_rows, d]);
+            assert_eq!(got.dtype(), Dtype::BFloat16);
+
+            // Reference: dequantize cache + standard `sparse_gqa_attention`
+            let mut cache_ref = cache.clone();
+            let (k_deq, v_deq) = cache_ref
+                .update_and_fetch_dequantized(&k_new, &v_new)
+                .unwrap();
+            let expected = sparse_gqa_attention(
+                &q,
+                &k_deq,
+                &v_deq,
+                &idx_i32,
+                Some(&cnt_i32),
+                scale,
+                None,
+            )
+            .unwrap();
+            let diff = max_abs_diff(&got, &expected);
+            assert!(
+                diff < 1e-2,
+                "quantized_kv_sparse_sdpa mismatch (use_rht={use_rht}, kv_len={total_kv}, S={s_rows}): max_diff={diff:.4e}"
+            );
+        }
+
+        // Direct kernel call check with backing buffer capacity > visible_len
+        let q1 = rng.tensor(&[b, hq, 1, d], -0.4, 0.4, Dtype::BFloat16);
+        let (qk, qv) = cache.update_and_fetch_quantized(
+            &rng.tensor(&[b, hkv, 1, d], -0.4, 0.4, Dtype::BFloat16),
+            &rng.tensor(&[b, hkv, 1, d], -0.4, 0.4, Dtype::BFloat16),
+        ).unwrap();
+        let idx1 = MlxArray::from_slice_i32(&[0, 100, 1024, 2048, 2559, 2560], &[1, 1, 6]).unwrap();
+        let cnt1 = MlxArray::from_slice_i32(&[6], &[1, 1]).unwrap();
+        let direct = quantized_kv_sparse_sdpa_with_visible(
+            &q1, &qk, &qv, 2561, &idx1, Some(&cnt1), 4, 4, 64, scale,
+        )
+        .unwrap();
+        assert_eq!(direct.shape(), vec![1, hq, 1, d]);
+    }
 }

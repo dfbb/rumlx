@@ -2305,6 +2305,7 @@ async fn test_wave_b_gpu_sampling_penalties_async_mtp_stochastic_and_dflash2() {
     let dflash_cfg = rumlx_llm::DFlash2Config {
         hidden_size: cfg.text_config.hidden_size,
         vocab_size: cfg.text_config.vocab_size,
+        draft_vocab_size: None,
         num_hidden_layers: 2,
         num_attention_heads: cfg.text_config.num_attention_heads,
         num_key_value_heads: cfg.text_config.num_key_value_heads,
@@ -2313,13 +2314,19 @@ async fn test_wave_b_gpu_sampling_penalties_async_mtp_stochastic_and_dflash2() {
         rms_norm_eps: 1e-6,
         rope_theta: 10_000.0,
         block_size: 4,
+        is_causal: true,
+        sliding_window: 64,
+        use_sliding_window: true,
         dflash_config: Some(rumlx_llm::config::DFlash2InnerConfig {
             mask_token_id: 298,
             target_layer_ids: vec![1, 3],
             block_size: 4,
-            conv_kernel_size: 4,
+            conv_kernel_size: 2,
+            conv_group_size: (cfg.text_config.hidden_size as usize).min(16),
             selector_rank: 16,
             selector_top_k: 4,
+            output_multiplier: 1.0,
+            final_logit_softcapping: None,
         }),
     };
     let exec_std = MlxGpuExecutor::spawn();
@@ -2341,11 +2348,12 @@ async fn test_wave_b_gpu_sampling_penalties_async_mtp_stochastic_and_dflash2() {
         })
         .unwrap();
 
-    let mk_engine = |exec: MlxGpuExecutor, m: Qwen4Model, mtp_on: bool| {
+    let mk_engine = |exec: MlxGpuExecutor, m: Qwen4Model, dflash_on: bool| {
         let tr = Arc::new(TraceRegistry::new(m.graph_spec.clone()));
         let bs = Arc::new(WorkerServerState::new(synthetic_qwen4_entry(), tr));
         let p = LlmEffectiveParams {
-            mtp_enabled: mtp_on,
+            mtp_enabled: false,
+            dflash_enabled: dflash_on,
             max_context: 256,
             ..Default::default()
         };
@@ -3002,4 +3010,1097 @@ fn test_wave_b_stop_sequence_zero_leak_and_tool_calling_full_parity() {
     let _ = unclosed.push("<tool_call>partial garbage without close");
     let fl = unclosed.finish();
     assert_eq!(fl.content_delta, "<tool_call>partial garbage without close");
+}
+
+#[tokio::test]
+async fn test_r2_global_cancel_does_not_poison_future_llm_requests() {
+    let mut cfg = tiny_qwen4_config(64);
+    cfg.text_config.vocab_size = 300;
+    cfg.text_config.bos_token_id = Some(256);
+    cfg.text_config.eos_token_id = Some(rumlx_llm::EosTokenId::Single(257));
+    cfg.eos_token_id = Some(rumlx_llm::EosTokenId::Single(257));
+
+    let tok_arc = build_synthetic_byte_tokenizer();
+    let exec = MlxGpuExecutor::spawn();
+    let cfg_c = cfg.clone();
+    let model = exec
+        .run(move || {
+            ops::random_seed(2026).unwrap();
+            Qwen4Model::new_synthetic("r2-cancel-iso", cfg_c, false, false)
+        })
+        .unwrap();
+    let trace = Arc::new(TraceRegistry::new(model.graph_spec.clone()));
+    let base = Arc::new(WorkerServerState::new(synthetic_qwen4_entry(), trace));
+    let params = LlmEffectiveParams {
+        mtp_enabled: false,
+        dflash_enabled: false,
+        max_context: 256,
+        max_concurrent_requests: 4,
+        ..Default::default()
+    };
+    let engine = Arc::new(LlmEngine::new(
+        exec,
+        model,
+        Arc::clone(&tok_arc),
+        params,
+        Arc::clone(&base),
+        0,
+    ));
+
+    let make_req = |prompt: &str, max_toks: usize| ChatGenerationRequest {
+        messages: vec![ChatMessage::user(prompt)],
+        raw_images: Vec::new(),
+        tools: Vec::new(),
+        chat_options: ChatOptions {
+            enable_thinking: Some(false),
+            ..Default::default()
+        },
+        sampling: SamplingParams {
+            temperature: 0.0,
+            max_tokens: max_toks,
+            seed: Some(7),
+            stop_token_ids: vec![299],
+            ..Default::default()
+        },
+    };
+
+    // 1. Trigger global `POST /api/cancel` while IDLE (sets `base.cancel_flag == true`).
+    let router = build_llm_router(Arc::clone(&engine), Arc::clone(&base));
+    let resp = router
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/cancel")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(base.is_cancelled());
+
+    // 2. Submit a brand-new Request 1 AFTER idle cancel -> MUST run normally, NOT be cancelled!
+    let mut rx1 = engine
+        .submit_chat_with_id("req-after-idle-cancel".into(), make_req("hello world", 8))
+        .await
+        .unwrap();
+    let mut fin1 = None;
+    while let Some(ev) = rx1.recv().await {
+        match ev {
+            GenerationEvent::Finished(s) => {
+                fin1 = Some(s);
+                break;
+            }
+            GenerationEvent::Error(e) => panic!("req1 unexpected error: {e}"),
+            GenerationEvent::Delta(_) => {}
+        }
+    }
+    let fin1 = fin1.expect("req1 must finish");
+    assert_ne!(
+        fin1.finish_reason, "cancelled",
+        "idle POST /api/cancel must NOT poison subsequent LLM request"
+    );
+    assert!(fin1.completion_tokens > 0);
+
+    // 3. Submit long-running Request 2, trigger `base.request_cancel()` while in flight,
+    //    then submit Request 3 -> Request 2 cancels and Request 3 completes normally!
+    let mut rx2 = engine
+        .submit_chat_with_id(
+            "req-inflight".into(),
+            make_req("long streaming request to cancel mid flight", 120),
+        )
+        .await
+        .unwrap();
+    base.request_cancel();
+    let mut fin2 = None;
+    while let Some(ev) = rx2.recv().await {
+        if let GenerationEvent::Finished(s) = ev {
+            fin2 = Some(s);
+            break;
+        }
+    }
+    let fin2 = fin2.expect("req2 must finish");
+    assert_eq!(
+        fin2.finish_reason, "cancelled",
+        "in-flight request must be cancelled by POST /api/cancel hook"
+    );
+
+    let mut rx3 = engine
+        .submit_chat_with_id(
+            "req-after-inflight-cancel".into(),
+            make_req("fresh request after cancel", 8),
+        )
+        .await
+        .unwrap();
+    let mut fin3 = None;
+    while let Some(ev) = rx3.recv().await {
+        match ev {
+            GenerationEvent::Finished(s) => {
+                fin3 = Some(s);
+                break;
+            }
+            GenerationEvent::Error(e) => panic!("req3 unexpected error: {e}"),
+            GenerationEvent::Delta(_) => {}
+        }
+    }
+    let fin3 = fin3.expect("req3 must finish");
+    assert_ne!(
+        fin3.finish_reason, "cancelled",
+        "subsequent LLM request after in-flight cancel must complete normally"
+    );
+    assert!(fin3.completion_tokens > 0);
+}
+
+#[test]
+fn test_r2_ssd_prefix_cache_isolates_ple_layers_and_rejects_old_version() {
+    let _guard = mlx_lock();
+    ops::random_seed(2027).unwrap();
+
+    let cfg = tiny_qwen4_config(64);
+    let model = Qwen4Model::new_synthetic("r2-ple-cache", cfg.clone(), true, false).unwrap();
+    let prompt_full: Vec<u32> = (10..50).collect(); // 40 tokens; store first 32 (= 2 blocks)
+    let prompt_prefix = &prompt_full[..32];
+    let mut src_cache = model.make_cache(None);
+    let _ = model
+        .forward_tokens(prompt_prefix, &mut src_cache, false, None)
+        .unwrap();
+
+    let ssd_dir = tempfile::tempdir().unwrap();
+    let mut cache_ple2 = rumlx_llm::BlockPagedPrefixCache::new_with_ple_layers(
+        "r2-ple-cache",
+        &cfg.text_config,
+        1, // force immediate spill to SSD tier
+        None,
+        None,
+        false,
+        rumlx_llm::DeltaNetSidecarDtype::BFloat16,
+        Some(ssd_dir.path().to_path_buf()),
+        64 * 1024 * 1024,
+        &[2],
+    );
+    let mut cache_off = rumlx_llm::BlockPagedPrefixCache::new_with_ple_layers(
+        "r2-ple-cache",
+        &cfg.text_config,
+        64 * 1024 * 1024,
+        None,
+        None,
+        false,
+        rumlx_llm::DeltaNetSidecarDtype::BFloat16,
+        Some(ssd_dir.path().to_path_buf()),
+        64 * 1024 * 1024,
+        &[],
+    );
+
+    assert_ne!(
+        cache_ple2.compat_sig(),
+        cache_off.compat_sig(),
+        "ple_layers=[2] and ple_mode=off must have distinct compat_sig"
+    );
+    assert!(cache_ple2.compat_sig().contains("ple[2]"));
+    assert!(cache_off.compat_sig().contains("ple[]"));
+
+    let hashes_ple2 = cache_ple2.block_hashes(prompt_prefix, &[]);
+    let hashes_off = cache_off.block_hashes(prompt_prefix, &[]);
+    assert_ne!(
+        hashes_ple2, hashes_off,
+        "derived block hash salts must isolate ple_layers=[2] from ple_mode=off"
+    );
+
+    // Store snapshot under `ple_layers=[2]` and flush to SSD
+    cache_ple2
+        .store_from_cache(prompt_prefix, &[], &src_cache, None, None, &cfg.text_config)
+        .unwrap();
+    cache_ple2.flush_ssd();
+    let block0_path = cache_ple2
+        .ssd_store()
+        .unwrap()
+        .block_file_path(&hashes_ple2[0].2);
+    assert!(block0_path.is_file(), "expected SSD block file at {}", block0_path.display());
+
+    // `ple_mode=off` reading the SAME SSD directory MUST NOT reuse `ple_layers=[2]` blocks!
+    let mut dst_off = model.make_cache(None);
+    let miss = cache_off
+        .match_and_restore(&prompt_full, &[], &mut dst_off, None)
+        .unwrap();
+    assert!(
+        miss.is_none(),
+        "ple_mode=off must never hit SSD prefix cache written with ple_layers=[2]"
+    );
+
+    // A fresh instance with matching `ple_layers=[2]` on the same SSD dir MUST hit cleanly!
+    let mut cache_ple2_reloaded = rumlx_llm::BlockPagedPrefixCache::new_with_ple_layers(
+        "r2-ple-cache",
+        &cfg.text_config,
+        64 * 1024 * 1024,
+        None,
+        None,
+        false,
+        rumlx_llm::DeltaNetSidecarDtype::BFloat16,
+        Some(ssd_dir.path().to_path_buf()),
+        64 * 1024 * 1024,
+        &[2],
+    );
+    let mut dst_ple2 = model.make_cache(None);
+    let hit = cache_ple2_reloaded
+        .match_and_restore(&prompt_full, &[], &mut dst_ple2, None)
+        .unwrap()
+        .expect("matching ple_layers=[2] must hit SSD prefix cache");
+    assert_eq!(hit.matched_tokens, prompt_prefix.len());
+
+    // Downgrade metadata `"version"` of a persisted SSD block file to `"1"` -> MUST be rejected!
+    let orig_bytes = std::fs::read(&block0_path).unwrap();
+    let (hdr_len, header) = safetensors::SafeTensors::read_metadata(&orig_bytes).unwrap();
+    let st = safetensors::SafeTensors::deserialize(&orig_bytes).unwrap();
+    let mut old_meta = header.metadata().clone().unwrap();
+    old_meta.insert("version".to_string(), "1".to_string());
+    let owned: Vec<(String, safetensors::Dtype, Vec<usize>, Vec<u8>)> = st
+        .names()
+        .into_iter()
+        .map(|n| {
+            let tv = st.tensor(n).unwrap();
+            (n.to_string(), tv.dtype(), tv.shape().to_vec(), tv.data().to_vec())
+        })
+        .collect();
+    let views: Vec<(&str, safetensors::tensor::TensorView<'_>)> = owned
+        .iter()
+        .map(|(n, dt, sh, data)| {
+            (
+                n.as_str(),
+                safetensors::tensor::TensorView::new(*dt, sh.clone(), data).unwrap(),
+            )
+        })
+        .collect();
+    let _ = hdr_len;
+    let legacy_bytes = safetensors::serialize(views, Some(old_meta)).unwrap();
+    std::fs::write(&block0_path, legacy_bytes).unwrap();
+
+    let mut cache_after_v1 = rumlx_llm::BlockPagedPrefixCache::new_with_ple_layers(
+        "r2-ple-cache",
+        &cfg.text_config,
+        64 * 1024 * 1024,
+        None,
+        None,
+        false,
+        rumlx_llm::DeltaNetSidecarDtype::BFloat16,
+        Some(ssd_dir.path().to_path_buf()),
+        64 * 1024 * 1024,
+        &[2],
+    );
+    let mut dst_v1 = model.make_cache(None);
+    let v1_res = cache_after_v1
+        .match_and_restore(&prompt_full, &[], &mut dst_v1, None)
+        .unwrap();
+    assert!(
+        v1_res.is_none(),
+        "legacy version='1' SSD cache block must be safely invalidated after version bump"
+    );
+}
+
+#[tokio::test]
+async fn test_r2_continuous_batching_flushes_pending_tok_and_batches_two_requests() {
+    let mut cfg = tiny_qwen4_config(256);
+    cfg.text_config.vocab_size = 300;
+    cfg.text_config.bos_token_id = Some(256);
+    cfg.text_config.eos_token_id = Some(rumlx_llm::EosTokenId::Single(257));
+    cfg.eos_token_id = Some(rumlx_llm::EosTokenId::Single(257));
+
+    let tok_arc = build_synthetic_byte_tokenizer();
+    let exec = MlxGpuExecutor::spawn();
+    let cfg_c = cfg.clone();
+    let model = exec
+        .run(move || {
+            ops::random_seed(2028).unwrap();
+            Qwen4Model::new_synthetic("r2-batch-merge", cfg_c, false, false)
+        })
+        .unwrap();
+    let trace = Arc::new(TraceRegistry::new(model.graph_spec.clone()));
+    let base = Arc::new(WorkerServerState::new(synthetic_qwen4_entry(), trace));
+    let params = LlmEffectiveParams {
+        mtp_enabled: false,
+        dflash_enabled: false,
+        max_context: 256,
+        max_concurrent_requests: 4,
+        ..Default::default()
+    };
+    let engine = Arc::new(LlmEngine::new(
+        exec,
+        model,
+        Arc::clone(&tok_arc),
+        params,
+        Arc::clone(&base),
+        0,
+    ));
+
+    let make_req = |prompt: &str, max_toks: usize| ChatGenerationRequest {
+        messages: vec![ChatMessage::user(prompt)],
+        raw_images: Vec::new(),
+        tools: Vec::new(),
+        chat_options: ChatOptions {
+            enable_thinking: Some(false),
+            ..Default::default()
+        },
+        sampling: SamplingParams {
+            temperature: 0.0,
+            max_tokens: max_toks,
+            seed: Some(99),
+            stop_token_ids: vec![299],
+            ..Default::default()
+        },
+    };
+
+    let drain = |mut rx: tokio::sync::mpsc::UnboundedReceiver<GenerationEvent>| async move {
+        let mut text = String::new();
+        let mut fin = None;
+        while let Some(ev) = rx.recv().await {
+            match ev {
+                GenerationEvent::Delta(d) => text.push_str(&d.content_delta),
+                GenerationEvent::Finished(s) => {
+                    fin = Some(s);
+                    break;
+                }
+                GenerationEvent::Error(e) => panic!("batch req error: {e}"),
+            }
+        }
+        (text, fin)
+    };
+
+    // Case 1: Back-to-back submission (`max_tokens=20`): verifies exact greedy parity vs solo
+    let rx_a1 = engine
+        .submit_chat_with_id("batch-sim-a".into(), make_req("first batch request prompt", 20))
+        .await
+        .unwrap();
+    let rx_b1 = engine
+        .submit_chat_with_id("batch-sim-b".into(), make_req("second compatible batch prompt", 20))
+        .await
+        .unwrap();
+    let ((text_a1, fin_a1), (text_b1, fin_b1)) = tokio::join!(drain(rx_a1), drain(rx_b1));
+    assert!(fin_a1.expect("a1 finish").completion_tokens > 0);
+    assert!(fin_b1.expect("b1 finish").completion_tokens > 0);
+    let steps_after_sim = engine.batch_decode_steps();
+    assert!(
+        steps_after_sim > 0,
+        "back-to-back compatible standard requests MUST merge into BatchQwen4Cache"
+    );
+
+    let rx_a_solo = engine
+        .submit_chat_with_id("solo-req-a".into(), make_req("first batch request prompt", 20))
+        .await
+        .unwrap();
+    let (text_a_solo, _) = drain(rx_a_solo).await;
+    let rx_b_solo = engine
+        .submit_chat_with_id("solo-req-b".into(), make_req("second compatible batch prompt", 20))
+        .await
+        .unwrap();
+    let (text_b_solo, _) = drain(rx_b_solo).await;
+    assert_eq!(text_a1, text_a_solo, "batched Request A must match solo greedy output");
+    assert_eq!(text_b1, text_b_solo, "batched Request B must match solo greedy output");
+
+    // Case 2: Staggered arrival AFTER Request A emits its first Delta (so A has already
+    // armed single-stream `pending_tok` via `async_eval`): scheduler MUST flush A's
+    // `pending_tok` and merge A + B into `BatchQwen4Cache`!
+    let mut rx_a2 = engine
+        .submit_chat_with_id("batch-stag-a".into(), make_req("first batch request prompt", 64))
+        .await
+        .unwrap();
+    let mut prefix_text_a2 = String::new();
+    let mut a2_early = None;
+    if let Some(ev) = rx_a2.recv().await {
+        match ev {
+            GenerationEvent::Delta(d) => prefix_text_a2.push_str(&d.content_delta),
+            GenerationEvent::Finished(s) => a2_early = Some(s),
+            GenerationEvent::Error(e) => panic!("batch req A2 early error: {e}"),
+        }
+    }
+    let rx_b2 = engine
+        .submit_chat_with_id("batch-stag-b".into(), make_req("second compatible batch prompt", 64))
+        .await
+        .unwrap();
+    let ((rest_a2, fin_a2_opt), (_text_b2, fin_b2_opt)) = tokio::join!(drain(rx_a2), drain(rx_b2));
+    let text_a2 = format!("{prefix_text_a2}{rest_a2}");
+    assert!(a2_early.or(fin_a2_opt).expect("a2 finish").completion_tokens > 0);
+    assert!(fin_b2_opt.expect("b2 finish").completion_tokens > 0);
+    assert!(
+        engine.batch_decode_steps() > steps_after_sim,
+        "staggered request with armed pending_tok MUST flush and enter BatchQwen4Cache (before={steps_after_sim}, after={})",
+        engine.batch_decode_steps()
+    );
+    assert!(
+        text_a2.starts_with(&text_a_solo),
+        "staggered pending_tok flush must preserve exact token stream without skip/duplication"
+    );
+}
+
+#[tokio::test]
+async fn test_r2_ssd_ple_multichunk_prefetch_uses_updated_history_and_hits() {
+    // [Astra #07] Verify chunked prefill triggers SSD PLE prefetch for `chunk[i+1]` AFTER
+    // `chunk[i]` updates `ple_cache.token_history`, producing real prefetch hits & exact parity!
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = tiny_qwen4_config(64);
+    cfg.text_config.vocab_size = 300;
+    cfg.text_config.bos_token_id = Some(256);
+    cfg.text_config.eos_token_id = Some(rumlx_llm::EosTokenId::Single(257));
+    cfg.eos_token_id = Some(rumlx_llm::EosTokenId::Single(257));
+    cfg.text_config.ple_embed_dim = Some(64);
+    cfg.text_config.heads_per_ngram = 1;
+
+    let ple_cfg = rumlx_llm::PleConfig::from_text_config(&cfg.text_config, 1).unwrap();
+    // Build a synthetic PLE layer first to know exact total_rows and per-head dim
+    let (total_rows, dim) = {
+        let _guard = mlx_lock();
+        let tmp = rumlx_llm::Qwen4PleLayer::new_synthetic(ple_cfg.clone()).unwrap();
+        let tr: usize = tmp.head_vocab_sizes.iter().map(|&v| v as usize).sum();
+        (tr, ple_cfg.head_dim())
+    };
+
+    // Write 1 quantized SSD PLE shard containing `total_rows` rows
+    {
+        let _guard = mlx_lock();
+        ops::random_seed(2029).unwrap();
+        let raw_w = ops::random_normal(
+            &[total_rows as i32, dim as i32],
+            rumlx_mlx::Dtype::Float32,
+            0.0,
+            0.25,
+            None,
+        )
+        .unwrap();
+        let (qw, qs, qb) = ops::quantize(&raw_w, Some(32), Some(4), "affine").unwrap();
+        let qb_arr = qb.unwrap();
+        eval(&[&qw, &qs, &qb_arr]).unwrap();
+
+        let to_bytes = |a: &MlxArray| -> Vec<u8> {
+            let c = ops::contiguous(a, false).unwrap().flatten(0, -1).unwrap();
+            ops::view(&c, rumlx_mlx::Dtype::UInt8).unwrap().to_vec_u8().unwrap()
+        };
+        let qw_b = to_bytes(&qw);
+        let qs_b = to_bytes(&qs);
+        let qb_b = to_bytes(&qb_arr);
+        let qw_sh: Vec<usize> = qw.shape().into_iter().map(|d| d as usize).collect();
+        let qs_sh: Vec<usize> = qs.shape().into_iter().map(|d| d as usize).collect();
+        let qb_sh: Vec<usize> = qb_arr.shape().into_iter().map(|d| d as usize).collect();
+
+        let ple_prefix = "model.layers.1";
+        let ng = format!("{ple_prefix}.ple_embedding.ngram_embedding");
+        let k_w = format!("{ng}.0.weight");
+        let k_s = format!("{ng}.0.scales");
+        let k_b = format!("{ng}.0.biases");
+        let fname = "ple-shard-0.safetensors";
+        let views = vec![
+            (
+                k_w.as_str(),
+                safetensors::tensor::TensorView::new(safetensors::Dtype::U32, qw_sh, &qw_b).unwrap(),
+            ),
+            (
+                k_s.as_str(),
+                safetensors::tensor::TensorView::new(safetensors::Dtype::F32, qs_sh, &qs_b).unwrap(),
+            ),
+            (
+                k_b.as_str(),
+                safetensors::tensor::TensorView::new(safetensors::Dtype::F32, qb_sh, &qb_b).unwrap(),
+            ),
+        ];
+        std::fs::write(dir.path().join(fname), safetensors::serialize(views, None).unwrap())
+            .unwrap();
+        let idx_json = json!({
+            "metadata": {},
+            "weight_map": { k_w: fname, k_s: fname, k_b: fname }
+        });
+        std::fs::write(
+            dir.path().join("model.safetensors.index.json"),
+            serde_json::to_vec_pretty(&idx_json).unwrap(),
+        )
+        .unwrap();
+    }
+
+    let tok_arc = build_synthetic_byte_tokenizer();
+    let dir_path = dir.path().to_path_buf();
+    let build_engine = |chunk_size: usize| {
+        let exec = MlxGpuExecutor::spawn();
+        let cfg_c = cfg.clone();
+        let p_dir = dir_path.clone();
+        let model = exec
+            .run(move || {
+                ops::random_seed(2030)?;
+                let mut m = Qwen4Model::new_synthetic("r2-ssd-ple", cfg_c, true, false)?;
+                let loader = rumlx_mlx::SafetensorsLoader::open(&p_dir)?;
+                let ssd_emb = rumlx_llm::SsdShardedEmbedding::open(
+                    &loader,
+                    "model.layers.1",
+                    &[total_rows],
+                    dim,
+                )?;
+                m.ple_layers.get_mut(&1).expect("PLE at layer 1").backend =
+                    rumlx_llm::NgramEmbeddingBackend::Ssd(ssd_emb);
+                Ok(m)
+            })
+            .unwrap();
+        let trace = Arc::new(TraceRegistry::new(model.graph_spec.clone()));
+        let base = Arc::new(WorkerServerState::new(synthetic_qwen4_entry(), trace));
+        let params = LlmEffectiveParams {
+            mtp_enabled: false,
+            dflash_enabled: false,
+            max_context: 256,
+            prefill_chunk_size: chunk_size,
+            ..Default::default()
+        };
+        Arc::new(LlmEngine::new(
+            exec,
+            model,
+            Arc::clone(&tok_arc),
+            params,
+            base,
+            0,
+        ))
+    };
+
+    // Prompt ~70 tokens -> with `prefill_chunk_size = 16` this executes >= 4 chunks!
+    let long_prompt = "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+    let make_req = || ChatGenerationRequest {
+        messages: vec![ChatMessage::user(long_prompt)],
+        raw_images: Vec::new(),
+        tools: Vec::new(),
+        chat_options: ChatOptions {
+            enable_thinking: Some(false),
+            ..Default::default()
+        },
+        sampling: SamplingParams {
+            temperature: 0.0,
+            max_tokens: 6,
+            seed: Some(11),
+            stop_token_ids: vec![299],
+            ..Default::default()
+        },
+    };
+
+    let eng_chunked = build_engine(16);
+    let eng_single = build_engine(256);
+
+    let run = |eng: Arc<LlmEngine>| async move {
+        let mut rx = eng.submit_chat(make_req()).await.unwrap();
+        let mut text = String::new();
+        while let Some(ev) = rx.recv().await {
+            match ev {
+                GenerationEvent::Delta(d) => text.push_str(&d.content_delta),
+                GenerationEvent::Finished(_) => break,
+                GenerationEvent::Error(e) => panic!("ssd ple prefill error: {e}"),
+            }
+        }
+        text
+    };
+
+    let out_chunked = run(Arc::clone(&eng_chunked)).await;
+    let out_single = run(Arc::clone(&eng_single)).await;
+
+    let stats = eng_chunked.ple_prefetch_stats();
+    assert_eq!(stats.len(), 1);
+    let (layer_idx, hits, _misses) = stats[0];
+    assert_eq!(layer_idx, 1);
+    assert!(
+        hits >= 3,
+        "4+ chunk SSD PLE prefill must hit lookahead prefetch for every subsequent chunk (hits={hits})"
+    );
+    assert_eq!(
+        out_chunked, out_single,
+        "chunked SSD PLE prefill with lookahead prefetch must match single-shot prefill 100%"
+    );
+}
+
+#[tokio::test]
+async fn test_r2_dflash2_conv_sliding_window_selector_validation_and_hc_capture() {
+    // 1. GroupedDynamicCausalConv causality + exact numerical parity with CPU reference
+    {
+        let _guard = mlx_lock();
+        ops::random_seed(2031).unwrap();
+        let conv = rumlx_llm::GroupedDynamicCausalConv::new_dense(32, 2, 16).unwrap();
+        let x1 = ops::random_normal(&[1, 5, 32], rumlx_mlx::Dtype::Float32, 0.0, 0.5, None).unwrap();
+        let (y1, dyn1) = conv.prepare(&x1).unwrap();
+        let z1 = conv.finish(&y1, &dyn1).unwrap();
+
+        // Perturb ONLY position 4 -> causal positions 0..4 MUST be completely unchanged!
+        let bump = MlxArray::from_slice_f32(&[3.0f32; 32], &[1, 1, 32]).unwrap();
+        let x2 = ops::concatenate(
+            &[&x1.slice_axis(1, 0, 4).unwrap(), &x1.slice_axis(1, 4, 5).unwrap().add(&bump).unwrap()],
+            1,
+        )
+        .unwrap();
+        let (y2, dyn2) = conv.prepare(&x2).unwrap();
+        let z2 = conv.finish(&y2, &dyn2).unwrap();
+        assert!(
+            max_abs_diff(&y1.slice_axis(1, 0, 4).unwrap(), &y2.slice_axis(1, 0, 4).unwrap()) < 1e-5,
+            "GroupedDynamicCausalConv::prepare violated causality"
+        );
+        assert!(
+            max_abs_diff(&z1.slice_axis(1, 0, 4).unwrap(), &z2.slice_axis(1, 0, 4).unwrap()) < 1e-5,
+            "GroupedDynamicCausalConv::finish violated causality"
+        );
+    }
+
+    // 2. DFlash2 bounded RotatingKvCache (sliding_window=6) + causal block attention mask
+    {
+        let _guard = mlx_lock();
+        ops::random_seed(2032).unwrap();
+        let df_cfg = rumlx_llm::DFlash2Config {
+            hidden_size: 32,
+            vocab_size: 64,
+            draft_vocab_size: None,
+            num_hidden_layers: 2,
+            num_attention_heads: 4,
+            num_key_value_heads: 2,
+            head_dim: 8,
+            intermediate_size: 64,
+            rms_norm_eps: 1e-6,
+            rope_theta: 10_000.0,
+            block_size: 4,
+            is_causal: true,
+            sliding_window: 6,
+            use_sliding_window: true,
+            dflash_config: Some(rumlx_llm::config::DFlash2InnerConfig {
+                block_size: 4,
+                target_layer_ids: vec![0, 1],
+                mask_token_id: 63,
+                conv_kernel_size: 2,
+                conv_group_size: 16,
+                selector_rank: 16,
+                selector_top_k: 4,
+                output_multiplier: 1.0,
+                final_logit_softcapping: None,
+            }),
+        };
+        let df = rumlx_llm::DFlash2DraftModel::new_synthetic(df_cfg).unwrap();
+        assert!(df.has_dynamic_convs());
+        assert!(df.candidate_selector.is_some());
+
+        let mut cache = df.make_cache();
+        // Feed 20 context tokens across 4 rounds -> RotatingKvCache MUST stay bounded at 6!
+        for _ in 0..4 {
+            let ctx = ops::random_normal(&[1, 5, 64], rumlx_mlx::Dtype::Float32, 0.0, 0.2, None).unwrap();
+            let noise = ops::random_normal(&[1, 4, 32], rumlx_mlx::Dtype::Float32, 0.0, 0.2, None).unwrap();
+            let out = df.forward_block(&ctx, &noise, &mut cache).unwrap();
+            assert_eq!(out.shape(), vec![1, 4, 32]);
+        }
+        for c in &cache {
+            assert_eq!(c.offset, 20);
+            assert_eq!(
+                c.active_len(),
+                6,
+                "DFlash2 RotatingKvCache must bound stored tokens to sliding_window=6"
+            );
+        }
+
+        // Verify block causal mask: perturbing noise position 3 MUST NOT affect output positions 0..3!
+        let mut cache_a = df.make_cache();
+        let mut cache_b = df.make_cache();
+        let ctx = ops::random_normal(&[1, 4, 64], rumlx_mlx::Dtype::Float32, 0.0, 0.2, None).unwrap();
+        let noise_a = ops::random_normal(&[1, 4, 32], rumlx_mlx::Dtype::Float32, 0.0, 0.2, None).unwrap();
+        let delta = MlxArray::from_slice_f32(&[5.0f32; 32], &[1, 1, 32]).unwrap();
+        let noise_b = ops::concatenate(
+            &[
+                &noise_a.slice_axis(1, 0, 3).unwrap(),
+                &noise_a.slice_axis(1, 3, 4).unwrap().add(&delta).unwrap(),
+            ],
+            1,
+        )
+        .unwrap();
+        let out_a = df.forward_block(&ctx, &noise_a, &mut cache_a).unwrap();
+        let out_b = df.forward_block(&ctx, &noise_b, &mut cache_b).unwrap();
+        assert!(
+            max_abs_diff(&out_a.slice_axis(1, 0, 3).unwrap(), &out_b.slice_axis(1, 0, 3).unwrap()) < 1e-4,
+            "causal DFlash2 block attention must not leak future noise token 3 into positions 0..3"
+        );
+    }
+
+    // 3. CandidateSelector left-to-right predecessor-conditioned bilinear selection
+    {
+        let _guard = mlx_lock();
+        // Construct deterministic selector: H=4, V=8, R=4, K=4
+        // hidden_projection = I_4, draft_hidden = [1, 1, 1, 1]
+        // predecessor_codebook[0] = [1, 0, 0, 0], predecessor_codebook[1] = [0, 1, 0, 0]
+        // successor_codebook[2] = [10, 0, 0, 0], successor_codebook[3] = [0, 10, 0, 0]
+        let eye4 = MlxArray::from_slice_f32(
+            &[
+                1.0, 0.0, 0.0, 0.0,
+                0.0, 1.0, 0.0, 0.0,
+                0.0, 0.0, 1.0, 0.0,
+                0.0, 0.0, 0.0, 1.0,
+            ],
+            &[4, 4],
+        )
+        .unwrap();
+        let mut pcb_v = vec![0.0f32; 8 * 4];
+        pcb_v[0] = 1.0; // tok 0 -> dim 0
+        pcb_v[4 + 1] = 1.0; // tok 1 -> dim 1
+        pcb_v[2 * 4 + 2] = 1.0; // tok 2 -> dim 2
+        pcb_v[3 * 4 + 3] = 1.0; // tok 3 -> dim 3
+        let mut scb_v = vec![0.0f32; 8 * 4];
+        scb_v[2 * 4] = 10.0; // pred=0 prefers succ=2
+        scb_v[3 * 4 + 1] = 10.0; // pred=1 prefers succ=3
+        scb_v[4 * 4 + 2] = 10.0; // pred=2 prefers succ=4
+        scb_v[5 * 4 + 3] = 10.0; // pred=3 prefers succ=5
+
+        let selector = rumlx_llm::CandidateSelector {
+            hidden_projection: MaybeQuantizedLinear::Dense(Linear::from_weights(eye4, None)),
+            predecessor_codebook: MlxArray::from_slice_f32(&pcb_v, &[8, 4]).unwrap(),
+            successor_codebook: MlxArray::from_slice_f32(&scb_v, &[8, 4]).unwrap(),
+            rank: 4,
+            top_k: 6,
+            vocab_size: 8,
+        };
+        let hidden = MlxArray::from_slice_f32(&[1.0; 8], &[1, 2, 4]).unwrap();
+        // Equal unary logits for tokens 0..6 so bilinear edge scores dictate selection!
+        let logits = MlxArray::from_slice_f32(
+            &[
+                0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -5.0, -5.0,
+                0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -5.0, -5.0,
+            ],
+            &[1, 2, 8],
+        )
+        .unwrap();
+        let greedy_cfg = SamplingParams {
+            temperature: 0.0,
+            ..Default::default()
+        }
+        .to_gpu_config();
+
+        // Anchor 0 -> pos0 picks 2 -> pos1 (predecessor=2) picks 4!
+        let res0 = selector
+            .select_positions(&hidden, &logits, 0, &greedy_cfg, None, || ops::random_key(1))
+            .unwrap();
+        let t0: Vec<u32> = res0.iter().map(|p| p.token.item_u32().unwrap()).collect();
+        assert_eq!(t0, vec![2, 4], "CandidateSelector must chain 0 -> 2 -> 4");
+
+        // Anchor 1 -> pos0 picks 3 -> pos1 (predecessor=3) picks 5!
+        let res1 = selector
+            .select_positions(&hidden, &logits, 1, &greedy_cfg, None, || ops::random_key(2))
+            .unwrap();
+        let t1: Vec<u32> = res1.iter().map(|p| p.token.item_u32().unwrap()).collect();
+        assert_eq!(t1, vec![3, 5], "CandidateSelector must chain 1 -> 3 -> 5");
+    }
+
+    // 4. Strict checkpoint loading validation (valid vs missing conv / missing selector / bad shape)
+    {
+        let _guard = mlx_lock();
+        let write_dflash_ckpt = |omit_key: Option<&str>, bad_selector_shape: bool| {
+            let dir = tempfile::tempdir().unwrap();
+            let cfg_json = json!({
+                "hidden_size": 32,
+                "vocab_size": 64,
+                "draft_vocab_size": 64,
+                "num_hidden_layers": 1,
+                "intermediate_size": 64,
+                "rms_norm_eps": 1e-6,
+                "num_attention_heads": 4,
+                "num_key_value_heads": 2,
+                "head_dim": 8,
+                "is_causal": true,
+                "sliding_window": 16,
+                "use_sliding_window": true,
+                "rope_theta": 10000.0,
+                "block_size": 4,
+                "dflash_config": {
+                    "block_size": 4,
+                    "target_layer_ids": [0, 1],
+                    "mask_token_id": 63,
+                    "conv_kernel_size": 2,
+                    "conv_group_size": 16,
+                    "selector_rank": 16,
+                    "selector_top_k": 4
+                }
+            });
+            std::fs::write(
+                dir.path().join("config.json"),
+                serde_json::to_vec_pretty(&cfg_json).unwrap(),
+            )
+            .unwrap();
+
+            // H=32, G=2, KS=2 -> kernel_projection [2*2*2=8, 32], base_kernel [2, 2, 32]
+            let sel_proj_out = if bad_selector_shape { 12usize } else { 16usize };
+            let specs: Vec<(&str, Vec<usize>)> = vec![
+                ("fc.weight", vec![32, 64]),
+                ("hidden_norm.weight", vec![32]),
+                ("norm.weight", vec![32]),
+                ("layers.0.input_layernorm.weight", vec![32]),
+                ("layers.0.attention_conv.base_kernel", vec![2, 2, 32]),
+                ("layers.0.attention_conv.kernel_projection.weight", vec![8, 32]),
+                ("layers.0.self_attn.q_proj.weight", vec![32, 32]),
+                ("layers.0.self_attn.k_proj.weight", vec![16, 32]),
+                ("layers.0.self_attn.v_proj.weight", vec![16, 32]),
+                ("layers.0.self_attn.o_proj.weight", vec![32, 32]),
+                ("layers.0.self_attn.q_norm.weight", vec![8]),
+                ("layers.0.self_attn.k_norm.weight", vec![8]),
+                ("layers.0.post_attention_layernorm.weight", vec![32]),
+                ("layers.0.mlp_conv.base_kernel", vec![2, 2, 32]),
+                ("layers.0.mlp_conv.kernel_projection.weight", vec![8, 32]),
+                ("layers.0.mlp.gate_proj.weight", vec![64, 32]),
+                ("layers.0.mlp.up_proj.weight", vec![64, 32]),
+                ("layers.0.mlp.down_proj.weight", vec![32, 64]),
+                ("candidate_selector.hidden_projection.weight", vec![sel_proj_out, 32]),
+                ("candidate_selector.predecessor_codebook", vec![64, 16]),
+                ("candidate_selector.successor_codebook", vec![64, 16]),
+            ];
+            let mut owned: Vec<(String, Vec<usize>, Vec<u8>)> = Vec::new();
+            for (name, shape) in specs {
+                if omit_key == Some(name) {
+                    continue;
+                }
+                let n: usize = shape.iter().product();
+                let bytes = vec![0u8; n * 4];
+                owned.push((name.to_string(), shape, bytes));
+            }
+            let views: Vec<(&str, safetensors::tensor::TensorView<'_>)> = owned
+                .iter()
+                .map(|(n, sh, data)| {
+                    (
+                        n.as_str(),
+                        safetensors::tensor::TensorView::new(safetensors::Dtype::F32, sh.clone(), data)
+                            .unwrap(),
+                    )
+                })
+                .collect();
+            std::fs::write(
+                dir.path().join("model.safetensors"),
+                safetensors::serialize(views, None).unwrap(),
+            )
+            .unwrap();
+            dir
+        };
+
+        let ok_dir = write_dflash_ckpt(None, false);
+        let loaded = rumlx_llm::DFlash2DraftModel::load_from_dir(ok_dir.path()).unwrap();
+        assert!(loaded.has_dynamic_convs());
+        assert!(loaded.candidate_selector.is_some());
+
+        let bad_conv = write_dflash_ckpt(Some("layers.0.mlp_conv.base_kernel"), false);
+        assert!(
+            rumlx_llm::DFlash2DraftModel::load_from_dir(bad_conv.path()).is_err(),
+            "missing mlp_conv.base_kernel MUST fail strict validation"
+        );
+
+        let bad_sel = write_dflash_ckpt(Some("candidate_selector.successor_codebook"), false);
+        assert!(
+            rumlx_llm::DFlash2DraftModel::load_from_dir(bad_sel.path()).is_err(),
+            "missing candidate_selector.successor_codebook MUST fail strict validation"
+        );
+
+        let bad_dim = write_dflash_ckpt(None, true);
+        assert!(
+            rumlx_llm::DFlash2DraftModel::load_from_dir(bad_dim.path()).is_err(),
+            "mismatched candidate_selector.hidden_projection shape MUST fail strict validation"
+        );
+
+        // If real `Qwen4-35B-A3B-DFlash2/config.json` exists locally, verify config parsing!
+        let real_df_dir = PathBuf::from(
+            "/Volumes/DFBBDISK/ai/local/models/Qwen4-35B-A3B-Uncensored-oQ6e-mtp/Qwen4-35B-A3B-DFlash2",
+        );
+        if real_df_dir.join("config.json").is_file() {
+            let real_cfg = rumlx_llm::DFlash2Config::from_dir(&real_df_dir).unwrap();
+            assert_eq!(real_cfg.conv_kernel_size(), 2);
+            assert_eq!(real_cfg.conv_group_size(), 16);
+            assert_eq!(real_cfg.selector_rank(), 256);
+            assert_eq!(real_cfg.selector_top_k(), 16);
+            assert_eq!(real_cfg.effective_sliding_window(), Some(2048));
+            assert!(real_cfg.is_causal);
+            assert_eq!(real_cfg.target_layer_ids(), vec![19, 23, 27, 31, 35]);
+        }
+    }
+
+    // 5. HC target feature capture (`model.rs`): verifies layer `i` captures `layers[i+1]`'s
+    //    mixed `attn_in` (after optional PLE & `attn_hyper_connection`), and last layer captures
+    //    `hyper_connection_mixer` mixed output — NOT naive unweighted `mean_axis(-2)`!
+    {
+        let _guard = mlx_lock();
+        ops::random_seed(2033).unwrap();
+        let cfg = tiny_qwen4_config(64);
+        let h_dim = cfg.text_config.hidden_size;
+        let last_idx = cfg.text_config.num_hidden_layers as usize - 1; // layer 3
+        let mut model = Qwen4Model::new_synthetic("r2-hc-capture", cfg.clone(), true, false).unwrap();
+        // Capture layer 0 (whose next layer 1 has PLE!) and last layer `last_idx` (uses final mixer)
+        let df_cfg = rumlx_llm::DFlash2Config {
+            hidden_size: h_dim,
+            vocab_size: cfg.text_config.vocab_size,
+            draft_vocab_size: None,
+            num_hidden_layers: 1,
+            num_attention_heads: cfg.text_config.num_attention_heads,
+            num_key_value_heads: cfg.text_config.num_key_value_heads,
+            head_dim: cfg.text_config.head_dim,
+            intermediate_size: 32,
+            rms_norm_eps: 1e-6,
+            rope_theta: 10_000.0,
+            block_size: 4,
+            is_causal: true,
+            sliding_window: 32,
+            use_sliding_window: true,
+            dflash_config: Some(rumlx_llm::config::DFlash2InnerConfig {
+                block_size: 4,
+                target_layer_ids: vec![0, last_idx],
+                mask_token_id: 63,
+                conv_kernel_size: 2,
+                conv_group_size: (h_dim as usize).min(16),
+                selector_rank: 16,
+                selector_top_k: 4,
+                output_multiplier: 1.0,
+                final_logit_softcapping: None,
+            }),
+        };
+        model.dflash = Some(rumlx_llm::DFlash2DraftModel::new_synthetic(df_cfg).unwrap());
+
+        let tokens = vec![3u32, 7, 11, 15];
+        let mut cache = model.make_cache(None);
+        let out = model
+            .forward_tokens_with_logits_mode(&tokens, &mut cache, false, LogitsMode::AllTokens, None)
+            .unwrap();
+        let captured = out
+            .dflash_target_hiddens
+            .expect("dflash_target_hiddens must be captured");
+        assert_eq!(captured.shape(), vec![1, 4, 2 * h_dim]);
+
+        // Second slice `[h_dim .. 2*h_dim]` (for `last_idx`) MUST match `out.hidden_states`
+        // (the final `hyper_connection_mixer` mixed output) to `< 1e-5`!
+        let cap_last = captured.slice_axis(2, h_dim, 2 * h_dim).unwrap();
+        let diff_last = max_abs_diff(&cap_last, &out.hidden_states);
+        assert!(
+            diff_last < 1e-5,
+            "last-layer DFlash2 capture must match hyper_connection_mixer output (diff={diff_last})"
+        );
+
+        // First slice `[0 .. h_dim]` (for layer 0) MUST match layer 1's `attn_in` after PLE & HC!
+        let ids_i32: Vec<i32> = tokens.iter().map(|&t| t as i32).collect();
+        let ids_i64: Vec<i64> = tokens.iter().map(|&t| t as i64).collect();
+        let embeds = model
+            .embed_tokens(&MlxArray::from_slice_i32(&ids_i32, &[1, 4]).unwrap())
+            .unwrap();
+        let h0_in = rumlx_llm::expand_streams(&embeds, cfg.text_config.hc_count).unwrap();
+        let mut ref_cache = model.make_cache(None);
+        let (h0_out, _) = model.layers[0]
+            .forward(&h0_in, Some(&ids_i64), model.ple_layers.get(&0), &mut ref_cache.layers[0], None, 0, false, None, 0, None)
+            .unwrap();
+        let ple1 = model.ple_layers.get(&1).expect("PLE at layer 1");
+        let mut ple_c = rumlx_llm::PleCache::new();
+        let ple_delta = ple1
+            .forward_with_host_ids(&h0_out, &ids_i64, Some(&mut ple_c), false)
+            .unwrap();
+        let h1_pre_hc = h0_out.add(&ple_delta).unwrap();
+        let (expected_l0_feat, _, _) = model.layers[1]
+            .attn_hyper_connection
+            .forward_branch_with_deferred(&h1_pre_hc, None, None)
+            .unwrap();
+        let cap_l0 = captured.slice_axis(2, 0, h_dim).unwrap();
+        let diff_l0 = max_abs_diff(&cap_l0, &expected_l0_feat);
+        assert!(
+            diff_l0 < 1e-4,
+            "layer-0 DFlash2 capture must match layer-1 PLE + attn_hyper_connection mixed input (diff={diff_l0})"
+        );
+
+        // Verify it truly differs from the broken naive `mean_axis(-2)` across HC streams
+        let naive_mean = h0_out
+            .reshape(&[1, 4, cfg.text_config.hc_count, h_dim])
+            .unwrap()
+            .mean_axis(-2, false)
+            .unwrap();
+        assert!(
+            max_abs_diff(&cap_l0, &naive_mean) > 1e-3,
+            "captured HC feature must not equal unweighted mean_axis(-2)"
+        );
+    }
+
+    // 6. Standalone activation (`dflash_enabled=true, mtp_enabled=false`) + stochastic sampling
+    //    (both `top_k=0` and `top_k=8`) through `LlmEngine`!
+    let mut cfg = tiny_qwen4_config(64);
+    cfg.text_config.vocab_size = 300;
+    cfg.text_config.bos_token_id = Some(256);
+    cfg.text_config.eos_token_id = Some(rumlx_llm::EosTokenId::Single(257));
+    cfg.eos_token_id = Some(rumlx_llm::EosTokenId::Single(257));
+    let tok_arc = build_synthetic_byte_tokenizer();
+    let df_cfg = rumlx_llm::DFlash2Config {
+        hidden_size: cfg.text_config.hidden_size,
+        vocab_size: cfg.text_config.vocab_size,
+        draft_vocab_size: None,
+        num_hidden_layers: 2,
+        num_attention_heads: cfg.text_config.num_attention_heads,
+        num_key_value_heads: cfg.text_config.num_key_value_heads,
+        head_dim: cfg.text_config.head_dim,
+        intermediate_size: 32,
+        rms_norm_eps: 1e-6,
+        rope_theta: 10_000.0,
+        block_size: 4,
+        is_causal: true,
+        sliding_window: 32,
+        use_sliding_window: true,
+        dflash_config: Some(rumlx_llm::config::DFlash2InnerConfig {
+            block_size: 4,
+            target_layer_ids: vec![0, 2],
+            mask_token_id: 298,
+            conv_kernel_size: 2,
+            conv_group_size: (cfg.text_config.hidden_size as usize).min(16),
+            selector_rank: 16,
+            selector_top_k: 6,
+            output_multiplier: 1.0,
+            final_logit_softcapping: Some(30.0),
+        }),
+    };
+    let exec = MlxGpuExecutor::spawn();
+    let cfg_c = cfg.clone();
+    let model = exec
+        .run(move || {
+            ops::random_seed(2034)?;
+            let mut m = Qwen4Model::new_synthetic("r2-dflash-standalone", cfg_c, false, false)?;
+            assert!(m.mtp.is_none());
+            m.dflash = Some(rumlx_llm::DFlash2DraftModel::new_synthetic(df_cfg)?);
+            Ok(m)
+        })
+        .unwrap();
+    let trace = Arc::new(TraceRegistry::new(model.graph_spec.clone()));
+    let base = Arc::new(WorkerServerState::new(synthetic_qwen4_entry(), trace));
+    let params = LlmEffectiveParams {
+        mtp_enabled: false,
+        dflash_enabled: true,
+        max_context: 256,
+        ..Default::default()
+    };
+    let engine = Arc::new(LlmEngine::new(
+        exec,
+        model,
+        Arc::clone(&tok_arc),
+        params,
+        base,
+        0,
+    ));
+
+    for &(temp, top_k) in &[(0.0f32, 0usize), (0.8f32, 0usize), (0.8f32, 8usize)] {
+        let req = ChatGenerationRequest {
+            messages: vec![ChatMessage::user("standalone dflash2 test")],
+            raw_images: Vec::new(),
+            tools: Vec::new(),
+            chat_options: ChatOptions {
+                enable_thinking: Some(false),
+                ..Default::default()
+            },
+            sampling: SamplingParams {
+                temperature: temp,
+                top_k,
+                top_p: 0.95,
+                max_tokens: 10,
+                seed: Some(42),
+                stop_token_ids: vec![299],
+                ..Default::default()
+            },
+        };
+        let mut rx = engine.submit_chat(req).await.unwrap();
+        let mut fin = None;
+        while let Some(ev) = rx.recv().await {
+            match ev {
+                GenerationEvent::Finished(s) => {
+                    fin = Some(s);
+                    break;
+                }
+                GenerationEvent::Error(e) => panic!("dflash standalone error (temp={temp}, top_k={top_k}): {e}"),
+                GenerationEvent::Delta(_) => {}
+            }
+        }
+        let fin = fin.expect("must finish");
+        assert!(fin.completion_tokens > 0);
+        assert!(
+            fin.mtp_drafted > 0,
+            "dflash_enabled=true, mtp_enabled=false MUST activate DFlash2 drafting (temp={temp}, top_k={top_k})"
+        );
+    }
 }

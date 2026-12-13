@@ -19,6 +19,7 @@ use std::hash::{Hash, Hasher};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread::JoinHandle;
 
 use memmap2::Mmap;
@@ -1142,6 +1143,8 @@ pub struct SsdShardedEmbedding {
     head_dim: usize,
     weight_scale: Option<MlxArray>,
     prefetch_slot: Mutex<Option<PrefetchJob>>,
+    prefetch_hits: AtomicU64,
+    prefetch_misses: AtomicU64,
 }
 
 impl std::fmt::Debug for SsdShardedEmbedding {
@@ -1270,7 +1273,16 @@ impl SsdShardedEmbedding {
             head_dim,
             weight_scale,
             prefetch_slot: Mutex::new(None),
+            prefetch_hits: AtomicU64::new(0),
+            prefetch_misses: AtomicU64::new(0),
         })
+    }
+
+    pub fn prefetch_stats(&self) -> (u64, u64) {
+        (
+            self.prefetch_hits.load(Ordering::Relaxed),
+            self.prefetch_misses.load(Ordering::Relaxed),
+        )
     }
 
     pub fn total_rows(&self) -> usize {
@@ -1316,10 +1328,16 @@ impl SsdShardedEmbedding {
         };
 
         let gathered = match prefetched {
-            Some(job) => job.handle.join().unwrap_or_else(|_| {
-                Err(MlxError::CApi("SSD PLE prefetch thread panicked".into()))
-            })?,
-            None => self.shared.gather_host_rows(indices)?,
+            Some(job) => {
+                self.prefetch_hits.fetch_add(1, Ordering::Relaxed);
+                job.handle.join().unwrap_or_else(|_| {
+                    Err(MlxError::CApi("SSD PLE prefetch thread panicked".into()))
+                })?
+            }
+            None => {
+                self.prefetch_misses.fetch_add(1, Ordering::Relaxed);
+                self.shared.gather_host_rows(indices)?
+            }
         };
 
         let merged = match gathered.payload {
@@ -1421,6 +1439,13 @@ impl NgramEmbeddingBackend {
     pub fn prefetch_async(&self, indices: Vec<i64>) {
         if let Self::Ssd(ssd) = self {
             ssd.prefetch_async(indices);
+        }
+    }
+
+    pub fn prefetch_stats(&self) -> (u64, u64) {
+        match self {
+            Self::InRam(_) => (0, 0),
+            Self::Ssd(ssd) => ssd.prefetch_stats(),
         }
     }
 }
@@ -1763,6 +1788,11 @@ impl Qwen4PleLayer {
             &self.head_offsets,
         );
         self.backend.prefetch_async(ngram_indices);
+    }
+
+    /// Returns `(prefetch_hits, prefetch_misses)` for SSD-backed PLE lookups.
+    pub fn prefetch_stats(&self) -> (u64, u64) {
+        self.backend.prefetch_stats()
     }
 
     fn previous_context(&self, batch: usize, cache: Option<&PleCache>) -> Vec<i64> {

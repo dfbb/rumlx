@@ -10,6 +10,7 @@ use std::sync::OnceLock;
 use crate::array::{Dtype, MlxArray};
 use crate::error::MlxError;
 use crate::fast::{MetalKernel, TemplateArg};
+use crate::kernels::qsa::sparse_gqa_attention;
 use crate::metallib::metal_is_available;
 use crate::nn::cache::QuantizedTensor;
 use crate::ops;
@@ -230,7 +231,192 @@ const QUANT_KV_SDPA_PASS2_SOURCE: &str = r#"
 "#;
 
 static QUANT_KV_PASS1_KERNEL: OnceLock<Result<MetalKernel, String>> = OnceLock::new();
+static QUANT_KV_SPARSE_PASS1_KERNEL: OnceLock<Result<MetalKernel, String>> = OnceLock::new();
 static QUANT_KV_PASS2_KERNEL: OnceLock<Result<MetalKernel, String>> = OnceLock::new();
+
+const QUANT_KV_SPARSE_SDPA_PASS1_SOURCE: &str = r#"
+    // Grid: (Hkv * GQA_CHUNKS * 32, B * QRows * GQA_TG, BLOCKS)
+    // Threadgroup: (32, GQA_TG, 1)
+    // Direct-index sparse quantized KV SDPA pass 1:
+    // Cooperatively unpacks tiles of TT selected packed affine K/V tokens per
+    // (row = b * QRows + qr, kvh, block_idx) into threadgroup memory, then all
+    // GQA_TG query heads score against the unpacked tile with online softmax.
+    constexpr int EPT = D / 32;
+    constexpr int K_ROW_BYTES = (D * K_BITS) / 8;
+    constexpr int V_ROW_BYTES = (D * V_BITS) / 8;
+    constexpr int K_GROUPS = D / K_GS;
+    constexpr int V_GROUPS = D / V_GS;
+
+    threadgroup float ks[TT * D];
+    threadgroup float vs[TT * D];
+    threadgroup int tv[TT];
+
+    const int gx = int(threadgroup_position_in_grid.x);
+    const int kvh = gx / GQA_CHUNKS;
+    const int gqa_chunk = gx % GQA_CHUNKS;
+    const int row = int(threadgroup_position_in_grid.y);
+    const int block_idx = int(threadgroup_position_in_grid.z);
+
+    const int lane = int(thread_index_in_simdgroup);
+    const int g_local = int(simdgroup_index_in_threadgroup);
+    const int g = gqa_chunk * GQA_TG + g_local;
+    const bool valid_head = (g < GQA);
+    const int tid = g_local * 32 + lane;
+    const int nthreads = 32 * GQA_TG;
+
+    const int kv_len = params_i32[0];
+    const int k_cap = params_i32[1];
+    const int v_cap = params_i32[2];
+    const int max_sel = params_i32[3];
+    const int q_rows = params_i32[4];
+    const float sc = scale_buf[0];
+
+    const int batch = row / q_rows;
+    const int qr = row - batch * q_rows;
+    const int hq = kvh * GQA + g;
+
+    const size_t bh = size_t(batch) * uint(HKV) + uint(kvh);
+    const device uint8_t* k_pk = (const device uint8_t*)k_weight + bh * size_t(k_cap) * size_t(K_ROW_BYTES);
+    const device S* k_sc = k_scales + bh * size_t(k_cap) * size_t(K_GROUPS);
+    const device S* k_bi = k_biases + bh * size_t(k_cap) * size_t(K_GROUPS);
+
+    const device uint8_t* v_pk = (const device uint8_t*)v_weight + bh * size_t(v_cap) * size_t(V_ROW_BYTES);
+    const device S* v_sc = v_scales + bh * size_t(v_cap) * size_t(V_GROUPS);
+    const device S* v_bi = v_biases + bh * size_t(v_cap) * size_t(V_GROUPS);
+
+    const device int* tl = token_indices + size_t(row) * size_t(max_sel);
+    const int raw_count = token_counts[row];
+    const int count = clamp(raw_count, 0, max_sel);
+    const int per_part = (count + BLOCKS - 1) / BLOCKS;
+    const int t0 = block_idx * per_part;
+    const int t1 = min(count, t0 + per_part);
+
+    const int d_base = lane * EPT;
+    float q_reg[EPT];
+    if (valid_head) {
+        const size_t bqh = size_t(batch) * uint(HKV * GQA) + uint(hq);
+        const device T* qp = queries + (bqh * uint(q_rows) + uint(qr)) * uint(D) + uint(d_base);
+        for (int i = 0; i < EPT; ++i) {
+            q_reg[i] = float(qp[i]) * sc;
+        }
+    } else {
+        for (int i = 0; i < EPT; ++i) q_reg[i] = 0.0f;
+    }
+
+    float m = -INFINITY;
+    float s = 0.0f;
+    float o[EPT];
+    for (int i = 0; i < EPT; ++i) o[i] = 0.0f;
+
+    for (int base = t0; base < t1; base += TT) {
+        const int nt = min(TT, t1 - base);
+        if (tid < nt) {
+            const int pos = tl[base + tid];
+            tv[tid] = (pos >= 0 && pos < kv_len) ? pos : -1;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (int e = tid; e < nt * D; e += nthreads) {
+            const int j = e / D;
+            const int d = e - j * D;
+            const int kv_pos = tv[j];
+            if (kv_pos >= 0) {
+                const device uint8_t* kb = k_pk + size_t(kv_pos) * size_t(K_ROW_BYTES);
+                const device S* ks_row = k_sc + size_t(kv_pos) * size_t(K_GROUPS);
+                const device S* kb_row = k_bi + size_t(kv_pos) * size_t(K_GROUPS);
+                const int k_grp = d / K_GS;
+                const uint k_code = qkv_unpack_code<K_BITS>(kb, d);
+                ks[e] = float(ks_row[k_grp]) * float(k_code) + float(kb_row[k_grp]);
+
+                const device uint8_t* vb = v_pk + size_t(kv_pos) * size_t(V_ROW_BYTES);
+                const device S* vs_row = v_sc + size_t(kv_pos) * size_t(V_GROUPS);
+                const device S* vb_row = v_bi + size_t(kv_pos) * size_t(V_GROUPS);
+                const int v_grp = d / V_GS;
+                const uint v_code = qkv_unpack_code<V_BITS>(vb, d);
+                vs[e] = float(vs_row[v_grp]) * float(v_code) + float(vb_row[v_grp]);
+            } else {
+                ks[e] = 0.0f;
+                vs[e] = 0.0f;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (valid_head) {
+            float scs[TT];
+            float cm = m;
+            for (int j = 0; j < nt; ++j) {
+                if (tv[j] < 0) {
+                    scs[j] = -INFINITY;
+                    continue;
+                }
+                float dot = 0.0f;
+                const int off = j * D + d_base;
+                for (int i = 0; i < EPT; ++i) {
+                    dot = fma(q_reg[i], ks[off + i], dot);
+                }
+                scs[j] = simd_sum(dot);
+                cm = max(cm, scs[j]);
+            }
+            if (cm != -INFINITY) {
+                const float f = (m == -INFINITY) ? 0.0f : metal::fast::exp(m - cm);
+                s *= f;
+                for (int i = 0; i < EPT; ++i) o[i] *= f;
+                for (int j = 0; j < nt; ++j) {
+                    if (scs[j] == -INFINITY) continue;
+                    const float ex = metal::fast::exp(scs[j] - cm);
+                    s += ex;
+                    const int off = j * D + d_base;
+                    for (int i = 0; i < EPT; ++i) {
+                        o[i] = fma(ex, vs[off + i], o[i]);
+                    }
+                }
+                m = cm;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (valid_head) {
+        const size_t bqh = size_t(batch) * uint(HKV * GQA) + uint(hq);
+        const size_t row_out = bqh * uint(q_rows) + uint(qr);
+        const size_t slot = row_out * uint(BLOCKS) + uint(block_idx);
+        if (lane == 0) {
+            out_sums[slot] = s;
+            out_maxs[slot] = m;
+        }
+        for (int i = 0; i < EPT; ++i) {
+            out_acc[slot * uint(D) + uint(d_base + i)] = o[i];
+        }
+    }
+"#;
+
+fn get_quant_kv_sparse_pass1_kernel() -> Result<&'static MetalKernel, MlxError> {
+    let entry = QUANT_KV_SPARSE_PASS1_KERNEL.get_or_init(|| {
+        MetalKernel::new(
+            "rumlx_quant_kv_sparse_sdpa_pass1",
+            &[
+                "queries",
+                "k_weight",
+                "k_scales",
+                "k_biases",
+                "v_weight",
+                "v_scales",
+                "v_biases",
+                "token_indices",
+                "token_counts",
+                "params_i32",
+                "scale_buf",
+            ],
+            &["out_acc", "out_sums", "out_maxs"],
+            QUANT_KV_SPARSE_SDPA_PASS1_SOURCE,
+            QUANT_KV_UNPACK_HEADER,
+            true,
+            false,
+        )
+        .map_err(|e| e.to_string())
+    });
+    entry.as_ref().map_err(|msg| MlxError::CApi(msg.clone()))
+}
 
 fn get_quant_kv_pass1_kernel() -> Result<&'static MetalKernel, MlxError> {
     let entry = QUANT_KV_PASS1_KERNEL.get_or_init(|| {
@@ -493,4 +679,267 @@ pub fn quantized_kv_sdpa_with_visible(
     )?;
     let mask_mode = if causal && QRows > 1 { "causal" } else { "" };
     crate::fast::scaled_dot_product_attention(queries, &k_deq, &v_deq, scale, mask_mode, None, None)
+}
+
+/// 2-Pass Direct-Index Sparse Fused Quantized KV Scaled Dot-Product Attention Metal kernel:
+/// directly indexes packed affine-quantized `k_quant`/`v_quant` backing buffers using
+/// per-row `token_indices: [B, QRows, M]` (`Int32`/`UInt32`) and optional
+/// `token_counts: [B, QRows]` (`Int32`/`UInt32`) with ZERO `take_axis` KV gather copies
+/// and ZERO full-history `ops::dequantize` allocations!
+///
+/// Supports arbitrary `QRows` (Decode `S=1`, MTP Verify `S=2..9`, Chunked Prefill `S=512+`)
+/// via automatic `QRows` chunk tiling (`<= 64` rows per launch).
+#[allow(non_snake_case, clippy::too_many_arguments)]
+pub fn quantized_kv_sparse_sdpa_with_visible(
+    queries: &MlxArray,
+    k_quant: &QuantizedTensor,
+    v_quant: &QuantizedTensor,
+    visible_len: i32,
+    token_indices: &MlxArray,
+    token_counts: Option<&MlxArray>,
+    k_bits: i32,
+    v_bits: i32,
+    group_size: i32,
+    scale: f32,
+) -> Result<MlxArray, MlxError> {
+    let q_shape = queries.shape();
+    let kw_shape = k_quant.weight.shape();
+    let vw_shape = v_quant.weight.shape();
+    let idx_shape = token_indices.shape();
+    if q_shape.len() != 4 || kw_shape.len() != 4 || vw_shape.len() != 4 || idx_shape.len() != 3 {
+        return Err(MlxError::ShapeMismatch(format!(
+            "quantized_kv_sparse_sdpa_with_visible expects q=[B,Hq,QRows,D], k/v=[B,Hkv,cap,packed], indices=[B,QRows,M], got q={q_shape:?}, k={kw_shape:?}, v={vw_shape:?}, idx={idx_shape:?}"
+        )));
+    }
+    let (B, Hq, QRows, D) = (q_shape[0], q_shape[1], q_shape[2], q_shape[3]);
+    let (Hkv, k_cap) = (kw_shape[1], kw_shape[2]);
+    let v_cap = vw_shape[2];
+    let M = idx_shape[2];
+    let kv_len = visible_len.min(k_cap).min(v_cap);
+    if kw_shape[0] != B
+        || vw_shape[0] != B
+        || vw_shape[1] != Hkv
+        || Hq % Hkv != 0
+        || idx_shape[0] != B
+        || idx_shape[1] != QRows
+    {
+        return Err(MlxError::ShapeMismatch(format!(
+            "quantized_kv_sparse_sdpa_with_visible incompatible shapes: q={q_shape:?}, k={kw_shape:?}, v={vw_shape:?}, idx={idx_shape:?}"
+        )));
+    }
+    if !matches!(token_indices.dtype(), Dtype::Int32 | Dtype::UInt32) {
+        return Err(MlxError::InvalidArg(format!(
+            "quantized_kv_sparse_sdpa_with_visible requires Int32/UInt32 token_indices, got {:?}",
+            token_indices.dtype()
+        )));
+    }
+    if let Some(cnt) = token_counts {
+        if cnt.shape() != [B, QRows] {
+            return Err(MlxError::ShapeMismatch(format!(
+                "quantized_kv_sparse_sdpa_with_visible token_counts shape {:?} != [{B}, {QRows}]",
+                cnt.shape()
+            )));
+        }
+        if !matches!(cnt.dtype(), Dtype::Int32 | Dtype::UInt32) {
+            return Err(MlxError::InvalidArg(format!(
+                "quantized_kv_sparse_sdpa_with_visible requires Int32/UInt32 token_counts, got {:?}",
+                cnt.dtype()
+            )));
+        }
+    }
+
+    let dtype = queries.dtype();
+    if B == 0 || QRows == 0 || kv_len <= 0 || M <= 0 {
+        return MlxArray::zeros(&[B, Hq, QRows, D], dtype);
+    }
+
+    let idx_i32 = if token_indices.dtype() == Dtype::Int32 {
+        token_indices.clone()
+    } else {
+        token_indices.astype(Dtype::Int32)?
+    };
+    let counts_i32 = match token_counts {
+        Some(c) if c.dtype() == Dtype::Int32 => c.clone(),
+        Some(c) => c.astype(Dtype::Int32)?,
+        None => MlxArray::from_slice_i32(&vec![M; (B * QRows) as usize], &[B, QRows])?,
+    };
+
+    let bits_ok = matches!(k_bits, 2 | 3 | 4 | 5 | 6 | 8) && matches!(v_bits, 2 | 3 | 4 | 5 | 6 | 8);
+    let gs_ok = matches!(group_size, 32 | 64 | 128) && D % group_size == 0;
+    let biases_ok = k_quant.biases.is_some() && v_quant.biases.is_some();
+    let scale_dtype = k_quant.scales.dtype();
+
+    if metal_is_available()
+        && bits_ok
+        && gs_ok
+        && biases_ok
+        && D >= 32
+        && D % 32 == 0
+        && D <= 256
+        && matches!(dtype, Dtype::Float16 | Dtype::BFloat16 | Dtype::Float32)
+        && matches!(scale_dtype, Dtype::Float16 | Dtype::BFloat16 | Dtype::Float32)
+    {
+        // Tile large `QRows` (e.g. Chunked Prefill S=512) into <= 64-row chunks to bound
+        // Pass 1 intermediate accumulator memory (`<= 8 MB`) while saturating the GPU.
+        const Q_TILE: i32 = 64;
+        if QRows > Q_TILE {
+            let mut chunks = Vec::new();
+            let mut start = 0;
+            while start < QRows {
+                let end = (start + Q_TILE).min(QRows);
+                let q_chunk = queries.slice_axis(2, start, end)?;
+                let idx_chunk = idx_i32.slice_axis(1, start, end)?;
+                let cnt_chunk = counts_i32.slice_axis(1, start, end)?;
+                chunks.push(quantized_kv_sparse_sdpa_with_visible(
+                    &q_chunk,
+                    k_quant,
+                    v_quant,
+                    kv_len,
+                    &idx_chunk,
+                    Some(&cnt_chunk),
+                    k_bits,
+                    v_bits,
+                    group_size,
+                    scale,
+                )?);
+                start = end;
+            }
+            let refs: Vec<&MlxArray> = chunks.iter().collect();
+            return ops::concatenate(&refs, 2);
+        }
+
+        let gqa = Hq / Hkv;
+        let gqa_tg = gqa.min(8);
+        let gqa_chunks = (gqa + gqa_tg - 1) / gqa_tg;
+        let total_rows = B * QRows;
+        let blocks = if total_rows == 1 {
+            if M >= 1024 {
+                32
+            } else if M >= 256 {
+                16
+            } else if M >= 64 {
+                8
+            } else {
+                1
+            }
+        } else if total_rows <= 16 {
+            if M >= 512 {
+                16
+            } else if M >= 128 {
+                8
+            } else if M >= 32 {
+                4
+            } else {
+                1
+            }
+        } else if M >= 512 {
+            4
+        } else if M >= 128 {
+            2
+        } else {
+            1
+        };
+        let tt = 8i32;
+
+        let k_s = k_quant.scales.clone();
+        let k_b = k_quant.biases.as_ref().unwrap().astype(scale_dtype)?;
+        let v_s = v_quant.scales.astype(scale_dtype)?;
+        let v_b = v_quant.biases.as_ref().unwrap().astype(scale_dtype)?;
+        let params_i32 = MlxArray::from_slice_i32(&[kv_len, k_cap, v_cap, M, QRows], &[5])?;
+        let scale_buf = MlxArray::from_slice_f32(&[scale], &[1])?;
+
+        let total_q_rows = B * Hq * QRows;
+        let p1 = get_quant_kv_sparse_pass1_kernel()?;
+        let p1_outs = p1.apply(
+            &[
+                queries,
+                &k_quant.weight,
+                &k_s,
+                &k_b,
+                &v_quant.weight,
+                &v_s,
+                &v_b,
+                &idx_i32,
+                &counts_i32,
+                &params_i32,
+                &scale_buf,
+            ],
+            &[
+                &[total_q_rows, blocks, D],
+                &[total_q_rows, blocks],
+                &[total_q_rows, blocks],
+            ],
+            &[Dtype::Float32, Dtype::Float32, Dtype::Float32],
+            (Hkv * gqa_chunks * 32, total_rows * gqa_tg, blocks),
+            (32, gqa_tg, 1),
+            &[
+                ("T", TemplateArg::Dtype(dtype)),
+                ("S", TemplateArg::Dtype(scale_dtype)),
+                ("D", TemplateArg::Int(D)),
+                ("HKV", TemplateArg::Int(Hkv)),
+                ("GQA", TemplateArg::Int(gqa)),
+                ("GQA_TG", TemplateArg::Int(gqa_tg)),
+                ("GQA_CHUNKS", TemplateArg::Int(gqa_chunks)),
+                ("BLOCKS", TemplateArg::Int(blocks)),
+                ("K_BITS", TemplateArg::Int(k_bits)),
+                ("V_BITS", TemplateArg::Int(v_bits)),
+                ("K_GS", TemplateArg::Int(group_size)),
+                ("V_GS", TemplateArg::Int(group_size)),
+                ("TT", TemplateArg::Int(tt)),
+            ],
+            None,
+            false,
+        )?;
+        let p2 = get_quant_kv_pass2_kernel()?;
+        let mut outs = p2.apply(
+            &[&p1_outs[0], &p1_outs[1], &p1_outs[2]],
+            &[&[B, Hq, QRows, D]],
+            &[dtype],
+            (total_q_rows * 32, 1, 1),
+            (32, 1, 1),
+            &[
+                ("T", TemplateArg::Dtype(dtype)),
+                ("D", TemplateArg::Int(D)),
+                ("BLOCKS", TemplateArg::Int(blocks)),
+            ],
+            None,
+            false,
+        )?;
+        return Ok(outs.pop().unwrap());
+    }
+
+    // Non-Metal / unsupported bit-width fallback: dequantize visible prefix + sparse GQA
+    let k_w = k_quant.weight.slice_axis(2, 0, kv_len)?;
+    let k_s = k_quant.scales.slice_axis(2, 0, kv_len)?;
+    let k_b = k_quant
+        .biases
+        .as_ref()
+        .map(|b| b.slice_axis(2, 0, kv_len))
+        .transpose()?;
+    let v_w = v_quant.weight.slice_axis(2, 0, kv_len)?;
+    let v_s = v_quant.scales.slice_axis(2, 0, kv_len)?;
+    let v_b = v_quant
+        .biases
+        .as_ref()
+        .map(|b| b.slice_axis(2, 0, kv_len))
+        .transpose()?;
+    let k_deq = ops::dequantize(
+        &k_w,
+        &k_s,
+        k_b.as_ref(),
+        Some(group_size),
+        Some(k_bits),
+        "affine",
+        Some(dtype),
+    )?;
+    let v_deq = ops::dequantize(
+        &v_w,
+        &v_s,
+        v_b.as_ref(),
+        Some(group_size),
+        Some(v_bits),
+        "affine",
+        Some(dtype),
+    )?;
+    sparse_gqa_attention(queries, &k_deq, &v_deq, &idx_i32, Some(&counts_i32), scale, None)
 }

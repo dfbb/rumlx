@@ -21,8 +21,8 @@ pub use config::{
     DitComputePrecision, DitModelConfig, DitResidencyPolicy, FASTH3_AUDIO_HOP_LENGTH,
     FASTH3_AUDIO_LATENT_FPS, FASTH3_AUDIO_SAMPLE_RATE, FASTH3_AUDIO_SHIFT, FASTH3_CANVAS_MULTIPLE,
     FASTH3_DEFAULT_FPS, FASTH3_DEFAULT_VSA_SPARSITY, FASTH3_DIT_LAYERS, FASTH3_DMD_STEPS,
-    FASTH3_REFINER_LAYERS, FASTH3_TEXT_ENC_LAYERS, FASTH3_VAE_SPATIAL_RATIO, FASTH3_VIDEO_SHIFT,
-    FASTH3_VSA_TILE_SIZE, FastH3InferenceConfig, TextEncoderPolicy, VideoEffectiveParams,
+    FASTH3_MAX_VSA_TILES, FASTH3_REFINER_LAYERS, FASTH3_TEXT_ENC_LAYERS, FASTH3_VAE_SPATIAL_RATIO,
+    FASTH3_VIDEO_SHIFT, FASTH3_VSA_TILE_SIZE, FastH3InferenceConfig, TextEncoderPolicy, VideoEffectiveParams,
     VideoExecutionPlan, VideoFactory, VideoGraphNodes, VideoVaePrecision, align_frame_count,
     align_spatial_dim, audio_latent_frames, audio_latent_frames_for_fps, build_fasth3_graph_spec,
     video_latent_frames,
@@ -38,8 +38,8 @@ pub use modulation::{
     MODALITY_COUNT, Modality, PrecomputedModulation, fold_block_modulation_host, time_shift_sigma,
 };
 pub use pipeline::{
-    DitReloadKey, VideoGenerationParams, VideoGenerationResult, VideoPipeline, VideoStageTimings,
-    sample_joint_initial_latents,
+    DefaultLoraCache, DitReloadKey, LoraFileStamp, ResolvedRequestLora, VideoGenerationParams,
+    VideoGenerationResult, VideoPipeline, VideoStageTimings, sample_joint_initial_latents,
 };
 pub use server::{VideoGenerationRequest, VideoRouterState, build_video_router, run_worker};
 pub use text_encoder::{

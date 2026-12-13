@@ -2892,6 +2892,8 @@ pub struct VsaScratch {
     pub num_tiles: usize,
     pub heads: usize,
     pub head_dim: usize,
+    plan_tile_starts: Vec<u32>,
+    plan_tile_lengths: Vec<u32>,
 }
 
 impl VsaScratch {
@@ -2902,6 +2904,16 @@ impl VsaScratch {
         head_dim: usize,
     ) -> Result<Self, MetalError> {
         let num_tiles = plan.num_tiles();
+        if num_tiles == 0 || heads == 0 || head_dim == 0 {
+            return Err(MetalError::InvalidShape(
+                "VsaScratch dimensions must be positive".to_string(),
+            ));
+        }
+        if num_tiles > 4096 {
+            return Err(MetalError::InvalidShape(format!(
+                "VSA num_tiles {num_tiles} exceeds threadgroup score cache limit 4096"
+            )));
+        }
         let tile_starts = ctx.buffer_from_slice(&plan.tile_starts)?;
         let tile_lengths = ctx.buffer_from_slice(&plan.tile_lengths)?;
         let pooled_elems = 3 * num_tiles * heads * head_dim;
@@ -2921,7 +2933,19 @@ impl VsaScratch {
             num_tiles,
             heads,
             head_dim,
+            plan_tile_starts: plan.tile_starts.clone(),
+            plan_tile_lengths: plan.tile_lengths.clone(),
         })
+    }
+
+    /// Returns `true` iff this scratch's GPU `tile_starts` / `tile_lengths` metadata and shape
+    /// match `plan`, `heads`, and `head_dim` element-for-element.
+    pub fn matches_plan(&self, plan: &VsaTilePlan, heads: usize, head_dim: usize) -> bool {
+        self.num_tiles == plan.num_tiles()
+            && self.heads == heads
+            && self.head_dim == head_dim
+            && self.plan_tile_starts == plan.tile_starts
+            && self.plan_tile_lengths == plan.tile_lengths
     }
 }
 
@@ -2963,13 +2987,7 @@ fn vsa_attention_impl(
 
     let owned_scratch;
     let sc = match scratch {
-        Some(existing)
-            if existing.num_tiles == num_tiles
-                && existing.heads == heads
-                && existing.head_dim == head_dim =>
-        {
-            existing
-        }
+        Some(existing) if existing.matches_plan(plan, heads, head_dim) => existing,
         _ => {
             owned_scratch = VsaScratch::new(stream.context(), plan, heads, head_dim)?;
             &owned_scratch
@@ -4114,13 +4132,7 @@ pub fn vsa_attention_forward_qk8(
 
     let owned_scratch;
     let sc = match scratch {
-        Some(existing)
-            if existing.num_tiles == num_tiles
-                && existing.heads == heads
-                && existing.head_dim == head_dim =>
-        {
-            existing
-        }
+        Some(existing) if existing.matches_plan(plan, heads, head_dim) => existing,
         _ => {
             owned_scratch = VsaScratch::new(stream.context(), plan, heads, head_dim)?;
             &owned_scratch

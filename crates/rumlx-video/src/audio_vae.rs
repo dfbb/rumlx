@@ -276,7 +276,6 @@ impl FastH3AudioVae {
             .expect("audio VAE weights loaded");
 
         let pool = self.ctx.buffer_pool();
-        let mut stream = self.ctx.new_stream()?;
 
         // 1. Denormalize & transpose `[32, 2, L]` -> `[2, L, 32]` (tiny host input)
         let mut hidden = Vec::with_capacity(STEREO * latent_length * LATENT_CHANNELS);
@@ -288,6 +287,10 @@ impl FastH3AudioVae {
                 }
             }
         }
+
+        // Acquire ALL `PooledMetalBuffer`s BEFORE creating `stream` so that on any normal,
+        // cancelled, or early-`?` return Rust drops `stream` first (running `rumlx_metal_stream_sync`)
+        // BEFORE any `PooledMetalBuffer::drop` returns GPU buffers to `MetalBufferPool`.
         let mut latent_buf = pool.acquire_pooled(hidden.len() * 4, StorageMode::Shared)?;
         latent_buf.copy_from_slice(&hidden)?;
 
@@ -298,6 +301,8 @@ impl FastH3AudioVae {
             .max(STEREO * latent_length * 6400 * 11)
             .max(STEREO * latent_length * 25600);
         let max_col_bytes = max_col_elems * std::mem::size_of::<f32>();
+        let final_planar_bytes =
+            STEREO * latent_length * FASTH3_AUDIO_HOP_LENGTH * std::mem::size_of::<f32>();
 
         let mut cur_buf = pool.acquire_pooled(max_act_bytes, StorageMode::Private)?;
         let upsampled_buf = pool.acquire_pooled(max_act_bytes, StorageMode::Private)?;
@@ -306,6 +311,9 @@ impl FastH3AudioVae {
         let act_buf = pool.acquire_pooled(max_act_bytes, StorageMode::Private)?;
         let h1_buf = pool.acquire_pooled(max_act_bytes, StorageMode::Private)?;
         let col_buf = pool.acquire_pooled(max_col_bytes, StorageMode::Private)?;
+        let planar_buf = pool.acquire_pooled(final_planar_bytes, StorageMode::Shared)?;
+
+        let mut stream = self.ctx.new_stream()?;
 
         // 2. dec_in_proj (1x1 Conv1d 32 -> 2048, no im2col needed) + decoder.conv_pre (k=7, pad=3, 2048 -> 1024)
         conv1d_gpu_buf(
@@ -489,7 +497,6 @@ impl FastH3AudioVae {
         debug_assert_eq!(cur_len, latent_length * FASTH3_AUDIO_HOP_LENGTH);
 
         // 4. decoder.activation_post (8 ch) -> decoder.conv_post (8 -> 1, k=7, pad=3, no bias) -> GPU clip
-        let planar_buf = pool.acquire_pooled(STEREO * cur_len * 4, StorageMode::Shared)?;
         audio_alias_free_snake_f32(
             &mut stream,
             &cur_buf,

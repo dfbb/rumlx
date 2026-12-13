@@ -19,7 +19,7 @@
 //! - Multi-layer target hidden capture for `DFlash2DraftModel` (P1-8)
 //! - `BatchQwen4Cache` + `forward_tokens_batched` backed by `rumlx_mlx::BatchKvCache` (P0-13).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
 use rumlx_core::{GraphEdge, GraphNode, ModelGraphSpec, TraceRegistry};
@@ -921,7 +921,7 @@ impl DecoderLayer {
         layer_node_id: usize,
         ple_node_id: Option<usize>,
     ) -> Result<(MlxArray, Option<MlxArray>), MlxError> {
-        let (h_base, pending_out, pending_beta, tracked) = self.forward_with_deferred(
+        let (h_base, pending_out, pending_beta, tracked, _) = self.forward_with_deferred(
             hidden_states,
             None,
             ple_host_ids,
@@ -930,6 +930,7 @@ impl DecoderLayer {
             mrope_cos_sin,
             mrope_position_delta,
             capture_verify,
+            false,
             trace,
             layer_node_id,
             ple_node_id,
@@ -944,7 +945,7 @@ impl DecoderLayer {
     /// Returns `(h_after_attn, mlp_out, mlp_inject_beta, tracked_experts)` so the caller can
     /// fuse `h_after_attn + mlp_inject_beta * mlp_out` directly into the NEXT layer's
     /// `attn_hyper_connection` norm kernel (eliminating ~80 `[B, L, 8192]` DRAM round-trips!).
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     pub fn forward_with_deferred(
         &self,
         hidden_states: &MlxArray,
@@ -955,10 +956,11 @@ impl DecoderLayer {
         mrope_cos_sin: Option<(&MlxArray, &MlxArray)>,
         mrope_position_delta: i32,
         capture_verify: bool,
+        capture_attn_in: bool,
         trace: Option<&TraceRegistry>,
         layer_node_id: usize,
         ple_node_id: Option<usize>,
-    ) -> Result<(MlxArray, MlxArray, MlxArray, Option<MlxArray>), MlxError> {
+    ) -> Result<(MlxArray, MlxArray, MlxArray, Option<MlxArray>, Option<MlxArray>), MlxError> {
         // 1. Optional PLE residual before attn_hyper_connection (Layer 1): must materialize
         //    any incoming pending write before feeding PLE query norm.
         let (h_for_attn, pending_for_attn) =
@@ -997,6 +999,13 @@ impl DecoderLayer {
                 pending_for_attn.map(|(b, _)| b),
                 pending_for_attn.map(|(_, w)| w),
             )?;
+        // DFlash2 target feature for previous layer `i - 1`: mixed attention input `[B, L, H]`
+        // after optional PLE injection and `attn_hyper_connection` (`qwen4_exp/language.py:5447-5448`).
+        let captured_attn_in = if capture_attn_in {
+            Some(attn_in.clone())
+        } else {
+            None
+        };
         let attn_out = match (&self.attention, cache) {
             (AttentionBlock::Linear(dn), LayerCache::Linear(c)) => {
                 if capture_verify {
@@ -1039,7 +1048,13 @@ impl DecoderLayer {
             None
         };
 
-        Ok((h_after_attn, moe_out.hidden, mlp_inject, tracked_experts))
+        Ok((
+            h_after_attn,
+            moe_out.hidden,
+            mlp_inject,
+            tracked_experts,
+            captured_attn_in,
+        ))
     }
 
     /// Batched `B >= 1` decode step for continuous batching (`BatchLayerCache`).
@@ -1366,7 +1381,31 @@ impl Qwen4Model {
         };
 
         let dflash = if enable_dflash {
-            DFlash2DraftModel::load_if_present(model_dir)?
+            match DFlash2DraftModel::load_if_present(model_dir) {
+                Ok(Some(df)) => {
+                    let n_layers = layers.len();
+                    if let Some(&bad_id) = df.target_layer_ids.iter().find(|&&id| id >= n_layers) {
+                        tracing::warn!(
+                            target: "rumlx_llm::qwen4",
+                            bad_id,
+                            n_layers,
+                            "DFlash2 target_layer_id out of range; safely falling back to MTP/standard decode"
+                        );
+                        None
+                    } else {
+                        Some(df)
+                    }
+                }
+                Ok(None) => None,
+                Err(e) => {
+                    tracing::warn!(
+                        target: "rumlx_llm::qwen4",
+                        error = %e,
+                        "DFlash2 draft model failed strict validation; safely falling back to MTP/standard decode"
+                    );
+                    None
+                }
+            }
         } else {
             None
         };
@@ -1666,65 +1705,55 @@ impl Qwen4Model {
         let mut pending: Option<(MlxArray, MlxArray)> = None;
         let mut captured_pre_mixer: Option<MlxArray> = None;
         let dflash_ids: Option<&[usize]> = self.dflash.as_ref().map(|d| d.target_layer_ids.as_slice());
-        let mut dflash_captures: Vec<MlxArray> = Vec::new();
+        let mut dflash_by_layer: BTreeMap<usize, MlxArray> = BTreeMap::new();
 
         let mrope_delta = cache.mrope_position_delta;
         let mut expert_indices = Vec::new();
-        let hc_count = self.config.text_config.hc_count;
         let hidden_size = self.config.text_config.hidden_size;
 
         for (i, (layer, layer_cache)) in self.layers.iter().zip(cache.layers.iter_mut()).enumerate()
         {
             let ple = self.ple_layers.get(&i);
             let node_id = self.graph_ids.layers[i];
-            let (h_after_attn, mlp_out, mlp_beta, topk_opt) = layer.forward_with_deferred(
-                &h,
-                pending.as_ref().map(|(o, b)| (o, b)),
-                ple_host_ids,
-                ple,
-                layer_cache,
-                mrope_cos_sin,
-                mrope_delta,
-                capture_verify,
-                trace,
-                node_id,
-                self.graph_ids.ple,
-            )?;
+            // On Qwen4 MoE, the DFlash2 target feature for layer `i - 1` is layer `i`'s
+            // mixed attention input `[B, L, H]` after optional PLE & `attn_hyper_connection`
+            // (`qwen4_exp/language.py:5528-5564`).
+            let capture_prev_dflash = i > 0 && dflash_ids.is_some_and(|ids| ids.contains(&(i - 1)));
+            let (h_after_attn, mlp_out, mlp_beta, topk_opt, captured_attn_in) = layer
+                .forward_with_deferred(
+                    &h,
+                    pending.as_ref().map(|(o, b)| (o, b)),
+                    ple_host_ids,
+                    ple,
+                    layer_cache,
+                    mrope_cos_sin,
+                    mrope_delta,
+                    capture_verify,
+                    capture_prev_dflash,
+                    trace,
+                    node_id,
+                    self.graph_ids.ple,
+                )?;
             h = h_after_attn;
             pending = Some((mlp_out, mlp_beta));
             if let Some(topk) = topk_opt {
                 expert_indices.push((node_id, topk));
             }
+            if let Some(mixed_attn_in) = captured_attn_in {
+                dflash_by_layer.insert(i - 1, mixed_attn_in);
+            }
 
-            let need_mtp_capture = self.mtp_hidden_layer_idx == Some(i);
-            let need_dflash_capture = dflash_ids.is_some_and(|ids| ids.contains(&i));
-            if need_mtp_capture || need_dflash_capture {
+            if self.mtp_hidden_layer_idx == Some(i) {
                 if let Some((blk, beta)) = pending.take() {
                     h = inject_residual(&h, &blk, &beta)?;
                 }
-                if need_mtp_capture {
-                    captured_pre_mixer = Some(h.clone());
-                }
-                if need_dflash_capture {
-                    // Collapse 4 HC streams into `[B, L, H]` for DFlash2 multi-layer context
-                    let single = h
-                        .reshape(&[batch, seq_len, hc_count, hidden_size])?
-                        .mean_axis(-2, false)?;
-                    dflash_captures.push(single);
-                }
+                captured_pre_mixer = Some(h.clone());
             }
         }
 
-        let dflash_target_hiddens = if !dflash_captures.is_empty() {
-            if dflash_captures.len() == 1 {
-                Some(dflash_captures.pop().unwrap())
-            } else {
-                let refs: Vec<&MlxArray> = dflash_captures.iter().collect();
-                Some(ops::concatenate(&refs, -1)?)
-            }
-        } else {
-            None
-        };
+        let last_layer_idx = self.layers.len().saturating_sub(1);
+        let need_last_layer_dflash =
+            !self.layers.is_empty() && dflash_ids.is_some_and(|ids| ids.contains(&last_layer_idx));
 
         let (hidden_states, logits, final_h) = match logits_mode {
             LogitsMode::AllTokens => {
@@ -1738,6 +1767,9 @@ impl Qwen4Model {
                         pending.as_ref().map(|(o, _)| o),
                         pending.as_ref().map(|(_, b)| b),
                     )?;
+                if need_last_layer_dflash {
+                    dflash_by_layer.insert(last_layer_idx, hidden_states.clone());
+                }
                 let logits = self.apply_lm_head(&hidden_states)?;
                 (hidden_states, logits, final_h)
             }
@@ -1752,6 +1784,9 @@ impl Qwen4Model {
                             pending.as_ref().map(|(o, _)| o),
                             pending.as_ref().map(|(_, b)| b),
                         )?;
+                    if need_last_layer_dflash {
+                        dflash_by_layer.insert(last_layer_idx, hidden_last.clone());
+                    }
                     let logits = self.apply_lm_head(&hidden_last)?;
                     (hidden_last, logits, final_h)
                 } else {
@@ -1759,6 +1794,10 @@ impl Qwen4Model {
                         Some((blk, beta)) => inject_residual(&h, &blk, &beta)?,
                         None => h,
                     };
+                    if need_last_layer_dflash {
+                        let mixed_all = self.hyper_connection_mixer.forward_mix(&final_h)?;
+                        dflash_by_layer.insert(last_layer_idx, mixed_all);
+                    }
                     let h_last = final_h.slice_axis(1, seq_len - 1, seq_len)?;
                     let hidden_last = self.hyper_connection_mixer.forward_mix(&h_last)?;
                     let logits = self.apply_lm_head(&hidden_last)?;
@@ -1770,11 +1809,38 @@ impl Qwen4Model {
                     Some((blk, beta)) => inject_residual(&h, &blk, &beta)?,
                     None => h,
                 };
+                if need_last_layer_dflash {
+                    let mixed_all = self.hyper_connection_mixer.forward_mix(&final_h)?;
+                    dflash_by_layer.insert(last_layer_idx, mixed_all);
+                }
                 let dt = final_h.dtype();
                 let empty_h = MlxArray::zeros(&[batch, 0, hidden_size], dt)?;
                 let empty_l = MlxArray::zeros(&[batch, 0, self.config.text_config.vocab_size], dt)?;
                 (empty_h, empty_l, final_h)
             }
+        };
+
+        let dflash_target_hiddens = if let Some(ids) = dflash_ids {
+            let mut ordered = Vec::with_capacity(ids.len());
+            for &id in ids {
+                let feat = dflash_by_layer.get(&id).ok_or_else(|| {
+                    MlxError::InvalidArg(format!(
+                        "DFlash2 target_layer_id {id} was not captured (model has {} layers)",
+                        self.layers.len()
+                    ))
+                })?;
+                ordered.push(feat.clone());
+            }
+            if ordered.is_empty() {
+                None
+            } else if ordered.len() == 1 {
+                Some(ordered.pop().unwrap())
+            } else {
+                let refs: Vec<&MlxArray> = ordered.iter().collect();
+                Some(ops::concatenate(&refs, -1)?)
+            }
+        } else {
+            None
         };
 
         let hc_hidden = captured_pre_mixer.unwrap_or(final_h);

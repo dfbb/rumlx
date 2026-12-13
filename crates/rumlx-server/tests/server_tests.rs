@@ -648,3 +648,42 @@ async fn test_parent_watchdog_combined_pid_and_pipe_and_already_dead_pid() {
     .expect("already-exited PID must trigger immediate shutdown");
 }
 
+#[tokio::test]
+async fn test_r2_worker_server_cancel_hook_invoked_on_post_cancel() {
+    let state = sample_state();
+    let hook_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let hook_hits_cb = Arc::clone(&hook_hits);
+    state.register_cancel_hook(Arc::new(move || {
+        hook_hits_cb.fetch_add(1, Ordering::SeqCst);
+    }));
+
+    let router = build_base_router(Arc::clone(&state));
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind ephemeral port");
+    let addr = listener.local_addr().expect("local_addr");
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let handle =
+        tokio::spawn(async move { serve_worker_on_listener(listener, router, shutdown_rx).await });
+
+    let client = reqwest::Client::new();
+    let resp = client
+        .post(format!("http://{addr}/api/cancel"))
+        .send()
+        .await
+        .expect("POST /api/cancel");
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    assert_eq!(hook_hits.load(Ordering::SeqCst), 1);
+    assert!(
+        state.is_cancelled(),
+        "cancel_flag must remain set for single-request worker backward compatibility"
+    );
+
+    // Calling request_cancel() a second time invokes the hook again without deadlocking
+    state.request_cancel();
+    assert_eq!(hook_hits.load(Ordering::SeqCst), 2);
+
+    let _ = shutdown_tx.send(true);
+    let _ = handle.await;
+}
+

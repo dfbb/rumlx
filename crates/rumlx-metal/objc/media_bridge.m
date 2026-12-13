@@ -13,6 +13,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 static void media_set_err(char *buf, size_t cap, const char *fmt, ...) {
@@ -512,6 +513,7 @@ static CVPixelBufferRef make_nv12_from_metal_rgb(RumlxMp4WriterObj *w,
     NSError *cbErr = cb.error;
     CFRelease(yRef);
     CFRelease(uvRef);
+    CVMetalTextureCacheFlush(w.metalTexCache, 0);
     if (status != MTLCommandBufferStatusCompleted) {
         CVPixelBufferRelease(pb);
         const char *msg = cbErr ? cbErr.localizedDescription.UTF8String : "GPU NV12 failed";
@@ -968,6 +970,17 @@ int rumlx_mp4_writer_push_audio_pcm_f32(rumlx_mp4_writer *writer_ptr,
     return 1;
 }
 
+static void safe_mark_input_finished(AVAssetWriter *writer, AVAssetWriterInput *input) {
+    if (!writer || !input) return;
+    @try {
+        if (writer.status == AVAssetWriterStatusWriting) {
+            [input markAsFinished];
+        }
+    } @catch (NSException *ignored) {
+        (void)ignored;
+    }
+}
+
 int rumlx_mp4_writer_finish(rumlx_mp4_writer *writer_ptr, char *err_buf, size_t err_cap) {
     if (!writer_ptr) {
         media_set_err(err_buf, err_cap, "null writer pointer");
@@ -979,178 +992,81 @@ int rumlx_mp4_writer_finish(rumlx_mp4_writer *writer_ptr, char *err_buf, size_t 
         w.finished = YES;
 
         if (!drain_ready_queues(w, err_buf, err_cap)) {
+            [w.pendingVideo removeAllObjects];
+            [w.pendingAudio removeAllObjects];
+            [w.writer cancelWriting];
             return 0;
         }
 
-        BOOL hasPendingVideo = (w.pendingVideo.count > 0);
-        BOOL hasPendingAudio = (w.audioInput != nil && w.pendingAudio.count > 0);
+        BOOL videoFinished = NO;
+        BOOL audioFinished = (w.audioInput == nil);
 
-        if (hasPendingVideo || hasPendingAudio) {
-            if (!hasPendingVideo) {
-                [w.videoInput markAsFinished];
-            }
-            if (w.audioInput && !hasPendingAudio) {
-                [w.audioInput markAsFinished];
-            }
+        if (w.pendingVideo.count == 0) {
+            safe_mark_input_finished(w.writer, w.videoInput);
+            videoFinished = YES;
+        }
+        if (!audioFinished && w.pendingAudio.count == 0) {
+            safe_mark_input_finished(w.writer, w.audioInput);
+            audioFinished = YES;
+        }
 
-            dispatch_group_t grp = dispatch_group_create();
-            __block int pullOk = 1;
-            __block NSString *pullErr = nil;
-            NSLock *errLock = [[NSLock alloc] init];
-
-            if (hasPendingVideo) {
-                dispatch_queue_t vq = dispatch_queue_create("rumlx.avw.video", DISPATCH_QUEUE_SERIAL);
-                __block NSUInteger vIdx = 0;
-                __block BOOL vDone = NO;
-                NSArray<RumlxPendingVideo *> *vItems = [w.pendingVideo copy];
+        // Single-threaded interleaved drain of any backpressured frames/chunks.
+        // Avoids mixing direct push (`appendPixelBuffer:`) with late
+        // `requestMediaDataWhenReadyOnQueue:` (which can miss readiness edges on
+        // macOS AVFoundation) and guarantees zero `dispatch_group` enter/leave
+        // imbalance on dual-track failure paths.
+        const uint64_t deadline_ns =
+            clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + 60ULL * NSEC_PER_SEC;
+        while (!videoFinished || !audioFinished) {
+            if (!check_writer_healthy(w.writer, "finish", err_buf, err_cap)) {
                 [w.pendingVideo removeAllObjects];
-
-                dispatch_group_enter(grp);
-                [w.videoInput requestMediaDataWhenReadyOnQueue:vq usingBlock:^{
-                    if (vDone) return;
-                    if (w.writer.status == AVAssetWriterStatusFailed ||
-                        w.writer.status == AVAssetWriterStatusCancelled) {
-                        [errLock lock];
-                        if (pullOk) {
-                            pullOk = 0;
-                            pullErr = w.writer.error.localizedDescription ?: @"AVAssetWriter video failed";
-                        }
-                        [errLock unlock];
-                        vDone = YES;
-                        [w.videoInput markAsFinished];
-                        dispatch_group_leave(grp);
-                        return;
-                    }
-                    if (vIdx >= vItems.count) {
-                        vDone = YES;
-                        [w.videoInput markAsFinished];
-                        dispatch_group_leave(grp);
-                        return;
-                    }
-                    while (w.videoInput.isReadyForMoreMediaData) {
-                        if (w.writer.status == AVAssetWriterStatusFailed ||
-                            w.writer.status == AVAssetWriterStatusCancelled) {
-                            [errLock lock];
-                            if (pullOk) {
-                                pullOk = 0;
-                                pullErr = w.writer.error.localizedDescription ?: @"AVAssetWriter video failed";
-                            }
-                            [errLock unlock];
-                            vDone = YES;
-                            [w.videoInput markAsFinished];
-                            dispatch_group_leave(grp);
-                            return;
-                        }
-                        RumlxPendingVideo *item = vItems[vIdx++];
-                        char localErr[256] = {0};
-                        if (!append_pixel_buffer_now(w, item.ptsIdx, item.pixelBuffer,
-                                                     localErr, sizeof(localErr))) {
-                            [errLock lock];
-                            if (pullOk) {
-                                pullOk = 0;
-                                pullErr = [NSString stringWithUTF8String:localErr];
-                            }
-                            [errLock unlock];
-                            vDone = YES;
-                            [w.videoInput markAsFinished];
-                            dispatch_group_leave(grp);
-                            return;
-                        }
-                        if (vIdx >= vItems.count) {
-                            vDone = YES;
-                            [w.videoInput markAsFinished];
-                            dispatch_group_leave(grp);
-                            return;
-                        }
-                    }
-                }];
-            }
-
-            if (hasPendingAudio) {
-                dispatch_queue_t aq = dispatch_queue_create("rumlx.avw.audio", DISPATCH_QUEUE_SERIAL);
-                __block NSUInteger aIdx = 0;
-                __block BOOL aDone = NO;
-                NSArray<RumlxPendingAudio *> *aItems = [w.pendingAudio copy];
                 [w.pendingAudio removeAllObjects];
-
-                dispatch_group_enter(grp);
-                [w.audioInput requestMediaDataWhenReadyOnQueue:aq usingBlock:^{
-                    if (aDone) return;
-                    if (w.writer.status == AVAssetWriterStatusFailed ||
-                        w.writer.status == AVAssetWriterStatusCancelled) {
-                        [errLock lock];
-                        if (pullOk) {
-                            pullOk = 0;
-                            pullErr = w.writer.error.localizedDescription ?: @"AVAssetWriter audio failed";
-                        }
-                        [errLock unlock];
-                        aDone = YES;
-                        [w.audioInput markAsFinished];
-                        dispatch_group_leave(grp);
-                        return;
-                    }
-                    if (aIdx >= aItems.count) {
-                        aDone = YES;
-                        [w.audioInput markAsFinished];
-                        dispatch_group_leave(grp);
-                        return;
-                    }
-                    while (w.audioInput.isReadyForMoreMediaData) {
-                        if (w.writer.status == AVAssetWriterStatusFailed ||
-                            w.writer.status == AVAssetWriterStatusCancelled) {
-                            [errLock lock];
-                            if (pullOk) {
-                                pullOk = 0;
-                                pullErr = w.writer.error.localizedDescription ?: @"AVAssetWriter audio failed";
-                            }
-                            [errLock unlock];
-                            aDone = YES;
-                            [w.audioInput markAsFinished];
-                            dispatch_group_leave(grp);
-                            return;
-                        }
-                        RumlxPendingAudio *item = aItems[aIdx++];
-                        char localErr[256] = {0};
-                        if (!append_audio_chunk_now(w, (const float *)item.pcmData.bytes,
-                                                    item.numFrames, localErr, sizeof(localErr))) {
-                            [errLock lock];
-                            if (pullOk) {
-                                pullOk = 0;
-                                pullErr = [NSString stringWithUTF8String:localErr];
-                            }
-                            [errLock unlock];
-                            aDone = YES;
-                            [w.audioInput markAsFinished];
-                            dispatch_group_leave(grp);
-                            return;
-                        }
-                        if (aIdx >= aItems.count) {
-                            aDone = YES;
-                            [w.audioInput markAsFinished];
-                            dispatch_group_leave(grp);
-                            return;
-                        }
-                    }
-                }];
-            }
-
-            long waitRes = dispatch_group_wait(
-                grp, dispatch_time(DISPATCH_TIME_NOW, 60LL * NSEC_PER_SEC));
-            if (waitRes != 0) {
                 [w.writer cancelWriting];
-                media_set_err(err_buf, err_cap, "timed out draining AVAssetWriter pull queues");
                 return 0;
             }
-            if (!pullOk) {
-                [w.writer cancelWriting];
-                media_set_err(err_buf, err_cap, "%s",
-                              pullErr ? pullErr.UTF8String : "AVAssetWriter pull drain failed");
-                return 0;
+            BOOL progressed = NO;
+            if (!videoFinished && w.pendingVideo.count > 0 &&
+                w.videoInput.isReadyForMoreMediaData) {
+                RumlxPendingVideo *item = w.pendingVideo.firstObject;
+                [w.pendingVideo removeObjectAtIndex:0];
+                if (!append_pixel_buffer_now(w, item.ptsIdx, item.pixelBuffer, err_buf, err_cap)) {
+                    [w.pendingVideo removeAllObjects];
+                    [w.pendingAudio removeAllObjects];
+                    [w.writer cancelWriting];
+                    return 0;
+                }
+                progressed = YES;
+                if (w.pendingVideo.count == 0) {
+                    safe_mark_input_finished(w.writer, w.videoInput);
+                    videoFinished = YES;
+                }
             }
-        } else {
-            [w.videoInput markAsFinished];
-            if (w.audioInput) {
-                [w.audioInput markAsFinished];
+            if (!audioFinished && w.pendingAudio.count > 0 &&
+                w.audioInput.isReadyForMoreMediaData) {
+                RumlxPendingAudio *item = w.pendingAudio.firstObject;
+                [w.pendingAudio removeObjectAtIndex:0];
+                if (!append_audio_chunk_now(w, (const float *)item.pcmData.bytes, item.numFrames,
+                                            err_buf, err_cap)) {
+                    [w.pendingVideo removeAllObjects];
+                    [w.pendingAudio removeAllObjects];
+                    [w.writer cancelWriting];
+                    return 0;
+                }
+                progressed = YES;
+                if (w.pendingAudio.count == 0) {
+                    safe_mark_input_finished(w.writer, w.audioInput);
+                    audioFinished = YES;
+                }
+            }
+            if (!progressed && (!videoFinished || !audioFinished)) {
+                if (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) >= deadline_ns) {
+                    [w.pendingVideo removeAllObjects];
+                    [w.pendingAudio removeAllObjects];
+                    [w.writer cancelWriting];
+                    media_set_err(err_buf, err_cap, "timed out draining AVAssetWriter queues");
+                    return 0;
+                }
+                usleep(1000);
             }
         }
 

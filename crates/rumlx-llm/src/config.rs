@@ -1370,18 +1370,32 @@ pub struct DFlash2InnerConfig {
     pub target_layer_ids: Vec<usize>,
     #[serde(default = "default_dflash_mask_token_id")]
     pub mask_token_id: u32,
-    #[serde(default = "default_dflash_conv_kernel")]
+    /// Dynamic causal convolution kernel size (`0` when absent / DFlash v1).
+    #[serde(default)]
     pub conv_kernel_size: usize,
-    #[serde(default = "default_dflash_selector_rank")]
+    /// Channel group size for [`GroupedDynamicCausalConv`] (default `16`).
+    #[serde(default = "default_dflash_conv_group_size")]
+    pub conv_group_size: usize,
+    /// Low-rank dimension for bilinear `candidate_selector` (`0` when absent).
+    #[serde(default)]
     pub selector_rank: usize,
-    #[serde(default = "default_dflash_selector_top_k")]
+    /// Number of candidate tokens per position for `candidate_selector` (`0` when absent).
+    #[serde(default)]
     pub selector_top_k: usize,
+    /// Optional logits output multiplier (default `1.0`).
+    #[serde(default = "default_one_f32")]
+    pub output_multiplier: f32,
+    /// Optional final logit softcapping applied after bilinear edge scores.
+    #[serde(default)]
+    pub final_logit_softcapping: Option<f32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DFlash2Config {
     pub hidden_size: i32,
     pub vocab_size: i32,
+    #[serde(default)]
+    pub draft_vocab_size: Option<i32>,
     pub num_hidden_layers: usize,
     pub intermediate_size: i32,
     pub num_attention_heads: i32,
@@ -1393,6 +1407,12 @@ pub struct DFlash2Config {
     pub rope_theta: f32,
     #[serde(default = "default_dflash_block_size")]
     pub block_size: usize,
+    #[serde(default = "default_true")]
+    pub is_causal: bool,
+    #[serde(default = "default_dflash_sliding_window")]
+    pub sliding_window: usize,
+    #[serde(default = "default_true")]
+    pub use_sliding_window: bool,
     #[serde(default)]
     pub dflash_config: Option<DFlash2InnerConfig>,
 }
@@ -1401,6 +1421,10 @@ impl DFlash2Config {
     pub fn from_dir(dir: &Path) -> Result<Self, CoreError> {
         let raw = fs::read_to_string(dir.join("config.json"))?;
         Ok(serde_json::from_str(&raw)?)
+    }
+
+    pub fn effective_vocab_size(&self) -> i32 {
+        self.draft_vocab_size.unwrap_or(self.vocab_size)
     }
 
     pub fn target_layer_ids(&self) -> Vec<usize> {
@@ -1416,6 +1440,56 @@ impl DFlash2Config {
             .as_ref()
             .map(|c| c.mask_token_id)
             .unwrap_or(248_077)
+    }
+
+    pub fn conv_kernel_size(&self) -> usize {
+        self.dflash_config
+            .as_ref()
+            .map(|c| c.conv_kernel_size)
+            .unwrap_or(0)
+    }
+
+    pub fn conv_group_size(&self) -> usize {
+        self.dflash_config
+            .as_ref()
+            .map(|c| c.conv_group_size)
+            .unwrap_or(16)
+    }
+
+    pub fn selector_rank(&self) -> usize {
+        self.dflash_config
+            .as_ref()
+            .map(|c| c.selector_rank)
+            .unwrap_or(0)
+    }
+
+    pub fn selector_top_k(&self) -> usize {
+        self.dflash_config
+            .as_ref()
+            .map(|c| c.selector_top_k)
+            .unwrap_or(0)
+    }
+
+    pub fn effective_sliding_window(&self) -> Option<usize> {
+        if self.use_sliding_window && self.sliding_window > 0 {
+            Some(self.sliding_window)
+        } else {
+            None
+        }
+    }
+
+    pub fn output_multiplier(&self) -> f32 {
+        self.dflash_config
+            .as_ref()
+            .map(|c| c.output_multiplier)
+            .unwrap_or(1.0)
+    }
+
+    pub fn final_logit_softcapping(&self) -> Option<f32> {
+        self.dflash_config
+            .as_ref()
+            .and_then(|c| c.final_logit_softcapping)
+            .filter(|&v| v > 0.0)
     }
 }
 
@@ -1615,12 +1689,12 @@ fn default_dflash_block_size() -> usize {
 fn default_dflash_mask_token_id() -> u32 {
     248_077
 }
-fn default_dflash_conv_kernel() -> usize {
-    2
-}
-fn default_dflash_selector_rank() -> usize {
-    256
-}
-fn default_dflash_selector_top_k() -> usize {
+fn default_dflash_conv_group_size() -> usize {
     16
+}
+fn default_dflash_sliding_window() -> usize {
+    2048
+}
+fn default_one_f32() -> f32 {
+    1.0
 }

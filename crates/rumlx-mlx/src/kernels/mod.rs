@@ -23,8 +23,8 @@ pub use moe::{
 };
 pub use qsa::{QsaTopkSelection, qsa_indexer_score_topk, sparse_gqa_attention};
 pub use quant_kv::{
-    quantized_kv_sdpa, quantized_kv_sdpa_with_visible, rht_rotate_forward, rht_rotate_inverse,
-    rht_sign_vector,
+    quantized_kv_sdpa, quantized_kv_sdpa_with_visible, quantized_kv_sparse_sdpa_with_visible,
+    rht_rotate_forward, rht_rotate_inverse, rht_sign_vector,
 };
 pub use sampling::{
     GpuSampleResult, GpuSamplingConfig, apply_min_p, apply_presence_frequency_penalty,

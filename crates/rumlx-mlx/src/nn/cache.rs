@@ -2,7 +2,8 @@ use crate::array::{Dtype, MlxArray};
 use crate::error::MlxError;
 use crate::kernels::deltanet::fused_gdn_replay_state;
 use crate::kernels::quant_kv::{
-    quantized_kv_sdpa_with_visible, rht_rotate_forward, rht_rotate_inverse, rht_sign_vector,
+    quantized_kv_sdpa_with_visible, quantized_kv_sparse_sdpa_with_visible, rht_rotate_forward,
+    rht_rotate_inverse, rht_sign_vector,
 };
 use crate::ops;
 use crate::quant::QuantMode;
@@ -673,6 +674,48 @@ impl QuantizedKvCache {
             self.group_size,
             scale,
             causal,
+        )?;
+        match &signs {
+            Some(s) => rht_rotate_inverse(&out_rot, s),
+            None => Ok(out_rot),
+        }
+    }
+
+    /// Quantizes and appends `new_keys`/`new_values`, then executes the direct-index
+    /// 2-pass sparse fused quantized SDPA Metal kernel directly on the packed backing buffers
+    /// (ZERO `take_axis` gather copies, ZERO full-history `ops::dequantize`!).
+    ///
+    /// When `use_rht == true`, rotates `queries` by `R` before attention and inverse-rotates
+    /// the output by `R^T` after attention (exact orthogonal equivalence).
+    pub fn update_and_attend_sparse(
+        &mut self,
+        queries: &MlxArray,
+        new_keys: &MlxArray,
+        new_values: &MlxArray,
+        token_indices: &MlxArray,
+        token_counts: Option<&MlxArray>,
+        scale: f32,
+    ) -> Result<MlxArray, MlxError> {
+        let _ = self.update_and_fetch_quantized(new_keys, new_values)?;
+        let head_dim = queries.dim(3);
+        let signs = self.ensure_rht_signs(head_dim)?;
+        let q_rot = match &signs {
+            Some(s) => rht_rotate_forward(queries, s)?,
+            None => queries.clone(),
+        };
+        let k_buf = self.keys.as_ref().unwrap();
+        let v_buf = self.values.as_ref().unwrap();
+        let out_rot = quantized_kv_sparse_sdpa_with_visible(
+            &q_rot,
+            k_buf,
+            v_buf,
+            self.offset as i32,
+            token_indices,
+            token_counts,
+            self.k_bits,
+            self.v_bits,
+            self.group_size,
+            scale,
         )?;
         match &signs {
             Some(s) => rht_rotate_inverse(&out_rot, s),

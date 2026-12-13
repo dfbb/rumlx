@@ -36,9 +36,9 @@ pub use kernels::{
     fused_qk_norm_rope_ex, fused_residual_rmsnorm, fused_snake1d, fused_swiglu,
     fused_topk_logprobs, gated_delta_recurrence_ops, gpu_sample, gpu_sample_with_density,
     make_one_expert_view, moe_routed_decode_verify, moe_weighted_sum_tiled, qmv_fast_layout,
-    qsa_indexer_score_topk, quantized_kv_sdpa, quantized_kv_sdpa_with_visible, rht_rotate_forward,
-    rht_rotate_inverse, rht_sign_vector, router_gemv, router_gemv_topk, router_softmax_topk,
-    sparse_gqa_attention,
+    qsa_indexer_score_topk, quantized_kv_sdpa, quantized_kv_sdpa_with_visible,
+    quantized_kv_sparse_sdpa_with_visible, rht_rotate_forward, rht_rotate_inverse, rht_sign_vector,
+    router_gemv, router_gemv_topk, router_softmax_topk, sparse_gqa_attention,
 };
 pub use metallib::{
     current_metallib_path, default_metallib_cache_dir, embedded_metallib_sha256,

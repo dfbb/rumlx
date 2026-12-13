@@ -27,8 +27,8 @@ use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard, watch};
 
 use crate::config::{
     DitComputePrecision, DitModelConfig, DitResidencyPolicy, FASTH3_DEFAULT_VSA_SPARSITY,
-    TextEncoderPolicy, VideoEffectiveParams, VideoExecutionPlan, VideoFactory, VideoVaePrecision,
-    align_frame_count, align_spatial_dim, build_fasth3_graph_spec,
+    FASTH3_MAX_VSA_TILES, TextEncoderPolicy, VideoEffectiveParams, VideoExecutionPlan,
+    VideoFactory, VideoVaePrecision, align_frame_count, align_spatial_dim, build_fasth3_graph_spec,
 };
 use crate::pipeline::{VideoGenerationParams, VideoGenerationResult, VideoPipeline};
 
@@ -124,12 +124,13 @@ impl VideoRouterState {
     pub fn new(base: Arc<WorkerServerState>, pipeline: Arc<VideoPipeline>) -> Self {
         let defaults = pipeline.effective_params().clone();
         let plan = pipeline.plan();
-        let budget = VideoFactory::estimate_request_budget(
+        let budget = VideoFactory::estimate_request_budget_for_fps(
             plan,
             defaults.width,
             defaults.height,
             defaults.num_frames,
             defaults.steps,
+            defaults.fps,
         );
         Self::new_with_caps(
             base,
@@ -148,12 +149,13 @@ impl VideoRouterState {
     ) -> Self {
         let defaults = pipeline.effective_params().clone();
         let plan = pipeline.plan();
-        let admitted = VideoFactory::estimate_request_budget(
+        let admitted = VideoFactory::estimate_request_budget_for_fps(
             plan,
             defaults.width,
             defaults.height,
             defaults.num_frames,
             defaults.steps,
+            defaults.fps,
         );
         Self {
             base,
@@ -187,12 +189,13 @@ impl VideoRouterState {
             default_height: defaults.height,
             default_num_frames: defaults.num_frames,
         };
-        let admitted = VideoFactory::estimate_request_budget(
+        let admitted = VideoFactory::estimate_request_budget_for_fps(
             plan,
             defaults.width,
             defaults.height,
             defaults.num_frames,
             defaults.steps,
+            defaults.fps,
         );
         Self {
             base,
@@ -293,24 +296,27 @@ async fn videos_generations_handler(
         );
     }
 
-    // 2. Request-time RAM & Metal Wired budget validation (Astra-Sys #4)
+    // 2. Request-time RAM, Metal Wired, and VSA tile-limit budget validation (including explicit FPS)
     let req_width = req.width.unwrap_or(state.defaults.width);
     let req_height = req.height.unwrap_or(state.defaults.height);
     let req_frames = req.num_frames.unwrap_or(state.defaults.num_frames);
     let req_steps = req.steps.unwrap_or(state.defaults.steps);
-    if req_width == 0 || req_height == 0 || req_frames == 0 || req_steps == 0 {
+    let req_fps_raw = req.fps.unwrap_or(state.defaults.fps);
+    if req_width == 0 || req_height == 0 || req_frames == 0 || req_steps == 0 || req_fps_raw == 0 {
         return error_response(
             StatusCode::BAD_REQUEST,
             "invalid_dimensions",
-            "width, height, num_frames, and steps must all be positive",
+            "width, height, num_frames, steps, and fps must all be positive",
         );
     }
-    let req_budget = VideoFactory::estimate_request_budget(
+    let req_fps = req_fps_raw.max(1);
+    let req_budget = VideoFactory::estimate_request_budget_for_fps(
         state.plan,
         req_width,
         req_height,
         req_frames,
         req_steps,
+        req_fps,
     );
     if req_budget.hard_ram_cap_bytes > state.memory_cap_bytes
         || req_budget.metal_wired_bytes > state.metal_wired_cap_bytes
@@ -319,16 +325,34 @@ async fn videos_generations_handler(
             StatusCode::BAD_REQUEST,
             "memory_budget_exceeded",
             format!(
-                "requested video ({}x{}, {} frames aligned to {}, {} steps) requires {:.2} GiB RAM / {:.2} GiB Metal wired, exceeding worker caps {:.2} GiB RAM / {:.2} GiB Metal wired",
+                "requested video ({}x{}, {} frames aligned to {}, {} fps, {} steps) requires {:.2} GiB RAM / {:.2} GiB Metal wired, exceeding worker caps {:.2} GiB RAM / {:.2} GiB Metal wired",
                 align_spatial_dim(req_width),
                 align_spatial_dim(req_height),
                 req_frames,
                 align_frame_count(req_frames.max(5)),
+                req_fps,
                 req_steps,
                 req_budget.hard_ram_cap_bytes as f64 / (rumlx_core::GIB as f64),
                 req_budget.metal_wired_bytes as f64 / (rumlx_core::GIB as f64),
                 state.memory_cap_bytes as f64 / (rumlx_core::GIB as f64),
                 state.metal_wired_cap_bytes as f64 / (rumlx_core::GIB as f64),
+            ),
+        );
+    }
+    let req_vsa_tiles =
+        VideoFactory::estimate_vsa_tiles(req_width, req_height, req_frames, req_fps);
+    if req_vsa_tiles > FASTH3_MAX_VSA_TILES as u64 {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "vsa_tile_limit_exceeded",
+            format!(
+                "requested video ({}x{}, {} frames @ {} fps) produces {} VSA tiles, exceeding kernel limit {}",
+                align_spatial_dim(req_width),
+                align_spatial_dim(req_height),
+                req_frames,
+                req_fps,
+                req_vsa_tiles,
+                FASTH3_MAX_VSA_TILES,
             ),
         );
     }
@@ -373,7 +397,7 @@ async fn videos_generations_handler(
         height: req_height,
         num_frames: req_frames,
         steps: req_steps,
-        fps: req.fps.unwrap_or(state.defaults.fps).max(1),
+        fps: req_fps,
         seed,
         vsa_sparsity: req
             .vsa_sparsity
@@ -555,18 +579,37 @@ pub async fn run_worker(
     );
 
     let ctx = MetalContext::new()?;
+    let actual_has_nax = ctx.has_metal4_nax() && ctx.has_nax_library();
+    if hw.has_metal4_nax && !actual_has_nax {
+        tracing::warn!(
+            chip = %hw.chip_name,
+            ctx_has_metal4_nax = ctx.has_metal4_nax(),
+            ctx_has_nax_library = ctx.has_nax_library(),
+            "Metal 4 NAX probe succeeded earlier, but live MetalContext lacks NAX library; re-evaluating plan and memory budget"
+        );
+    }
+    let (_validated_plan, _validated_budget) = VideoFactory::resolve_plan_for_context(
+        &effective_params,
+        &hw,
+        actual_has_nax,
+        (memory_cap_bytes > 0).then_some(memory_cap_bytes),
+        (metal_wired_cap_bytes > 0).then_some(metal_wired_cap_bytes),
+    )?;
+
     let dit_cfg = DitModelConfig::load(&entry.path)?;
     let (graph_spec, nodes) = build_fasth3_graph_spec(&entry.id, &dit_cfg);
     let trace = Arc::new(TraceRegistry::new(graph_spec));
     let base_state = Arc::new(WorkerServerState::new(entry.clone(), trace));
 
-    let pipeline = Arc::new(VideoPipeline::load(
+    let pipeline = Arc::new(VideoPipeline::load_with_caps(
         ctx,
         entry,
         &effective_params,
         &hw,
         data_dir,
         nodes,
+        (memory_cap_bytes > 0).then_some(memory_cap_bytes),
+        (metal_wired_cap_bytes > 0).then_some(metal_wired_cap_bytes),
     )?);
 
     let router_state = Arc::new(VideoRouterState::new_with_caps(

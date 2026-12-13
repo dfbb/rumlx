@@ -578,50 +578,52 @@ const HC_QUANT_DOWN_INJECT_SOURCE: &str = r#"
       return;
     }
 
-    if (HAS_INJ == 0 || rg != 0) return;
+    if (HAS_INJ == 0) return;
     {
       threadgroup float part[4][4];
-      constexpr int PF = qmv_pack_factor<BITS_I>();
-      constexpr int BP = qmv_bytes_per_pack<BITS_I>();
-      constexpr int VPT = PF;
-      constexpr int BLOCK = VPT * 32;
-      constexpr int GROUPS = K / GS_I;
-      constexpr int ROW_BYTES = K * BP / PF;
-      constexpr int SCALE_STEP = GS_I / VPT;
+      if (rg == 0) {
+        constexpr int PF = qmv_pack_factor<BITS_I>();
+        constexpr int BP = qmv_bytes_per_pack<BITS_I>();
+        constexpr int VPT = PF;
+        constexpr int BLOCK = VPT * 32;
+        constexpr int GROUPS = K / GS_I;
+        constexpr int ROW_BYTES = K * BP / PF;
+        constexpr int SCALE_STEP = GS_I / VPT;
 
-      auto wp = qmv_as_u8(inj_w)
-          + size_t(ks) * (SLICE * BP / PF) + int(lane) * BP;
-      auto sp = inj_s + ks * (SLICE / GS_I) + int(lane) / SCALE_STEP;
-      auto bp = inj_b + ks * (SLICE / GS_I) + int(lane) / SCALE_STEP;
-      auto xp = x + ks * SLICE + int(lane) * VPT;
+        auto wp = qmv_as_u8(inj_w)
+            + size_t(ks) * (SLICE * BP / PF) + int(lane) * BP;
+        auto sp = inj_s + ks * (SLICE / GS_I) + int(lane) / SCALE_STEP;
+        auto bp = inj_b + ks * (SLICE / GS_I) + int(lane) / SCALE_STEP;
+        auto xp = x + ks * SLICE + int(lane) * VPT;
 
-      float result[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-      float xv[VPT];
-      constexpr int TAIL = SLICE % BLOCK;
-      for (int k = 0; k < SLICE - TAIL; k += BLOCK) {
-        float sum = qmv_load_vector<T, BITS_I, VPT>(xp, xv);
-        for (int r = 0; r < 4; ++r) {
-          result[r] += qmv_qdot_n<BITS_I>(
-              wp + size_t(r) * ROW_BYTES, xv, float(sp[size_t(r) * GROUPS]), float(bp[size_t(r) * GROUPS]), sum, VPT);
-        }
-        wp += BLOCK * BP / PF;
-        sp += BLOCK / GS_I;
-        bp += BLOCK / GS_I;
-        xp += BLOCK;
-      }
-      if constexpr (TAIL > 0) {
-        const int rem = clamp(int(TAIL - int(lane) * VPT), 0, VPT);
-        if (rem > 0) {
-          float sum = qmv_load_vector_safe<T, BITS_I, VPT>(xp, xv, rem);
+        float result[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        float xv[VPT];
+        constexpr int TAIL = SLICE % BLOCK;
+        for (int k = 0; k < SLICE - TAIL; k += BLOCK) {
+          float sum = qmv_load_vector<T, BITS_I, VPT>(xp, xv);
           for (int r = 0; r < 4; ++r) {
             result[r] += qmv_qdot_n<BITS_I>(
-                wp + size_t(r) * ROW_BYTES, xv, float(sp[size_t(r) * GROUPS]), float(bp[size_t(r) * GROUPS]), sum, rem);
+                wp + size_t(r) * ROW_BYTES, xv, float(sp[size_t(r) * GROUPS]), float(bp[size_t(r) * GROUPS]), sum, VPT);
+          }
+          wp += BLOCK * BP / PF;
+          sp += BLOCK / GS_I;
+          bp += BLOCK / GS_I;
+          xp += BLOCK;
+        }
+        if constexpr (TAIL > 0) {
+          const int rem = clamp(int(TAIL - int(lane) * VPT), 0, VPT);
+          if (rem > 0) {
+            float sum = qmv_load_vector_safe<T, BITS_I, VPT>(xp, xv, rem);
+            for (int r = 0; r < 4; ++r) {
+              result[r] += qmv_qdot_n<BITS_I>(
+                  wp + size_t(r) * ROW_BYTES, xv, float(sp[size_t(r) * GROUPS]), float(bp[size_t(r) * GROUPS]), sum, rem);
+            }
           }
         }
-      }
-      for (int r = 0; r < 4; ++r) {
-        float v = simd_sum(result[r]);
-        if (lane == 0) part[ks][r] = v;
+        for (int r = 0; r < 4; ++r) {
+          float v = simd_sum(result[r]);
+          if (lane == 0) part[ks][r] = v;
+        }
       }
       threadgroup_barrier(mem_flags::mem_threadgroup);
       if (sg == 0 && lane < 4) {

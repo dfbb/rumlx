@@ -24,7 +24,7 @@ use rumlx_mlx::kernels::{
     apply_top_k, apply_top_p, gpu_sample, gpu_sample_with_density,
 };
 use rumlx_mlx::{
-    CompiledFn, Dtype, KvCache, MlxArray, MlxError, MlxGpuExecutor, MoeLayer, async_eval,
+    CompiledFn, Dtype, MlxArray, MlxError, MlxGpuExecutor, MoeLayer, RotatingKvCache, async_eval,
     eval_with_retry, ops, safe_clear_cache,
 };
 use rumlx_server::WorkerServerState;
@@ -420,7 +420,8 @@ fn gpu_verify_speculative_round(
     let u = ops::random_uniform(&zero, &one, &[draft_k_i32], Dtype::Float32, Some(&u_key))?;
     let d_col = draft_toks_i32.reshape(&[draft_k_i32, 1])?;
 
-    let (p_d, q_d, corr_toks) = if all_topk {
+    let target_uses_topk = cfg.top_k > 0 && cfg.top_k <= 64;
+    let (p_d, q_d, corr_toks) = if all_topk && target_uses_topk {
         // Compact [draft_k, top_k] Metal path (top_k <= 64): zero 248k dense allocations!
         let mut q_ids_list = Vec::with_capacity(draft_k);
         let mut q_ld_list = Vec::with_capacity(draft_k);
@@ -440,7 +441,7 @@ fn gpu_verify_speculative_round(
         } else {
             ops::concatenate(&q_ld_list, 0)?
         };
-        let k_top = q_ids.dim(1);
+        let q_top = q_ids.dim(1);
 
         let (p_ids, p_ld) = if !has_penalties {
             let prefix_logits = logits_2d.slice_axis(0, 0, draft_k_i32)?;
@@ -480,6 +481,7 @@ fn gpu_verify_speculative_round(
             };
             (p_ids_cat, p_ld_cat)
         };
+        let p_top = p_ids.dim(1);
 
         let p_prob = ops::exp(&p_ld)?;
         let q_prob = ops::exp(&q_ld)?;
@@ -488,14 +490,14 @@ fn gpu_verify_speculative_round(
         let p_d = ops::where_cond(&ops::equal(&p_ids, &d_col)?, &p_prob, &zero)?
             .sum_axis(-1, false)?;
 
-        // Residual max(p(x) - q(x), 0) over top_k candidates: [draft_k, k_top, k_top]
+        // Residual max(p(x) - q(x), 0) over top_k candidates: [draft_k, p_top, q_top]
         let match_mat = ops::equal(
-            &p_ids.reshape(&[draft_k_i32, k_top, 1])?,
-            &q_ids.reshape(&[draft_k_i32, 1, k_top])?,
+            &p_ids.reshape(&[draft_k_i32, p_top, 1])?,
+            &q_ids.reshape(&[draft_k_i32, 1, q_top])?,
         )?;
         let q_at_p = ops::where_cond(
             &match_mat,
-            &q_prob.reshape(&[draft_k_i32, 1, k_top])?,
+            &q_prob.reshape(&[draft_k_i32, 1, q_top])?,
             &zero,
         )?
         .sum_axis(-1, false)?;
@@ -993,7 +995,7 @@ enum DecodeMode {
         pending_catchup: PendingMtpCatchup,
     },
     DFlash {
-        dflash_cache: Vec<KvCache>,
+        dflash_cache: Vec<RotatingKvCache>,
         pending_target_hiddens: MlxArray,
         sizer: DFlashConfidenceSizer,
     },
@@ -1019,7 +1021,7 @@ struct PrefillingRequest {
 
     cache: Qwen4Cache,
     mtp_cache: Option<Vec<QsaCache>>,
-    dflash_cache: Option<Vec<KvCache>>,
+    dflash_cache: Option<Vec<RotatingKvCache>>,
     dflash_target_chunks: Vec<MlxArray>,
     prev_last_hc: Option<MlxArray>,
     multimodal: Option<MultimodalPrefillContext>,
@@ -1060,8 +1062,8 @@ struct ActiveDecodeRequest {
 }
 
 impl ActiveDecodeRequest {
-    fn is_cancelled(&self, global_cancelled: bool) -> bool {
-        global_cancelled || self.cancel_flag.load(Ordering::Relaxed) || self.tx.is_closed()
+    fn is_cancelled(&self) -> bool {
+        self.cancel_flag.load(Ordering::Acquire) || self.tx.is_closed()
     }
 
     fn can_join_batch(&self, config: &crate::config::Qwen4TextConfig) -> bool {
@@ -1265,6 +1267,7 @@ pub struct LlmEngine {
     loop_active: Arc<AtomicBool>,
     cancel_tokens: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
     decoded_tokens_since_sweep: AtomicU64,
+    batch_decode_steps: AtomicU64,
     telemetry: Arc<Mutex<CumulativeTelemetry>>,
 }
 
@@ -1305,7 +1308,9 @@ impl LlmEngine {
         let vision_ssd_cap = params
             .vision_cache_max_bytes
             .unwrap_or(DEFAULT_VISION_CACHE_SSD_BYTES);
-        let prefix_cache = BlockPagedPrefixCache::new(
+        let mut ple_layer_ids: Vec<usize> = model.ple_layers.keys().copied().collect();
+        ple_layer_ids.sort_unstable();
+        let prefix_cache = BlockPagedPrefixCache::new_with_ple_layers(
             &model_name,
             &model.config.text_config,
             prefix_cache_max_bytes,
@@ -1315,6 +1320,7 @@ impl LlmEngine {
             DeltaNetSidecarDtype::BFloat16,
             ssd_prefix_dir,
             ssd_prefix_cap,
+            &ple_layer_ids,
         );
         let vision_cache = VisionFeatureCache::new(
             &model_name,
@@ -1326,6 +1332,20 @@ impl LlmEngine {
 
         let has_vision_loaded = model.vision_tower.is_some();
         let max_conc = params.max_concurrent_requests.max(1);
+        let cancel_tokens: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+
+        // Register global `POST /api/cancel` hook on `base_state` so cancelling via the shared
+        // worker endpoint cancels ONLY currently registered in-flight requests and NEVER poisons
+        // future LLM requests submitted afterwards!
+        let cancel_tokens_hook = Arc::clone(&cancel_tokens);
+        base_state.register_cancel_hook(Arc::new(move || {
+            let guard = cancel_tokens_hook.lock();
+            for flag in guard.values() {
+                flag.store(true, Ordering::Release);
+            }
+        }));
+
         Self {
             executor,
             model: Mutex::new(model),
@@ -1338,8 +1358,9 @@ impl LlmEngine {
             concurrency: Arc::new(Semaphore::new(max_conc)),
             incoming: Arc::new(Mutex::new(VecDeque::new())),
             loop_active: Arc::new(AtomicBool::new(false)),
-            cancel_tokens: Arc::new(Mutex::new(HashMap::new())),
+            cancel_tokens,
             decoded_tokens_since_sweep: AtomicU64::new(0),
+            batch_decode_steps: AtomicU64::new(0),
             telemetry: Arc::new(Mutex::new(CumulativeTelemetry::default())),
         }
     }
@@ -1352,8 +1373,41 @@ impl LlmEngine {
         self.prefix_cache.lock().stats()
     }
 
+    pub fn prefix_cache_compat_sig(&self) -> String {
+        self.prefix_cache.lock().compat_sig().to_string()
+    }
+
     pub fn vision_cache_stats(&self) -> VisionCacheStats {
         self.vision_cache.lock().stats()
+    }
+
+    /// Number of multi-request (`B >= 2`) continuous-batching decode steps executed.
+    pub fn batch_decode_steps(&self) -> u64 {
+        self.batch_decode_steps.load(Ordering::Relaxed)
+    }
+
+    /// Returns `(layer_idx, prefetch_hits, prefetch_misses)` for all loaded PLE layers.
+    pub fn ple_prefetch_stats(&self) -> Vec<(usize, u64, u64)> {
+        let model = self.model.lock();
+        let mut out: Vec<(usize, u64, u64)> = model
+            .ple_layers
+            .iter()
+            .map(|(&idx, ple)| {
+                let (h, m) = ple.prefetch_stats();
+                (idx, h, m)
+            })
+            .collect();
+        out.sort_by_key(|(idx, _, _)| *idx);
+        out
+    }
+
+    /// Cancels all currently registered in-flight requests without affecting future submissions.
+    pub fn cancel_all_inflight(&self) -> usize {
+        let guard = self.cancel_tokens.lock();
+        for flag in guard.values() {
+            flag.store(true, Ordering::Release);
+        }
+        guard.len()
     }
 
     /// Cancels a single in-flight request by `request_id` without disturbing any other
@@ -1499,8 +1553,6 @@ fn run_continuous_scheduler_loop(engine: &Arc<LlmEngine>) {
             }
         }
 
-        let global_cancelled = engine.base_state.is_cancelled();
-
         // 2. Admit requests from `waiting` into `prefilling` up to `max_active`.
         while !waiting.is_empty() {
             let active_cnt = prefilling.len()
@@ -1510,7 +1562,7 @@ fn run_continuous_scheduler_loop(engine: &Arc<LlmEngine>) {
                 break;
             }
             let job = waiting.pop_front().unwrap();
-            if global_cancelled || job.cancel_flag.load(Ordering::Relaxed) || job.tx.is_closed() {
+            if job.cancel_flag.load(Ordering::Acquire) || job.tx.is_closed() {
                 abort_submitted_job(engine, job, "cancelled");
                 continue;
             }
@@ -1530,7 +1582,7 @@ fn run_continuous_scheduler_loop(engine: &Arc<LlmEngine>) {
         // 3. Reap cancelled requests from `prefilling` before spending GPU work.
         let mut kept_pre = VecDeque::with_capacity(prefilling.len());
         while let Some(mut pre) = prefilling.pop_front() {
-            if global_cancelled || pre.cancel_flag.load(Ordering::Relaxed) || pre.tx.is_closed() {
+            if pre.cancel_flag.load(Ordering::Acquire) || pre.tx.is_closed() {
                 if !pre.pinned_prefix_blocks.is_empty() {
                     engine
                         .prefix_cache
@@ -1563,6 +1615,7 @@ fn run_continuous_scheduler_loop(engine: &Arc<LlmEngine>) {
         {
             let model_guard = engine.model.lock();
             try_form_or_expand_batch_group(
+                engine,
                 &model_guard.config.text_config,
                 &mut running_singles,
                 &mut batch_group,
@@ -1591,8 +1644,7 @@ fn run_continuous_scheduler_loop(engine: &Arc<LlmEngine>) {
 
             // 5a. Step `BatchQwen4Cache` multi-request batch (1 batched GPU forward for B >= 2!).
             if let Some(grp) = batch_group.take()
-                && let Some(surviving) =
-                    step_batched_decode_group(engine, &model_guard, grp, global_cancelled)
+                && let Some(surviving) = step_batched_decode_group(engine, &model_guard, grp)
             {
                 if surviving.members.len() == 1 {
                     // Demote back to single for optimal B=1 `async_eval` pipelining
@@ -1607,11 +1659,16 @@ fn run_continuous_scheduler_loop(engine: &Arc<LlmEngine>) {
             }
 
             // 5b. Step one iteration of each active single decode request (round-robin).
-            if let Some(req) = running_singles.pop_front()
-                && let Some(still_running) =
-                    step_single_decode_request(engine, &model_guard, req, global_cancelled)
-            {
-                running_singles.push_back(still_running);
+            if let Some(req) = running_singles.pop_front() {
+                // Pause single-request async prefetch when another request is active/prefilling
+                // so compatible standard requests merge cleanly into `BatchQwen4Cache`!
+                let allow_async_prefetch =
+                    batch_group.is_none() && running_singles.is_empty() && prefilling.is_empty();
+                if let Some(still_running) =
+                    step_single_decode_request(engine, &model_guard, req, allow_async_prefetch)
+                {
+                    running_singles.push_back(still_running);
+                }
             }
 
             fairness.record_decode(t_dec.elapsed().as_secs_f64() * 1000.0);
@@ -1627,7 +1684,12 @@ fn run_continuous_scheduler_loop(engine: &Arc<LlmEngine>) {
                 }
                 PrefillStepOutcome::Finished => {}
             }
-            fairness.record_prefill(t_pre.elapsed().as_secs_f64() * 1000.0);
+            // Only accrue decode-fairness debt when active decode requests were actually
+            // waiting during this prefill chunk; charging cold-start prefill when idle
+            // would starve concurrent arrivals from entering Continuous Batching.
+            if has_running {
+                fairness.record_prefill(t_pre.elapsed().as_secs_f64() * 1000.0);
+            }
         }
     }
 }
@@ -1650,7 +1712,23 @@ fn abort_submitted_job(engine: &LlmEngine, job: SubmittedJob, reason: &str) {
     }));
 }
 
+fn fail_active_decode_request(engine: &LlmEngine, mut req: ActiveDecodeRequest, err: MlxError) {
+    if !req.pinned_prefix_blocks.is_empty() {
+        engine
+            .prefix_cache
+            .lock()
+            .unpin_blocks(&req.pinned_prefix_blocks);
+        req.pinned_prefix_blocks.clear();
+    }
+    engine.unregister_cancel_token(&req.request_id);
+    engine.base_state.update_stats(|s| {
+        s.requests_active = s.requests_active.saturating_sub(1);
+    });
+    let _ = req.tx.send(GenerationEvent::Error(err.to_string()));
+}
+
 fn try_form_or_expand_batch_group(
+    engine: &LlmEngine,
     config: &crate::config::Qwen4TextConfig,
     running_singles: &mut VecDeque<ActiveDecodeRequest>,
     batch_group: &mut Option<BatchedDecodeGroup>,
@@ -1665,9 +1743,66 @@ fn try_form_or_expand_batch_group(
         return;
     }
 
-    let mut extracted_members = Vec::new();
+    let trace = &engine.base_state.trace;
+    let mut ready_singles = Vec::with_capacity(compat_count);
     let mut remaining = VecDeque::with_capacity(running_singles.len());
 
+    // First flush any in-flight `async_eval` single-token `pending_tok` on compatible singles
+    // (updating `last_tok`, checking stop/length/cancel, emitting SSE) so they join the batch!
+    while let Some(mut r) = running_singles.pop_front() {
+        if !r.can_join_batch(config) {
+            remaining.push_back(r);
+            continue;
+        }
+        if r.is_cancelled() {
+            r.flush_and_finish(engine, "cancelled".to_string());
+            continue;
+        }
+        let pending_opt = match &mut r.mode {
+            DecodeMode::Standard { pending_tok } => pending_tok.take(),
+            _ => None,
+        };
+        if let Some((tok_arr, expert_indices)) = pending_opt {
+            if let Err(e) = eval_and_record_experts(&[&tok_arr], &expert_indices, trace) {
+                fail_active_decode_request(engine, r, e);
+                continue;
+            }
+            let tok = match tok_arr.item_u32() {
+                Ok(t) => t,
+                Err(e) => {
+                    fail_active_decode_request(engine, r, e);
+                    continue;
+                }
+            };
+            r.last_tok = tok;
+            engine.maybe_periodic_cache_sweep(1);
+            if let Some(reason) = r.emit_tokens_coalesced(&[tok], &engine.tokenizer) {
+                r.flush_and_finish(engine, reason);
+                continue;
+            }
+            if r.generated_ids.len() >= r.effective_max_tokens
+                || r.cache.token_pos() >= engine.params.max_context
+            {
+                r.flush_and_finish(engine, "length".to_string());
+                continue;
+            }
+        }
+        if r.can_join_batch(config) {
+            ready_singles.push(r);
+        } else {
+            remaining.push_back(r);
+        }
+    }
+
+    if ready_singles.is_empty() || existing_count + ready_singles.len() < 2 {
+        for r in ready_singles {
+            remaining.push_back(r);
+        }
+        *running_singles = remaining;
+        return;
+    }
+
+    let mut extracted_members = Vec::with_capacity(existing_count + ready_singles.len());
     if let Some(grp) = batch_group.take() {
         let b = grp.members.len();
         let mut ok_all = true;
@@ -1688,32 +1823,16 @@ fn try_form_or_expand_batch_group(
             }
         } else {
             *batch_group = Some(grp);
+            for r in ready_singles {
+                remaining.push_back(r);
+            }
+            *running_singles = remaining;
             return;
         }
     }
 
-    while let Some(mut r) = running_singles.pop_front() {
-        if r.can_join_batch(config) {
-            // Flush any pending `async_eval` single-token step before merging into BatchQwen4Cache.
-            if let DecodeMode::Standard { pending_tok } = &mut r.mode
-                && pending_tok.is_some()
-            {
-                remaining.push_back(r);
-                continue;
-            }
-            extracted_members.push(r);
-        } else {
-            remaining.push_back(r);
-        }
-    }
+    extracted_members.extend(ready_singles);
     *running_singles = remaining;
-
-    if extracted_members.len() < 2 {
-        for m in extracted_members {
-            running_singles.push_back(m);
-        }
-        return;
-    }
 
     let extracted_caches: Vec<Qwen4Cache> = extracted_members.iter().map(|m| m.cache.clone()).collect();
     match BatchQwen4Cache::merge(extracted_caches) {
@@ -1854,7 +1973,7 @@ fn prepare_prefilling_request(
     });
     let effective_max_tokens = job.req.sampling.max_tokens.min(params.max_context);
 
-    let use_dflash = params.mtp_enabled && model.dflash.is_some();
+    let use_dflash = params.dflash_enabled && model.dflash.is_some();
     let use_mtp = params.mtp_enabled && !use_dflash && model.mtp.is_some();
     let k_bits = params.effective_kv_k_bits();
     let v_bits = params.effective_kv_v_bits();
@@ -2031,6 +2150,19 @@ enum PrefillStepOutcome {
     Finished,
 }
 
+fn compute_prefill_chunk_take(cursor: usize, prompt_len: usize, chunk_size: usize) -> usize {
+    let remaining = prompt_len.saturating_sub(cursor);
+    if remaining > chunk_size {
+        let aligned_end = ((cursor + chunk_size) / PREFIX_BLOCK_SIZE) * PREFIX_BLOCK_SIZE;
+        aligned_end
+            .saturating_sub(cursor)
+            .max(PREFIX_BLOCK_SIZE)
+            .min(remaining)
+    } else {
+        remaining
+    }
+}
+
 fn step_prefill_chunk(
     engine: &LlmEngine,
     model: &Qwen4Model,
@@ -2040,27 +2172,9 @@ fn step_prefill_chunk(
     let chunk_size = engine.params.prefill_chunk_size.max(PREFIX_BLOCK_SIZE);
     let trace = &engine.base_state.trace;
 
-    let remaining = prompt_len - pre.cursor;
-    let take = if remaining > chunk_size {
-        let aligned_end = ((pre.cursor + chunk_size) / PREFIX_BLOCK_SIZE) * PREFIX_BLOCK_SIZE;
-        aligned_end
-            .saturating_sub(pre.cursor)
-            .max(PREFIX_BLOCK_SIZE)
-            .min(remaining)
-    } else {
-        remaining
-    };
+    let take = compute_prefill_chunk_take(pre.cursor, prompt_len, chunk_size);
     let is_final = pre.cursor + take == prompt_len;
     let chunk_tokens = pre.prompt_ids[pre.cursor..pre.cursor + take].to_vec();
-
-    // P1-4 SSD PLE lookahead prefetch: trigger background coalesced pread for the NEXT chunk
-    // while Metal executes the current chunk!
-    if !is_final {
-        let next_start = pre.cursor + take;
-        let next_rem = prompt_len - next_start;
-        let next_take = next_rem.min(chunk_size);
-        model.prefetch_ple_next_chunk(&pre.cache, &pre.prompt_ids[next_start..next_start + next_take]);
-    }
 
     let logits_mode = if is_final {
         LogitsMode::LastTokenOnly
@@ -2152,6 +2266,19 @@ fn step_prefill_chunk(
         let mut extra_experts = out.expert_indices.clone();
         if let (Some(nid), Some(tk)) = (model.graph_ids.mtp, mtp_topk_opt) {
             extra_experts.push((nid, tk));
+        }
+
+        // P1-4 SSD PLE lookahead prefetch: trigger background coalesced pread for chunk[i+1]
+        // AFTER `forward_*` has consumed chunk[i]'s prefetch slot and updated `pre.cache`
+        // PLE `token_history` with chunk[i]'s trailing tokens, and BEFORE GPU `eval` runs so
+        // SSD I/O overlaps with chunk[i]'s 40-layer GPU forward pass!
+        if !is_final {
+            let next_start = pre.cursor + take;
+            let next_take = compute_prefill_chunk_take(next_start, prompt_len, chunk_size);
+            model.prefetch_ple_next_chunk(
+                &pre.cache,
+                &pre.prompt_ids[next_start..next_start + next_take],
+            );
         }
 
         let mut to_eval: Vec<&MlxArray> = Vec::new();
@@ -2332,7 +2459,6 @@ fn step_batched_decode_group(
     engine: &LlmEngine,
     model: &Qwen4Model,
     mut grp: BatchedDecodeGroup,
-    global_cancelled: bool,
 ) -> Option<BatchedDecodeGroup> {
     let trace = &engine.base_state.trace;
 
@@ -2341,7 +2467,7 @@ fn step_batched_decode_group(
     let mut cancelled_members = Vec::new();
     let mut remaining_members = Vec::with_capacity(grp.members.len());
     for (idx, m) in grp.members.into_iter().enumerate() {
-        if m.is_cancelled(global_cancelled) {
+        if m.is_cancelled() {
             cancelled_members.push(m);
         } else {
             keep_indices.push(idx);
@@ -2370,6 +2496,9 @@ fn step_batched_decode_group(
     // 2. Run ONE batched forward pass for ALL `B` sequences simultaneously!
     let last_toks: Vec<u32> = grp.members.iter().map(|m| m.last_tok).collect();
     let b = grp.members.len();
+    if b >= 2 {
+        engine.batch_decode_steps.fetch_add(1, Ordering::Relaxed);
+    }
     let step_res = (|| -> Result<Vec<u32>, MlxError> {
         let out = model.forward_tokens_batched(&last_toks, &mut grp.batch_cache, Some(trace))?;
         let mut sampled_arrs = Vec::with_capacity(b);
@@ -2453,9 +2582,9 @@ fn step_single_decode_request(
     engine: &LlmEngine,
     model: &Qwen4Model,
     mut req: ActiveDecodeRequest,
-    global_cancelled: bool,
+    allow_async_prefetch: bool,
 ) -> Option<ActiveDecodeRequest> {
-    if req.is_cancelled(global_cancelled) {
+    if req.is_cancelled() {
         req.flush_and_finish(engine, "cancelled".to_string());
         return None;
     }
@@ -2467,7 +2596,9 @@ fn step_single_decode_request(
     }
 
     let outcome = match &req.mode {
-        DecodeMode::Standard { .. } => step_standard_decode(engine, model, &mut req),
+        DecodeMode::Standard { .. } => {
+            step_standard_decode(engine, model, &mut req, allow_async_prefetch)
+        }
         DecodeMode::Mtp { .. } => step_async_mtp_round(engine, model, &mut req),
         DecodeMode::DFlash { .. } => step_dflash_round(engine, model, &mut req),
     };
@@ -2488,18 +2619,7 @@ fn step_single_decode_request(
             }
         }
         Err(e) => {
-            if !req.pinned_prefix_blocks.is_empty() {
-                engine
-                    .prefix_cache
-                    .lock()
-                    .unpin_blocks(&req.pinned_prefix_blocks);
-                req.pinned_prefix_blocks.clear();
-            }
-            engine.unregister_cancel_token(&req.request_id);
-            engine.base_state.update_stats(|s| {
-                s.requests_active = s.requests_active.saturating_sub(1);
-            });
-            let _ = req.tx.send(GenerationEvent::Error(e.to_string()));
+            fail_active_decode_request(engine, req, e);
             None
         }
     }
@@ -2512,6 +2632,7 @@ fn step_standard_decode(
     engine: &LlmEngine,
     model: &Qwen4Model,
     req: &mut ActiveDecodeRequest,
+    allow_async_prefetch: bool,
 ) -> Result<Option<String>, MlxError> {
     let trace = &engine.base_state.trace;
 
@@ -2552,10 +2673,11 @@ fn step_standard_decode(
     let is_stop_id = req.stop_ids.contains(&tok);
     let will_hit_max = req.generated_ids.len() + 1 >= req.effective_max_tokens;
     let has_ctx_room = req.cache.token_pos() < engine.params.max_context;
-    let next_cancelled = req.cancel_flag.load(Ordering::Relaxed) || req.tx.is_closed();
+    let next_cancelled = req.is_cancelled();
 
-    // Launch NEXT step via `async_eval` BEFORE UTF-8 decoding & SSE emission!
-    if !is_stop_id && !will_hit_max && has_ctx_room && !next_cancelled {
+    // Launch NEXT step via `async_eval` BEFORE UTF-8 decoding & SSE emission (only when solo
+    // so concurrent compatible requests cleanly enter `BatchQwen4Cache` without stalling)!
+    if allow_async_prefetch && !is_stop_id && !will_hit_max && has_ctx_room && !next_cancelled {
         // Include `tok` in penalty history for the next step without duplicating it in `generated_ids`.
         let mut next_hist = req.generated_ids.clone();
         next_hist.push(tok);
@@ -3213,7 +3335,8 @@ fn step_dflash_round(
         _ => unreachable!(),
     };
     let mask_h = h_out.slice_axis(1, 1, (draft_k + 1) as i32)?;
-    let draft_logits = model.apply_lm_head(&mask_h)?; // [1, draft_k, V]
+    let raw_draft_logits = model.apply_lm_head(&mask_h)?; // [1, draft_k, V]
+    let draft_logits = dflash.scale_logits(&raw_draft_logits)?;
 
     let has_penalties = req.sampling.has_penalties();
     let base_hist_gpu = if has_penalties {
@@ -3224,22 +3347,61 @@ fn step_dflash_round(
 
     let mut draft_tok_arrs = Vec::with_capacity(draft_k);
     let mut draft_densities = Vec::with_capacity(draft_k);
-    for i in 0..draft_k {
-        let row = draft_logits.slice_axis(1, i as i32, i as i32 + 1)?;
-        let hist_i = if has_penalties {
-            concat_gpu_history(
-                base_hist_gpu.as_ref(),
-                &draft_tok_arrs,
-                req.sampling.repetition_context_size,
-            )?
-        } else {
-            None
-        };
-        let ki = req.key_gen.next_key()?;
-        let (di_tok, di_den) =
-            gpu_sample_1tok_for_mtp(&row, hist_i.as_ref(), &req.sampling, &ki)?;
-        draft_tok_arrs.push(di_tok);
-        draft_densities.push(di_den);
+    if let Some(selector) = dflash.candidate_selector.as_ref() {
+        let mut sel_logits = draft_logits;
+        if let Some(ref hist) = base_hist_gpu {
+            let vocab = sel_logits.dim(2);
+            let mut flat = sel_logits.reshape(&[draft_k as i32, vocab])?;
+            if (req.sampling.repetition_penalty - 1.0).abs() > 1e-6 {
+                flat = apply_repetition_penalty(&flat, hist, req.sampling.repetition_penalty)?;
+            }
+            if req.sampling.presence_penalty.abs() > 1e-6
+                || req.sampling.frequency_penalty.abs() > 1e-6
+            {
+                flat = apply_presence_frequency_penalty(
+                    &flat,
+                    hist,
+                    req.sampling.presence_penalty,
+                    req.sampling.frequency_penalty,
+                )?;
+            }
+            sel_logits = flat.reshape(&[1, draft_k as i32, vocab])?;
+        }
+        let sampling_cfg = req.sampling.to_gpu_config();
+        let selected = selector.select_positions(
+            &mask_h,
+            &sel_logits,
+            req.last_tok,
+            &sampling_cfg,
+            dflash.config.final_logit_softcapping(),
+            || req.key_gen.next_key(),
+        )?;
+        for pos in selected {
+            draft_tok_arrs.push(pos.token);
+            let den = match (pos.candidate_ids, pos.candidate_log_density) {
+                (Some(ids), Some(log_density)) => DraftDensityGpu::TopK { ids, log_density },
+                _ => DraftDensityGpu::Greedy,
+            };
+            draft_densities.push(den);
+        }
+    } else {
+        for i in 0..draft_k {
+            let row = draft_logits.slice_axis(1, i as i32, i as i32 + 1)?;
+            let hist_i = if has_penalties {
+                concat_gpu_history(
+                    base_hist_gpu.as_ref(),
+                    &draft_tok_arrs,
+                    req.sampling.repetition_context_size,
+                )?
+            } else {
+                None
+            };
+            let ki = req.key_gen.next_key()?;
+            let (di_tok, di_den) =
+                gpu_sample_1tok_for_mtp(&row, hist_i.as_ref(), &req.sampling, &ki)?;
+            draft_tok_arrs.push(di_tok);
+            draft_densities.push(di_den);
+        }
     }
     let d_refs: Vec<&MlxArray> = draft_tok_arrs.iter().collect();
     let draft_toks_cat = if draft_k == 1 {

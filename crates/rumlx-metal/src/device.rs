@@ -339,7 +339,8 @@ unsafe impl Sync for ContextInner {}
 
 impl Drop for ContextInner {
     fn drop(&mut self) {
-        // Drop cached pipelines before releasing the context.
+        // Release default pool buffers and cached pipelines before destroying the Metal context.
+        let _ = self.default_pool.take();
         self.pipelines.write().clear();
         #[cfg(target_os = "macos")]
         if !self.raw.is_null() {
@@ -405,6 +406,12 @@ impl MetalContext {
 
     pub fn device_info(&self) -> &MetalDeviceInfo {
         &self.inner.info
+    }
+
+    /// Returns the number of live strong [`MetalContext`] references sharing this underlying
+    /// Metal device context (useful for verifying zero reference cycles with `default_pool`).
+    pub fn strong_count(&self) -> usize {
+        Arc::strong_count(&self.inner)
     }
 
     pub fn has_metal4_nax(&self) -> bool {
@@ -930,5 +937,65 @@ impl MetalCommandStream {
             );
             Err(MetalError::Device("macOS only".to_string()))
         }
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+    use crate::buffer::{MetalBufferPool, StorageMode};
+
+    #[test]
+    fn test_metal_context_drops_cleanly_without_buffer_pool_cycle() {
+        let ctx = MetalContext::new().expect("MetalContext::new");
+        let weak = Arc::downgrade(&ctx.inner);
+
+        // Initialize `ContextInner::default_pool`, acquire and recycle both Shared & Private buffers,
+        // and create a standalone `MetalBufferPool` + plain `MetalBuffer`.
+        let default_pool = ctx.buffer_pool().clone();
+        let standalone_pool = MetalBufferPool::new(&ctx, 8 * 1024 * 1024);
+        let standalone_buf = ctx.alloc_shared(4096).expect("alloc_shared");
+        {
+            let b1 = default_pool
+                .acquire_pooled(16 * 1024, StorageMode::Shared)
+                .expect("acquire_pooled shared");
+            let b2 = default_pool
+                .acquire_pooled(32 * 1024, StorageMode::Private)
+                .expect("acquire_pooled private");
+            let b3 = standalone_pool
+                .acquire_pooled(8 * 1024, StorageMode::Shared)
+                .expect("standalone acquire_pooled");
+            assert_eq!(
+                ctx.strong_count(),
+                1,
+                "neither default_pool, standalone_pool, nor MetalBuffers may retain ContextInner"
+            );
+            drop((b1, b2, b3));
+        }
+        assert!(default_pool.stats().pooled_count >= 2);
+        assert_eq!(
+            ctx.strong_count(),
+            1,
+            "returning buffers to default_pool must not create a strong reference cycle"
+        );
+        assert_eq!(weak.strong_count(), 1);
+
+        // Dropping the sole `MetalContext` must immediately destroy `ContextInner` (strong_count -> 0)
+        // even while `default_pool`, `standalone_pool`, and `standalone_buf` are still in scope.
+        drop(ctx);
+        assert_eq!(
+            weak.strong_count(),
+            0,
+            "ContextInner leaked via strong reference cycle after MetalContext::drop"
+        );
+        assert!(weak.upgrade().is_none());
+
+        // Attempting a fresh uncached allocation on a pool whose context dropped must fail cleanly.
+        assert!(
+            standalone_pool
+                .acquire(256 * 1024, StorageMode::Shared)
+                .is_err()
+        );
+        drop((standalone_buf, standalone_pool, default_pool));
     }
 }

@@ -13,12 +13,16 @@ use serde_json::{Value, json};
 
 use crate::sse::trace_stream_handler;
 
+/// Callback invoked whenever `WorkerServerState::request_cancel()` / `POST /api/cancel` fires.
+pub type CancelHook = Arc<dyn Fn() + Send + Sync>;
+
 /// Shared state mounted on every modality worker's base HTTP router.
 pub struct WorkerServerState {
     pub entry: ModelEntry,
     pub stats: Arc<RwLock<EngineStats>>,
     pub progress: Arc<RwLock<ProgressSnapshot>>,
     pub cancel_flag: Arc<AtomicBool>,
+    cancel_hooks: Arc<RwLock<Vec<CancelHook>>>,
     pub trace: Arc<TraceRegistry>,
     pub sse_subscribers: Arc<AtomicUsize>,
 }
@@ -37,6 +41,7 @@ impl WorkerServerState {
             stats: Arc::new(RwLock::new(stats)),
             progress: Arc::new(RwLock::new(ProgressSnapshot::idle())),
             cancel_flag: Arc::new(AtomicBool::new(false)),
+            cancel_hooks: Arc::new(RwLock::new(Vec::new())),
             trace,
             sse_subscribers: Arc::new(AtomicUsize::new(0)),
         }
@@ -80,10 +85,22 @@ impl WorkerServerState {
         self.cancel_flag.load(Ordering::Acquire)
     }
 
-    /// Sets the cancellation flag to `true`.
+    /// Registers a callback invoked on every [`Self::request_cancel`] (`POST /api/cancel`).
+    ///
+    /// Multi-request workers (such as `rumlx-llm`) register a hook that cancels only
+    /// currently in-flight per-request tokens without poisoning future submissions.
+    pub fn register_cancel_hook(&self, hook: CancelHook) {
+        self.cancel_hooks.write().push(hook);
+    }
+
+    /// Sets the cancellation flag to `true` and invokes all registered cancel hooks.
     #[inline]
     pub fn request_cancel(&self) {
         self.cancel_flag.store(true, Ordering::SeqCst);
+        let hooks: Vec<CancelHook> = self.cancel_hooks.read().clone();
+        for hook in hooks {
+            hook();
+        }
     }
 
     /// Clears the cancellation flag before starting a new request.

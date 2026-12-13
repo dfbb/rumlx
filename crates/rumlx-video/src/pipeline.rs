@@ -121,20 +121,212 @@ impl DitReloadKey {
     }
 }
 
-fn file_stamp(path: &Path) -> Option<(u64, u128)> {
+/// File metadata fingerprint used to detect on-disk LoRA updates (including overwrites and
+/// atomic renames) before reusing any cached [`FastH3Lora`] instance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LoraFileStamp {
+    pub len: u64,
+    pub mtime_nanos: u128,
+    pub ctime_secs: i64,
+    pub ctime_nsec: i64,
+    pub ino: u64,
+}
+
+fn file_stamp(path: &Path) -> Option<LoraFileStamp> {
     let meta = fs::metadata(path).ok()?;
-    let mtime = meta
+    let mtime_nanos = meta
         .modified()
         .ok()
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    Some((meta.len(), mtime))
+    #[cfg(unix)]
+    let (ctime_secs, ctime_nsec, ino) = {
+        use std::os::unix::fs::MetadataExt;
+        (meta.ctime(), meta.ctime_nsec(), meta.ino())
+    };
+    #[cfg(not(unix))]
+    let (ctime_secs, ctime_nsec, ino) = (0i64, 0i64, 0u64);
+    Some(LoraFileStamp {
+        len: meta.len(),
+        mtime_nanos,
+        ctime_secs,
+        ctime_nsec,
+        ino,
+    })
+}
+
+#[derive(Clone)]
+struct CachedDefaultLora {
+    path: PathBuf,
+    stamp: Option<LoraFileStamp>,
+    lora: Arc<FastH3Lora>,
+}
+
+/// Resolution result returned by [`DefaultLoraCache::resolve_for_request`].
+pub struct ResolvedRequestLora {
+    pub effective_path: Option<PathBuf>,
+    pub effective_scale: f32,
+    pub lora: Option<Arc<FastH3Lora>>,
+    pub loaded_stamp: Option<LoraFileStamp>,
+    pub reloaded_from_disk: bool,
+}
+
+/// Tracks the startup default LoRA cache and resolves effective LoRA weights against live disk
+/// metadata on BOTH base-DiT reloads (`steps` changed / `Staged`) and zero-reload hot-swaps.
+pub struct DefaultLoraCache {
+    default_spec: Option<(PathBuf, f32)>,
+    cached: Mutex<Option<CachedDefaultLora>>,
+}
+
+impl DefaultLoraCache {
+    /// Loads the optional startup default LoRA from disk and records its exact file stamp.
+    pub fn load_default(path: Option<&Path>, scale: f32) -> Result<Self, MetalError> {
+        if let Some(lp) = path {
+            let stamp = file_stamp(lp);
+            let lora = Arc::new(FastH3Lora::load(lp, scale)?);
+            let path_buf = lp.to_path_buf();
+            Ok(Self {
+                default_spec: Some((path_buf.clone(), scale)),
+                cached: Mutex::new(Some(CachedDefaultLora {
+                    path: path_buf,
+                    stamp,
+                    lora,
+                })),
+            })
+        } else {
+            Ok(Self {
+                default_spec: None,
+                cached: Mutex::new(None),
+            })
+        }
+    }
+
+    /// Returns the startup default LoRA (if any) together with the exact file stamp it was loaded from.
+    pub fn initial_lora(&self) -> (Option<Arc<FastH3Lora>>, Option<LoraFileStamp>) {
+        let guard = self.cached.lock();
+        match guard.as_ref() {
+            Some(c) => (Some(Arc::clone(&c.lora)), c.stamp),
+            None => (None, None),
+        }
+    }
+
+    /// Computes the effective `(path, scale)` for a request, falling back to startup default LoRA
+    /// when `req_lora_path` is `None`.
+    pub fn effective_spec(
+        &self,
+        req_lora_path: Option<&Path>,
+        req_lora_scale: f32,
+    ) -> (Option<PathBuf>, f32) {
+        if let Some(lp) = req_lora_path {
+            (Some(lp.to_path_buf()), req_lora_scale)
+        } else if let Some((ref def_path, def_scale)) = self.default_spec {
+            (Some(def_path.clone()), def_scale)
+        } else {
+            (None, 0.0f32)
+        }
+    }
+
+    /// Resolves the LoRA to apply for a request, reusing an in-memory LoRA ONLY when its path and
+    /// recorded [`LoraFileStamp`] strictly match the current file on disk. Whenever the file on
+    /// disk has changed (or has no valid cached copy), reloads fresh weights from disk, updates
+    /// the cached default LoRA if applicable, and returns the exact stamp of the loaded version.
+    pub fn resolve_for_request(
+        &self,
+        req_lora_path: Option<&Path>,
+        req_lora_scale: f32,
+        active_key: Option<&DitReloadKey>,
+        active_stamp: Option<LoraFileStamp>,
+        active_lora: Option<&Arc<FastH3Lora>>,
+    ) -> Result<ResolvedRequestLora, MetalError> {
+        let (effective_path, effective_scale) =
+            self.effective_spec(req_lora_path, req_lora_scale);
+        let Some(lp) = effective_path.as_deref() else {
+            return Ok(ResolvedRequestLora {
+                effective_path: None,
+                effective_scale: 0.0,
+                lora: None,
+                loaded_stamp: None,
+                reloaded_from_disk: false,
+            });
+        };
+
+        let disk_stamp = file_stamp(lp);
+
+        // 1. Reuse currently attached DiT LoRA iff path & on-disk metadata match strictly.
+        if active_key.and_then(|k| k.lora_path.as_deref()) == Some(lp)
+            && disk_stamp.is_some()
+            && active_stamp == disk_stamp
+            && let Some(existing) = active_lora
+        {
+            let reused = if existing.scale.to_bits() == effective_scale.to_bits() {
+                Arc::clone(existing)
+            } else {
+                Arc::new(existing.with_scale(effective_scale))
+            };
+            return Ok(ResolvedRequestLora {
+                effective_path,
+                effective_scale,
+                lora: Some(reused),
+                loaded_stamp: active_stamp,
+                reloaded_from_disk: false,
+            });
+        }
+
+        // 2. Reuse cached default LoRA iff path & on-disk metadata match strictly.
+        {
+            let guard = self.cached.lock();
+            if let Some(entry) = guard.as_ref()
+                && entry.path.as_path() == lp
+                && disk_stamp.is_some()
+                && entry.stamp == disk_stamp
+            {
+                let reused = if entry.lora.scale.to_bits() == effective_scale.to_bits() {
+                    Arc::clone(&entry.lora)
+                } else {
+                    Arc::new(entry.lora.with_scale(effective_scale))
+                };
+                return Ok(ResolvedRequestLora {
+                    effective_path,
+                    effective_scale,
+                    lora: Some(reused),
+                    loaded_stamp: entry.stamp,
+                    reloaded_from_disk: false,
+                });
+            }
+        }
+
+        // 3. Disk version changed or uncached: reload fresh from disk and record actual stamp.
+        let load_stamp = file_stamp(lp);
+        let fresh = Arc::new(FastH3Lora::load(lp, effective_scale)?);
+        if let Some((ref def_path, def_scale)) = self.default_spec
+            && def_path.as_path() == lp
+        {
+            let cached_lora = if fresh.scale.to_bits() == def_scale.to_bits() {
+                Arc::clone(&fresh)
+            } else {
+                Arc::new(fresh.with_scale(def_scale))
+            };
+            *self.cached.lock() = Some(CachedDefaultLora {
+                path: def_path.clone(),
+                stamp: load_stamp,
+                lora: cached_lora,
+            });
+        }
+
+        Ok(ResolvedRequestLora {
+            effective_path,
+            effective_scale,
+            lora: Some(fresh),
+            loaded_stamp: load_stamp,
+            reloaded_from_disk: true,
+        })
+    }
 }
 
 struct LoadedDitState {
     key: DitReloadKey,
-    lora_file_stamp: Option<(u64, u128)>,
+    lora_file_stamp: Option<LoraFileStamp>,
     dit: FastH3Dit,
 }
 
@@ -172,7 +364,7 @@ pub struct VideoPipeline {
     dit: Mutex<Option<LoadedDitState>>,
     video_vae: FastH3VideoVae,
     audio_vae: FastH3AudioVae,
-    default_lora: Option<Arc<FastH3Lora>>,
+    default_lora: DefaultLoraCache,
 }
 
 impl VideoPipeline {
@@ -186,14 +378,42 @@ impl VideoPipeline {
         data_dir: PathBuf,
         nodes: VideoGraphNodes,
     ) -> Result<Self, MetalError> {
+        Self::load_with_caps(ctx, entry, effective_params, hw, data_dir, nodes, None, None)
+    }
+
+    /// Initializes the video pipeline while validating the live [`MetalContext`]'s real NAX
+    /// capability against optional worker `(memory_cap_bytes, metal_wired_cap_bytes)` limits so
+    /// a runtime NAX fallback never silently loads an over-budget 39.5 GiB FP16 DiT.
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_with_caps(
+        ctx: MetalContext,
+        entry: ModelEntry,
+        effective_params: &Value,
+        hw: &HardwareProfile,
+        data_dir: PathBuf,
+        nodes: VideoGraphNodes,
+        memory_cap_bytes: Option<u64>,
+        metal_wired_cap_bytes: Option<u64>,
+    ) -> Result<Self, MetalError> {
         let model_dir = &entry.path;
         let dit_cfg = DitModelConfig::load(model_dir)
             .map_err(|e| MetalError::Streaming(format!("failed to load transformer config: {e}")))?;
         let inf_cfg = FastH3InferenceConfig::load(model_dir)
             .map_err(|e| MetalError::Streaming(format!("failed to load fastvideo config: {e}")))?;
-        let (plan, budget) = VideoFactory::plan_and_budget(effective_params, hw)
-            .map_err(|e| MetalError::InvalidShape(e.to_string()))?;
-        let effective = VideoEffectiveParams::from_json(effective_params, hw);
+        let actual_has_nax = ctx.has_metal4_nax() && ctx.has_nax_library();
+        let (plan, budget) = VideoFactory::resolve_plan_for_context(
+            effective_params,
+            hw,
+            actual_has_nax,
+            memory_cap_bytes,
+            metal_wired_cap_bytes,
+        )
+        .map_err(|e| MetalError::InvalidShape(e.to_string()))?;
+        let effective_hw = HardwareProfile {
+            has_metal4_nax: hw.has_metal4_nax && actual_has_nax,
+            ..hw.clone()
+        };
+        let effective = VideoEffectiveParams::from_json(effective_params, &effective_hw);
 
         tracing::info!(
             model = %entry.name,
@@ -206,11 +426,10 @@ impl VideoPipeline {
             "initializing FastH3 native Metal video pipeline"
         );
 
-        let default_lora = if let Some(ref lp) = effective.lora_path {
-            Some(Arc::new(FastH3Lora::load(Path::new(lp), effective.lora_scale)?))
-        } else {
-            None
-        };
+        let default_lora = DefaultLoraCache::load_default(
+            effective.lora_path.as_deref().map(Path::new),
+            effective.lora_scale,
+        )?;
 
         // True `TextEncoderPolicy::Resident` + persistent disk prompt cache (`P1-4`)!
         let prompt_cache_dir = data_dir.join("video_prompt_cache");
@@ -231,12 +450,12 @@ impl VideoPipeline {
         // on demand and release before VAE so peak RSS stays bounded.
         let initial_dit = if plan.dit_residency != DitResidencyPolicy::Staged {
             let schedule = build_schedule(effective.steps, &inf_cfg);
-            let lora_path = default_lora.as_ref().and_then(|l| l.path.clone());
-            let lora_file_stamp = lora_path.as_deref().and_then(file_stamp);
+            let (init_lora, init_stamp) = default_lora.initial_lora();
+            let lora_path = init_lora.as_ref().and_then(|l| l.path.clone());
             let key = DitReloadKey::new(
                 schedule.steps,
                 lora_path,
-                default_lora.as_ref().map(|l| l.scale).unwrap_or(0.0),
+                init_lora.as_ref().map(|l| l.scale).unwrap_or(0.0),
             );
             let loaded = FastH3Dit::load(
                 &ctx,
@@ -245,11 +464,11 @@ impl VideoPipeline {
                 schedule,
                 plan.dit_precision,
                 plan.dit_residency,
-                default_lora.clone(),
+                init_lora,
             )?;
             Some(LoadedDitState {
                 key,
-                lora_file_stamp,
+                lora_file_stamp: init_stamp,
                 dit: loaded,
             })
         } else {
@@ -361,13 +580,9 @@ impl VideoPipeline {
 
         // 2. Acquire/stage FastH3 DiT with zero-reload online LoRA hot-swapping (`P0-9`)
         let want_schedule = build_schedule(params.steps, &self.inf_cfg);
-        let (effective_lora_path, effective_lora_scale) = if let Some(ref lp) = params.lora_path {
-            (Some(lp.clone()), params.lora_scale)
-        } else if let Some(ref def_lora) = self.default_lora {
-            (def_lora.path.clone(), def_lora.scale)
-        } else {
-            (None, 0.0f32)
-        };
+        let (effective_lora_path, effective_lora_scale) = self
+            .default_lora
+            .effective_spec(params.lora_path.as_deref(), params.lora_scale);
         let want_stamp = effective_lora_path.as_deref().and_then(file_stamp);
         let want_key = DitReloadKey::new(
             want_schedule.steps,
@@ -396,11 +611,18 @@ impl VideoPipeline {
             );
             if need_base_reload {
                 let t_load = Instant::now();
-                let req_lora = if let Some(ref lp) = params.lora_path {
-                    Some(Arc::new(FastH3Lora::load(lp, params.lora_scale)?))
-                } else {
-                    self.default_lora.clone()
-                };
+                let resolved = self.default_lora.resolve_for_request(
+                    params.lora_path.as_deref(),
+                    params.lora_scale,
+                    dit_guard.as_ref().map(|s| &s.key),
+                    dit_guard.as_ref().and_then(|s| s.lora_file_stamp),
+                    dit_guard.as_ref().and_then(|s| s.dit.active_lora()),
+                )?;
+                let loaded_key = DitReloadKey::new(
+                    want_schedule.steps,
+                    resolved.effective_path,
+                    resolved.effective_scale,
+                );
                 *dit_guard = None;
                 update_prog("loading_dit", 0, 1, Some("loading FastH3 DiT".to_string()));
                 let loaded = FastH3Dit::load(
@@ -410,37 +632,36 @@ impl VideoPipeline {
                     want_schedule,
                     self.plan.dit_precision,
                     self.plan.dit_residency,
-                    req_lora,
+                    resolved.lora,
                 )?;
                 *dit_guard = Some(LoadedDitState {
-                    key: want_key,
-                    lora_file_stamp: want_stamp,
+                    key: loaded_key,
+                    lora_file_stamp: resolved.loaded_stamp,
                     dit: loaded,
                 });
                 stage_timings.dit_load_secs = t_load.elapsed().as_secs_f64();
             } else {
                 let state = dit_guard.as_mut().expect("DiT loaded");
                 let lora_changed = DitReloadKey::needs_lora_update(Some(&state.key), &want_key)
-                    || state.lora_file_stamp != want_stamp;
+                    || (effective_lora_path.is_some()
+                        && (want_stamp.is_none() || state.lora_file_stamp != want_stamp));
                 if lora_changed {
                     let t_lora = Instant::now();
-                    let new_lora = match &effective_lora_path {
-                        None => None,
-                        Some(lp) => {
-                            if state.key.lora_path.as_deref() == Some(lp.as_path())
-                                && state.lora_file_stamp == want_stamp
-                                && let Some(existing) = state.dit.active_lora()
-                            {
-                                // Same LoRA file, scale changed -> instant rescale (0 disk IO, 0 DiT reload!)
-                                Some(Arc::new(existing.with_scale(effective_lora_scale)))
-                            } else {
-                                Some(Arc::new(FastH3Lora::load(lp, effective_lora_scale)?))
-                            }
-                        }
-                    };
-                    state.dit.set_lora(new_lora)?;
-                    state.key = want_key;
-                    state.lora_file_stamp = want_stamp;
+                    let resolved = self.default_lora.resolve_for_request(
+                        params.lora_path.as_deref(),
+                        params.lora_scale,
+                        Some(&state.key),
+                        state.lora_file_stamp,
+                        state.dit.active_lora(),
+                    )?;
+                    let loaded_key = DitReloadKey::new(
+                        want_schedule.steps,
+                        resolved.effective_path,
+                        resolved.effective_scale,
+                    );
+                    state.dit.set_lora(resolved.lora)?;
+                    state.key = loaded_key;
+                    state.lora_file_stamp = resolved.loaded_stamp;
                     stage_timings.dit_load_secs = t_lora.elapsed().as_secs_f64();
                 }
             }

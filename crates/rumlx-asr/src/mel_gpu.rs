@@ -61,6 +61,9 @@ const FUSED_PER_FEATURE_NORM_METAL_SOURCE: &str = r#"
     float total_diff = (lane < NSG) ? sg_sum[lane] : 0.0f;
     total_diff = simd_sum(total_diff);
     float mean = base_val + total_diff / float(FRAMES);
+    // Barrier before reusing shared `sg_sum` in the variance reduction pass so
+    // faster simdgroups cannot overwrite mean partials before slower groups read them.
+    threadgroup_barrier(mem_flags::mem_threadgroup);
 
     float inv_denom = 1.0f / eps_buf[0];
     if (FRAMES > 1) {

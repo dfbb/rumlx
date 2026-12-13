@@ -4,13 +4,13 @@ use std::fs::File;
 use std::ops::{Deref, DerefMut};
 use std::path::Path;
 use std::slice;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use bytemuck::Pod;
 use parking_lot::Mutex;
 
 use crate::MetalError;
-use crate::device::MetalContext;
+use crate::device::{ContextInner, MetalContext};
 #[cfg(target_os = "macos")]
 use crate::device::{
     extract_err, rumlx_metal_buffer_alloc, rumlx_metal_buffer_contents, rumlx_metal_buffer_length,
@@ -65,8 +65,11 @@ extern "C" fn munmap_deallocator(user_data: *mut c_void) {
 }
 
 /// RAII wrapper around an `id<MTLBuffer>`.
+///
+/// Each `MTLBuffer` natively retains its owning `MTLDevice` inside Metal, so `MetalBuffer`
+/// intentionally does NOT hold a strong `MetalContext` reference (preventing a reference cycle
+/// through `ContextInner::default_pool`).
 pub struct MetalBuffer {
-    _ctx: MetalContext,
     raw: *mut c_void,
     logical_len: usize,
     allocated_len: usize,
@@ -133,7 +136,6 @@ impl MetalBuffer {
             // SAFETY: `raw` is a valid non-null `MTLBuffer`.
             let allocated_len = unsafe { rumlx_metal_buffer_length(raw) };
             Ok(Self {
-                _ctx: ctx.clone(),
                 raw,
                 logical_len: bytes,
                 allocated_len,
@@ -224,7 +226,6 @@ impl MetalBuffer {
 
             let allocated_len = unsafe { rumlx_metal_buffer_length(raw) };
             Ok(Self {
-                _ctx: ctx.clone(),
                 raw,
                 logical_len: byte_len,
                 allocated_len,
@@ -458,7 +459,9 @@ struct PoolState {
 }
 
 struct PoolInner {
-    ctx: MetalContext,
+    /// Weak reference to `ContextInner` so `ContextInner::default_pool -> PoolInner` never forms
+    /// a strong reference cycle preventing `MetalContext` destruction.
+    ctx: Weak<ContextInner>,
     max_pool_bytes: usize,
     state: Mutex<PoolState>,
 }
@@ -475,7 +478,7 @@ impl MetalBufferPool {
     pub fn new(ctx: &MetalContext, max_pool_bytes: usize) -> Self {
         Self {
             inner: Arc::new(PoolInner {
-                ctx: ctx.clone(),
+                ctx: Arc::downgrade(&ctx.inner),
                 max_pool_bytes,
                 state: Mutex::new(PoolState {
                     buckets: BTreeMap::new(),
@@ -522,7 +525,11 @@ impl MetalBufferPool {
             }
         }
 
-        let mut buf = MetalBuffer::alloc_raw(&self.inner.ctx, bucket, mode)?;
+        let ctx_inner = self.inner.ctx.upgrade().ok_or_else(|| {
+            MetalError::Device("MetalContext dropped before MetalBufferPool allocation".to_string())
+        })?;
+        let ctx = MetalContext { inner: ctx_inner };
+        let mut buf = MetalBuffer::alloc_raw(&ctx, bucket, mode)?;
         buf.set_logical_len(min_bytes);
         self.inner.state.lock().allocations += 1;
         Ok(buf)
@@ -543,9 +550,13 @@ impl MetalBufferPool {
     }
 
     /// Returns a buffer to the pool for future reuse. Read-only `mmap` buffers and buffers larger
-    /// than `max_pool_bytes` are dropped immediately instead of retained.
+    /// than `max_pool_bytes` (or returned after `MetalContext` drop) are dropped immediately
+    /// instead of retained.
     pub fn release(&self, buf: MetalBuffer) {
-        if buf.is_read_only() || buf.capacity_bytes() > self.inner.max_pool_bytes {
+        if buf.is_read_only()
+            || buf.capacity_bytes() > self.inner.max_pool_bytes
+            || self.inner.ctx.strong_count() == 0
+        {
             return;
         }
         let cap = buf.capacity_bytes();
@@ -553,6 +564,9 @@ impl MetalBufferPool {
         let mut st = self.inner.state.lock();
 
         // Evict oldest pooled buffers until within both byte and count limits.
+        // Do NOT call `set_purgeable_state(Empty)` here: simply dropping `MetalBuffer`
+        // (`CFRelease`) allows Metal to safely reclaim backing pages once any in-flight
+        // `MTLCommandBuffer` referencing the buffer has completed.
         while (st.pooled_bytes + cap > self.inner.max_pool_bytes
             || st.pooled_count >= MAX_POOL_BUFFERS)
             && st.pooled_count > 0
@@ -569,13 +583,12 @@ impl MetalBufferPool {
             {
                 st.pooled_bytes = st.pooled_bytes.saturating_sub(evicted.buf.capacity_bytes());
                 st.pooled_count = st.pooled_count.saturating_sub(1);
-                evicted.buf.set_purgeable_state(PurgeableState::Empty);
+                drop(evicted);
             }
         }
 
         if st.pooled_bytes + cap > self.inner.max_pool_bytes || st.pooled_count >= MAX_POOL_BUFFERS
         {
-            buf.set_purgeable_state(PurgeableState::Empty);
             return;
         }
 
@@ -607,14 +620,10 @@ impl MetalBufferPool {
         }
     }
 
-    /// Marks all idle pooled buffers `MTLPurgeableStateEmpty` and releases them immediately.
+    /// Releases all idle pooled buffers (relying on `MetalBuffer::drop` / `CFRelease` so Metal
+    /// safely reclaims physical memory once any referencing command buffer finishes).
     pub fn clear(&self) {
         let mut st = self.inner.state.lock();
-        for queue in st.buckets.values_mut() {
-            while let Some(entry) = queue.pop_front() {
-                entry.buf.set_purgeable_state(PurgeableState::Empty);
-            }
-        }
         st.buckets.clear();
         st.pooled_bytes = 0;
         st.pooled_count = 0;

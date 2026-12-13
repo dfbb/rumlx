@@ -47,7 +47,7 @@ use rumlx_metal::{
 };
 
 use crate::config::{
-    DitComputePrecision, DitModelConfig, DitResidencyPolicy, VideoGraphNodes,
+    DitComputePrecision, DitModelConfig, DitResidencyPolicy, FASTH3_MAX_VSA_TILES, VideoGraphNodes,
 };
 use crate::modulation::{
     BlockStepModGpu, FastH3SigmaSchedule, Modality, PrecomputedModulation,
@@ -1148,8 +1148,16 @@ impl FastH3Dit {
         };
 
         // 4. Load core blocks according to decoupled (precision, residency) with GPU quantization!
-        let use_nax_quant =
-            ctx.has_metal4_nax() && ctx.has_nax_library() && precision.is_nax_quantized();
+        let ctx_has_nax = ctx.has_metal4_nax() && ctx.has_nax_library();
+        if precision.is_nax_quantized() && !ctx_has_nax {
+            return Err(MetalError::NaxUnsupported(format!(
+                "{} (plan requires {:?}/{:?} but Metal 4 NAX library is unavailable; refusing silent FP16 fallback)",
+                ctx.device_info().name,
+                precision,
+                residency
+            )));
+        }
+        let use_nax_quant = ctx_has_nax && precision.is_nax_quantized();
 
         let storage = match (use_nax_quant, residency) {
             (true, DitResidencyPolicy::Resident | DitResidencyPolicy::Staged) => {
@@ -1876,6 +1884,13 @@ impl FastH3Dit {
             .map(|c| hadamard_sign(c, DEFAULT_HADAMARD_SEED))
             .collect();
         let hadamard_signs_buf = self.ctx.buffer_from_slice(&hadamard_signs)?;
+        let num_tiles = layout.vsa_plan.num_tiles();
+        if num_tiles == 0 || num_tiles > FASTH3_MAX_VSA_TILES {
+            return Err(MetalError::InvalidShape(format!(
+                "VSA tile count {num_tiles} exceeds maximum supported {FASTH3_MAX_VSA_TILES} (text_tokens={}, audio_rows={}, video_rows={})",
+                layout.text_tokens, layout.audio_rows, layout.video_rows
+            )));
+        }
         let vsa_scratch = VsaScratch::new(&self.ctx, &layout.vsa_plan, heads, head_dim)?;
 
         // Reusable pooled GPU activations across all 50 blocks x 4 steps!

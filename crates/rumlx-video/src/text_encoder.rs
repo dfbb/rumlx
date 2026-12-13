@@ -301,6 +301,13 @@ impl Qwen3VlTextEncoder {
         } else {
             None
         };
+        // Acquire streamed MPS weight scratch BEFORE `stream` so early cancellation / `?` return
+        // always drops (and GPU-syncs) `stream` before returning `mps_w_f16` to `MetalBufferPool`.
+        let mut mps_w_f16 = if self.resident.is_none() && !use_nax {
+            Some(pool.acquire_pooled(QWEN_INTERMEDIATE * QWEN_HIDDEN * 2, StorageMode::Shared)?)
+        } else {
+            None
+        };
 
         let attn_scale = 1.0f32 / (QWEN_HEAD_DIM as f32).sqrt();
         let mut stream = ctx.new_stream()?;
@@ -634,12 +641,6 @@ impl Qwen3VlTextEncoder {
             // STREAMED PATH (P0-6): Lock-free 3-slot 8-thread concurrent `pread` + async GPU completion
             // slot release + preloaded tiny 1D norms (~2.09 MiB) -> ZERO per-layer `stream.sync()`!
             let all_norms = preload_text_encoder_norms(ctx, &index, self.num_layers)?;
-
-            let mut mps_w_f16 = if !use_nax {
-                Some(pool.acquire_pooled(QWEN_INTERMEDIATE * QWEN_HIDDEN * 2, StorageMode::Shared)?)
-            } else {
-                None
-            };
 
             let blocks = index.qwen3_vl_text_encoder_blocks(Some(self.num_layers));
             if blocks.len() < self.num_layers {

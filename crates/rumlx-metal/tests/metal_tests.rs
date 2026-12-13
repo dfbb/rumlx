@@ -3199,3 +3199,418 @@ fn test_av_mp4_writer_bt709_nv12_and_metal_zero_copy() {
     assert!(mp4_bytes.windows(4).any(|w| w == b"ftyp"));
     assert!(mp4_bytes.windows(4).any(|w| w == b"moov"));
 }
+
+// ============================================================================
+// Round-2 Audit Fatal Fix Regression Tests (Metal)
+// ============================================================================
+
+/// Regression test for:
+/// - R2-1: `SsdBlockStreamer` lease refcount (`active_leases: usize`) preventing async GCD
+///   `release_after_stream` / first guard drop from letting background IO overwrite a slot still
+///   held by a second re-entrant `acquire`.
+/// - R2-4: `read_chunk_bytes < 256 KiB` (e.g. 128 KiB and 64 KiB) on `>= 512 KiB` blocks must not
+///   panic with inverted `clamp(min, max)` bounds.
+#[test]
+fn test_r2_ssd_streamer_reentrant_leases_and_small_read_chunk_bytes() {
+    let ctx = MetalContext::new().expect("MetalContext::new");
+    let tmp = tempfile::tempdir().expect("tempdir");
+
+    // 1. Re-entrant `acquire` lease refcounting + `release_after_stream` overlap protection.
+    let num_blocks = 6usize;
+    let mut tensors = Vec::new();
+    let mut expected: HashMap<String, Vec<u8>> = HashMap::new();
+    for b in 0..num_blocks {
+        let key = format!("model.language_model.layers.{b}.self_attn.q_proj.weight");
+        let payload: Vec<u8> = (0..16384usize)
+            .map(|i| ((b * 41 + i * 3 + 5) % 251) as u8)
+            .collect();
+        expected.insert(key.clone(), payload.clone());
+        tensors.push((key, "BF16", vec![64, 128], payload));
+    }
+    let refs: Vec<(&str, &str, Vec<usize>, Vec<u8>)> = tensors
+        .iter()
+        .map(|(k, dt, sh, b)| (k.as_str(), *dt, sh.clone(), b.clone()))
+        .collect();
+    write_synthetic_safetensors(&tmp.path().join("lease_test.safetensors"), &refs);
+    let index = Arc::new(SafetensorsIndex::open_dir(tmp.path()).expect("open_dir"));
+    let blocks = index.qwen3_vl_text_encoder_blocks(Some(num_blocks));
+
+    let streamer = SsdBlockStreamer::new(&ctx, Arc::clone(&index), blocks, 3).unwrap();
+    let g1 = streamer.acquire(0).expect("acquire 0 (lease 1)");
+    let g2 = streamer.acquire(0).expect("re-entrant acquire 0 (lease 2)");
+    assert_eq!(g1.slot_index(), g2.slot_index());
+    let key0 = "model.language_model.layers.0.self_attn.q_proj.weight";
+
+    // Queue pressure on all other blocks while dropping `g1` via async GPU completion AND keeping `g2` alive.
+    let mut stream = ctx.new_stream().unwrap();
+    let dummy_in = ctx.buffer_from_slice(&vec![1.0f32; 256]).unwrap();
+    let dummy_out = ctx.alloc_shared(256 * 2).unwrap();
+    cast_f32_to_bf16(&mut stream, &dummy_in, &dummy_out, 256).unwrap();
+    g1.release_after_stream(&mut stream, true)
+        .expect("release_after_stream");
+    stream.sync().unwrap();
+
+    // Enqueue blocks 1..6 and wait briefly: background IO MUST NOT evict/overwrite slot 0 while `g2` is held!
+    for b in 1..num_blocks {
+        streamer.prefetch(b).unwrap();
+    }
+    std::thread::sleep(std::time::Duration::from_millis(40));
+    assert_eq!(
+        g2.copy_tensor_bytes(key0).unwrap(),
+        expected[key0],
+        "slot 0 was overwritten while second active lease `g2` was still alive!"
+    );
+
+    // Acquire and drop blocks 1 and 2 to occupy the other 2 slots and try evicting block 0.
+    for b in 1..=2 {
+        let gb = streamer.acquire(b).unwrap();
+        let k = format!("model.language_model.layers.{b}.self_attn.q_proj.weight");
+        assert_eq!(gb.copy_tensor_bytes(&k).unwrap(), expected[&k]);
+        drop(gb);
+    }
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    assert_eq!(
+        g2.copy_tensor_bytes(key0).unwrap(),
+        expected[key0],
+        "slot 0 must stay intact until final lease drops"
+    );
+    drop(g2);
+
+    // After all leases drop, remaining blocks load normally.
+    for b in 3..num_blocks {
+        let gb = streamer.acquire(b).unwrap();
+        let k = format!("model.language_model.layers.{b}.self_attn.q_proj.weight");
+        assert_eq!(gb.copy_tensor_bytes(&k).unwrap(), expected[&k]);
+    }
+
+    // 2. `read_chunk_bytes = 128 KiB` (and `64 KiB`) on a `>= 512 KiB` block must NOT panic!
+    let tmp_chunk = tempfile::tempdir().expect("tempdir chunk");
+    let big_len = 1_536 * 1024usize; // 1.5 MiB (>= 512 KiB adaptive_chunk threshold)
+    let big_payload: Vec<u8> = (0..big_len).map(|i| ((i * 13 + 7) % 251) as u8).collect();
+    let big_key = "model.language_model.layers.0.self_attn.q_proj.weight";
+    write_synthetic_safetensors(
+        &tmp_chunk.path().join("chunk_test.safetensors"),
+        &[(big_key, "BF16", vec![768, 1024], big_payload.clone())],
+    );
+    let big_index = Arc::new(SafetensorsIndex::open_dir(tmp_chunk.path()).expect("open_dir"));
+    let big_blocks = big_index.qwen3_vl_text_encoder_blocks(Some(1));
+
+    for chunk_bytes in [128 * 1024usize, 64 * 1024usize] {
+        let cfg = StreamerConfig {
+            ring_slots: 3,
+            io_threads: 4,
+            read_chunk_bytes: chunk_bytes,
+            block_loras: HashMap::new(),
+        };
+        let chunk_streamer =
+            SsdBlockStreamer::with_config(&ctx, Arc::clone(&big_index), big_blocks.clone(), cfg)
+                .expect("with_config small read_chunk_bytes");
+        let guard = chunk_streamer
+            .acquire(0)
+            .expect("acquire with small read_chunk_bytes must not panic or hang");
+        assert_eq!(
+            guard.copy_tensor_bytes(big_key).unwrap(),
+            big_payload,
+            "payload mismatch for read_chunk_bytes={chunk_bytes}"
+        );
+    }
+}
+
+/// Regression test for R2-3: `VsaScratch` must validate exact `tile_starts` & `tile_lengths`
+/// before reusing cached GPU metadata across plans with identical `(num_tiles, heads, head_dim)`.
+#[test]
+fn test_r2_vsa_scratch_isolates_different_tile_layouts() {
+    let ctx = MetalContext::new().expect("MetalContext::new");
+    let heads = 4usize;
+    let head_dim = 64usize;
+
+    // Plan A: 4 tiles of 64 tokens (256 tokens total).
+    // Plan B: 4 tiles of 16 tokens (64 tokens total) — SAME num_tiles/heads/head_dim!
+    let plan_a = VsaTilePlan::from_tile_lengths(1, &[64, 64, 64, 64]).unwrap();
+    let plan_b = VsaTilePlan::from_tile_lengths(1, &[16, 16, 16, 16]).unwrap();
+    assert_eq!(plan_a.num_tiles(), plan_b.num_tiles());
+
+    let scratch_a = VsaScratch::new(&ctx, &plan_a, heads, head_dim).unwrap();
+    assert!(scratch_a.matches_plan(&plan_a, heads, head_dim));
+    assert!(
+        !scratch_a.matches_plan(&plan_b, heads, head_dim),
+        "VsaScratch must reject different tile_starts/tile_lengths even with same num_tiles"
+    );
+
+    // Oversized tile count (> 4096) must be rejected cleanly before GPU allocation.
+    let too_many_lens = vec![1usize; 4097];
+    let oversized_plan = VsaTilePlan::from_tile_lengths(1, &too_many_lens).unwrap();
+    assert!(
+        VsaScratch::new(&ctx, &oversized_plan, heads, head_dim).is_err(),
+        "VsaScratch::new must reject num_tiles > 4096"
+    );
+
+    // Run `vsa_attention_forward_f16` for Plan B passing Plan A's scratch (formerly caused GPU OOB read!)
+    // and compare bit-for-bit against fresh Plan B scratch (`None`).
+    let tokens_b = plan_b.total_tokens();
+    let elems_b = tokens_b * heads * head_dim;
+    let mut rng = Rng::new(0x5A17_2026);
+    let q_f16: Vec<f16> = (0..elems_b).map(|_| f16::from_f32(rng.next_f32() * 0.5)).collect();
+    let k_f16: Vec<f16> = (0..elems_b).map(|_| f16::from_f32(rng.next_f32() * 0.5)).collect();
+    let v_f16: Vec<f16> = (0..elems_b).map(|_| f16::from_f32(rng.next_f32() * 0.5)).collect();
+
+    let q_buf = ctx.buffer_from_slice(&q_f16).unwrap();
+    let k_buf = ctx.buffer_from_slice(&k_f16).unwrap();
+    let v_buf = ctx.buffer_from_slice(&v_f16).unwrap();
+    let out_mismatched = ctx.alloc_shared(elems_b * 2).unwrap();
+    let out_fresh = ctx.alloc_shared(elems_b * 2).unwrap();
+
+    let scale = 1.0f32 / (head_dim as f32).sqrt();
+    let mut stream = ctx.new_stream().unwrap();
+    vsa_attention_forward_f16(
+        &mut stream,
+        &q_buf,
+        &k_buf,
+        &v_buf,
+        None,
+        &out_mismatched,
+        &plan_b,
+        heads,
+        head_dim,
+        scale,
+        0.5,
+        Some(&scratch_a),
+    )
+    .expect("vsa_attention_forward_f16 with mismatched scratch must rebuild metadata");
+    vsa_attention_forward_f16(
+        &mut stream,
+        &q_buf,
+        &k_buf,
+        &v_buf,
+        None,
+        &out_fresh,
+        &plan_b,
+        heads,
+        head_dim,
+        scale,
+        0.5,
+        None,
+    )
+    .expect("vsa_attention_forward_f16 fresh");
+    stream.sync().unwrap();
+
+    let got_mismatched = out_mismatched.as_slice::<f16>().unwrap();
+    let got_fresh = out_fresh.as_slice::<f16>().unwrap();
+    assert_eq!(
+        got_mismatched, got_fresh,
+        "VSA F16 output with mismatched scratch must exactly match fresh Plan B scratch"
+    );
+
+    // Also verify QK8 NAX VSA path isolates mismatched scratch identically.
+    if ctx.has_metal4_nax() && ctx.has_nax_library() {
+        let q_i8 = ctx.alloc_private(elems_b).unwrap();
+        let k_i8 = ctx.alloc_private(elems_b).unwrap();
+        let q_scales = ctx.alloc_private(tokens_b * heads * 4).unwrap();
+        let k_scales = ctx.alloc_private(tokens_b * heads * 4).unwrap();
+        let out_qk8_mis = ctx.alloc_shared(elems_b * 2).unwrap();
+        let out_qk8_fresh = ctx.alloc_shared(elems_b * 2).unwrap();
+
+        quantize_qk_int8(
+            &mut stream,
+            &q_buf,
+            VsaAttentionDtype::F16,
+            &q_i8,
+            &q_scales,
+            tokens_b,
+            heads,
+            head_dim,
+            false,
+            false,
+        )
+        .unwrap();
+        quantize_qk_int8(
+            &mut stream,
+            &k_buf,
+            VsaAttentionDtype::F16,
+            &k_i8,
+            &k_scales,
+            tokens_b,
+            heads,
+            head_dim,
+            false,
+            false,
+        )
+        .unwrap();
+        vsa_attention_forward_qk8(
+            &mut stream,
+            &q_buf,
+            &k_buf,
+            &q_i8,
+            &k_i8,
+            &q_scales,
+            &k_scales,
+            &v_buf,
+            None,
+            &out_qk8_mis,
+            &plan_b,
+            heads,
+            head_dim,
+            scale,
+            0.5,
+            VsaAttentionDtype::F16,
+            false,
+            Some(&scratch_a),
+        )
+        .expect("vsa_attention_forward_qk8 with mismatched scratch must rebuild metadata");
+        vsa_attention_forward_qk8(
+            &mut stream,
+            &q_buf,
+            &k_buf,
+            &q_i8,
+            &k_i8,
+            &q_scales,
+            &k_scales,
+            &v_buf,
+            None,
+            &out_qk8_fresh,
+            &plan_b,
+            heads,
+            head_dim,
+            scale,
+            0.5,
+            VsaAttentionDtype::F16,
+            false,
+            None,
+        )
+        .expect("vsa_attention_forward_qk8 fresh");
+        stream.sync().unwrap();
+
+        assert_eq!(
+            out_qk8_mis.as_slice::<f16>().unwrap(),
+            out_qk8_fresh.as_slice::<f16>().unwrap(),
+            "VSA QK8 output with mismatched scratch must exactly match fresh Plan B scratch"
+        );
+    }
+}
+
+/// Regression test for:
+/// - R2-5: `MetalContext` + `default_pool` has zero reference cycle (`strong_count() == 1`) and
+///   pool eviction does NOT call `set_purgeable_state(Empty)` on buffers referenced by in-flight GPU work.
+/// - R2-6: Multi-threaded concurrent `MPSMatrixMultiplication` encoding on a shared `MetalContext`
+///   is synchronized safely without race or numerical corruption.
+#[test]
+fn test_r2_metal_context_strong_count_pool_eviction_and_concurrent_mps_gemm() {
+    let ctx = MetalContext::new().expect("MetalContext::new");
+
+    // 1. Verify no strong reference cycle through `default_pool`.
+    {
+        let p = ctx.buffer_pool();
+        let b = p.acquire_pooled(32 * 1024, StorageMode::Shared).unwrap();
+        assert_eq!(ctx.strong_count(), 1);
+        drop(b);
+        assert_eq!(ctx.strong_count(), 1);
+    }
+
+    // 2. Evicting a buffer from a tight pool while an async command buffer is in-flight must NOT
+    //    fault the GPU (`CFRelease` waits for CB completion instead of calling `Empty`).
+    let tight_pool = MetalBufferPool::new(&ctx, 16 * 1024);
+    let mut stream = ctx.new_stream().unwrap();
+    let src = ctx.buffer_from_slice(&vec![2.5f32; 4096]).unwrap();
+    {
+        let b1 = tight_pool.acquire(16 * 1024, StorageMode::Shared).unwrap();
+        let b2 = tight_pool.acquire(16 * 1024, StorageMode::Shared).unwrap();
+        cast_f32_to_bf16(&mut stream, &src, &b1, 4096).unwrap();
+        stream.commit().unwrap();
+        // Return b1 then b2 -> returning b2 evicts b1 while GPU may still be finishing CB!
+        tight_pool.release(b1);
+        tight_pool.release(b2);
+    }
+    stream.sync().expect("in-flight CB must not fault when pooled buffer is evicted");
+
+    // 3. Multi-threaded concurrent same-shape MPS GEMM on one shared `MetalContext`.
+    let m = 64usize;
+    let n = 64usize;
+    let k = 64usize;
+    let mut rng = Rng::new(0xBEEF_1234);
+    let a_f16: Vec<f16> = (0..m * k).map(|_| f16::from_f32(rng.next_f32() * 0.25)).collect();
+    let b_f16: Vec<f16> = (0..n * k).map(|_| f16::from_f32(rng.next_f32() * 0.25)).collect();
+
+    // CPU reference for `C = A @ B^T`
+    let mut ref_c = vec![0.0f32; m * n];
+    for i in 0..m {
+        for j in 0..n {
+            let mut acc = 0.0f32;
+            for p in 0..k {
+                acc += a_f16[i * k + p].to_f32() * b_f16[j * k + p].to_f32();
+            }
+            ref_c[i * n + j] = acc;
+        }
+    }
+
+    let a_buf = Arc::new(ctx.buffer_from_slice(&a_f16).unwrap());
+    let b_buf = Arc::new(ctx.buffer_from_slice(&b_f16).unwrap());
+    let ref_c = Arc::new(ref_c);
+
+    let mut handles = Vec::new();
+    for _ in 0..4 {
+        let ctx_t = ctx.clone();
+        let a_t = Arc::clone(&a_buf);
+        let b_t = Arc::clone(&b_buf);
+        let ref_t = Arc::clone(&ref_c);
+        handles.push(std::thread::spawn(move || {
+            let c_buf = ctx_t.alloc_shared(m * n * 2).unwrap();
+            let mut st = ctx_t.new_stream().unwrap();
+            for _ in 0..20 {
+                gemm_fp16_mps(&mut st, &a_t, &b_t, &c_buf, m, n, k, None)
+                    .expect("concurrent gemm_fp16_mps");
+            }
+            st.sync().expect("concurrent MPS sync");
+            let got = c_buf.as_slice::<f16>().unwrap();
+            for (idx, (&g, &e)) in got.iter().zip(ref_t.iter()).enumerate() {
+                assert!(
+                    (g.to_f32() - e).abs() < 2e-2,
+                    "concurrent MPS GEMM mismatch at {idx}: got {}, expected {e}",
+                    g.to_f32()
+                );
+            }
+        }));
+    }
+    for h in handles {
+        h.join().expect("MPS worker thread panicked");
+    }
+}
+
+/// Regression test for R2-7: `AvMp4Writer` dual-track pull queue failure must cancel the writer
+/// cleanly and strictly balance `dispatch_group` enter/leave without hanging 60s or crashing with
+/// `libdispatch` `_dispatch_group_dispose` `SIGILL`.
+#[test]
+fn test_r2_av_mp4_writer_dual_track_failure_does_not_hang_or_sigill() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let mp4_path = tmp.path().join("dual_track_fail.mp4");
+    let width = 64u32;
+    let height = 64u32;
+    let y_plane = vec![128u8; (width * height) as usize];
+    let uv_plane = vec![128u8; (width * height / 2) as usize];
+    let audio_pcm = vec![0.0f32; 32000 * 2 * 4]; // 4s stereo burst to force pendingAudio backpressure
+
+    let t0 = std::time::Instant::now();
+    let mut writer =
+        AvMp4Writer::new(&mp4_path, width, height, 24.0, 32000, 2).expect("AvMp4Writer::new");
+    let _ = writer.push_audio_pcm_f32(&audio_pcm);
+    // Push frames with non-monotonic PTS to force AVAssetWriter video failure cleanly.
+    let mut failed_early = false;
+    for pts in [0u64, 1, 2, 3, 2, 1, 0] {
+        if writer
+            .push_video_frame_nv12(pts, &y_plane, width as usize, &uv_plane, width as usize)
+            .is_err()
+        {
+            failed_early = true;
+            break;
+        }
+    }
+    let fin_res = writer.finish_to_path();
+    let elapsed = t0.elapsed();
+    assert!(
+        failed_early || fin_res.is_err(),
+        "non-monotonic video PTS must trigger a clean AVAssetWriter error"
+    );
+    assert!(
+        elapsed.as_secs() < 15,
+        "dual-track failure must fail fast instead of hanging 60s (took {elapsed:?})"
+    );
+}

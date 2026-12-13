@@ -982,10 +982,12 @@ int rumlx_metal_stream_mps_gemm_ex(rumlx_metal_stream *stream,
             set_err(err_buf, err_cap, "failed to create MPSMatrixMultiplication");
             return 0;
         }
-        [mm encodeToCommandBuffer:st.commandBuffer
-                       leftMatrix:matA
-                      rightMatrix:matB
-                     resultMatrix:matC];
+        @synchronized(mm) {
+            [mm encodeToCommandBuffer:st.commandBuffer
+                           leftMatrix:matA
+                          rightMatrix:matB
+                         resultMatrix:matC];
+        }
     }
     return 1;
 }

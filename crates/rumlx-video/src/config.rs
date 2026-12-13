@@ -13,6 +13,8 @@ pub const FASTH3_DMD_STEPS: [u32; 4] = [999, 749, 500, 250];
 pub const FASTH3_VIDEO_SHIFT: f32 = 12.0;
 pub const FASTH3_AUDIO_SHIFT: f32 = 3.0;
 pub const FASTH3_VSA_TILE_SIZE: usize = 64;
+/// Hardware threadgroup score-cache ceiling enforced by VSA attention kernels.
+pub const FASTH3_MAX_VSA_TILES: usize = 4096;
 pub const FASTH3_DEFAULT_VSA_SPARSITY: f64 = 0.9;
 pub const FASTH3_TEXT_ENC_LAYERS: usize = 50;
 pub const FASTH3_REFINER_LAYERS: usize = 2;
@@ -401,15 +403,19 @@ const MODULATION_BYTES_PER_STEP: u64 = 33 * MIB;
 /// Small persistent DiT I/O projections + final-norm modulation overhead.
 const DIT_IO_AND_FINAL_MOD_BYTES: u64 = 16 * MIB;
 
-/// Simultaneously live GPU activation & host staging footprint derived from aligned geometry.
+/// Simultaneously live GPU activation & host staging footprint derived from aligned geometry
+/// and effective output frame rate (`fps`).
 #[derive(Debug, Clone, Copy)]
 struct RequestLiveFootprint {
     aligned_width: u64,
     aligned_height: u64,
     aligned_frames: u64,
+    num_tiles: u64,
     mod_io_bytes: u64,
     nax_int8_act_wired_bytes: u64,
     hybrid_act_wired_bytes: u64,
+    audio_vae_wired_bytes: u64,
+    audio_vae_host_bytes: u64,
     host_frame_staging_bytes: u64,
     scale_std: f64,
     scale_low: f64,
@@ -420,11 +426,14 @@ fn compute_request_live_footprint(
     height: u32,
     num_frames: u32,
     steps: usize,
+    fps: u32,
 ) -> RequestLiveFootprint {
     let aligned_width = align_spatial_dim(width) as u64;
     let aligned_height = align_spatial_dim(height) as u64;
-    let aligned_frames = align_frame_count(num_frames.max(5)) as u64;
+    let target_frames = num_frames.max(5);
+    let aligned_frames = align_frame_count(target_frames) as u64;
     let steps_u64 = steps.max(1) as u64;
+    let fps = fps.max(1);
 
     let latent_t = video_latent_frames(aligned_frames as u32) as u64;
     let latent_h = aligned_height / (FASTH3_VAE_SPATIAL_RATIO as u64);
@@ -432,16 +441,25 @@ fn compute_request_live_footprint(
     let patch_h = (latent_h / 2).max(1);
     let patch_w = (latent_w / 2).max(1);
     let video_rows = latent_t.saturating_mul(patch_h).saturating_mul(patch_w);
-    let audio_t = audio_latent_frames(aligned_frames as u32) as u64;
+    // Exact target-duration 40 Hz audio latent frames matching `pipeline.rs` (`audio_latent_frames_for_fps`).
+    let audio_t = audio_latent_frames_for_fps(target_frames, fps) as u64;
     let audio_rows = audio_t.saturating_mul(2);
     // Conservative 64 prompt tokens on top of audio + video rows.
-    let seq_len = 64u64.saturating_add(audio_rows).saturating_add(video_rows);
+    let prompt_tokens = 64u64;
+    let seq_len = prompt_tokens
+        .saturating_add(audio_rows)
+        .saturating_add(video_rows);
 
+    // Exact segmented VSA tile count matching `VsaTilePlan::for_grid(&[text, audio], latent_t, patch_h, patch_w)`.
+    let text_tiles = prompt_tokens.div_ceil(FASTH3_VSA_TILE_SIZE as u64);
+    let audio_tiles = audio_rows.div_ceil(FASTH3_VSA_TILE_SIZE as u64);
     let video_tiles = latent_t
         .div_ceil(4)
         .saturating_mul(patch_h.div_ceil(4))
         .saturating_mul(patch_w.div_ceil(4));
-    let num_tiles = 4u64.saturating_add(video_tiles);
+    let num_tiles = text_tiles
+        .saturating_add(audio_tiles)
+        .saturating_add(video_tiles);
 
     let mod_io_bytes = steps_u64
         .saturating_mul(MODULATION_BYTES_PER_STEP)
@@ -472,13 +490,22 @@ fn compute_request_live_footprint(
         .saturating_add(vsa_scratch_bytes)
         .saturating_add(512 * MIB);
 
+    // Full-GPU Audio VAE peak scratch matching `audio_vae.rs:294-308, 492`:
+    //   6 * max_act_bytes (6 * 2 * audio_t * 6400 * 4 = 307,200 * audio_t)
+    //   + col_buf (2 * audio_t * 6400 * 11 * 4 = 563,200 * audio_t)
+    //   + planar_buf (2 * audio_t * 800 * 4 = 6,400 * audio_t)
+    //   + latent_buf (2 * audio_t * 32 * 4 = 256 * audio_t).
+    let audio_vae_wired_bytes = audio_t.saturating_mul(307_200 + 563_200 + 6_400 + 256);
+    // Host AudioVAE input + interleaved stereo PCM staging.
+    let audio_vae_host_bytes = audio_t.saturating_mul(6_400 + 256);
+
     // Host Video VAE frame accumulation (`final_rgb_f32` + `temporal_overlap` + `rgb24`).
     let frame_rgb_elems = aligned_width.saturating_mul(aligned_height).saturating_mul(3);
     let host_frame_staging_bytes = aligned_frames
         .saturating_add(5)
         .saturating_mul(frame_rgb_elems)
         .saturating_mul(4)
-        .saturating_add((num_frames.max(5) as u64).saturating_mul(frame_rgb_elems));
+        .saturating_add((target_frames as u64).saturating_mul(frame_rgb_elems));
 
     // Reference volumes aligned to the same temporal/spatial grid so defaults give scale == 1.0:
     //   std: 768x448x49 -> aligned 768x448x56
@@ -493,9 +520,12 @@ fn compute_request_live_footprint(
         aligned_width,
         aligned_height,
         aligned_frames,
+        num_tiles,
         mod_io_bytes,
         nax_int8_act_wired_bytes,
         hybrid_act_wired_bytes,
+        audio_vae_wired_bytes,
+        audio_vae_host_bytes,
         host_frame_staging_bytes,
         scale_std: (aligned_vol / std_vol).max(0.25),
         scale_low: (aligned_vol / low_vol).max(0.25),
@@ -595,15 +625,23 @@ impl VideoFactory {
                     eff.height.max(64),
                     eff.num_frames.max(5),
                     eff.steps,
+                    eff.fps,
                 );
+                let peak_nax_act = live
+                    .nax_int8_act_wired_bytes
+                    .max(live.audio_vae_wired_bytes);
+                let peak_hybrid_act = live
+                    .hybrid_act_wired_bytes
+                    .max(live.audio_vae_wired_bytes);
                 let staged_wired = all_50_bytes
                     .saturating_add(live.mod_io_bytes)
-                    .saturating_add(live.nax_int8_act_wired_bytes);
+                    .saturating_add(peak_nax_act);
                 let margin = rumlx_core::safety_margin_bytes(total_ram);
                 let staged_ram = all_50_bytes
                     .saturating_add(live.mod_io_bytes)
-                    .saturating_add(live.nax_int8_act_wired_bytes)
+                    .saturating_add(peak_nax_act)
                     .saturating_add(live.host_frame_staging_bytes)
+                    .saturating_add(live.audio_vae_host_bytes)
                     .saturating_add(GIB);
 
                 let dit_residency = if staged_wired <= wired_cap
@@ -614,10 +652,11 @@ impl VideoFactory {
                     // Three BF16 streaming slots (~2.37 GiB) or two slots + modulation + hybrid activations.
                     let streaming_overhead_wired = (2 * 809 * MIB)
                         .saturating_add(live.mod_io_bytes)
-                        .saturating_add(live.hybrid_act_wired_bytes)
+                        .saturating_add(peak_hybrid_act)
                         .saturating_add(512 * MIB);
                     let streaming_overhead_ram = streaming_overhead_wired
                         .saturating_add(live.host_frame_staging_bytes)
+                        .saturating_add(live.audio_vae_host_bytes)
                         .saturating_add(GIB);
                     let wired_for_blocks = wired_cap.saturating_sub(streaming_overhead_wired);
                     let ram_for_blocks = total_ram
@@ -684,12 +723,17 @@ impl VideoFactory {
         }
     }
 
+    /// Returns the estimated total segmented VSA tile count (text + FPS-adjusted audio + 4x4x4 video)
+    /// for `(width, height, num_frames, fps)` so callers can enforce [`FASTH3_MAX_VSA_TILES`].
+    pub fn estimate_vsa_tiles(width: u32, height: u32, num_frames: u32, fps: u32) -> u64 {
+        compute_request_live_footprint(width, height, num_frames, 1, fps).num_tiles
+    }
+
     /// Computes exact runtime RAM & Metal wired [`MemoryBudget`] for a specific request
-    /// `(width, height, num_frames, steps)` under a frozen [`VideoExecutionPlan`].
+    /// `(width, height, num_frames, steps)` assuming [`FASTH3_DEFAULT_FPS`] (24 fps).
     ///
-    /// Used by BOTH startup admission ([`VideoFactory::plan_and_budget`]) and per-request
-    /// enforcement in `server.rs` so oversized requests are rejected with HTTP 400 before
-    /// touching the GPU.
+    /// Prefer [`VideoFactory::estimate_request_budget_for_fps`] whenever a request or startup
+    /// configuration specifies an explicit `fps`.
     pub fn estimate_request_budget(
         plan: VideoExecutionPlan,
         width: u32,
@@ -697,9 +741,39 @@ impl VideoFactory {
         num_frames: u32,
         steps: usize,
     ) -> MemoryBudget {
-        let live = compute_request_live_footprint(width, height, num_frames, steps);
-        let _ = (live.aligned_width, live.aligned_height, live.aligned_frames);
-        let steps_extra_mod = (steps.saturating_sub(4) as u64).saturating_mul(MODULATION_BYTES_PER_STEP);
+        Self::estimate_request_budget_for_fps(
+            plan,
+            width,
+            height,
+            num_frames,
+            steps,
+            FASTH3_DEFAULT_FPS,
+        )
+    }
+
+    /// Computes exact runtime RAM & Metal wired [`MemoryBudget`] for a specific request
+    /// `(width, height, num_frames, steps, fps)` under a frozen [`VideoExecutionPlan`].
+    ///
+    /// Accounts for FPS-dependent 40 Hz audio tokens (`audio_latent_frames_for_fps`), segmented
+    /// VSA tile scratch, DiT activation peak, and full-GPU `AudioVAE` peak (including `col_buf`)
+    /// so low-FPS / long-duration requests cannot bypass memory caps.
+    pub fn estimate_request_budget_for_fps(
+        plan: VideoExecutionPlan,
+        width: u32,
+        height: u32,
+        num_frames: u32,
+        steps: usize,
+        fps: u32,
+    ) -> MemoryBudget {
+        let live = compute_request_live_footprint(width, height, num_frames, steps, fps);
+        let _ = (
+            live.aligned_width,
+            live.aligned_height,
+            live.aligned_frames,
+            live.num_tiles,
+        );
+        let steps_extra_mod =
+            (steps.saturating_sub(4) as u64).saturating_mul(MODULATION_BYTES_PER_STEP);
 
         let text_extra_resident: u64 = match plan.text_encoder {
             TextEncoderPolicy::StreamedSingleLayer => 0,
@@ -713,6 +787,13 @@ impl VideoFactory {
             DitComputePrecision::Metal4NaxW4A8 => (DIT_W4A8_BLOCK_BYTES, DIT_50_W4A8_WEIGHTS_BYTES),
             _ => (DIT_INT8_BLOCK_BYTES, DIT_50_INT8_WEIGHTS_BYTES),
         };
+
+        let peak_nax_act = live
+            .nax_int8_act_wired_bytes
+            .max(live.audio_vae_wired_bytes);
+        let peak_hybrid_act = live
+            .hybrid_act_wired_bytes
+            .max(live.audio_vae_wired_bytes);
 
         let (resident_weights_bytes, runtime_workspace_bytes, metal_wired_bytes) =
             match (plan.dit_precision, plan.dit_residency) {
@@ -732,17 +813,24 @@ impl VideoFactory {
                         .saturating_add(GIB + 840 * MIB)
                         .saturating_add(live.mod_io_bytes)
                         .saturating_add(text_extra_resident);
-                    // At 768x448x49 (4 steps): workspace ~9.6 GiB -> INT8 hard_ram_cap ~= 37.7 GiB
+                    // At 768x448x49 @ 24fps (4 steps): workspace ~9.6 GiB -> INT8 hard_ram_cap ~= 37.7 GiB.
+                    // Floor by actual live DiT / AudioVAE / host staging peak so low-FPS audio explosions
+                    // cannot hide behind a small video spatial volume.
+                    let min_live_workspace = peak_nax_act
+                        .saturating_add(live.host_frame_staging_bytes)
+                        .saturating_add(live.audio_vae_host_bytes)
+                        .saturating_add(GIB);
                     let workspace = (3 * GIB + 600 * MIB)
-                        .saturating_add(((6.0 * GIB as f64) * live.scale_std) as u64);
-                    // Wired GPU working set: all resident weights + live DiT/VAE activations
+                        .saturating_add(((6.0 * GIB as f64) * live.scale_std) as u64)
+                        .max(min_live_workspace);
+                    // Wired GPU working set: all resident weights + peak live DiT/AudioVAE/VideoVAE activations
                     let wired = nax_50_bytes
                         .saturating_add(4 * GIB + 512 * MIB)
                         .saturating_add(GIB + 594 * MIB)
                         .saturating_add(256 * MIB)
                         .saturating_add(live.mod_io_bytes)
                         .saturating_add(text_extra_resident)
-                        .saturating_add(live.nax_int8_act_wired_bytes)
+                        .saturating_add(peak_nax_act)
                         .saturating_add(((3.5 * GIB as f64) * live.scale_std) as u64);
                     (weights, workspace, wired)
                 }
@@ -756,14 +844,14 @@ impl VideoFactory {
                     let weights = nax_50_bytes
                         .saturating_add(live.mod_io_bytes)
                         .saturating_add(text_extra_resident);
-                    let workspace = live
-                        .nax_int8_act_wired_bytes
+                    let workspace = peak_nax_act
                         .saturating_add(live.host_frame_staging_bytes)
+                        .saturating_add(live.audio_vae_host_bytes)
                         .saturating_add(GIB + 512 * MIB);
                     let wired = nax_50_bytes
                         .saturating_add(live.mod_io_bytes)
                         .saturating_add(text_extra_resident)
-                        .saturating_add(live.nax_int8_act_wired_bytes);
+                        .saturating_add(peak_nax_act);
                     (weights, workspace, wired)
                 }
                 (
@@ -779,15 +867,15 @@ impl VideoFactory {
                         .saturating_add(streaming_slots)
                         .saturating_add(live.mod_io_bytes)
                         .saturating_add(text_extra_resident);
-                    let workspace = live
-                        .hybrid_act_wired_bytes
+                    let workspace = peak_hybrid_act
                         .saturating_add(live.host_frame_staging_bytes)
+                        .saturating_add(live.audio_vae_host_bytes)
                         .saturating_add(GIB + 256 * MIB);
                     let wired = blocks_bytes
                         .saturating_add(streaming_slots)
                         .saturating_add(live.mod_io_bytes)
                         .saturating_add(text_extra_resident)
-                        .saturating_add(live.hybrid_act_wired_bytes);
+                        .saturating_add(peak_hybrid_act);
                     (weights, workspace, wired)
                 }
                 (DitComputePrecision::MpsFp16, DitResidencyPolicy::Resident) => {
@@ -796,13 +884,18 @@ impl VideoFactory {
                         .saturating_add(vae_bytes)
                         .saturating_add(steps_extra_mod)
                         .saturating_add(text_extra_resident);
+                    let min_live_workspace = peak_hybrid_act
+                        .saturating_add(live.host_frame_staging_bytes)
+                        .saturating_add(live.audio_vae_host_bytes)
+                        .saturating_add(GIB);
                     let workspace = (3 * GIB)
-                        .saturating_add(((5.0 * GIB as f64) * live.scale_std) as u64);
+                        .saturating_add(((5.0 * GIB as f64) * live.scale_std) as u64)
+                        .max(min_live_workspace);
                     let wired = (39 * GIB)
                         .saturating_add(vae_bytes)
                         .saturating_add(steps_extra_mod)
                         .saturating_add(text_extra_resident)
-                        .saturating_add(((4.5 * GIB as f64) * live.scale_std) as u64);
+                        .saturating_add((((4.5 * GIB as f64) * live.scale_std) as u64).max(peak_hybrid_act));
                     (weights, workspace, wired)
                 }
                 (
@@ -816,13 +909,18 @@ impl VideoFactory {
                         .saturating_add(steps_extra_mod)
                         .saturating_add(text_extra_resident);
                     // At 768x448x49 with 16 resident blocks (~15.0 GiB weights): workspace 5.0 GiB -> ~20.0 GiB total
+                    let min_live_workspace = peak_hybrid_act
+                        .saturating_add(live.host_frame_staging_bytes)
+                        .saturating_add(live.audio_vae_host_bytes)
+                        .saturating_add(512 * MIB);
                     let workspace = (2 * GIB)
-                        .saturating_add(((3.0 * GIB as f64) * live.scale_std) as u64);
+                        .saturating_add(((3.0 * GIB as f64) * live.scale_std) as u64)
+                        .max(min_live_workspace);
                     let wired = blocks_bytes
                         .saturating_add(GIB + 400 * MIB)
                         .saturating_add(steps_extra_mod)
                         .saturating_add(text_extra_resident)
-                        .saturating_add(((2.8 * GIB as f64) * live.scale_std) as u64);
+                        .saturating_add((((2.8 * GIB as f64) * live.scale_std) as u64).max(peak_hybrid_act));
                     (weights, workspace, wired)
                 }
                 (_, DitResidencyPolicy::TwoBlockStream) => {
@@ -834,28 +932,33 @@ impl VideoFactory {
                         6 * GIB
                     };
                     let weights = base_weights.saturating_add(steps_extra_mod);
-                    // At 640x384, 33 frames (aligned 39, scale_low = 1.0):
-                    //   workspace = 2.5 + 3.5 = 6.0 GiB -> hard_ram_cap = 11.6–12.0 GiB (<= 13.6 GiB!)
-                    //   metal_wired = 5.2 + 4.0 = 9.2 GiB (<= 0.90 * 11.5 GiB = 10.35 GiB!)
-                    // At 768x448, 49 frames (aligned 56, scale_low = 2.01):
-                    //   workspace = 2.5 + 7.0 = 9.5 GiB -> hard_ram_cap = 15.1–15.5 GiB (> 13.6 GiB -> rejected on 16 GiB!)
+                    let min_live_workspace = peak_hybrid_act
+                        .saturating_add(live.host_frame_staging_bytes)
+                        .saturating_add(live.audio_vae_host_bytes)
+                        .saturating_add(512 * MIB);
                     let workspace = (2 * GIB + 512 * MIB)
-                        .saturating_add(((3.5 * GIB as f64) * live.scale_low) as u64);
+                        .saturating_add(((3.5 * GIB as f64) * live.scale_low) as u64)
+                        .max(min_live_workspace);
                     let wired = (5 * GIB + 205 * MIB)
                         .saturating_add(steps_extra_mod)
-                        .saturating_add(((4.0 * GIB as f64) * live.scale_low) as u64);
+                        .saturating_add((((4.0 * GIB as f64) * live.scale_low) as u64).max(peak_hybrid_act));
                     (weights, workspace, wired)
                 }
                 (DitComputePrecision::MpsFp16, DitResidencyPolicy::Staged) => {
                     let weights = (41 * GIB + 256 * MIB)
                         .saturating_add(steps_extra_mod)
                         .saturating_add(text_extra_resident);
+                    let min_live_workspace = peak_hybrid_act
+                        .saturating_add(live.host_frame_staging_bytes)
+                        .saturating_add(live.audio_vae_host_bytes)
+                        .saturating_add(512 * MIB);
                     let workspace = (2 * GIB)
-                        .saturating_add(((3.0 * GIB as f64) * live.scale_std) as u64);
+                        .saturating_add(((3.0 * GIB as f64) * live.scale_std) as u64)
+                        .max(min_live_workspace);
                     let wired = (39 * GIB)
                         .saturating_add(steps_extra_mod)
                         .saturating_add(text_extra_resident)
-                        .saturating_add(((2.5 * GIB as f64) * live.scale_std) as u64);
+                        .saturating_add((((2.5 * GIB as f64) * live.scale_std) as u64).max(peak_hybrid_act));
                     (weights, workspace, wired)
                 }
             };
@@ -882,14 +985,105 @@ impl VideoFactory {
             ));
         }
 
-        let budget = Self::estimate_request_budget(
+        let budget = Self::estimate_request_budget_for_fps(
             plan,
             eff.width,
             eff.height,
             eff.num_frames,
             eff.steps,
+            eff.fps,
         );
         Ok((plan, budget))
+    }
+
+    /// Re-validates the resolved `(VideoExecutionPlan, MemoryBudget)` after [`MetalContext`]
+    /// initialization using the context's true NAX capability
+    /// (`actual_has_nax = ctx.has_metal4_nax() && ctx.has_nax_library()`).
+    ///
+    /// If the pre-context plan assumed Metal 4 NAX quantization (`INT8` / `INT4-MLP` / `W4A8`)
+    /// while `actual_has_nax == false`, recomputes the exact fallback FP16 plan & budget and
+    /// rejects loading whenever the fallback exceeds the worker's admitted RAM / Metal wired caps
+    /// (or the host's hardware safety margins), preventing silent 39.5 GiB FP16 OOM loads.
+    pub fn resolve_plan_for_context(
+        params: &Value,
+        hw: &HardwareProfile,
+        actual_has_nax: bool,
+        memory_cap_bytes: Option<u64>,
+        metal_wired_cap_bytes: Option<u64>,
+    ) -> Result<(VideoExecutionPlan, MemoryBudget), CoreError> {
+        let (orig_plan, orig_budget) = Self::plan_and_budget(params, hw)?;
+        let effective_has_nax = hw.has_metal4_nax && actual_has_nax;
+        let effective_hw = HardwareProfile {
+            has_metal4_nax: effective_has_nax,
+            ..hw.clone()
+        };
+        let (resolved_plan, resolved_budget) = if effective_has_nax == hw.has_metal4_nax {
+            (orig_plan, orig_budget)
+        } else {
+            Self::plan_and_budget(params, &effective_hw)?
+        };
+
+        let nax_fell_back = orig_plan.dit_precision.is_nax_quantized() && !effective_has_nax;
+        let hw_ram_limit = effective_hw
+            .total_ram_bytes
+            .saturating_sub(rumlx_core::safety_margin_bytes(effective_hw.total_ram_bytes));
+        let hw_wired_limit = rumlx_core::metal_wired_cap_bytes(effective_hw.metal_wired_limit_bytes);
+
+        let eff_ram_cap = match memory_cap_bytes {
+            Some(cap) if cap > 0 => cap.min(hw_ram_limit),
+            _ => hw_ram_limit,
+        };
+        let eff_wired_cap = match metal_wired_cap_bytes {
+            Some(cap) if cap > 0 => cap.min(hw_wired_limit),
+            _ => hw_wired_limit,
+        };
+
+        if nax_fell_back {
+            if resolved_budget.hard_ram_cap_bytes > eff_ram_cap
+                || resolved_budget.metal_wired_bytes > eff_wired_cap
+            {
+                return Err(CoreError::InvalidConfig(format!(
+                    "Metal 4 NAX unavailable on live MetalContext (initial plan {:?}/{:?} budgeted {:.2} GiB RAM / {:.2} GiB wired); fallback {:?}/{:?} requires {:.2} GiB RAM / {:.2} GiB wired, exceeding caps {:.2} GiB RAM / {:.2} GiB wired",
+                    orig_plan.dit_precision,
+                    orig_plan.dit_residency,
+                    orig_budget.hard_ram_cap_bytes as f64 / (GIB as f64),
+                    orig_budget.metal_wired_bytes as f64 / (GIB as f64),
+                    resolved_plan.dit_precision,
+                    resolved_plan.dit_residency,
+                    resolved_budget.hard_ram_cap_bytes as f64 / (GIB as f64),
+                    resolved_budget.metal_wired_bytes as f64 / (GIB as f64),
+                    eff_ram_cap as f64 / (GIB as f64),
+                    eff_wired_cap as f64 / (GIB as f64),
+                )));
+            }
+        } else {
+            if let Some(cap) = memory_cap_bytes
+                && cap > 0
+                && resolved_budget.hard_ram_cap_bytes > cap
+            {
+                return Err(CoreError::InvalidConfig(format!(
+                    "resolved video plan {:?}/{:?} requires {:.2} GiB RAM, exceeding worker cap {:.2} GiB",
+                    resolved_plan.dit_precision,
+                    resolved_plan.dit_residency,
+                    resolved_budget.hard_ram_cap_bytes as f64 / (GIB as f64),
+                    cap as f64 / (GIB as f64),
+                )));
+            }
+            if let Some(cap) = metal_wired_cap_bytes
+                && cap > 0
+                && resolved_budget.metal_wired_bytes > cap
+            {
+                return Err(CoreError::InvalidConfig(format!(
+                    "resolved video plan {:?}/{:?} requires {:.2} GiB Metal wired, exceeding worker cap {:.2} GiB",
+                    resolved_plan.dit_precision,
+                    resolved_plan.dit_residency,
+                    resolved_budget.metal_wired_bytes as f64 / (GIB as f64),
+                    cap as f64 / (GIB as f64),
+                )));
+            }
+        }
+
+        Ok((resolved_plan, resolved_budget))
     }
 }
 

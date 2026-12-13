@@ -66,7 +66,7 @@ const QSA_RADIX_TOPK_SOURCE: &str = r#"
     // meta: [MAX_TOKS, (n_complete, key_len) for each row]
     constexpr uint TG = 1024u;
     const uint row = threadgroup_position_in_grid.y;
-    const uint NMAX = uint(NMAX_VAL);
+    const uint NMAX = uint(block_scores_shape[1]);
     const uint max_toks = uint(meta[0]);
     const uint n = uint(meta[1 + row * 2]);
     const uint key_len = uint(meta[2 + row * 2]);
@@ -378,9 +378,8 @@ pub fn qsa_indexer_score_topk(
                 ("K", TemplateArg::Int(block_topk)),
                 ("R", TemplateArg::Int(compress_ratio)),
                 ("PER", TemplateArg::Int(per as i32)),
-                ("NMAX_VAL", TemplateArg::Int(n_blocks)),
             ],
-            None,
+            Some(0.0),
             false,
         )?;
         let mut iter = outs.into_iter();

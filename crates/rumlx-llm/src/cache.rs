@@ -164,6 +164,8 @@ fn compute_tensors_sha256(tensors: &BTreeMap<String, SerializedTensor>, json_met
     hex::encode(hasher.finalize())
 }
 
+const PERSISTENT_CACHE_VERSION: &str = "2";
+
 fn serialize_safetensors_checked(
     tensors: &BTreeMap<String, SerializedTensor>,
     compat_sig: &str,
@@ -177,7 +179,7 @@ fn serialize_safetensors_checked(
         views.push((name.as_str(), tv));
     }
     let mut metadata = HashMap::with_capacity(4);
-    metadata.insert("version".to_string(), "1".to_string());
+    metadata.insert("version".to_string(), PERSISTENT_CACHE_VERSION.to_string());
     metadata.insert("compat_sig".to_string(), compat_sig.to_string());
     metadata.insert("payload_sha256".to_string(), payload_sha256);
     metadata.insert("json_meta".to_string(), json_meta.to_string());
@@ -196,7 +198,7 @@ fn deserialize_safetensors_checked(
         .metadata()
         .as_ref()
         .ok_or_else(|| MlxError::Safetensors("missing cache metadata header".into()))?;
-    if meta.get("version").map(String::as_str) != Some("1") {
+    if meta.get("version").map(String::as_str) != Some(PERSISTENT_CACHE_VERSION) {
         return Err(MlxError::Safetensors("cache version mismatch".into()));
     }
     if meta.get("compat_sig").map(String::as_str) != Some(expected_compat_sig) {
@@ -1231,6 +1233,7 @@ impl HybridRecurrentSidecar {
                 dn.deltanet.state = state;
                 dn.deltanet.conv_state = conv;
                 dn.deltanet.step = src.step;
+                dn.ple = None;
                 if let Some(p_snap) = &self.ple_cache
                     && p_snap.layer_idx == layer_idx
                 {
@@ -2470,8 +2473,46 @@ impl BlockPagedPrefixCache {
         ssd_dir: Option<PathBuf>,
         ssd_max_bytes: u64,
     ) -> Self {
+        Self::new_with_ple_layers(
+            model_name,
+            config,
+            max_ram_bytes,
+            kv_k_bits,
+            kv_v_bits,
+            kv_rht,
+            sidecar_dtype,
+            ssd_dir,
+            ssd_max_bytes,
+            &[],
+        )
+    }
+
+    /// Creates a new [`BlockPagedPrefixCache`] incorporating the sorted active PLE layer
+    /// indices into `compat_sig` and the block hash salt so snapshots created with different
+    /// PLE configurations (`ple_mode=off` vs loaded PLE layers) never collide or cross-pollute.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_ple_layers(
+        model_name: &str,
+        config: &Qwen4TextConfig,
+        max_ram_bytes: u64,
+        kv_k_bits: Option<i32>,
+        kv_v_bits: Option<i32>,
+        kv_rht: bool,
+        sidecar_dtype: DeltaNetSidecarDtype,
+        ssd_dir: Option<PathBuf>,
+        ssd_max_bytes: u64,
+        ple_layers: &[usize],
+    ) -> Self {
+        let mut sorted_ple: Vec<usize> = ple_layers.to_vec();
+        sorted_ple.sort_unstable();
+        sorted_ple.dedup();
+        let ple_tag = sorted_ple
+            .iter()
+            .map(usize::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
         let compat_sig = format!(
-            "rumlx-paged-v2:{model_name}:L{}:H{}:D{}:k{}:v{}:rht{}",
+            "rumlx-paged-v3:{model_name}:L{}:H{}:D{}:k{}:v{}:rht{}:ple[{ple_tag}]",
             config.num_hidden_layers,
             config.num_key_value_heads,
             config.head_dim,
