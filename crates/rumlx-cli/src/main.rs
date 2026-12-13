@@ -1,3 +1,555 @@
-fn main() {
-    println!("rumlx CLI placeholder");
+mod mock_worker;
+
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, bail};
+use clap::{Args, Parser, Subcommand};
+use rumlx_core::{
+    ArchitectureId, GIB, HardwareProfile, ModelCapabilities, ModelEntry, ModelKind, StateStore,
+    discover_models, hardware_default_params, inspect_model_dir, merge_params,
+    metal_wired_cap_bytes, read_chip_name, read_memory_snapshot, read_total_ram_bytes,
+    safety_margin_bytes,
+};
+use rumlx_ctl::{Supervisor, SupervisorConfig, serve_control_plane};
+use serde_json::{Value, json};
+use tokio::sync::watch;
+use tracing_subscriber::EnvFilter;
+
+const DEFAULT_MODELS_DIR: &str = "/Volumes/DFBBDISK/ai/local/models";
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "rumlx",
+    version,
+    about = "Pure-Rust single-binary Apple Silicon local multimodal inference engine"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Debug, Subcommand)]
+enum Commands {
+    /// Start the control plane (:9000), embedded Web UI, and worker supervisor
+    Serve(ServeArgs),
+    /// Run a single OS-isolated modality worker process (usually self-exec'd by `rumlx serve`)
+    Worker(WorkerArgs),
+    /// Discover local models and inspect capabilities & hardware memory compatibility
+    Models(ModelsArgs),
+    /// Print Apple Silicon chip, Metal 4 NAX, Mach memory, wired cap, and embedded metallib digests
+    Doctor(DoctorArgs),
+}
+
+#[derive(Debug, Args)]
+struct ServeArgs {
+    /// Host address to bind control plane and workers
+    #[arg(long, default_value = "0.0.0.0")]
+    host: String,
+
+    /// Control-plane HTTP port (workers automatically bind port + 1..=5)
+    #[arg(long, default_value_t = 9000)]
+    port: u16,
+
+    /// Model root directory to scan (repeatable)
+    #[arg(long = "models-dir")]
+    models_dir: Vec<PathBuf>,
+
+    /// Data directory for persisted state.json and models.toml
+    #[arg(long)]
+    data_dir: Option<PathBuf>,
+
+    /// Spawn child workers in `--mock` mode (for integration tests & UI verification)
+    #[arg(long)]
+    mock_workers: bool,
+}
+
+#[derive(Debug, Args)]
+struct WorkerArgs {
+    /// Modality kind: llm | image | tts | asr | video
+    #[arg(long)]
+    kind: ModelKind,
+
+    /// Local model directory path
+    #[arg(long)]
+    model_dir: PathBuf,
+
+    /// Host address to bind the worker HTTP server
+    #[arg(long, default_value = "0.0.0.0")]
+    host: String,
+
+    /// TCP port to bind the worker HTTP server
+    #[arg(long)]
+    port: u16,
+
+    /// Hard runtime RAM cap enforced by the worker (bytes)
+    #[arg(long)]
+    memory_cap_bytes: u64,
+
+    /// Metal wired working-set cap enforced by the worker (bytes)
+    #[arg(long)]
+    metal_wired_cap_bytes: u64,
+
+    /// Frozen effective parameters JSON passed verbatim by `rumlx-ctl`
+    #[arg(long, default_value = "{}")]
+    params_json: String,
+
+    /// Data directory for caches/state
+    #[arg(long)]
+    data_dir: Option<PathBuf>,
+
+    /// Supervising parent PID monitored via macOS kqueue EVFILT_PROC
+    #[arg(long)]
+    parent_pid: Option<u32>,
+
+    /// Inherited anonymous pipe read-end FD monitored for parent-death EOF
+    #[arg(long)]
+    parent_pipe_fd: Option<i32>,
+
+    /// Run as a lightweight mock worker (simulating DAG, SSE trace, progress & validation)
+    #[arg(long)]
+    mock: bool,
+}
+
+#[derive(Debug, Args)]
+struct ModelsArgs {
+    /// Model root directory to scan (repeatable)
+    #[arg(long = "models-dir")]
+    models_dir: Vec<PathBuf>,
+
+    /// Data directory containing persisted parameter overrides
+    #[arg(long)]
+    data_dir: Option<PathBuf>,
+
+    /// Emit machine-readable JSON output
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct DoctorArgs {
+    /// Emit machine-readable JSON output
+    #[arg(long)]
+    json: bool,
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    init_tracing();
+    let cli = Cli::parse();
+
+    match cli.command {
+        Commands::Serve(args) => cmd_serve(args).await,
+        Commands::Worker(args) => cmd_worker(args).await,
+        Commands::Models(args) => cmd_models(args),
+        Commands::Doctor(args) => cmd_doctor(args),
+    }
+}
+
+/// Stderr writer that silently ignores `BrokenPipe` errors.
+///
+/// Critical for OS-isolated worker subprocesses: when the supervising `rumlx serve`
+/// parent exits abruptly, the worker's piped stdout/stderr immediately return `EPIPE`.
+/// Without absorbing `BrokenPipe`, `tracing_subscriber::fmt` panics inside the
+/// parent-death watchdog thread before `shutdown_tx.send(true)` can run.
+struct PipeSafeStderr;
+
+impl std::io::Write for PipeSafeStderr {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match std::io::stderr().write(buf) {
+            Ok(n) => Ok(n),
+            Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe => Ok(buf.len()),
+            Err(err) => Err(err),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match std::io::stderr().flush() {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+            Err(err) => Err(err),
+        }
+    }
+}
+
+fn init_tracing() {
+    let filter = EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| EnvFilter::new("info,tower_http=warn,hyper=warn"));
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_target(false)
+        .with_writer(|| PipeSafeStderr)
+        .try_init();
+}
+
+fn resolve_models_dirs(dirs: Vec<PathBuf>) -> Vec<PathBuf> {
+    if dirs.is_empty() {
+        vec![PathBuf::from(DEFAULT_MODELS_DIR)]
+    } else {
+        dirs
+    }
+}
+
+fn resolve_data_dir(dir: Option<PathBuf>) -> PathBuf {
+    dir.unwrap_or_else(StateStore::default_data_dir)
+}
+
+async fn cmd_serve(args: ServeArgs) -> anyhow::Result<()> {
+    let worker_bin =
+        std::env::current_exe().context("failed to resolve current executable path")?;
+    let models_dirs = resolve_models_dirs(args.models_dir);
+    let data_dir = resolve_data_dir(args.data_dir);
+
+    let config = SupervisorConfig {
+        worker_bin,
+        host: args.host.clone(),
+        serve_port: args.port,
+        models_dirs,
+        data_dir,
+        mock_workers: args.mock_workers,
+        // Wave 4 wires all 5 real modality ModelFactory implementations here.
+        factories: Vec::new(),
+    };
+
+    let supervisor = Supervisor::new(config)?;
+    tracing::info!(
+        host = %args.host,
+        port = args.port,
+        mock_workers = args.mock_workers,
+        "starting rumlx control plane"
+    );
+
+    serve_control_plane(&args.host, args.port, supervisor, None).await?;
+    Ok(())
+}
+
+async fn cmd_worker(args: WorkerArgs) -> anyhow::Result<()> {
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+    // Install parent-death watchdog (kqueue EVFILT_PROC + anonymous pipe EOF) immediately.
+    rumlx_server::spawn_parent_watchdog(args.parent_pid, args.parent_pipe_fd, shutdown_tx);
+
+    // `spawn_parent_watchdog` synchronously dups `parent_pipe_fd` with FD_CLOEXEC;
+    // close the original inherited descriptor so no extra copy remains open.
+    if let Some(fd) = args.parent_pipe_fd
+        && fd >= 0
+    {
+        // SAFETY: fd was inherited for the watchdog and already duplicated.
+        unsafe {
+            libc::close(fd);
+        }
+    }
+
+    let effective_params: Value = serde_json::from_str(&args.params_json)
+        .with_context(|| format!("invalid --params-json payload: {}", args.params_json))?;
+    let data_dir = resolve_data_dir(args.data_dir);
+
+    let entry = load_or_synthesize_entry(args.kind, &args.model_dir, args.mock)?;
+
+    if args.mock {
+        tracing::info!(
+            kind = %args.kind,
+            model_id = %entry.id,
+            port = args.port,
+            "starting rumlx mock worker"
+        );
+        return mock_worker::run_mock_worker(
+            args.kind,
+            entry,
+            effective_params,
+            args.host,
+            args.port,
+            args.memory_cap_bytes,
+            args.metal_wired_cap_bytes,
+            data_dir,
+            shutdown_rx,
+        )
+        .await;
+    }
+
+    bail!(
+        "real engine worker dispatch for `{}` is wired in Wave 4 (pass `--mock` or `--mock-workers` for mock verification)",
+        args.kind
+    );
+}
+
+fn load_or_synthesize_entry(
+    kind: ModelKind,
+    model_dir: &Path,
+    allow_synthetic: bool,
+) -> anyhow::Result<ModelEntry> {
+    if let Ok(Some(mut entry)) = inspect_model_dir(model_dir) {
+        entry.kind = kind;
+        return Ok(entry);
+    }
+
+    if !allow_synthetic {
+        bail!(
+            "unrecognized or missing model directory `{}` for kind `{}`",
+            model_dir.display(),
+            kind
+        );
+    }
+
+    let name = model_dir
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(kind.as_str())
+        .to_string();
+    let (arch, capabilities) = match kind {
+        ModelKind::Llm => (
+            ArchitectureId::Qwen4Moe,
+            ModelCapabilities {
+                chat: true,
+                vision_input: true,
+                ..Default::default()
+            },
+        ),
+        ModelKind::Image => (
+            ArchitectureId::QwenImage21,
+            ModelCapabilities {
+                txt2img: true,
+                img2img: true,
+                ..Default::default()
+            },
+        ),
+        ModelKind::Tts => (
+            ArchitectureId::FishDrama3,
+            ModelCapabilities {
+                tts: true,
+                voice_clone_requires_ref_text: true,
+                ..Default::default()
+            },
+        ),
+        ModelKind::Asr => (
+            ArchitectureId::CohereAsrV2,
+            ModelCapabilities {
+                asr: true,
+                word_timestamps: true,
+                ..Default::default()
+            },
+        ),
+        ModelKind::Video => (
+            ArchitectureId::MiniMaxH3Fast,
+            ModelCapabilities {
+                t2av: true,
+                fl2va: false,
+                ref2va: model_dir.join("transformer_ref").is_dir(),
+                ..Default::default()
+            },
+        ),
+    };
+
+    Ok(ModelEntry {
+        id: name.clone(),
+        name,
+        path: model_dir.to_path_buf(),
+        kind,
+        arch,
+        capabilities,
+        disk_bytes: 0,
+        default_params: json!({}),
+    })
+}
+
+fn cmd_models(args: ModelsArgs) -> anyhow::Result<()> {
+    let models_dirs = resolve_models_dirs(args.models_dir);
+    let data_dir = resolve_data_dir(args.data_dir);
+    let store = StateStore::from_data_dir(&data_dir);
+    let persisted = store.load().unwrap_or_default();
+
+    let hw = probe_hardware_profile();
+    let entries = discover_models(&models_dirs)?;
+
+    if args.json {
+        let out: Vec<Value> = entries
+            .iter()
+            .map(|e| {
+                let eff = merge_params(
+                    &hardware_default_params(e, &hw),
+                    persisted.model_params.get(&e.id),
+                );
+                let budget_res = rumlx_ctl::supervisor::fallback_architecture_budget(e, &eff, &hw);
+                json!({
+                    "id": e.id,
+                    "name": e.name,
+                    "kind": e.kind,
+                    "port": e.kind.default_port(),
+                    "arch": e.arch,
+                    "disk_bytes": e.disk_bytes,
+                    "capabilities": e.capabilities,
+                    "effective_params": eff,
+                    "budget": budget_res.as_ref().ok(),
+                    "compatible": budget_res.is_ok(),
+                    "incompatibility_reason": budget_res.err().map(|err| err.to_string()),
+                })
+            })
+            .collect();
+        println!("{}", serde_json::to_string_pretty(&out)?);
+        return Ok(());
+    }
+
+    println!(
+        "Host: {} | RAM: {:.1} GiB | Metal Wired Cap (90%): {:.1} GiB | NAX: {}",
+        hw.chip_name,
+        hw.total_ram_bytes as f64 / GIB as f64,
+        metal_wired_cap_bytes(hw.metal_wired_limit_bytes) as f64 / GIB as f64,
+        if hw.has_metal4_nax { "yes" } else { "no" }
+    );
+    println!();
+
+    if entries.is_empty() {
+        println!("No models discovered in {:?}", models_dirs);
+        return Ok(());
+    }
+
+    println!(
+        "{:<46} {:<6} {:<5} {:<16} {:>9} {:>10}  STATUS",
+        "MODEL", "KIND", "PORT", "ARCH", "DISK", "EST RAM"
+    );
+    println!("{}", "-".repeat(114));
+
+    for e in &entries {
+        let eff = merge_params(
+            &hardware_default_params(e, &hw),
+            persisted.model_params.get(&e.id),
+        );
+        let budget_res = rumlx_ctl::supervisor::fallback_architecture_budget(e, &eff, &hw);
+        let (est_str, status_str) = match budget_res {
+            Ok(b) => {
+                let wired_cap = metal_wired_cap_bytes(hw.metal_wired_limit_bytes);
+                let margin = safety_margin_bytes(hw.total_ram_bytes);
+                let ok = b.metal_wired_bytes <= wired_cap
+                    && b.hard_ram_cap_bytes.saturating_add(margin) <= hw.total_ram_bytes;
+                (
+                    format!("{:.1} GiB", b.hard_ram_cap_bytes as f64 / GIB as f64),
+                    if ok {
+                        "OK".to_string()
+                    } else {
+                        "INSUFFICIENT RAM/WIRED".to_string()
+                    },
+                )
+            }
+            Err(err) => ("—".to_string(), format!("INCOMPATIBLE: {err}")),
+        };
+        println!(
+            "{:<46} {:<6} {:<5} {:<16} {:>8.1}G {:>10}  {}",
+            truncate(&e.name, 46),
+            e.kind.as_str(),
+            e.kind.default_port(),
+            e.arch.as_str(),
+            e.disk_bytes as f64 / GIB as f64,
+            est_str,
+            status_str
+        );
+    }
+
+    Ok(())
+}
+
+fn cmd_doctor(args: DoctorArgs) -> anyhow::Result<()> {
+    let chip_name = read_chip_name();
+    let total_ram_bytes = read_total_ram_bytes().unwrap_or(0);
+    let metal = rumlx_metal::probe_metal_device();
+
+    let (gpu_name, has_nax, arch_gen, wired_limit) = match &metal {
+        Ok(m) => (
+            m.name.clone(),
+            m.has_metal4_nax,
+            m.architecture_gen,
+            m.recommended_max_working_set_size,
+        ),
+        Err(err) => (format!("unavailable ({err})"), false, 0, 0),
+    };
+
+    let mem_snap = read_memory_snapshot(wired_limit).ok();
+    let effective_avail = mem_snap.map(|s| s.effective_available_bytes).unwrap_or(0);
+    let wired_cap_90 = metal_wired_cap_bytes(wired_limit);
+    let margin = safety_margin_bytes(total_ram_bytes);
+
+    let mlx_sha = rumlx_mlx::embedded_metallib_sha256();
+    let base_sha = rumlx_metal::base_metallib_sha256();
+    let nax_sha = rumlx_metal::nax_metallib_sha256();
+    let base_len = rumlx_metal::BASE_METALLIB_BYTES.len();
+    let nax_len = rumlx_metal::NAX_METALLIB_BYTES.len();
+
+    if args.json {
+        let doc = json!({
+            "chip_name": chip_name,
+            "gpu_name": gpu_name,
+            "architecture_gen": arch_gen,
+            "has_metal4_nax": has_nax,
+            "total_ram_bytes": total_ram_bytes,
+            "effective_available_bytes": effective_avail,
+            "safety_margin_bytes": margin,
+            "metal_wired_limit_bytes": wired_limit,
+            "metal_wired_cap_90_bytes": wired_cap_90,
+            "embedded_metallibs": {
+                "mlx_metallib": { "sha256": mlx_sha },
+                "rumlx_base_metallib": { "sha256": base_sha, "bytes": base_len },
+                "rumlx_nax_metallib": { "sha256": nax_sha, "bytes": nax_len },
+            }
+        });
+        println!("{}", serde_json::to_string_pretty(&doc)?);
+        return Ok(());
+    }
+
+    println!("rumlx doctor — Apple Silicon Diagnostics");
+    println!("========================================");
+    println!("Chip                 : {chip_name}");
+    println!("Metal GPU            : {gpu_name} (Apple GPU Gen {arch_gen})");
+    println!(
+        "Metal 4 NAX          : {}",
+        if has_nax { "ENABLED ✓" } else { "not available (MPS FP16 fallback)" }
+    );
+    println!(
+        "Unified RAM (Mach)   : {:.2} GiB total | {:.2} GiB effective available | {:.2} GiB safety margin",
+        total_ram_bytes as f64 / GIB as f64,
+        effective_avail as f64 / GIB as f64,
+        margin as f64 / GIB as f64,
+    );
+    println!(
+        "Metal Wired Limit    : {:.2} GiB recommendedMaxWorkingSetSize | {:.2} GiB 90% admission cap",
+        wired_limit as f64 / GIB as f64,
+        wired_cap_90 as f64 / GIB as f64,
+    );
+    println!();
+    println!("Embedded Metallibs (Single-Binary Integrity)");
+    println!("  mlx.metallib       : sha256:{mlx_sha}");
+    println!("  rumlx_base.metallib: sha256:{base_sha} ({base_len} bytes)");
+    println!("  rumlx_nax.metallib : sha256:{nax_sha} ({nax_len} bytes)");
+
+    Ok(())
+}
+
+fn probe_hardware_profile() -> HardwareProfile {
+    let chip_name = read_chip_name();
+    let total_ram_bytes = read_total_ram_bytes().unwrap_or(16 * GIB);
+    match rumlx_metal::probe_metal_device() {
+        Ok(m) => HardwareProfile {
+            chip_name: if chip_name == "Unknown" {
+                m.name
+            } else {
+                chip_name
+            },
+            total_ram_bytes,
+            metal_wired_limit_bytes: m.recommended_max_working_set_size,
+            has_metal4_nax: m.has_metal4_nax,
+        },
+        Err(_) => HardwareProfile {
+            chip_name,
+            total_ram_bytes,
+            metal_wired_limit_bytes: total_ram_bytes * 3 / 4,
+            has_metal4_nax: false,
+        },
+    }
+}
+
+fn truncate(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        s.to_string()
+    } else {
+        let mut out: String = s.chars().take(max_chars.saturating_sub(1)).collect();
+        out.push('…');
+        out
+    }
 }

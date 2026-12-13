@@ -1,0 +1,1289 @@
+//! Configuration types, Qwen4-MoE checkpoint parsing, hardware-adaptive `PleMode`
+//! selection, and [`LlmFactory`] implementing [`rumlx_core::ModelFactory`].
+
+use std::collections::HashSet;
+use std::fs::{self, File};
+use std::path::Path;
+
+use memmap2::Mmap;
+use rumlx_core::{
+    AdmissionError, ArchitectureId, CoreError, GIB, HardwareProfile, MIB, MemoryBudget, ModelEntry,
+    ModelFactory, ModelKind, metal_wired_cap_bytes,
+};
+use safetensors::SafeTensors;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+// ============================================================================
+// Verified Qwen4-35B-A3B-Uncensored-oQ6e-mtp Component Byte Sizes
+// ============================================================================
+
+/// Verified tensor payload bytes for `Qwen4-35B-A3B-Uncensored-oQ6e-mtp` (total 45.371 GiB).
+pub const QWEN4_OQ6E_BACKBONE_BYTES: u64 = 29_169_335_552; // 27.166 GiB
+pub const QWEN4_OQ6E_PLE_SHARDS_BYTES: u64 = 17_920_401_408; // 16.690 GiB
+pub const QWEN4_OQ6E_PLE_SMALL_BYTES: u64 = 22_397_210; // 0.021 GiB
+pub const QWEN4_OQ6E_MTP_BYTES: u64 = 711_388_800; // 0.663 GiB
+pub const QWEN4_OQ6E_VISION_BYTES: u64 = 893_142_496; // 0.832 GiB
+
+/// Per-component weight byte breakdown inspected from `.safetensors` headers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LlmWeightBreakdown {
+    pub backbone_bytes: u64,
+    pub ple_shards_bytes: u64,
+    pub ple_small_bytes: u64,
+    pub mtp_bytes: u64,
+    pub vision_bytes: u64,
+}
+
+impl LlmWeightBreakdown {
+    /// Verified breakdown of `Qwen4-35B-A3B-Uncensored-oQ6e-mtp` (45.37 GiB total).
+    pub const fn qwen4_oq6e_default() -> Self {
+        Self {
+            backbone_bytes: QWEN4_OQ6E_BACKBONE_BYTES,
+            ple_shards_bytes: QWEN4_OQ6E_PLE_SHARDS_BYTES,
+            ple_small_bytes: QWEN4_OQ6E_PLE_SMALL_BYTES,
+            mtp_bytes: QWEN4_OQ6E_MTP_BYTES,
+            vision_bytes: QWEN4_OQ6E_VISION_BYTES,
+        }
+    }
+
+    /// Total PLE weight bytes (128 n-gram shards + small projection/conv/norm tensors).
+    pub const fn ple_total_bytes(&self) -> u64 {
+        self.ple_shards_bytes.saturating_add(self.ple_small_bytes)
+    }
+
+    /// Total checkpoint tensor bytes across all components.
+    pub const fn total_bytes(&self) -> u64 {
+        self.backbone_bytes
+            .saturating_add(self.ple_shards_bytes)
+            .saturating_add(self.ple_small_bytes)
+            .saturating_add(self.mtp_bytes)
+            .saturating_add(self.vision_bytes)
+    }
+
+    /// Inspects actual `.safetensors` shard headers in `model_dir` (zero GPU allocation,
+    /// zero tensor reads). Falls back to [`Self::qwen4_oq6e_default`] if the directory
+    /// contains no `.safetensors` files (e.g., synthetic test entries).
+    pub fn inspect_dir(model_dir: &Path) -> Self {
+        match inspect_safetensors_breakdown(model_dir) {
+            Some(b) if b.total_bytes() > 0 => b,
+            _ => Self::qwen4_oq6e_default(),
+        }
+    }
+}
+
+fn inspect_safetensors_breakdown(model_dir: &Path) -> Option<LlmWeightBreakdown> {
+    if !model_dir.is_dir() {
+        return None;
+    }
+
+    let mut shard_paths = Vec::new();
+    let index_path = model_dir.join("model.safetensors.index.json");
+    if index_path.is_file()
+        && let Ok(text) = fs::read_to_string(&index_path)
+        && let Ok(val) = serde_json::from_str::<Value>(&text)
+        && let Some(weight_map) = val.get("weight_map").and_then(Value::as_object)
+    {
+        let mut names: Vec<String> = weight_map
+            .values()
+            .filter_map(|v| v.as_str().map(String::from))
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        names.sort();
+        for name in names {
+            let p = model_dir.join(name);
+            if p.is_file() {
+                shard_paths.push(p);
+            }
+        }
+    }
+
+    if shard_paths.is_empty() {
+        let entries = fs::read_dir(model_dir).ok()?;
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_file() && p.extension().is_some_and(|e| e == "safetensors") {
+                shard_paths.push(p);
+            }
+        }
+        shard_paths.sort();
+    }
+
+    if shard_paths.is_empty() {
+        return None;
+    }
+
+    let mut out = LlmWeightBreakdown {
+        backbone_bytes: 0,
+        ple_shards_bytes: 0,
+        ple_small_bytes: 0,
+        mtp_bytes: 0,
+        vision_bytes: 0,
+    };
+
+    for shard_path in shard_paths {
+        let file = File::open(&shard_path).ok()?;
+        // SAFETY: Read-only header inspection of immutable safetensors shard.
+        let mmap = unsafe { Mmap::map(&file).ok()? };
+        let (_, meta) = SafeTensors::read_metadata(&mmap).ok()?;
+        for (key, info) in meta.tensors() {
+            let nb = info.data_offsets.1.saturating_sub(info.data_offsets.0) as u64;
+            if key.starts_with("vision_tower.")
+                || key.starts_with("model.vision_tower.")
+                || key.starts_with("visual.")
+                || key.starts_with("model.visual.")
+            {
+                out.vision_bytes = out.vision_bytes.saturating_add(nb);
+            } else if key.starts_with("mtp.")
+                || key.starts_with("language_model.mtp.")
+                || key.starts_with("model.mtp.")
+            {
+                out.mtp_bytes = out.mtp_bytes.saturating_add(nb);
+            } else if key.contains(".ple.") {
+                if key.contains(".ngram_embedding.shards.")
+                    || key.contains(".ngram_embedding.shard_")
+                {
+                    out.ple_shards_bytes = out.ple_shards_bytes.saturating_add(nb);
+                } else {
+                    out.ple_small_bytes = out.ple_small_bytes.saturating_add(nb);
+                }
+            } else {
+                out.backbone_bytes = out.backbone_bytes.saturating_add(nb);
+            }
+        }
+    }
+
+    Some(out)
+}
+
+// ============================================================================
+// PLE Storage Mode & Effective Runtime Parameters
+// ============================================================================
+
+/// Requested PLE n-gram table residency policy (from `effective_params["ple_mode"]`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PleMode {
+    /// Dynamically choose `InRam` when `non_ple + ple + kv_reserve <= 0.85 * metal_wired_limit`,
+    /// otherwise `Ssd` if `non_ple + kv_reserve <= 0.90 * metal_wired_limit`, otherwise error.
+    #[default]
+    Auto,
+    /// Load all 128 PLE n-gram shards resident in RAM/GPU memory (fastest, >= 96 GB Mac).
+    InRam,
+    /// Keep 128 PLE n-gram shards on SSD and gather indexed rows on demand via `mmap` (48-64 GB Mac).
+    Ssd,
+    /// Disable PLE layer entirely.
+    Off,
+}
+
+impl PleMode {
+    pub fn parse(s: &str) -> Result<Self, CoreError> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "in_ram" | "inram" | "ram" => Ok(Self::InRam),
+            "ssd" | "disk" | "mmap" => Ok(Self::Ssd),
+            "off" | "none" | "disabled" => Ok(Self::Off),
+            other => Err(CoreError::InvalidConfig(format!(
+                "invalid ple_mode '{other}'; expected auto | in_ram | ssd | off"
+            ))),
+        }
+    }
+}
+
+/// Concrete resolved PLE residency mode chosen for execution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResolvedPleMode {
+    InRam,
+    Ssd,
+    Off,
+}
+
+impl ResolvedPleMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::InRam => "in_ram",
+            Self::Ssd => "ssd",
+            Self::Off => "off",
+        }
+    }
+}
+
+/// Effective runtime parameters parsed from `effective_params: serde_json::Value`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LlmEffectiveParams {
+    pub ple_mode: PleMode,
+    pub language_only: bool,
+    pub max_context: usize,
+    /// Optional KV cache affine quantization bit-width (`None` = BF16, `Some(4)` or `Some(8)`).
+    pub kv_bits: Option<i32>,
+    pub max_concurrent_requests: usize,
+    pub mtp_enabled: bool,
+    pub num_draft_tokens: usize,
+    /// Optional external `Qwen4-35B-A3B-DFlash2` draft model toggle.
+    pub dflash_enabled: bool,
+    /// Chunk size for long-prompt chunked prefill (rounded up to multiple of 16).
+    pub prefill_chunk_size: usize,
+    /// Optional explicit cap on prefix cache bytes (further clamped by `--memory-cap-bytes`).
+    pub prefix_cache_max_bytes: Option<u64>,
+}
+
+impl Default for LlmEffectiveParams {
+    fn default() -> Self {
+        Self {
+            ple_mode: PleMode::Auto,
+            language_only: false,
+            max_context: 32_768,
+            kv_bits: None,
+            max_concurrent_requests: 1,
+            mtp_enabled: true,
+            num_draft_tokens: 3,
+            dflash_enabled: false,
+            prefill_chunk_size: 512,
+            prefix_cache_max_bytes: None,
+        }
+    }
+}
+
+impl LlmEffectiveParams {
+    /// Parses `effective_params` JSON, accepting both canonical names and aliases from
+    /// `rumlx-core::discovery` (`enable_mtp`/`mtp_enabled`, `kv_cache_bits`/`kv_bits`).
+    pub fn from_value(params: &Value) -> Result<Self, CoreError> {
+        let mut cfg = Self::default();
+        let Some(obj) = params.as_object() else {
+            return Ok(cfg);
+        };
+
+        if let Some(v) = obj.get("ple_mode").and_then(Value::as_str) {
+            cfg.ple_mode = PleMode::parse(v)?;
+        }
+        if let Some(v) = obj.get("language_only").and_then(Value::as_bool) {
+            cfg.language_only = v;
+        }
+        if let Some(v) = obj.get("max_context").and_then(Value::as_u64) {
+            cfg.max_context = (v as usize).clamp(256, 1_048_576);
+        }
+        if let Some(raw_bits) = obj.get("kv_bits").or_else(|| obj.get("kv_cache_bits")) {
+            if raw_bits.is_null() {
+                cfg.kv_bits = None;
+            } else if let Some(b) = raw_bits.as_i64() {
+                let b = b as i32;
+                if !matches!(b, 4 | 8) {
+                    return Err(CoreError::InvalidConfig(format!(
+                        "unsupported kv_bits={b}; expected null, 4, or 8"
+                    )));
+                }
+                cfg.kv_bits = Some(b);
+            }
+        }
+        if let Some(v) = obj.get("max_concurrent_requests").and_then(Value::as_u64) {
+            cfg.max_concurrent_requests = (v as usize).clamp(1, 32);
+        }
+        if let Some(v) = obj
+            .get("mtp_enabled")
+            .or_else(|| obj.get("enable_mtp"))
+            .and_then(Value::as_bool)
+        {
+            cfg.mtp_enabled = v;
+        }
+        if let Some(v) = obj.get("num_draft_tokens").and_then(Value::as_u64) {
+            cfg.num_draft_tokens = (v as usize).clamp(1, 8);
+        }
+        if let Some(v) = obj
+            .get("dflash_enabled")
+            .or_else(|| obj.get("use_dflash"))
+            .and_then(Value::as_bool)
+        {
+            cfg.dflash_enabled = v;
+        }
+        if let Some(v) = obj.get("prefill_chunk_size").and_then(Value::as_u64) {
+            let aligned = ((v as usize).max(64)).div_ceil(16) * 16;
+            cfg.prefill_chunk_size = aligned;
+        }
+        if let Some(v) = obj.get("prefix_cache_max_bytes").and_then(Value::as_u64) {
+            cfg.prefix_cache_max_bytes = Some(v);
+        }
+
+        Ok(cfg)
+    }
+}
+
+// ============================================================================
+// LlmFactory (ModelFactory Implementation + Dynamic PleMode Selection)
+// ============================================================================
+
+/// Text LLM factory estimating runtime memory budgets and selecting `PleMode`
+/// dynamically against `0.85 * metal_wired_limit` (v1.2 §6.1).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct LlmFactory;
+
+impl LlmFactory {
+    pub const fn new() -> Self {
+        Self
+    }
+
+    /// Resolves the concrete [`ResolvedPleMode`] and computes the exact [`MemoryBudget`]
+    /// for `entry` under `params` and `hw`.
+    ///
+    /// Decision formula (Spec §6.1):
+    /// - `non_ple + ple + kv_reserve <= 0.85 * metal_wired_limit` -> [`ResolvedPleMode::InRam`]
+    /// - Otherwise, if `non_ple + kv_reserve <= 0.90 * metal_wired_limit` -> [`ResolvedPleMode::Ssd`]
+    /// - Otherwise (e.g. `<= 32 GB` Mac with `metal_wired_limit = 24 GiB` vs `27.17 GiB` backbone)
+    ///   returns `Err(CoreError::Admission(AdmissionError::MetalWiredLimitExceeded { .. }))`.
+    pub fn resolve_ple_mode_and_budget(
+        &self,
+        entry: &ModelEntry,
+        params: &Value,
+        hw: &HardwareProfile,
+    ) -> Result<(ResolvedPleMode, MemoryBudget), CoreError> {
+        let eff = LlmEffectiveParams::from_value(params)?;
+        let breakdown = LlmWeightBreakdown::inspect_dir(&entry.path);
+        self.resolve_with_breakdown(&breakdown, &eff, hw)
+    }
+
+    /// Deterministic budget & `PleMode` resolver using an explicit [`LlmWeightBreakdown`].
+    pub fn resolve_with_breakdown(
+        &self,
+        breakdown: &LlmWeightBreakdown,
+        eff: &LlmEffectiveParams,
+        hw: &HardwareProfile,
+    ) -> Result<(ResolvedPleMode, MemoryBudget), CoreError> {
+        let kv_reserve = estimate_kv_and_runtime_workspace_bytes(eff);
+        let mtp_bytes = if eff.mtp_enabled {
+            breakdown.mtp_bytes
+        } else {
+            0
+        };
+        let vision_bytes = if eff.language_only {
+            0
+        } else {
+            breakdown.vision_bytes
+        };
+
+        // Base non-PLE resident weights (backbone + optional MTP + optional Vision).
+        let base_non_ple = breakdown
+            .backbone_bytes
+            .saturating_add(mtp_bytes)
+            .saturating_add(vision_bytes);
+
+        let ple_small = breakdown.ple_small_bytes;
+        let ple_shards = breakdown.ple_shards_bytes;
+
+        let wired_85_pct = ((hw.metal_wired_limit_bytes as u128) * 85 / 100) as u64;
+        let wired_90_pct = metal_wired_cap_bytes(hw.metal_wired_limit_bytes);
+
+        let in_ram_resident = base_non_ple
+            .saturating_add(ple_small)
+            .saturating_add(ple_shards);
+        let in_ram_total = in_ram_resident.saturating_add(kv_reserve);
+
+        let ssd_resident = base_non_ple.saturating_add(ple_small);
+        let ssd_total = ssd_resident.saturating_add(kv_reserve);
+
+        let off_resident = base_non_ple;
+        let off_total = off_resident.saturating_add(kv_reserve);
+
+        let (resolved_mode, resident_weights_bytes) = match eff.ple_mode {
+            PleMode::Auto => {
+                if ple_shards == 0 {
+                    // Model has no PLE shards; check base weights against 90% wired cap.
+                    if off_total > wired_90_pct {
+                        return Err(CoreError::Admission(
+                            AdmissionError::MetalWiredLimitExceeded {
+                                required_bytes: off_total,
+                                limit_bytes: wired_90_pct,
+                            },
+                        ));
+                    }
+                    (ResolvedPleMode::Off, off_resident)
+                } else if in_ram_total <= wired_85_pct {
+                    (ResolvedPleMode::InRam, in_ram_resident)
+                } else if ssd_total <= wired_90_pct {
+                    (ResolvedPleMode::Ssd, ssd_resident)
+                } else {
+                    return Err(CoreError::Admission(
+                        AdmissionError::MetalWiredLimitExceeded {
+                            required_bytes: ssd_total,
+                            limit_bytes: wired_90_pct,
+                        },
+                    ));
+                }
+            }
+            PleMode::InRam => {
+                if in_ram_total > wired_90_pct {
+                    return Err(CoreError::Admission(
+                        AdmissionError::MetalWiredLimitExceeded {
+                            required_bytes: in_ram_total,
+                            limit_bytes: wired_90_pct,
+                        },
+                    ));
+                }
+                (ResolvedPleMode::InRam, in_ram_resident)
+            }
+            PleMode::Ssd => {
+                if ssd_total > wired_90_pct {
+                    return Err(CoreError::Admission(
+                        AdmissionError::MetalWiredLimitExceeded {
+                            required_bytes: ssd_total,
+                            limit_bytes: wired_90_pct,
+                        },
+                    ));
+                }
+                (ResolvedPleMode::Ssd, ssd_resident)
+            }
+            PleMode::Off => {
+                if off_total > wired_90_pct {
+                    return Err(CoreError::Admission(
+                        AdmissionError::MetalWiredLimitExceeded {
+                            required_bytes: off_total,
+                            limit_bytes: wired_90_pct,
+                        },
+                    ));
+                }
+                (ResolvedPleMode::Off, off_resident)
+            }
+        };
+
+        let metal_wired_bytes = resident_weights_bytes.saturating_add(kv_reserve);
+        // Host RSS includes tokenizer tables (~256 MiB), MLX graph buffers, and mmap page cache slack.
+        let host_overhead_bytes = 512 * MIB;
+        let hard_ram_cap_bytes = metal_wired_bytes.saturating_add(host_overhead_bytes);
+
+        let budget = MemoryBudget {
+            resident_weights_bytes,
+            runtime_workspace_bytes: kv_reserve,
+            metal_wired_bytes,
+            hard_ram_cap_bytes,
+        };
+
+        Ok((resolved_mode, budget))
+    }
+}
+
+/// Estimates KV cache + DeltaNet recurrent state + QSA indexer + prefix cache + activation
+/// working set bytes for Qwen4-MoE.
+///
+/// For Qwen4-35B-A3B (10 QSA Full-Attn layers + 1 MTP layer, 2 KV heads, head_dim=256):
+/// - BF16 KV: 11 * 2 * 2 * 256 * 2 = 22,528 B/token (~704 MiB at 32K context)
+/// - 8-bit KV: ~12,288 B/token; 4-bit KV: ~6,656 B/token
+/// - 10 QSA indexer block caches: ~640 B/token (~20 MiB at 32K context)
+/// - 30 DeltaNet states (F32 `[32, 128, 128]`): ~60 MiB/slot
+/// - Base activation scratch + prefix cache reserve: ~1.5 GiB (scaled up when memory allows)
+pub fn estimate_kv_and_runtime_workspace_bytes(eff: &LlmEffectiveParams) -> u64 {
+    let kv_bytes_per_token: u64 = match eff.kv_bits {
+        Some(4) => 6_656,
+        Some(8) => 12_288,
+        _ => 22_528,
+    };
+    let indexer_bytes_per_token: u64 = 640;
+    let deltanet_state_per_slot: u64 = 64 * MIB;
+    let per_slot_kv = (eff.max_context as u64)
+        .saturating_mul(kv_bytes_per_token + indexer_bytes_per_token)
+        .saturating_add(deltanet_state_per_slot);
+
+    let concurrent = eff.max_concurrent_requests.max(1) as u64;
+    let active_kv_total = per_slot_kv.saturating_mul(concurrent);
+
+    // Activation scratch + bounded prefix cache reserve (at least 1.5 GiB).
+    let base_scratch = 1536 * MIB;
+    let prefix_reserve = eff
+        .prefix_cache_max_bytes
+        .unwrap_or_else(|| per_slot_kv.min(2 * GIB));
+
+    active_kv_total
+        .saturating_add(base_scratch)
+        .saturating_add(prefix_reserve)
+}
+
+impl ModelFactory for LlmFactory {
+    fn kind(&self) -> ModelKind {
+        ModelKind::Llm
+    }
+
+    fn supports(&self, entry: &ModelEntry) -> bool {
+        entry.kind == ModelKind::Llm
+            && matches!(
+                entry.arch,
+                ArchitectureId::Qwen4Moe | ArchitectureId::Unknown(_)
+            )
+    }
+
+    fn estimate_budget(
+        &self,
+        entry: &ModelEntry,
+        params: &Value,
+        hw: &HardwareProfile,
+    ) -> Result<MemoryBudget, CoreError> {
+        let (_mode, budget) = self.resolve_ple_mode_and_budget(entry, params, hw)?;
+        Ok(budget)
+    }
+}
+
+// ============================================================================
+// Qwen4-MoE Checkpoint Config Types (`config.json`)
+// ============================================================================
+
+/// Token ID field that may appear as either a single integer or a list of integers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum EosTokenId {
+    Single(i32),
+    Multiple(Vec<i32>),
+}
+
+impl EosTokenId {
+    pub fn primary(&self) -> Option<i32> {
+        match self {
+            Self::Single(id) => Some(*id),
+            Self::Multiple(ids) => ids.first().copied(),
+        }
+    }
+
+    pub fn as_vec(&self) -> Vec<i32> {
+        match self {
+            Self::Single(id) => vec![*id],
+            Self::Multiple(ids) => ids.clone(),
+        }
+    }
+}
+
+/// Decoder layer attention mechanism.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum LayerType {
+    #[serde(rename = "linear_attention")]
+    LinearAttention,
+    #[serde(rename = "full_attention", alias = "indexed_attention")]
+    FullAttention,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RopeParameters {
+    #[serde(default = "default_rope_theta")]
+    pub rope_theta: f32,
+    #[serde(default = "default_partial_rotary_factor")]
+    pub partial_rotary_factor: f32,
+    #[serde(default, alias = "type")]
+    pub rope_type: Option<String>,
+    #[serde(default = "default_true")]
+    pub mrope_interleaved: bool,
+    #[serde(default = "default_mrope_section")]
+    pub mrope_section: Vec<i32>,
+}
+
+impl Default for RopeParameters {
+    fn default() -> Self {
+        Self {
+            rope_theta: default_rope_theta(),
+            partial_rotary_factor: default_partial_rotary_factor(),
+            rope_type: Some("default".to_string()),
+            mrope_interleaved: true,
+            mrope_section: default_mrope_section(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MtpConfig {
+    #[serde(default = "default_true")]
+    pub hybrid: bool,
+    #[serde(default = "default_mtp_layer_types")]
+    pub layer_types: Vec<LayerType>,
+    #[serde(default)]
+    pub mtp_use_hidden_state_from_layer: Option<i32>,
+    #[serde(default = "default_mtp_num_hidden_layers")]
+    pub num_hidden_layers: i32,
+    #[serde(default = "default_rope_theta")]
+    pub rope_theta: f32,
+    #[serde(default)]
+    pub num_experts: Option<i32>,
+    #[serde(default)]
+    pub num_experts_per_tok: Option<i32>,
+}
+
+impl Default for MtpConfig {
+    fn default() -> Self {
+        Self {
+            hybrid: true,
+            layer_types: default_mtp_layer_types(),
+            mtp_use_hidden_state_from_layer: None,
+            num_hidden_layers: default_mtp_num_hidden_layers(),
+            rope_theta: default_rope_theta(),
+            num_experts: None,
+            num_experts_per_tok: None,
+        }
+    }
+}
+
+/// Core text backbone configuration (`text_config` in `Qwen4-35B-A3B/config.json`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Qwen4TextConfig {
+    #[serde(default = "default_hidden_size")]
+    pub hidden_size: i32,
+    #[serde(default = "default_num_hidden_layers")]
+    pub num_hidden_layers: i32,
+    #[serde(default = "default_num_attention_heads")]
+    pub num_attention_heads: i32,
+    #[serde(default = "default_num_key_value_heads")]
+    pub num_key_value_heads: i32,
+    #[serde(default = "default_head_dim")]
+    pub head_dim: i32,
+    #[serde(default = "default_vocab_size")]
+    pub vocab_size: i32,
+    #[serde(default = "default_max_pos")]
+    pub max_position_embeddings: i32,
+    #[serde(default = "default_rms_norm_eps")]
+    pub rms_norm_eps: f32,
+    #[serde(default)]
+    pub attention_bias: bool,
+    #[serde(default)]
+    pub tie_word_embeddings: bool,
+
+    // Hyper-Connections
+    #[serde(default = "default_hc_count")]
+    pub hc_count: i32,
+    #[serde(default = "default_hc_lowrank")]
+    pub hc_lowrank: i32,
+
+    // Hybrid layer schedule
+    #[serde(default = "default_full_attention_interval")]
+    pub full_attention_interval: i32,
+    #[serde(default)]
+    pub layer_types: Vec<LayerType>,
+
+    // Gated DeltaNet
+    #[serde(default = "default_linear_conv_kernel_dim")]
+    pub linear_conv_kernel_dim: i32,
+    #[serde(default = "default_linear_num_key_heads")]
+    pub linear_num_key_heads: i32,
+    #[serde(default = "default_linear_num_value_heads")]
+    pub linear_num_value_heads: i32,
+    #[serde(default = "default_linear_key_head_dim")]
+    pub linear_key_head_dim: i32,
+    #[serde(default = "default_linear_value_head_dim")]
+    pub linear_value_head_dim: i32,
+    #[serde(default = "default_output_gate_type")]
+    pub output_gate_type: String,
+
+    // QSA Lightning Indexer
+    #[serde(default = "default_indexer_n_heads")]
+    pub indexer_n_heads: i32,
+    #[serde(default = "default_indexer_kv_heads")]
+    pub indexer_kv_heads: i32,
+    #[serde(default = "default_indexer_head_dim")]
+    pub indexer_head_dim: i32,
+    #[serde(default = "default_indexer_budget")]
+    pub indexer_budget: i32,
+    #[serde(default = "default_indexer_compress_ratio")]
+    pub indexer_compress_ratio: i32,
+
+    // RoPE
+    #[serde(default = "default_partial_rotary_factor")]
+    pub partial_rotary_factor: f32,
+    #[serde(default)]
+    pub rope_parameters: RopeParameters,
+
+    // MoE
+    #[serde(default = "default_num_experts")]
+    pub num_experts: i32,
+    #[serde(default = "default_num_experts_per_tok")]
+    pub num_experts_per_tok: i32,
+    #[serde(default = "default_moe_intermediate_size")]
+    pub moe_intermediate_size: i32,
+    #[serde(default = "default_shared_expert_intermediate_size")]
+    pub shared_expert_intermediate_size: i32,
+    #[serde(default = "default_true")]
+    pub norm_topk_prob: bool,
+
+    // PLE (Per-Layer N-gram Embedding)
+    #[serde(default)]
+    pub ple_layer_ids: Vec<i32>,
+    #[serde(default)]
+    pub ple_embed_dim: Option<i32>,
+    #[serde(default = "default_ple_conv_kernel_size")]
+    pub ple_conv_kernel_size: i32,
+    #[serde(default = "default_ngram_size")]
+    pub ngram_size: i32,
+    #[serde(default = "default_heads_per_ngram")]
+    pub heads_per_ngram: i32,
+    #[serde(default = "default_ngram_vocab_size_base")]
+    pub ngram_vocab_size_base: usize,
+    #[serde(default = "default_make_ngram_vocab_divisible_by")]
+    pub make_ngram_vocab_size_divisible_by: usize,
+    #[serde(default = "default_split_ngram_parts")]
+    pub split_ngram_parts: usize,
+    #[serde(default = "default_ple_seed")]
+    pub seed: u64,
+
+    // MTP
+    #[serde(default)]
+    pub mtp: Option<MtpConfig>,
+    #[serde(default)]
+    pub mtp_num_hidden_layers: Option<i32>,
+
+    // Special token IDs
+    #[serde(default)]
+    pub bos_token_id: Option<i32>,
+    #[serde(default)]
+    pub eos_token_id: Option<EosTokenId>,
+}
+
+impl Qwen4TextConfig {
+    pub fn effective_layer_types(&self) -> Vec<LayerType> {
+        if self.layer_types.len() == self.num_hidden_layers as usize {
+            return self.layer_types.clone();
+        }
+        let interval = self.full_attention_interval.max(1);
+        (0..self.num_hidden_layers)
+            .map(|i| {
+                if (i + 1) % interval == 0 {
+                    LayerType::FullAttention
+                } else {
+                    LayerType::LinearAttention
+                }
+            })
+            .collect()
+    }
+
+    pub fn rotary_dim(&self) -> i32 {
+        let factor = if self.rope_parameters.partial_rotary_factor > 0.0 {
+            self.rope_parameters.partial_rotary_factor
+        } else {
+            self.partial_rotary_factor
+        };
+        let raw = ((self.head_dim as f32) * factor).round() as i32;
+        (raw / 2) * 2
+    }
+
+    pub fn effective_ple_embed_dim(&self) -> usize {
+        self.ple_embed_dim.unwrap_or(self.hidden_size) as usize
+    }
+
+    /// Returns the 0-based index into `ple_layer_ids` if 0-based `layer_idx` has PLE.
+    ///
+    /// Note: `config.json`'s `ple_layer_ids` is **1-indexed** (`[2]` -> 0-indexed layer `1`).
+    pub fn ple_layer_index_for(&self, layer_idx: usize) -> Option<usize> {
+        let one_based = (layer_idx + 1) as i32;
+        self.ple_layer_ids.iter().position(|&id| id == one_based)
+    }
+
+    pub fn has_ple_on_layer(&self, layer_idx: usize) -> bool {
+        self.ple_layer_index_for(layer_idx).is_some()
+    }
+
+    pub fn effective_mtp(&self) -> Option<MtpConfig> {
+        if let Some(m) = &self.mtp
+            && m.num_hidden_layers > 0
+        {
+            return Some(m.clone());
+        }
+        if self.mtp_num_hidden_layers.unwrap_or(0) > 0 {
+            return Some(MtpConfig {
+                num_hidden_layers: self.mtp_num_hidden_layers.unwrap_or(1),
+                ..MtpConfig::default()
+            });
+        }
+        None
+    }
+
+    pub fn primary_eos_token_id(&self) -> i64 {
+        self.eos_token_id
+            .as_ref()
+            .and_then(EosTokenId::primary)
+            .unwrap_or(248_044) as i64
+    }
+
+    pub fn effective_output_gate_type(&self) -> &str {
+        if self.output_gate_type.is_empty() {
+            "sigmoid"
+        } else {
+            &self.output_gate_type
+        }
+    }
+
+    pub fn mrope_section_array(&self) -> [usize; 3] {
+        let s = &self.rope_parameters.mrope_section;
+        if s.len() == 3 {
+            [s[0] as usize, s[1] as usize, s[2] as usize]
+        } else {
+            [11, 11, 10]
+        }
+    }
+}
+
+/// Vision encoder configuration (`vision_config` in `Qwen4-35B-A3B/config.json`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Qwen4VisionConfig {
+    #[serde(default = "default_vision_depth")]
+    pub depth: usize,
+    #[serde(default = "default_vision_hidden_size")]
+    pub hidden_size: i32,
+    #[serde(default = "default_vision_intermediate_size")]
+    pub intermediate_size: i32,
+    #[serde(default = "default_vision_num_heads")]
+    pub num_heads: i32,
+    #[serde(default = "default_in_channels")]
+    pub in_channels: i32,
+    #[serde(default = "default_patch_size")]
+    pub patch_size: i32,
+    #[serde(default = "default_spatial_merge_size")]
+    pub spatial_merge_size: i32,
+    #[serde(default = "default_temporal_patch_size")]
+    pub temporal_patch_size: i32,
+    #[serde(default = "default_num_pos_embed")]
+    pub num_position_embeddings: i32,
+    #[serde(default = "default_hidden_size")]
+    pub out_hidden_size: i32,
+    #[serde(default = "default_vision_hidden_act")]
+    pub hidden_act: String,
+    #[serde(default = "default_rms_norm_eps")]
+    pub layer_norm_eps: f32,
+    #[serde(default = "default_vision_rope_theta")]
+    pub vision_rope_theta: f32,
+}
+
+impl Default for Qwen4VisionConfig {
+    fn default() -> Self {
+        Self {
+            depth: default_vision_depth(),
+            hidden_size: default_vision_hidden_size(),
+            intermediate_size: default_vision_intermediate_size(),
+            num_heads: default_vision_num_heads(),
+            in_channels: default_in_channels(),
+            patch_size: default_patch_size(),
+            spatial_merge_size: default_spatial_merge_size(),
+            temporal_patch_size: default_temporal_patch_size(),
+            num_position_embeddings: default_num_pos_embed(),
+            out_hidden_size: default_hidden_size(),
+            hidden_act: default_vision_hidden_act(),
+            layer_norm_eps: default_rms_norm_eps(),
+            vision_rope_theta: default_vision_rope_theta(),
+        }
+    }
+}
+
+impl Qwen4VisionConfig {
+    pub const fn head_dim(&self) -> i32 {
+        self.hidden_size / self.num_heads
+    }
+
+    pub const fn patch_dim(&self) -> i32 {
+        self.in_channels * self.temporal_patch_size * self.patch_size * self.patch_size
+    }
+
+    pub const fn merged_hidden_size(&self) -> i32 {
+        self.hidden_size * self.spatial_merge_size * self.spatial_merge_size
+    }
+
+    pub fn num_grid_per_side(&self) -> i32 {
+        (self.num_position_embeddings as f64).sqrt().round() as i32
+    }
+}
+
+/// Image preprocessor configuration (`preprocessor_config.json`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PreprocessorSize {
+    #[serde(default = "default_shortest_edge")]
+    pub shortest_edge: u32,
+    #[serde(default = "default_longest_edge")]
+    pub longest_edge: u32,
+}
+
+impl Default for PreprocessorSize {
+    fn default() -> Self {
+        Self {
+            shortest_edge: default_shortest_edge(),
+            longest_edge: default_longest_edge(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PreprocessorConfig {
+    #[serde(default = "default_patch_size_u32")]
+    pub patch_size: u32,
+    #[serde(default = "default_merge_size_u32")]
+    pub merge_size: u32,
+    #[serde(default = "default_temporal_patch_u32")]
+    pub temporal_patch_size: u32,
+    #[serde(default)]
+    pub size: PreprocessorSize,
+    #[serde(default = "default_image_mean")]
+    pub image_mean: [f32; 3],
+    #[serde(default = "default_image_std")]
+    pub image_std: [f32; 3],
+}
+
+impl Default for PreprocessorConfig {
+    fn default() -> Self {
+        Self {
+            patch_size: default_patch_size_u32(),
+            merge_size: default_merge_size_u32(),
+            temporal_patch_size: default_temporal_patch_u32(),
+            size: PreprocessorSize::default(),
+            image_mean: default_image_mean(),
+            image_std: default_image_std(),
+        }
+    }
+}
+
+impl PreprocessorConfig {
+    pub const fn factor(&self) -> u32 {
+        self.patch_size * self.merge_size
+    }
+
+    pub fn load_or_default(model_dir: &Path) -> Self {
+        let p = model_dir.join("preprocessor_config.json");
+        if let Ok(raw) = fs::read_to_string(&p)
+            && let Ok(cfg) = serde_json::from_str::<Self>(&raw)
+        {
+            return cfg;
+        }
+        Self::default()
+    }
+}
+
+/// Top-level `Qwen4-35B-A3B` configuration (`config.json`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Qwen4MoeConfig {
+    #[serde(default = "default_model_type")]
+    pub model_type: String,
+    pub text_config: Qwen4TextConfig,
+    #[serde(default)]
+    pub vision_config: Option<Qwen4VisionConfig>,
+    #[serde(default)]
+    pub tie_word_embeddings: bool,
+    #[serde(default)]
+    pub language_model_only: bool,
+    #[serde(default = "default_image_token_id")]
+    pub image_token_id: i32,
+    #[serde(default = "default_video_token_id")]
+    pub video_token_id: i32,
+    #[serde(default = "default_vision_start_token_id")]
+    pub vision_start_token_id: i32,
+    #[serde(default = "default_vision_end_token_id")]
+    pub vision_end_token_id: i32,
+    #[serde(default)]
+    pub eos_token_id: Option<EosTokenId>,
+}
+
+impl Qwen4MoeConfig {
+    /// Parses `config.json` from `model_dir` (supporting both composite `qwen4_moe` and
+    /// standalone `qwen4_moe_text` configs).
+    pub fn from_model_dir(model_dir: &Path) -> Result<Self, CoreError> {
+        let path = model_dir.join("config.json");
+        let raw = fs::read_to_string(&path)?;
+        let val: Value = serde_json::from_str(&raw)?;
+        if val.get("text_config").is_some() {
+            let mut cfg: Self = serde_json::from_value(val)?;
+            if cfg.text_config.eos_token_id.is_none() {
+                cfg.text_config.eos_token_id = cfg.eos_token_id.clone();
+            }
+            Ok(cfg)
+        } else {
+            let text_config: Qwen4TextConfig = serde_json::from_value(val)?;
+            let tie = text_config.tie_word_embeddings;
+            let eos = text_config.eos_token_id.clone();
+            Ok(Self {
+                model_type: "qwen4_moe_text".to_string(),
+                text_config,
+                vision_config: None,
+                tie_word_embeddings: tie,
+                language_model_only: true,
+                image_token_id: default_image_token_id(),
+                video_token_id: default_video_token_id(),
+                vision_start_token_id: default_vision_start_token_id(),
+                vision_end_token_id: default_vision_end_token_id(),
+                eos_token_id: eos,
+            })
+        }
+    }
+
+    /// All configured stop / EOS token IDs (`[248046, 248044]` by default).
+    pub fn stop_token_ids(&self) -> Vec<u32> {
+        let mut ids = Vec::new();
+        if let Some(eos) = &self.eos_token_id {
+            for id in eos.as_vec() {
+                if id >= 0 && !ids.contains(&(id as u32)) {
+                    ids.push(id as u32);
+                }
+            }
+        }
+        if let Some(eos) = &self.text_config.eos_token_id {
+            for id in eos.as_vec() {
+                if id >= 0 && !ids.contains(&(id as u32)) {
+                    ids.push(id as u32);
+                }
+            }
+        }
+        if ids.is_empty() {
+            ids.push(248_046);
+            ids.push(248_044);
+        }
+        ids
+    }
+}
+
+/// Optional external `Qwen4-35B-A3B-DFlash2` draft model configuration.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DFlash2InnerConfig {
+    #[serde(default = "default_dflash_block_size")]
+    pub block_size: usize,
+    #[serde(default)]
+    pub target_layer_ids: Vec<usize>,
+    #[serde(default = "default_dflash_mask_token_id")]
+    pub mask_token_id: u32,
+    #[serde(default = "default_dflash_conv_kernel")]
+    pub conv_kernel_size: usize,
+    #[serde(default = "default_dflash_selector_rank")]
+    pub selector_rank: usize,
+    #[serde(default = "default_dflash_selector_top_k")]
+    pub selector_top_k: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DFlash2Config {
+    pub hidden_size: i32,
+    pub vocab_size: i32,
+    pub num_hidden_layers: usize,
+    pub intermediate_size: i32,
+    pub num_attention_heads: i32,
+    pub num_key_value_heads: i32,
+    pub head_dim: i32,
+    #[serde(default = "default_rms_norm_eps")]
+    pub rms_norm_eps: f32,
+    #[serde(default = "default_rope_theta")]
+    pub rope_theta: f32,
+    #[serde(default = "default_dflash_block_size")]
+    pub block_size: usize,
+    #[serde(default)]
+    pub dflash_config: Option<DFlash2InnerConfig>,
+}
+
+impl DFlash2Config {
+    pub fn from_dir(dir: &Path) -> Result<Self, CoreError> {
+        let raw = fs::read_to_string(dir.join("config.json"))?;
+        Ok(serde_json::from_str(&raw)?)
+    }
+
+    pub fn target_layer_ids(&self) -> Vec<usize> {
+        self.dflash_config
+            .as_ref()
+            .map(|c| c.target_layer_ids.clone())
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| vec![19, 23, 27, 31, 35])
+    }
+
+    pub fn mask_token_id(&self) -> u32 {
+        self.dflash_config
+            .as_ref()
+            .map(|c| c.mask_token_id)
+            .unwrap_or(248_077)
+    }
+}
+
+// ============================================================================
+// Serde Defaults
+// ============================================================================
+
+fn default_true() -> bool {
+    true
+}
+fn default_model_type() -> String {
+    "qwen4_moe".to_string()
+}
+fn default_hidden_size() -> i32 {
+    2048
+}
+fn default_num_hidden_layers() -> i32 {
+    40
+}
+fn default_num_attention_heads() -> i32 {
+    16
+}
+fn default_num_key_value_heads() -> i32 {
+    2
+}
+fn default_head_dim() -> i32 {
+    256
+}
+fn default_vocab_size() -> i32 {
+    248_320
+}
+fn default_max_pos() -> i32 {
+    1_048_576
+}
+fn default_rms_norm_eps() -> f32 {
+    1e-6
+}
+fn default_hc_count() -> i32 {
+    4
+}
+fn default_hc_lowrank() -> i32 {
+    256
+}
+fn default_full_attention_interval() -> i32 {
+    4
+}
+fn default_linear_conv_kernel_dim() -> i32 {
+    4
+}
+fn default_linear_num_key_heads() -> i32 {
+    16
+}
+fn default_linear_num_value_heads() -> i32 {
+    32
+}
+fn default_linear_key_head_dim() -> i32 {
+    128
+}
+fn default_linear_value_head_dim() -> i32 {
+    128
+}
+fn default_output_gate_type() -> String {
+    "sigmoid".to_string()
+}
+fn default_indexer_n_heads() -> i32 {
+    4
+}
+fn default_indexer_kv_heads() -> i32 {
+    1
+}
+fn default_indexer_head_dim() -> i32 {
+    128
+}
+fn default_indexer_budget() -> i32 {
+    2048
+}
+fn default_indexer_compress_ratio() -> i32 {
+    4
+}
+fn default_partial_rotary_factor() -> f32 {
+    0.25
+}
+fn default_rope_theta() -> f32 {
+    10_000_000.0
+}
+fn default_mrope_section() -> Vec<i32> {
+    vec![11, 11, 10]
+}
+fn default_mtp_layer_types() -> Vec<LayerType> {
+    vec![LayerType::FullAttention]
+}
+fn default_mtp_num_hidden_layers() -> i32 {
+    1
+}
+fn default_num_experts() -> i32 {
+    256
+}
+fn default_num_experts_per_tok() -> i32 {
+    8
+}
+fn default_moe_intermediate_size() -> i32 {
+    512
+}
+fn default_shared_expert_intermediate_size() -> i32 {
+    512
+}
+fn default_ple_conv_kernel_size() -> i32 {
+    4
+}
+fn default_ngram_size() -> i32 {
+    3
+}
+fn default_heads_per_ngram() -> i32 {
+    8
+}
+fn default_ngram_vocab_size_base() -> usize {
+    10_000_000
+}
+fn default_make_ngram_vocab_divisible_by() -> usize {
+    512
+}
+fn default_split_ngram_parts() -> usize {
+    128
+}
+fn default_ple_seed() -> u64 {
+    42
+}
+fn default_vision_depth() -> usize {
+    27
+}
+fn default_vision_hidden_size() -> i32 {
+    1152
+}
+fn default_vision_intermediate_size() -> i32 {
+    4304
+}
+fn default_vision_num_heads() -> i32 {
+    16
+}
+fn default_in_channels() -> i32 {
+    3
+}
+fn default_patch_size() -> i32 {
+    16
+}
+fn default_spatial_merge_size() -> i32 {
+    2
+}
+fn default_temporal_patch_size() -> i32 {
+    2
+}
+fn default_num_pos_embed() -> i32 {
+    2304
+}
+fn default_vision_hidden_act() -> String {
+    "gelu_pytorch_tanh".to_string()
+}
+fn default_vision_rope_theta() -> f32 {
+    10_000.0
+}
+fn default_image_token_id() -> i32 {
+    248_056
+}
+fn default_video_token_id() -> i32 {
+    248_057
+}
+fn default_vision_start_token_id() -> i32 {
+    248_053
+}
+fn default_vision_end_token_id() -> i32 {
+    248_054
+}
+fn default_shortest_edge() -> u32 {
+    65_536
+}
+fn default_longest_edge() -> u32 {
+    16_777_216
+}
+fn default_patch_size_u32() -> u32 {
+    16
+}
+fn default_merge_size_u32() -> u32 {
+    2
+}
+fn default_temporal_patch_u32() -> u32 {
+    2
+}
+fn default_image_mean() -> [f32; 3] {
+    [0.5, 0.5, 0.5]
+}
+fn default_image_std() -> [f32; 3] {
+    [0.5, 0.5, 0.5]
+}
+fn default_dflash_block_size() -> usize {
+    8
+}
+fn default_dflash_mask_token_id() -> u32 {
+    248_077
+}
+fn default_dflash_conv_kernel() -> usize {
+    2
+}
+fn default_dflash_selector_rank() -> usize {
+    256
+}
+fn default_dflash_selector_top_k() -> usize {
+    16
+}

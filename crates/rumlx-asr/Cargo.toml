@@ -6,6 +6,27 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+anyhow.workspace = true
+async-trait.workspace = true
+axum.workspace = true
+bytes.workspace = true
+http.workspace = true
+parking_lot.workspace = true
+rumlx-audio-io.workspace = true
+rumlx-core.workspace = true
+rumlx-mlx.workspace = true
+rumlx-server.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokenizers.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+http-body-util.workspace = true
+tempfile.workspace = true
+tower.workspace = true
 
 [lints]
 workspace = true
