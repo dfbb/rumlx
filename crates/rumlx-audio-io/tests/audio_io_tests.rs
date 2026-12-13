@@ -1,0 +1,452 @@
+use std::f32::consts::PI;
+use std::path::Path;
+
+use rumlx_audio_io::{
+    AudioIoError, MelConfig, WavStreamHeader, compute_log_mel_spectrogram, decode_audio_bytes,
+    encode_pcm16_chunk, encode_wav_pcm16, encode_wav_pcm16_with_channels, resample_mono, to_mono,
+};
+
+fn generate_sine(freq_hz: f32, sample_rate: u32, duration_secs: f32, amp: f32) -> Vec<f32> {
+    let n = (sample_rate as f32 * duration_secs).round() as usize;
+    (0..n)
+        .map(|i| {
+            let t = i as f32 / sample_rate as f32;
+            amp * (2.0 * PI * freq_hz * t).sin()
+        })
+        .collect()
+}
+
+/// Find the dominant frequency in `[min_hz, max_hz]` via exact Goertzel / DFT magnitude scan
+/// at `step_hz` resolution (pure Rust, zero external test deps).
+fn dominant_frequency_hz(samples: &[f32], sample_rate: u32, min_hz: f32, max_hz: f32) -> f32 {
+    let sr = sample_rate as f64;
+    let n = samples.len();
+    let mut best_freq = min_hz;
+    let mut best_power = -1.0_f64;
+
+    // Coarse 1 Hz scan, then fine 0.25 Hz refinement.
+    let mut freq = min_hz as f64;
+    while freq <= max_hz as f64 {
+        let power = dft_bin_power(samples, sr, freq, n);
+        if power > best_power {
+            best_power = power;
+            best_freq = freq as f32;
+        }
+        freq += 1.0;
+    }
+
+    let refine_start = (f64::from(best_freq) - 1.5).max(f64::from(min_hz));
+    let refine_end = (f64::from(best_freq) + 1.5).min(f64::from(max_hz));
+    let mut f = refine_start;
+    while f <= refine_end {
+        let power = dft_bin_power(samples, sr, f, n);
+        if power > best_power {
+            best_power = power;
+            best_freq = f as f32;
+        }
+        f += 0.25;
+    }
+
+    best_freq
+}
+
+fn dft_bin_power(samples: &[f32], sr: f64, freq_hz: f64, n: usize) -> f64 {
+    let omega = 2.0 * std::f64::consts::PI * freq_hz / sr;
+    let mut re = 0.0_f64;
+    let mut im = 0.0_f64;
+    for (i, &s) in samples.iter().take(n).enumerate() {
+        let angle = omega * (i as f64);
+        let v = f64::from(s);
+        re += v * angle.cos();
+        im -= v * angle.sin();
+    }
+    re * re + im * im
+}
+
+fn rms(samples: &[f32]) -> f32 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    let sum_sq: f64 = samples.iter().map(|&x| f64::from(x) * f64::from(x)).sum();
+    (sum_sq / samples.len() as f64).sqrt() as f32
+}
+
+#[test]
+fn test_wav_roundtrip_and_resample_48k_to_16k() {
+    let src_48k = generate_sine(440.0, 48_000, 1.0, 0.8);
+    assert_eq!(src_48k.len(), 48_000);
+
+    let wav_bytes = encode_wav_pcm16(&src_48k, 48_000);
+    assert_eq!(wav_bytes.len(), 44 + 48_000 * 2);
+
+    // Decode with explicit hint and without hint.
+    let decoded = decode_audio_bytes(&wav_bytes, Some("wav")).expect("decode wav with hint");
+    let decoded_no_hint = decode_audio_bytes(&wav_bytes, None).expect("decode wav without hint");
+    assert_eq!(decoded, decoded_no_hint);
+    assert_eq!(decoded.sample_rate, 48_000);
+    assert_eq!(decoded.channels, 1);
+    assert_eq!(decoded.samples.len(), 48_000);
+
+    let max_err = src_48k
+        .iter()
+        .zip(decoded.samples.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0_f32, f32::max);
+    assert!(
+        max_err < 1e-4,
+        "PCM16 WAV roundtrip max error too high: {max_err}"
+    );
+
+    let mono_48k = to_mono(&decoded);
+    let resampled_16k = resample_mono(&mono_48k, 48_000, 16_000).expect("resample 48k->16k");
+    assert_eq!(resampled_16k.len(), 16_000);
+
+    // Verify RMS preservation (skipping slight edge taper from FIR boundary).
+    let inner_rms = rms(&resampled_16k[400..15_600]);
+    let expected_rms = 0.8 / 2.0_f32.sqrt();
+    assert!(
+        (inner_rms - expected_rms).abs() < 0.02,
+        "resampled RMS {inner_rms} deviated from expected {expected_rms}"
+    );
+
+    // Verify dominant frequency is 440 Hz.
+    let peak_hz = dominant_frequency_hz(&resampled_16k, 16_000, 100.0, 2000.0);
+    assert!(
+        (peak_hz - 440.0).abs() <= 1.0,
+        "expected peak ~440 Hz, got {peak_hz} Hz"
+    );
+}
+
+#[test]
+fn test_stereo_wav_decode_and_to_mono() {
+    let left = generate_sine(440.0, 16_000, 0.25, 0.6);
+    let right = generate_sine(440.0, 16_000, 0.25, 0.2);
+    let mut interleaved = Vec::with_capacity(left.len() * 2);
+    for (&l, &r) in left.iter().zip(right.iter()) {
+        interleaved.push(l);
+        interleaved.push(r);
+    }
+
+    let wav = encode_wav_pcm16_with_channels(&interleaved, 16_000, 2);
+    let decoded = decode_audio_bytes(&wav, Some(".WAV")).expect("decode stereo wav");
+    assert_eq!(decoded.sample_rate, 16_000);
+    assert_eq!(decoded.channels, 2);
+    assert_eq!(decoded.num_frames(), left.len());
+
+    let mono = to_mono(&decoded);
+    assert_eq!(mono.len(), left.len());
+    for (i, &m) in mono.iter().enumerate() {
+        let expected = 0.5 * (left[i] + right[i]);
+        assert!(
+            (m - expected).abs() < 2e-4,
+            "stereo->mono mismatch at {i}: got {m}, expected {expected}"
+        );
+    }
+}
+
+#[test]
+fn test_resample_asr_and_tts_rates_and_edge_cases() {
+    // Cover TTS (Fish Drama 3: 44.1 kHz) and ASR (Cohere: 16 kHz) rate conversions.
+    for &(from_hz, to_hz) in &[
+        (24_000u32, 44_100u32),
+        (44_100u32, 16_000u32),
+        (16_000u32, 44_100u32),
+        (48_000u32, 44_100u32),
+        (24_000u32, 16_000u32),
+    ] {
+        let sig = generate_sine(440.0, from_hz, 0.5, 0.7);
+        let out = resample_mono(&sig, from_hz, to_hz).expect("resample failed");
+        let expected_len = (to_hz / 2) as usize;
+        assert_eq!(
+            out.len(),
+            expected_len,
+            "length mismatch for {from_hz}->{to_hz}"
+        );
+        let peak_hz = dominant_frequency_hz(&out, to_hz, 200.0, 1000.0);
+        assert!(
+            (peak_hz - 440.0).abs() <= 2.0,
+            "frequency mismatch for {from_hz}->{to_hz}: got {peak_hz} Hz"
+        );
+    }
+
+    // Identity, empty, short, and invalid rate checks.
+    let short = vec![0.1_f32; 17];
+    assert_eq!(resample_mono(&short, 16_000, 16_000).unwrap(), short);
+    assert!(resample_mono(&[], 48_000, 16_000).unwrap().is_empty());
+    let short_resampled = resample_mono(&short, 24_000, 44_100).unwrap();
+    assert!(!short_resampled.is_empty());
+    assert!(short_resampled.iter().all(|v| v.is_finite()));
+
+    assert!(matches!(
+        resample_mono(&short, 0, 16_000),
+        Err(AudioIoError::InvalidSampleRate(0))
+    ));
+    assert!(matches!(
+        resample_mono(&short, 16_000, 0),
+        Err(AudioIoError::InvalidSampleRate(0))
+    ));
+}
+
+#[test]
+fn test_log_mel_128_bins_matches_cohere_shape() {
+    let cfg = MelConfig::cohere_asr_v2();
+    assert_eq!(cfg.sample_rate, 16_000);
+    assert_eq!(cfg.n_fft, 512);
+    assert_eq!(cfg.win_length, 400);
+    assert_eq!(cfg.hop_length, 160);
+    assert_eq!(cfg.n_mels, 128);
+    assert_eq!(cfg.fmin, 0.0);
+    assert_eq!(cfg.fmax, 8_000.0);
+    assert!((cfg.preemph - 0.97).abs() < 1e-6);
+    assert!((cfg.dither - 1e-5).abs() < 1e-9);
+
+    // 1.0s chirp across 200 Hz -> 4000 Hz so every mel bin has temporal variance.
+    let n = 16_000usize;
+    let chirp: Vec<f32> = (0..n)
+        .map(|i| {
+            let t = i as f32 / 16_000.0;
+            let phase = 2.0 * PI * (200.0 * t + 1900.0 * t * t);
+            0.5 * phase.sin()
+        })
+        .collect();
+
+    let (mel, frames, n_mels) = compute_log_mel_spectrogram(&chirp, &cfg);
+    assert_eq!(frames, 100);
+    assert_eq!(n_mels, 128);
+    assert_eq!(mel.len(), frames * n_mels);
+    assert!(mel.iter().all(|v| v.is_finite()));
+
+    // Check per-feature zero-mean and unit unbiased-std normalization across frames.
+    for m in 0..n_mels {
+        let mut sum = 0.0_f64;
+        for t in 0..frames {
+            sum += f64::from(mel[t * n_mels + m]);
+        }
+        let mean = sum / frames as f64;
+        assert!(
+            mean.abs() < 1e-4,
+            "mel bin {m} mean not zero after normalization: {mean}"
+        );
+
+        let mut sq = 0.0_f64;
+        for t in 0..frames {
+            let d = f64::from(mel[t * n_mels + m]) - mean;
+            sq += d * d;
+        }
+        let std = (sq / (frames - 1) as f64).sqrt();
+        assert!(
+            (std - 1.0).abs() < 1e-3,
+            "mel bin {m} unbiased std not ~1.0: {std}"
+        );
+    }
+
+    // Silence must stay completely finite for both dither=0 and dither=1e-5.
+    let silence = vec![0.0_f32; 16_000];
+    let (mel_sil, f_sil, m_sil) = compute_log_mel_spectrogram(&silence, &cfg);
+    assert_eq!((f_sil, m_sil), (100, 128));
+    assert!(mel_sil.iter().all(|v| v.is_finite()));
+
+    let mut cfg_no_dither = cfg.clone();
+    cfg_no_dither.dither = 0.0;
+    let (mel_sil_zero, _, _) = compute_log_mel_spectrogram(&silence, &cfg_no_dither);
+    assert!(mel_sil_zero.iter().all(|&v| v.is_finite() && v == 0.0));
+}
+
+#[test]
+fn test_real_en_woman_wav_decode_and_cohere_mel() {
+    let wav_path = Path::new(
+        "/Volumes/DFBBDISK/ai/local/rumlx/3rd/mlx-audio/examples/voice_prompts/en_woman.wav",
+    );
+    assert!(
+        wav_path.exists(),
+        "expected real voice prompt sample at {}",
+        wav_path.display()
+    );
+
+    let bytes = std::fs::read(wav_path).expect("read en_woman.wav");
+    let decoded = decode_audio_bytes(&bytes, Some("wav")).expect("decode en_woman.wav");
+    assert_eq!(decoded.sample_rate, 24_000);
+    assert_eq!(decoded.channels, 1);
+    assert_eq!(decoded.num_frames(), 426_240);
+
+    let mono_24k = to_mono(&decoded);
+    assert!(rms(&mono_24k) > 0.01, "en_woman.wav should be non-silent");
+
+    // 1) ASR path: resample 24 kHz -> 16 kHz and compute 128-bin Cohere log-Mel.
+    let mono_16k = resample_mono(&mono_24k, decoded.sample_rate, 16_000).expect("resample 24k->16k");
+    assert_eq!(mono_16k.len(), 284_160);
+
+    let cfg = MelConfig::cohere_asr_v2();
+    let (mel, frames, n_mels) = compute_log_mel_spectrogram(&mono_16k, &cfg);
+    assert_eq!(frames, 284_160 / 160); // 1776 frames (~17.76s)
+    assert_eq!(n_mels, 128);
+    assert_eq!(mel.len(), frames * n_mels);
+    assert!(mel.iter().all(|v| v.is_finite()));
+
+    // Verify per-feature normalization on real speech across all 128 mel bins.
+    for m in 0..n_mels {
+        let mean: f64 = (0..frames)
+            .map(|t| f64::from(mel[t * n_mels + m]))
+            .sum::<f64>()
+            / frames as f64;
+        let var: f64 = (0..frames)
+            .map(|t| {
+                let d = f64::from(mel[t * n_mels + m]) - mean;
+                d * d
+            })
+            .sum::<f64>()
+            / (frames - 1) as f64;
+        assert!(mean.abs() < 1e-4, "real speech mel bin {m} mean={mean}");
+        assert!(
+            (var.sqrt() - 1.0).abs() < 1e-3,
+            "real speech mel bin {m} std={}",
+            var.sqrt()
+        );
+    }
+
+    // 2) TTS reference cloning path (Fish Drama 3 DAC @ 44.1 kHz): 24 kHz -> 44.1 kHz.
+    let mono_44k =
+        resample_mono(&mono_24k, decoded.sample_rate, 44_100).expect("resample 24k->44.1k");
+    assert_eq!(mono_44k.len(), 783_216);
+    assert!(mono_44k.iter().all(|v| v.is_finite()));
+    assert!((rms(&mono_44k) - rms(&mono_24k)).abs() < 0.01);
+}
+
+#[test]
+fn test_wav_stream_header_and_pcm16_chunks() {
+    let hdr = WavStreamHeader::new(44_100, 1);
+    assert_eq!(&hdr[0..4], b"RIFF");
+    assert_eq!(u32::from_le_bytes(hdr[4..8].try_into().unwrap()), u32::MAX);
+    assert_eq!(&hdr[8..12], b"WAVE");
+    assert_eq!(&hdr[12..16], b"fmt ");
+    assert_eq!(u32::from_le_bytes(hdr[16..20].try_into().unwrap()), 16);
+    assert_eq!(u16::from_le_bytes(hdr[20..22].try_into().unwrap()), 1); // PCM
+    assert_eq!(u16::from_le_bytes(hdr[22..24].try_into().unwrap()), 1); // mono
+    assert_eq!(u32::from_le_bytes(hdr[24..28].try_into().unwrap()), 44_100);
+    assert_eq!(
+        u32::from_le_bytes(hdr[28..32].try_into().unwrap()),
+        44_100 * 2
+    );
+    assert_eq!(u16::from_le_bytes(hdr[32..34].try_into().unwrap()), 2); // block_align
+    assert_eq!(u16::from_le_bytes(hdr[34..36].try_into().unwrap()), 16); // bits_per_sample
+    assert_eq!(&hdr[36..40], b"data");
+    assert_eq!(u32::from_le_bytes(hdr[40..44].try_into().unwrap()), u32::MAX);
+
+    let stereo_hdr = WavStreamHeader::new(24_000, 2);
+    assert_eq!(
+        u16::from_le_bytes(stereo_hdr[22..24].try_into().unwrap()),
+        2
+    );
+    assert_eq!(
+        u32::from_le_bytes(stereo_hdr[24..28].try_into().unwrap()),
+        24_000
+    );
+    assert_eq!(
+        u32::from_le_bytes(stereo_hdr[28..32].try_into().unwrap()),
+        24_000 * 4
+    );
+    assert_eq!(
+        u16::from_le_bytes(stereo_hdr[32..34].try_into().unwrap()),
+        4
+    );
+
+    // Test PCM16 chunk clamping and non-finite sanitization.
+    let samples = [0.0_f32, 1.0, -1.0, 2.5, -2.5, f32::NAN, f32::INFINITY, 0.5];
+    let pcm = encode_pcm16_chunk(&samples);
+    assert_eq!(pcm.len(), samples.len() * 2);
+    let i16s: Vec<i16> = pcm
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&b| i16::from_le_bytes(b))
+        .collect();
+    assert_eq!(i16s, vec![0, 32767, -32767, 32767, -32767, 0, 0, 16384]);
+
+    // Verify a streamed WAV (WavStreamHeader + multiple encode_pcm16_chunk) is decodable by symphonia.
+    let tone = generate_sine(440.0, 24_000, 0.1, 0.5);
+    let mut streamed = Vec::new();
+    streamed.extend_from_slice(&WavStreamHeader::new(24_000, 1));
+    streamed.extend_from_slice(&encode_pcm16_chunk(&tone[..1200]));
+    streamed.extend_from_slice(&encode_pcm16_chunk(&tone[1200..]));
+
+    let decoded = decode_audio_bytes(&streamed, Some("wav"))
+        .expect("symphonia should decode streaming WAV header + PCM16 chunks");
+    assert_eq!(decoded.sample_rate, 24_000);
+    assert_eq!(decoded.channels, 1);
+    assert_eq!(decoded.samples.len(), tone.len());
+}
+
+#[test]
+fn test_log_mel_matches_cohere_audio_frontend_numerically() {
+    // Verify MelConfig::cohere_asr_v2() matches the real checkpoint processor_config.json.
+    let proc_cfg_path =
+        Path::new("/Volumes/DFBBDISK/ai/local/models/cohere-transcribe-2.0-8bit/processor_config.json");
+    if proc_cfg_path.exists() {
+        let raw = std::fs::read_to_string(proc_cfg_path).expect("read processor_config.json");
+        let json: serde_json::Value =
+            serde_json::from_str(&raw).expect("parse processor_config.json");
+        let fe = &json["feature_extractor"];
+        let cfg = MelConfig::cohere_asr_v2();
+        assert_eq!(cfg.n_mels, fe["feature_size"].as_u64().unwrap() as usize);
+        assert_eq!(cfg.sample_rate, fe["sampling_rate"].as_u64().unwrap() as u32);
+        assert_eq!(cfg.n_fft, fe["n_fft"].as_u64().unwrap() as usize);
+        assert_eq!(cfg.win_length, fe["win_length"].as_u64().unwrap() as usize);
+        assert_eq!(cfg.hop_length, fe["hop_length"].as_u64().unwrap() as usize);
+        assert!((f64::from(cfg.preemph) - fe["preemphasis"].as_f64().unwrap()).abs() < 1e-6);
+        assert!((f64::from(cfg.dither) - fe["dither"].as_f64().unwrap()).abs() < 1e-9);
+    }
+
+    // Exact golden values from verbatim CohereAudioFrontend (dither = 0.0) on
+    // 0.5s (8000 samples @ 16 kHz) chirp: 0.5 * sin(2*pi*(200*t + 1900*t^2)).
+    let n = 8_000usize;
+    let chirp: Vec<f32> = (0..n)
+        .map(|i| {
+            let t = i as f32 / 16_000.0;
+            0.5 * (2.0 * PI * (200.0 * t + 1900.0 * t * t)).sin()
+        })
+        .collect();
+
+    let mut cfg = MelConfig::cohere_asr_v2();
+    cfg.dither = 0.0;
+    let (mel, frames, n_mels) = compute_log_mel_spectrogram(&chirp, &cfg);
+    assert_eq!((frames, n_mels), (50, 128));
+
+    let golden = [
+        (0usize, 0usize, 5.2245345_f32),
+        (0, 10, 2.7055056_f32),
+        (10, 20, 1.8904964_f32),
+        (25, 42, 1.0048715_f32),
+        (25, 64, -0.5976128_f32),
+        (49, 100, 4.505_051_f32),
+        (49, 127, 4.185_692_f32),
+    ];
+    for (f, m, expected) in golden {
+        let got = mel[f * n_mels + m];
+        assert!(
+            (got - expected).abs() < 1e-4,
+            "CohereAudioFrontend parity mismatch at ({f}, {m}): got {got}, expected {expected}"
+        );
+    }
+
+    let l2 = mel
+        .iter()
+        .map(|&v| f64::from(v) * f64::from(v))
+        .sum::<f64>()
+        .sqrt();
+    assert!(
+        (l2 - 79.195587).abs() < 1e-3,
+        "CohereAudioFrontend parity L2 mismatch: got {l2}"
+    );
+}
+
+#[test]
+fn test_decode_error_handling() {
+    assert!(matches!(
+        decode_audio_bytes(&[], None),
+        Err(AudioIoError::EmptyInput)
+    ));
+    assert!(matches!(
+        decode_audio_bytes(b"not an audio file at all", Some("wav")),
+        Err(AudioIoError::UnsupportedFormat(_))
+    ));
+}

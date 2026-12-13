@@ -1,0 +1,509 @@
+use std::path::Path;
+use std::sync::Mutex;
+
+use rumlx_core::{GraphNode, ModelGraphSpec, TraceRegistry};
+use rumlx_mlx::{
+    ArraysCache, DeltaNetCache, Dtype, GatedDeltaNetConfig, GatedDeltaNetLayer, KvCache, Linear,
+    LinearWeightKind, MaybeQuantizedLinear, MlxArray, MlxGpuExecutor, MoeLayer, OutputGateAct,
+    QuantMode, QuantizedKvCache, RmsNorm, RmsNormConfig, RmsNormGated, SafetensorsLoader,
+    SwitchGlu, SwitchLinear, clear_cache, current_metallib_path,
+    device_recommended_max_working_set_size, embedded_metallib_sha256, eval, fast,
+    fused_gated_delta_step, gated_delta_recurrence_ops, init_embedded_mlx_runtime,
+    is_nax_available, metal_is_available, ops,
+};
+
+static MLX_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+fn init_test_mlx() -> std::sync::MutexGuard<'static, ()> {
+    let guard = MLX_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    init_embedded_mlx_runtime(None, None).expect("init_embedded_mlx_runtime failed");
+    guard
+}
+
+fn max_abs_diff(a: &MlxArray, b: &MlxArray) -> f32 {
+    let diff = a.sub(b).unwrap().abs().unwrap().max_all().unwrap();
+    diff.item_f32().unwrap()
+}
+
+#[test]
+fn test_embedded_metallib_injection_runs_matmul() {
+    let _guard = MLX_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+    // Must be called BEFORE any MLX device/stream/tensor API.
+    let extracted = init_embedded_mlx_runtime(None, None).expect("init_embedded_mlx_runtime");
+
+    assert!(
+        extracted.is_file(),
+        "extracted metallib missing at {}",
+        extracted.display()
+    );
+    let sha = embedded_metallib_sha256();
+    assert!(
+        extracted.to_string_lossy().contains(&sha),
+        "extracted path {} should include sha256 {sha}",
+        extracted.display()
+    );
+    assert!(
+        extracted.to_string_lossy().contains("Library/Caches/rumlx/metallib")
+            || extracted.to_string_lossy().contains("rumlx/metallib"),
+        "unexpected extracted path: {}",
+        extracted.display()
+    );
+    let file_len = std::fs::metadata(&extracted).unwrap().len() as usize;
+    assert_eq!(file_len, mlx_sys::MLX_METALLIB_BYTES.len());
+    assert_eq!(
+        current_metallib_path().unwrap(),
+        extracted.to_string_lossy()
+    );
+
+    assert!(metal_is_available(), "Metal backend must be available");
+    let wired = device_recommended_max_working_set_size();
+    assert!(wired > 0, "recommendedMaxWorkingSetSize must be > 0");
+    println!(
+        "MLX metallib={} ({} bytes), recommendedMaxWorkingSetSize={} GiB, nax_available={}",
+        extracted.display(),
+        file_len,
+        wired / (1024 * 1024 * 1024),
+        is_nax_available()
+    );
+
+    // Run real GPU matmul: [[1, 2, 3], [4, 5, 6]] @ [[7, 8], [9, 10], [11, 12]]
+    let a = MlxArray::from_slice_f32(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0], &[2, 3]).unwrap();
+    let b = MlxArray::from_slice_f32(&[7.0, 8.0, 9.0, 10.0, 11.0, 12.0], &[3, 2]).unwrap();
+    let c = a.matmul(&b).unwrap();
+    eval(&[&c]).unwrap();
+    assert_eq!(c.shape(), vec![2, 2]);
+    let vals = c.to_vec_f32().unwrap();
+    let expected = [58.0f32, 64.0, 139.0, 154.0];
+    for (got, exp) in vals.iter().zip(expected.iter()) {
+        assert!(
+            (got - exp).abs() < 1e-4,
+            "matmul mismatch: got {got}, expected {exp}"
+        );
+    }
+
+    // Verify atomic extraction into a fresh isolated temporary directory as well
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let isolated = rumlx_mlx::extract_embedded_metallib_to(tmp.path()).expect("isolated extract");
+    assert!(isolated.is_file());
+    assert_eq!(
+        std::fs::metadata(&isolated).unwrap().len() as usize,
+        mlx_sys::MLX_METALLIB_BYTES.len()
+    );
+
+    // Verify M5 Max Metal 4 NAX is NOT disabled when running on Apple M5/M6 macOS 26.2+.
+    if rumlx_core::read_chip_name().contains("M5") || rumlx_core::read_chip_name().contains("M6") {
+        assert!(
+            is_nax_available(),
+            "Metal 4 NAX must remain enabled on M5/M6 Mac!"
+        );
+    }
+}
+
+#[test]
+fn test_rmsnorm_vs_rmsnorm_gated_no_double_plus_one() {
+    let _guard = init_test_mlx();
+
+    let x_vals = [1.0f32, -2.0, 3.0, -4.0];
+    let x = MlxArray::from_slice_f32(&x_vals, &[1, 4]).unwrap();
+    let rms = ((1.0 + 4.0 + 9.0 + 16.0) / 4.0_f32 + 1e-6).sqrt();
+    let expected_unit: Vec<f32> = x_vals.iter().map(|v| v / rms).collect();
+
+    // 1. Qwen4 zero_centered_unshifted=true with raw weight 0.0 -> effective scale 1.0
+    let w_zero = MlxArray::zeros(&[4], Dtype::Float32).unwrap();
+    let qwen4_norm = RmsNorm::from_weight(w_zero, RmsNormConfig::qwen4(1e-6, None)).unwrap();
+    let y_qwen4 = qwen4_norm.forward(&x).unwrap().to_vec_f32().unwrap();
+    for (got, exp) in y_qwen4.iter().zip(expected_unit.iter()) {
+        assert!((got - exp).abs() < 1e-4, "qwen4 zero-centered mismatch: {got} vs {exp}");
+    }
+
+    // 2. Fish Drama 3 pre-shifted F32 (zero_centered_unshifted=false, compute_f32=true)
+    //    with weight 1.0 -> MUST produce scale 1.0 (NOT 2.0!), preserving BF16 input dtype
+    let x_bf16 = x.astype(Dtype::BFloat16).unwrap();
+    let w_one = MlxArray::ones(&[4], Dtype::Float32).unwrap();
+    let fish_norm =
+        RmsNorm::from_weight(w_one.clone(), RmsNormConfig::fish_drama3_f32(1e-6)).unwrap();
+    let y_fish_arr = fish_norm.forward(&x_bf16).unwrap();
+    assert_eq!(y_fish_arr.dtype(), Dtype::BFloat16);
+    let y_fish = y_fish_arr.to_vec_f32().unwrap();
+    for (got, exp) in y_fish.iter().zip(expected_unit.iter()) {
+        assert!(
+            (got - exp).abs() < 2e-2,
+            "fish_drama3 pre-shifted norm mismatch (double +1 bug?): got {got}, expected {exp}"
+        );
+    }
+
+    // 3. Grouped RMSNorm (group_size = Some(2)) normalizes each 2-element group independently
+    let x_grp = MlxArray::from_slice_f32(&[3.0, 4.0, 0.0, 2.0], &[1, 4]).unwrap();
+    let w_grp_zero = MlxArray::zeros(&[4], Dtype::Float32).unwrap();
+    let grp_norm =
+        RmsNorm::from_weight(w_grp_zero, RmsNormConfig::qwen4(1e-6, Some(2))).unwrap();
+    let y_grp = grp_norm.forward(&x_grp).unwrap().to_vec_f32().unwrap();
+    let rms0 = ((9.0 + 16.0) / 2.0_f32 + 1e-6).sqrt();
+    let rms1 = ((0.0 + 4.0) / 2.0_f32 + 1e-6).sqrt();
+    let exp_grp = [3.0 / rms0, 4.0 / rms0, 0.0 / rms1, 2.0 / rms1];
+    for (got, exp) in y_grp.iter().zip(exp_grp.iter()) {
+        assert!((got - exp).abs() < 1e-4, "grouped rmsnorm mismatch: {got} vs {exp}");
+    }
+
+    // 4. Independent 1-centered RmsNormGated (NEVER +1) for BOTH Sigmoid and Silu
+    let z_vals = [0.5f32, -0.5, 1.5, -1.0];
+    let z = MlxArray::from_slice_f32(&z_vals, &[1, 4]).unwrap();
+
+    let gated_sig = RmsNormGated::from_weight(w_one.clone(), 1e-6, OutputGateAct::Sigmoid);
+    let y_sig = gated_sig.forward(&x, &z).unwrap().to_vec_f32().unwrap();
+    for i in 0..4 {
+        let sig = 1.0 / (1.0 + (-z_vals[i]).exp());
+        let exp = expected_unit[i] * sig;
+        assert!(
+            (y_sig[i] - exp).abs() < 1e-4,
+            "RmsNormGated(Sigmoid) mismatch at {i}: got {}, expected {exp}",
+            y_sig[i]
+        );
+    }
+
+    let gated_silu = RmsNormGated::from_weight(w_one, 1e-6, OutputGateAct::Silu);
+    let y_silu = gated_silu.forward(&x, &z).unwrap().to_vec_f32().unwrap();
+    for i in 0..4 {
+        let silu = z_vals[i] / (1.0 + (-z_vals[i]).exp());
+        let exp = expected_unit[i] * silu;
+        assert!(
+            (y_silu[i] - exp).abs() < 1e-4,
+            "RmsNormGated(Silu) mismatch at {i}: got {}, expected {exp}",
+            y_silu[i]
+        );
+    }
+}
+
+#[test]
+fn test_deltanet_speculative_rollback_matches_clean_prefix() {
+    let _guard = init_test_mlx();
+    ops::random_seed(1234).unwrap();
+
+    let cfg = GatedDeltaNetConfig {
+        hidden_size: 16,
+        num_k_heads: 2,
+        num_v_heads: 4,
+        key_head_dim: 4,
+        value_head_dim: 4,
+        conv_kernel_size: 4,
+        rms_norm_eps: 1e-6,
+        gate_act: OutputGateAct::Sigmoid,
+    };
+    let layer = GatedDeltaNetLayer::new(cfg).unwrap();
+
+    // Input sequence of 6 tokens: prefix [0..2], verify window [2..5] (len 3), next token [4..5]
+    let x = ops::random_normal(&[1, 6, 16], Dtype::Float32, 0.0, 1.0, None).unwrap();
+
+    // Clean run on first 4 tokens [0..4]
+    let mut clean_cache = DeltaNetCache::new();
+    let _y_clean_4 = layer
+        .forward(&x.slice_axis(1, 0, 4).unwrap(), &mut clean_cache)
+        .unwrap();
+    assert_eq!(clean_cache.step, 4);
+
+    // Speculative run: 2 prefix tokens [0..2], then verify window of 3 tokens [2..5],
+    // accept `accepted = 1` draft token -> retains 2 + (1 + 1) = 4 tokens!
+    let mut spec_cache = DeltaNetCache::new();
+    let _y_prefix = layer
+        .forward(&x.slice_axis(1, 0, 2).unwrap(), &mut spec_cache)
+        .unwrap();
+    assert_eq!(spec_cache.step, 2);
+
+    let _y_verify = layer
+        .forward_with_snapshot(&x.slice_axis(1, 2, 5).unwrap(), &mut spec_cache, true)
+        .unwrap();
+    assert_eq!(spec_cache.step, 5);
+
+    spec_cache.rollback(1).unwrap();
+    assert_eq!(spec_cache.step, 4);
+
+    let state_diff = max_abs_diff(
+        clean_cache.state.as_ref().unwrap(),
+        spec_cache.state.as_ref().unwrap(),
+    );
+    let conv_diff = max_abs_diff(
+        clean_cache.conv_state.as_ref().unwrap(),
+        spec_cache.conv_state.as_ref().unwrap(),
+    );
+    assert!(
+        state_diff < 1e-4,
+        "DeltaNet rollback state mismatch: {state_diff}"
+    );
+    assert!(
+        conv_diff < 1e-4,
+        "DeltaNet rollback conv_state mismatch: {conv_diff}"
+    );
+
+    // Advance one more token [4..5] on both caches and compare outputs
+    let tok5 = x.slice_axis(1, 4, 5).unwrap();
+    let y_clean_next = layer.forward(&tok5, &mut clean_cache).unwrap();
+    let y_spec_next = layer.forward(&tok5, &mut spec_cache).unwrap();
+    let out_diff = max_abs_diff(&y_clean_next, &y_spec_next);
+    assert!(
+        out_diff < 1e-4,
+        "DeltaNet post-rollback output mismatch: {out_diff}"
+    );
+}
+
+#[test]
+fn test_fused_deltanet_metal_kernel_matches_ops_reference() {
+    let _guard = init_test_mlx();
+    ops::random_seed(2026).unwrap();
+
+    // Dk = 64 (multiple of 32) triggers the custom Metal kernel in kernels/deltanet_step.metal
+    let (b, t, hk, hv, dk, dv) = (1, 5, 2, 4, 64, 64);
+    let q = ops::random_normal(&[b, t, hk, dk], Dtype::Float32, 0.0, 0.25, None).unwrap();
+    let k = ops::random_normal(&[b, t, hk, dk], Dtype::Float32, 0.0, 0.25, None).unwrap();
+    let v = ops::random_normal(&[b, t, hv, dv], Dtype::Float32, 0.0, 0.5, None).unwrap();
+    let decay = ops::sigmoid(
+        &ops::random_normal(&[b, t, hv], Dtype::Float32, 1.5, 0.3, None).unwrap(),
+    )
+    .unwrap();
+    let beta = ops::sigmoid(
+        &ops::random_normal(&[b, t, hv], Dtype::Float32, 0.0, 0.5, None).unwrap(),
+    )
+    .unwrap();
+    let state = ops::random_normal(&[b, hv, dv, dk], Dtype::Float32, 0.0, 0.1, None).unwrap();
+
+    let (y_kernel, st_kernel) =
+        fused_gated_delta_step(&q, &k, &v, &decay, &beta, &state).unwrap();
+    let (y_ops, st_ops, _) =
+        gated_delta_recurrence_ops(&q, &k, &v, &decay, &beta, &state, false).unwrap();
+
+    let y_diff = max_abs_diff(&y_kernel, &y_ops);
+    let st_diff = max_abs_diff(&st_kernel, &st_ops);
+    assert!(y_diff < 1e-4, "fused Metal kernel y diff = {y_diff}");
+    assert!(st_diff < 1e-4, "fused Metal kernel state diff = {st_diff}");
+}
+
+#[test]
+fn test_quant_loader_inspects_real_cohere_mixed_dtypes() {
+    let _guard = init_test_mlx();
+
+    let model_path =
+        Path::new("/Volumes/DFBBDISK/ai/local/models/cohere-transcribe-2.0-8bit/model.safetensors");
+    assert!(
+        model_path.is_file(),
+        "real test model missing at {}",
+        model_path.display()
+    );
+
+    let loader = SafetensorsLoader::open(model_path).expect("SafetensorsLoader::open");
+
+    // 1. Encoder depthwise conv weight MUST be detected as dense BF16 (NOT quantized)
+    let conv_kind = loader
+        .inspect_linear("model.encoder.layers.0.conv.depthwise_conv")
+        .expect("inspect conv.depthwise_conv");
+    match conv_kind {
+        LinearWeightKind::Dense {
+            dtype,
+            shape,
+            has_bias,
+        } => {
+            assert_eq!(dtype, Dtype::BFloat16);
+            assert_eq!(shape, vec![1280, 9, 1]);
+            assert!(has_bias);
+        }
+        other => panic!("expected Dense BF16 for encoder conv weight, got {other:?}"),
+    }
+
+    // 2. Encoder attention q_proj MUST be detected as 8-bit affine group_size=64
+    let q_proj_kind = loader
+        .inspect_linear("model.encoder.layers.0.self_attn.q_proj")
+        .expect("inspect self_attn.q_proj");
+    match q_proj_kind {
+        LinearWeightKind::Quantized {
+            bits,
+            group_size,
+            mode,
+            has_biases,
+            ..
+        } => {
+            assert_eq!(bits, 8);
+            assert_eq!(group_size, 64);
+            assert_eq!(mode, QuantMode::Affine);
+            assert!(has_biases);
+        }
+        other => panic!("expected 8-bit affine Quantized for q_proj, got {other:?}"),
+    }
+
+    // 3. Load the real quantized linear and run a forward pass on GPU
+    let q_proj = loader
+        .load_linear("model.encoder.layers.0.self_attn.q_proj")
+        .expect("load q_proj");
+    assert!(q_proj.is_quantized());
+    assert_eq!(q_proj.in_features(), 1280);
+    assert_eq!(q_proj.out_features(), 1280);
+
+    let x = MlxArray::ones(&[1, 4, 1280], Dtype::BFloat16).unwrap();
+    let y = q_proj.forward(&x).unwrap();
+    eval(&[&y]).unwrap();
+    assert_eq!(y.shape(), vec![1, 4, 1280]);
+    let vals = y.to_vec_f32().unwrap();
+    assert!(vals.iter().all(|v| v.is_finite()));
+    clear_cache().unwrap();
+}
+
+#[test]
+fn test_core_ops_caches_moe_trace_and_gpu_executor() {
+    let _guard = init_test_mlx();
+    ops::random_seed(77).unwrap();
+
+    // 1. MlxGpuExecutor runs tasks cleanly on its dedicated single GPU thread
+    let exec = MlxGpuExecutor::spawn();
+    let sum_val = exec
+        .run(|| {
+            let a = MlxArray::from_slice_f32(&[1.0, 2.0, 3.0, 4.0], &[4])?;
+            let b = a.silu()?.add(&a.gelu()?)?;
+            let s = b.sum_axis(0, false)?;
+            s.item_f32()
+        })
+        .unwrap();
+    assert!(sum_val.is_finite() && sum_val > 0.0);
+
+    // 2. Conv1d / Conv2d / Conv3d / ConvTranspose1d / FFT roundtrip
+    let c1_in = MlxArray::ones(&[1, 8, 4], Dtype::Float32).unwrap();
+    let c1_w = MlxArray::ones(&[6, 3, 4], Dtype::Float32).unwrap();
+    let c1_out = ops::conv1d(&c1_in, &c1_w, 1, 1, 1, 1).unwrap();
+    assert_eq!(c1_out.shape(), vec![1, 8, 6]);
+
+    let c2_in = MlxArray::ones(&[1, 4, 4, 3], Dtype::Float32).unwrap();
+    let c2_w = MlxArray::ones(&[5, 3, 3, 3], Dtype::Float32).unwrap();
+    let c2_out = ops::conv2d(&c2_in, &c2_w, (1, 1), (1, 1), (1, 1), 1).unwrap();
+    assert_eq!(c2_out.shape(), vec![1, 4, 4, 5]);
+
+    let c3_in = MlxArray::ones(&[1, 2, 4, 4, 2], Dtype::Float32).unwrap();
+    let c3_w = MlxArray::ones(&[3, 1, 3, 3, 2], Dtype::Float32).unwrap();
+    let c3_out = ops::conv3d(&c3_in, &c3_w, (1, 1, 1), (0, 1, 1), (1, 1, 1), 1).unwrap();
+    assert_eq!(c3_out.shape(), vec![1, 2, 4, 4, 3]);
+
+    let ct1_in = MlxArray::ones(&[1, 4, 4], Dtype::Float32).unwrap();
+    let ct1_w = MlxArray::ones(&[6, 4, 4], Dtype::Float32).unwrap();
+    let ct1_out = ops::conv_transpose1d(&ct1_in, &ct1_w, 2, 1, 1, 0, 1).unwrap();
+    assert_eq!(ct1_out.shape(), vec![1, 8, 6]);
+
+    let sig = MlxArray::from_slice_f32(&[1.0, 0.0, -1.0, 0.0, 1.0, 0.0, -1.0, 0.0], &[8]).unwrap();
+    let spec = ops::fft_rfft(&sig, 8, -1).unwrap();
+    let recon = ops::fft_irfft(&spec, 8, -1).unwrap();
+    assert!(max_abs_diff(&sig, &recon) < 1e-4);
+
+    // 3. Fast RoPE + SDPA + KvCache & QuantizedKvCache + ArraysCache
+    let q = ops::random_normal(&[1, 4, 3, 64], Dtype::Float32, 0.0, 0.5, None).unwrap();
+    let k = ops::random_normal(&[1, 2, 3, 64], Dtype::Float32, 0.0, 0.5, None).unwrap();
+    let v = ops::random_normal(&[1, 2, 3, 64], Dtype::Float32, 0.0, 0.5, None).unwrap();
+    let q_r = fast::rope(&q, 64, false, Some(10000.0), 1.0, 0, None).unwrap();
+    let k_r = fast::rope(&k, 64, false, Some(10000.0), 1.0, 0, None).unwrap();
+
+    let mut kv = KvCache::with_step(8);
+    let (k_all, v_all) = kv.update_and_fetch(&k_r, &v).unwrap();
+    assert_eq!(kv.offset, 3);
+    let attn = fast::scaled_dot_product_attention(
+        &q_r,
+        &k_all,
+        &v_all,
+        1.0 / 8.0,
+        "causal",
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(attn.shape(), vec![1, 4, 3, 64]);
+
+    let mut kv_snap = kv.deep_copy().unwrap();
+    kv.trim(1);
+    assert_eq!(kv.offset, 2);
+    assert_eq!(kv_snap.offset, 3);
+    kv_snap.reset();
+    assert_eq!(kv_snap.offset, 0);
+
+    let mut qkv = QuantizedKvCache::new(64, 8);
+    let (qk_deq, qv_deq) = qkv.update_and_fetch_dequantized(&k_r, &v).unwrap();
+    assert!(max_abs_diff(&k_r, &qk_deq) < 0.05);
+    assert!(max_abs_diff(&v, &qv_deq) < 0.05);
+
+    let mut ac = ArraysCache::new(2);
+    ac.set(0, MlxArray::ones(&[2, 2], Dtype::Float32).unwrap())
+        .unwrap();
+    let ac_copy = ac.deep_copy().unwrap();
+    assert_eq!(ac_copy.get(0).unwrap().shape(), vec![2, 2]);
+
+    // 4. QuantizedLinear accuracy vs dense Linear
+    let dense = Linear::new(128, 64, true).unwrap();
+    let quant = dense.quantize(64, 8, QuantMode::Affine).unwrap();
+    let x_lin = ops::random_normal(&[2, 5, 128], Dtype::Float32, 0.0, 0.5, None).unwrap();
+    let y_dense = dense.forward(&x_lin).unwrap();
+    let y_quant = quant.forward(&x_lin).unwrap();
+    assert!(max_abs_diff(&y_dense, &y_quant) < 0.05);
+
+    // 5. MoeLayer (quantized SwitchLinear via gather_qmm) + TraceRegistry post-eval hook
+    let num_experts = 8;
+    let top_k = 2;
+    let d_model = 64;
+    let d_inter = 64;
+    let w_gate_dense =
+        ops::random_normal(&[num_experts, d_inter, d_model], Dtype::Float32, 0.0, 0.1, None)
+            .unwrap();
+    let (wg_q, wg_s, wg_b) = ops::quantize(&w_gate_dense, Some(64), Some(8), "affine").unwrap();
+    let sw = SwitchGlu {
+        gate_proj: SwitchLinear::from_quantized(
+            wg_q.clone(),
+            wg_s.clone(),
+            wg_b.clone(),
+            64,
+            8,
+            QuantMode::Affine,
+        ),
+        up_proj: SwitchLinear::from_quantized(
+            wg_q.clone(),
+            wg_s.clone(),
+            wg_b.clone(),
+            64,
+            8,
+            QuantMode::Affine,
+        ),
+        down_proj: SwitchLinear::from_quantized(wg_q, wg_s, wg_b, 64, 8, QuantMode::Affine),
+    };
+    let moe = MoeLayer::from_parts(
+        num_experts,
+        top_k,
+        true,
+        MaybeQuantizedLinear::Dense(Linear::new(d_model, num_experts, false).unwrap()),
+        sw,
+        None,
+        None,
+    );
+
+    // Batch size enough to trigger sorted gather_qmm path (1 * 40 * 2 = 80 >= 64)
+    let x_moe = ops::random_normal(&[1, 40, d_model], Dtype::Float32, 0.0, 0.5, None).unwrap();
+    let moe_out = moe.forward_with_indices(&x_moe).unwrap();
+    eval(&[&moe_out.hidden, &moe_out.topk_indices]).unwrap();
+    assert_eq!(moe_out.hidden.shape(), vec![1, 40, d_model]);
+
+    let spec = ModelGraphSpec {
+        model_id: "test-moe".into(),
+        arch: "qwen4_moe".into(),
+        nodes: vec![GraphNode {
+            id: 0,
+            label: "Layer 0 MoE".into(),
+            stage: "decoder".into(),
+            layer_idx: Some(0),
+            layer_type: "moe".into(),
+            num_experts: Some(num_experts as usize),
+            top_k: Some(top_k as usize),
+        }],
+        edges: vec![],
+    };
+    let trace = TraceRegistry::new(spec);
+
+    // Tracing OFF -> no counts recorded
+    MoeLayer::record_post_eval_experts(&trace, 0, &moe_out.topk_indices).unwrap();
+    let snap_off = trace.snapshot();
+    assert_eq!(snap_off.expert_counts[&0].iter().sum::<u64>(), 0);
+
+    // Tracing ON -> exact 40 * 2 = 80 expert activations recorded
+    trace.set_expert_tracing(true);
+    MoeLayer::record_post_eval_experts(&trace, 0, &moe_out.topk_indices).unwrap();
+    let snap_on = trace.snapshot();
+    assert_eq!(snap_on.expert_counts[&0].iter().sum::<u64>(), 80);
+}

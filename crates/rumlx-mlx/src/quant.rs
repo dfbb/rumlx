@@ -1,0 +1,631 @@
+use std::collections::HashMap;
+use std::fs::{self, File};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use memmap2::Mmap;
+use safetensors::SafeTensors;
+use serde::{Deserialize, Serialize};
+
+use crate::array::{Dtype, MlxArray};
+use crate::error::MlxError;
+use crate::nn::{
+    Embedding, Linear, MaybeQuantizedEmbedding, MaybeQuantizedLinear, QuantizedEmbedding,
+    QuantizedLinear, SwitchLinear,
+};
+
+/// Quantization scheme supported by MLX (`affine`, `mxfp4`, etc.).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum QuantMode {
+    #[default]
+    Affine,
+    Mxfp4,
+}
+
+impl QuantMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Affine => "affine",
+            Self::Mxfp4 => "mxfp4",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self, MlxError> {
+        match s.to_ascii_lowercase().as_str() {
+            "affine" => Ok(Self::Affine),
+            "mxfp4" => Ok(Self::Mxfp4),
+            other => Err(MlxError::InvalidArg(format!(
+                "unsupported quantization mode: {other}"
+            ))),
+        }
+    }
+}
+
+/// Quantization parameters for a single weight matrix or default checkpoint config.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuantConfig {
+    pub bits: i32,
+    pub group_size: i32,
+    pub mode: QuantMode,
+}
+
+impl Default for QuantConfig {
+    fn default() -> Self {
+        Self {
+            bits: 4,
+            group_size: 64,
+            mode: QuantMode::Affine,
+        }
+    }
+}
+
+/// Header metadata for a single tensor inside a `.safetensors` shard.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TensorMeta {
+    pub name: String,
+    pub dtype: Dtype,
+    pub shape: Vec<i32>,
+    pub shard_idx: usize,
+    pub nbytes: usize,
+}
+
+/// Detected runtime representation of a weight module (`<prefix>.weight`, optional
+/// `<prefix>.scales` / `<prefix>.biases` / `<prefix>.bias`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LinearWeightKind {
+    Dense {
+        dtype: Dtype,
+        shape: Vec<i32>,
+        has_bias: bool,
+    },
+    Quantized {
+        bits: i32,
+        group_size: i32,
+        mode: QuantMode,
+        packed_shape: Vec<i32>,
+        scales_shape: Vec<i32>,
+        has_biases: bool,
+        has_linear_bias: bool,
+    },
+}
+
+struct TensorLocation {
+    meta: TensorMeta,
+    byte_start: usize,
+    byte_end: usize,
+}
+
+struct MappedShard {
+    path: PathBuf,
+    mmap: Arc<Mmap>,
+}
+
+/// Zero-copy `memmap2`-backed multi-shard `.safetensors` loader.
+///
+/// Inspects actual per-key `.scales` / `.biases` presence and optional `config.json`
+/// per-module quantization overrides so mixed-precision checkpoints (such as
+/// `cohere-transcribe-2.0-8bit` with BF16 convs + 8-bit affine projections,
+/// `fish-audio-drama-3-4bit` with 4/8-bit layers, and `Qwen4-35B-A3B-oQ6e-mtp`)
+/// are loaded with exact dtypes and quantization parameters.
+pub struct SafetensorsLoader {
+    shards: Vec<MappedShard>,
+    tensors: HashMap<String, TensorLocation>,
+    default_quant: Option<QuantConfig>,
+    per_module_quant: HashMap<String, QuantConfig>,
+}
+
+impl SafetensorsLoader {
+    /// Opens either a single `.safetensors` file or a model directory containing
+    /// one or more `.safetensors` shards (with optional `model.safetensors.index.json`
+    /// and `config.json`).
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, MlxError> {
+        let path = path.as_ref();
+        let (shard_paths, config_dir) = if path.is_file() {
+            let dir = path.parent().map(Path::to_path_buf);
+            (vec![path.to_path_buf()], dir)
+        } else if path.is_dir() {
+            let shards = discover_shard_files(path)?;
+            (shards, Some(path.to_path_buf()))
+        } else {
+            return Err(MlxError::Safetensors(format!(
+                "path does not exist: {}",
+                path.display()
+            )));
+        };
+
+        if shard_paths.is_empty() {
+            return Err(MlxError::Safetensors(format!(
+                "no .safetensors files found at {}",
+                path.display()
+            )));
+        }
+
+        let (default_quant, per_module_quant) = match config_dir {
+            Some(dir) => load_quant_metadata_from_dir(&dir),
+            None => (None, HashMap::new()),
+        };
+
+        let mut shards = Vec::with_capacity(shard_paths.len());
+        let mut tensors = HashMap::new();
+
+        for (shard_idx, shard_path) in shard_paths.into_iter().enumerate() {
+            let file = File::open(&shard_path)?;
+            // SAFETY: File is opened read-only and immutable during model loading.
+            let mmap = unsafe { Mmap::map(&file)? };
+            let (header_len, metadata) = SafeTensors::read_metadata(&mmap).map_err(|e| {
+                MlxError::Safetensors(format!(
+                    "failed to read safetensors header {}: {e}",
+                    shard_path.display()
+                ))
+            })?;
+            let data_base = 8usize.checked_add(header_len).ok_or_else(|| {
+                MlxError::Safetensors(format!(
+                    "safetensors header length overflow in {}",
+                    shard_path.display()
+                ))
+            })?;
+
+            for (name, info) in metadata.tensors() {
+                let dtype = Dtype::from_safetensors(info.dtype)?;
+                let shape: Vec<i32> = info
+                    .shape
+                    .iter()
+                    .map(|&d| {
+                        i32::try_from(d).map_err(|_| {
+                            MlxError::Safetensors(format!(
+                                "tensor '{name}' dimension {d} exceeds i32::MAX"
+                            ))
+                        })
+                    })
+                    .collect::<Result<_, _>>()?;
+                let byte_start = data_base + info.data_offsets.0;
+                let byte_end = data_base + info.data_offsets.1;
+                if byte_end > mmap.len() || byte_start > byte_end {
+                    return Err(MlxError::Safetensors(format!(
+                        "tensor '{name}' offsets [{byte_start}..{byte_end}) out of bounds (file len {})",
+                        mmap.len()
+                    )));
+                }
+                let nbytes = byte_end - byte_start;
+                tensors.insert(
+                    name.clone(),
+                    TensorLocation {
+                        meta: TensorMeta {
+                            name: name.clone(),
+                            dtype,
+                            shape,
+                            shard_idx,
+                            nbytes,
+                        },
+                        byte_start,
+                        byte_end,
+                    },
+                );
+            }
+
+            shards.push(MappedShard {
+                path: shard_path,
+                mmap: Arc::new(mmap),
+            });
+        }
+
+        Ok(Self {
+            shards,
+            tensors,
+            default_quant,
+            per_module_quant,
+        })
+    }
+
+    /// Returns paths of all memory-mapped shard files.
+    pub fn shard_files(&self) -> Vec<&Path> {
+        self.shards.iter().map(|s| s.path.as_path()).collect()
+    }
+
+    /// Returns the number of tensors indexed across all shards.
+    pub fn len(&self) -> usize {
+        self.tensors.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.tensors.is_empty()
+    }
+
+    /// Returns `true` if `key` exists in the checkpoint.
+    pub fn contains(&self, key: &str) -> bool {
+        self.tensors.contains_key(key)
+    }
+
+    /// Iterates over all tensor keys in the checkpoint.
+    pub fn keys(&self) -> impl Iterator<Item = &str> {
+        self.tensors.keys().map(String::as_str)
+    }
+
+    /// Returns metadata for `key` without touching GPU memory.
+    pub fn tensor_meta(&self, key: &str) -> Option<&TensorMeta> {
+        self.tensors.get(key).map(|loc| &loc.meta)
+    }
+
+    /// Returns checkpoint-level default quantization config parsed from `config.json`, if any.
+    pub fn default_quant_config(&self) -> Option<QuantConfig> {
+        self.default_quant
+    }
+
+    /// Returns `true` if `<prefix>.scales` exists (indicating a quantized module).
+    pub fn is_quantized_prefix(&self, prefix: &str) -> bool {
+        self.tensors.contains_key(&format!("{prefix}.scales"))
+    }
+
+    /// Loads a single tensor by exact key into an [`MlxArray`].
+    pub fn load_tensor(&self, key: &str) -> Result<MlxArray, MlxError> {
+        let loc = self.tensors.get(key).ok_or_else(|| {
+            MlxError::Safetensors(format!("tensor key not found: '{key}'"))
+        })?;
+        let shard = &self.shards[loc.meta.shard_idx];
+        let raw_bytes = &shard.mmap[loc.byte_start..loc.byte_end];
+        MlxArray::from_raw_bytes(raw_bytes, &loc.meta.shape, loc.meta.dtype)
+    }
+
+    /// Loads a tensor if present, returning `Ok(None)` when absent.
+    pub fn load_tensor_opt(&self, key: &str) -> Result<Option<MlxArray>, MlxError> {
+        if !self.contains(key) {
+            return Ok(None);
+        }
+        self.load_tensor(key).map(Some)
+    }
+
+    /// Loads all tensors belonging to a single shard index (useful for lazy
+    /// per-shard quantization without materializing the entire checkpoint at once).
+    pub fn load_shard_tensors(&self, shard_idx: usize) -> Result<Vec<(String, MlxArray)>, MlxError> {
+        if shard_idx >= self.shards.len() {
+            return Err(MlxError::InvalidArg(format!(
+                "shard_idx {shard_idx} out of range (num_shards = {})",
+                self.shards.len()
+            )));
+        }
+        let shard = &self.shards[shard_idx];
+        let mut out = Vec::new();
+        for (name, loc) in &self.tensors {
+            if loc.meta.shard_idx == shard_idx {
+                let raw_bytes = &shard.mmap[loc.byte_start..loc.byte_end];
+                let arr = MlxArray::from_raw_bytes(raw_bytes, &loc.meta.shape, loc.meta.dtype)?;
+                out.push((name.clone(), arr));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Inspects `<prefix>.weight` (and optional `<prefix>.scales`, `<prefix>.biases`,
+    /// `<prefix>.bias`) without allocating GPU tensors.
+    pub fn inspect_linear(&self, prefix: &str) -> Result<LinearWeightKind, MlxError> {
+        let w_key = format!("{prefix}.weight");
+        let w_meta = self.tensor_meta(&w_key).ok_or_else(|| {
+            MlxError::Safetensors(format!("missing weight tensor '{w_key}'"))
+        })?;
+        let has_linear_bias = self.contains(&format!("{prefix}.bias"));
+
+        let scales_key = format!("{prefix}.scales");
+        if let Some(s_meta) = self.tensor_meta(&scales_key) {
+            let has_biases = self.contains(&format!("{prefix}.biases"));
+            let qcfg = self.resolve_quant_config(prefix, w_meta, s_meta, has_biases)?;
+            Ok(LinearWeightKind::Quantized {
+                bits: qcfg.bits,
+                group_size: qcfg.group_size,
+                mode: qcfg.mode,
+                packed_shape: w_meta.shape.clone(),
+                scales_shape: s_meta.shape.clone(),
+                has_biases,
+                has_linear_bias,
+            })
+        } else {
+            Ok(LinearWeightKind::Dense {
+                dtype: w_meta.dtype,
+                shape: w_meta.shape.clone(),
+                has_bias: has_linear_bias,
+            })
+        }
+    }
+
+    /// Loads `<prefix>` as either a [`QuantizedLinear`] or a dense [`Linear`]
+    /// based on actual `.scales` presence and per-module quantization metadata.
+    pub fn load_linear(&self, prefix: &str) -> Result<MaybeQuantizedLinear, MlxError> {
+        match self.inspect_linear(prefix)? {
+            LinearWeightKind::Dense { has_bias, .. } => {
+                let weight = self.load_tensor(&format!("{prefix}.weight"))?;
+                let bias = if has_bias {
+                    Some(self.load_tensor(&format!("{prefix}.bias"))?)
+                } else {
+                    None
+                };
+                Ok(MaybeQuantizedLinear::Dense(Linear::from_weights(
+                    weight, bias,
+                )))
+            }
+            LinearWeightKind::Quantized {
+                bits,
+                group_size,
+                mode,
+                has_biases,
+                has_linear_bias,
+                ..
+            } => {
+                let weight = self.load_tensor(&format!("{prefix}.weight"))?;
+                let scales = self.load_tensor(&format!("{prefix}.scales"))?;
+                let biases = if has_biases {
+                    Some(self.load_tensor(&format!("{prefix}.biases"))?)
+                } else {
+                    None
+                };
+                let bias = if has_linear_bias {
+                    Some(self.load_tensor(&format!("{prefix}.bias"))?)
+                } else {
+                    None
+                };
+                Ok(MaybeQuantizedLinear::Quantized(QuantizedLinear::from_parts(
+                    weight, scales, biases, bias, group_size, bits, mode,
+                )))
+            }
+        }
+    }
+
+    /// Loads a stacked MoE expert projection (`[num_experts, out, in]`) as
+    /// either quantized (`gather_qmm`) or dense (`gather_mm`) [`SwitchLinear`].
+    pub fn load_switch_linear(&self, prefix: &str) -> Result<SwitchLinear, MlxError> {
+        match self.inspect_linear(prefix)? {
+            LinearWeightKind::Dense { .. } => {
+                let weight = self.load_tensor(&format!("{prefix}.weight"))?;
+                SwitchLinear::from_dense_weight(weight)
+            }
+            LinearWeightKind::Quantized {
+                bits,
+                group_size,
+                mode,
+                has_biases,
+                ..
+            } => {
+                let weight = self.load_tensor(&format!("{prefix}.weight"))?;
+                let scales = self.load_tensor(&format!("{prefix}.scales"))?;
+                let biases = if has_biases {
+                    Some(self.load_tensor(&format!("{prefix}.biases"))?)
+                } else {
+                    None
+                };
+                Ok(SwitchLinear::from_quantized(
+                    weight, scales, biases, group_size, bits, mode,
+                ))
+            }
+        }
+    }
+
+    /// Loads an embedding table (`<prefix>.weight`, optional `.scales`/`.biases`)
+    /// as [`MaybeQuantizedEmbedding`].
+    pub fn load_embedding(&self, prefix: &str) -> Result<MaybeQuantizedEmbedding, MlxError> {
+        match self.inspect_linear(prefix)? {
+            LinearWeightKind::Dense { .. } => {
+                let weight = self.load_tensor(&format!("{prefix}.weight"))?;
+                Ok(MaybeQuantizedEmbedding::Dense(Embedding::from_weight(weight)))
+            }
+            LinearWeightKind::Quantized {
+                bits,
+                group_size,
+                mode,
+                has_biases,
+                ..
+            } => {
+                let weight = self.load_tensor(&format!("{prefix}.weight"))?;
+                let scales = self.load_tensor(&format!("{prefix}.scales"))?;
+                let biases = if has_biases {
+                    Some(self.load_tensor(&format!("{prefix}.biases"))?)
+                } else {
+                    None
+                };
+                Ok(MaybeQuantizedEmbedding::Quantized(
+                    QuantizedEmbedding::from_parts(weight, scales, biases, group_size, bits, mode),
+                ))
+            }
+        }
+    }
+
+    fn resolve_quant_config(
+        &self,
+        prefix: &str,
+        w_meta: &TensorMeta,
+        s_meta: &TensorMeta,
+        has_biases: bool,
+    ) -> Result<QuantConfig, MlxError> {
+        let elem_bits = (w_meta.dtype.item_size() * 8) as i64;
+        let packed_last = *w_meta.shape.last().ok_or_else(|| {
+            MlxError::Safetensors(format!("quantized weight '{}' has empty shape", w_meta.name))
+        })? as i64;
+        let groups_last = *s_meta.shape.last().ok_or_else(|| {
+            MlxError::Safetensors(format!("quantized scales '{}' has empty shape", s_meta.name))
+        })? as i64;
+
+        if groups_last <= 0 || packed_last <= 0 {
+            return Err(MlxError::Safetensors(format!(
+                "invalid quantized shapes for '{prefix}': weight={:?}, scales={:?}",
+                w_meta.shape, s_meta.shape
+            )));
+        }
+
+        let total_bits = packed_last * elem_bits;
+        if total_bits % groups_last != 0 {
+            return Err(MlxError::Safetensors(format!(
+                "packed bits ({total_bits}) not divisible by num_groups ({groups_last}) for '{prefix}'"
+            )));
+        }
+        let bits_per_group = total_bits / groups_last;
+
+        // 1. Exact per-module override in config.json (or stripped prefix match).
+        let cfg_hint = self
+            .per_module_quant
+            .get(prefix)
+            .copied()
+            .or_else(|| {
+                // Some checkpoints key per-module quant with/without `language_model.`
+                prefix
+                    .strip_prefix("language_model.")
+                    .and_then(|stripped| self.per_module_quant.get(stripped).copied())
+            })
+            .or(self.default_quant);
+
+        if let Some(hint) = cfg_hint {
+            let expected = (hint.group_size as i64) * (hint.bits as i64);
+            if expected == bits_per_group {
+                return Ok(hint);
+            }
+            // Group size matches, infer exact bit width for mixed-precision layer.
+            if hint.group_size > 0 && bits_per_group % (hint.group_size as i64) == 0 {
+                let inferred_bits = (bits_per_group / (hint.group_size as i64)) as i32;
+                if matches!(inferred_bits, 2 | 3 | 4 | 6 | 8) {
+                    return Ok(QuantConfig {
+                        bits: inferred_bits,
+                        group_size: hint.group_size,
+                        mode: hint.mode,
+                    });
+                }
+            }
+        }
+
+        // 2. Heuristic fallback when no config.json metadata exists.
+        let mode = if has_biases {
+            QuantMode::Affine
+        } else {
+            QuantMode::Mxfp4
+        };
+        for gs in [64i64, 32, 128] {
+            if bits_per_group % gs == 0 {
+                let b = (bits_per_group / gs) as i32;
+                if matches!(b, 2 | 3 | 4 | 6 | 8) {
+                    return Ok(QuantConfig {
+                        bits: b,
+                        group_size: gs as i32,
+                        mode,
+                    });
+                }
+            }
+        }
+
+        Err(MlxError::Safetensors(format!(
+            "unable to deduce (bits, group_size) for '{prefix}' with bits_per_group={bits_per_group}"
+        )))
+    }
+}
+
+fn discover_shard_files(dir: &Path) -> Result<Vec<PathBuf>, MlxError> {
+    let index_path = dir.join("model.safetensors.index.json");
+    if index_path.is_file() {
+        let text = fs::read_to_string(&index_path)?;
+        let val: serde_json::Value = serde_json::from_str(&text)?;
+        if let Some(weight_map) = val.get("weight_map").and_then(|v| v.as_object()) {
+            let mut names: Vec<String> = weight_map
+                .values()
+                .filter_map(|v| v.as_str().map(String::from))
+                .collect();
+            names.sort();
+            names.dedup();
+            let paths: Vec<PathBuf> = names.into_iter().map(|n| dir.join(n)).collect();
+            if paths.iter().all(|p| p.is_file()) && !paths.is_empty() {
+                return Ok(paths);
+            }
+        }
+    }
+
+    let mut files = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let p = entry.path();
+        if p.is_file() && p.extension().is_some_and(|ext| ext == "safetensors") {
+            files.push(p);
+        }
+    }
+    files.sort();
+    Ok(files)
+}
+
+fn load_quant_metadata_from_dir(dir: &Path) -> (Option<QuantConfig>, HashMap<String, QuantConfig>) {
+    let cfg_path = dir.join("config.json");
+    let Ok(text) = fs::read_to_string(cfg_path) else {
+        return (None, HashMap::new());
+    };
+    let Ok(root) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return (None, HashMap::new());
+    };
+
+    let mut default_quant = None;
+    let mut per_module = HashMap::new();
+
+    for key in ["quantization", "quantization_config"] {
+        if let Some(obj) = root.get(key).and_then(|v| v.as_object()) {
+            parse_quant_object(obj, &mut default_quant, &mut per_module);
+        }
+    }
+    // Also check nested `text_config.quantization` if top-level is absent.
+    if default_quant.is_none()
+        && let Some(tc) = root.get("text_config").and_then(|v| v.as_object())
+    {
+        for key in ["quantization", "quantization_config"] {
+            if let Some(obj) = tc.get(key).and_then(|v| v.as_object()) {
+                parse_quant_object(obj, &mut default_quant, &mut per_module);
+            }
+        }
+    }
+
+    (default_quant, per_module)
+}
+
+fn parse_quant_object(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    default_quant: &mut Option<QuantConfig>,
+    per_module: &mut HashMap<String, QuantConfig>,
+) {
+    let top_bits = obj.get("bits").and_then(|v| v.as_i64()).map(|v| v as i32);
+    let top_gs = obj
+        .get("group_size")
+        .and_then(|v| v.as_i64())
+        .map(|v| v as i32);
+    let top_mode = obj
+        .get("mode")
+        .and_then(|v| v.as_str())
+        .and_then(|s| QuantMode::parse(s).ok())
+        .unwrap_or(QuantMode::Affine);
+
+    if let (Some(bits), Some(group_size)) = (top_bits, top_gs) {
+        *default_quant = Some(QuantConfig {
+            bits,
+            group_size,
+            mode: top_mode,
+        });
+    }
+
+    for (k, v) in obj {
+        if let Some(sub) = v.as_object() {
+            let bits = sub
+                .get("bits")
+                .and_then(|x| x.as_i64())
+                .map(|x| x as i32)
+                .or(top_bits);
+            let group_size = sub
+                .get("group_size")
+                .and_then(|x| x.as_i64())
+                .map(|x| x as i32)
+                .or(top_gs);
+            let mode = sub
+                .get("mode")
+                .and_then(|x| x.as_str())
+                .and_then(|s| QuantMode::parse(s).ok())
+                .unwrap_or(top_mode);
+            if let (Some(bits), Some(group_size)) = (bits, group_size) {
+                per_module.insert(
+                    k.clone(),
+                    QuantConfig {
+                        bits,
+                        group_size,
+                        mode,
+                    },
+                );
+            }
+        }
+    }
+}

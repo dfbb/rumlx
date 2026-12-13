@@ -1,0 +1,126 @@
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::thread::{self, JoinHandle};
+
+use rumlx_core::{HardwareProfile, read_chip_name, read_total_ram_bytes};
+
+use crate::array::device_recommended_max_working_set_size;
+use crate::error::MlxError;
+use crate::metallib::{init_embedded_mlx_runtime, is_nax_available};
+
+type GpuTask = Box<dyn FnOnce() + Send + 'static>;
+
+/// Dedicated single-thread Metal GPU command executor for MLX workloads.
+///
+/// Serializes MLX graph building, `async_eval`, and command submission onto one
+/// persistent OS thread so async HTTP handlers never contend on Metal streams
+/// or trigger cross-thread MLX graph races.
+pub struct MlxGpuExecutor {
+    tx: Option<Sender<GpuTask>>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl MlxGpuExecutor {
+    /// Spawns a dedicated single-thread GPU executor.
+    ///
+    /// Callers should invoke [`init_embedded_mlx_runtime`] before submitting MLX
+    /// work (or use [`Self::spawn_with_init`]).
+    pub fn spawn() -> Self {
+        let (tx, rx): (Sender<GpuTask>, Receiver<GpuTask>) = mpsc::channel();
+        let handle = thread::Builder::new()
+            .name("rumlx-mlx-gpu".to_string())
+            .spawn(move || {
+                while let Ok(task) = rx.recv() {
+                    task();
+                }
+            })
+            .expect("failed to spawn rumlx-mlx-gpu executor thread");
+        Self {
+            tx: Some(tx),
+            handle: Some(handle),
+        }
+    }
+
+    /// Initializes the embedded MLX runtime and spawns the dedicated GPU executor.
+    pub fn spawn_with_init(
+        memory_cap_bytes: Option<u64>,
+        cache_cap_bytes: Option<u64>,
+    ) -> Result<Self, MlxError> {
+        let exec = Self::spawn();
+        exec.run(move || {
+            init_embedded_mlx_runtime(memory_cap_bytes, cache_cap_bytes)?;
+            Ok(())
+        })?;
+        Ok(exec)
+    }
+
+    /// Executes `f` on the dedicated GPU thread and blocks until it finishes.
+    pub fn run<F, R>(&self, f: F) -> Result<R, MlxError>
+    where
+        F: FnOnce() -> Result<R, MlxError> + Send + 'static,
+        R: Send + 'static,
+    {
+        let tx = self.tx.as_ref().ok_or(MlxError::ExecutorClosed)?;
+        let (res_tx, res_rx) = mpsc::sync_channel::<Result<R, MlxError>>(1);
+        let task: GpuTask = Box::new(move || {
+            let outcome = f();
+            let _ = res_tx.send(outcome);
+        });
+        tx.send(task).map_err(|_| MlxError::ExecutorClosed)?;
+        res_rx.recv().map_err(|_| MlxError::ExecutorClosed)?
+    }
+
+    /// Submits `f` asynchronously on the dedicated GPU thread, returning a
+    /// handle whose [`GpuJob::wait`] collects the result (allowing overlap of
+    /// host work / HTTP streaming with GPU execution).
+    pub fn submit<F, R>(&self, f: F) -> Result<GpuJob<R>, MlxError>
+    where
+        F: FnOnce() -> Result<R, MlxError> + Send + 'static,
+        R: Send + 'static,
+    {
+        let tx = self.tx.as_ref().ok_or(MlxError::ExecutorClosed)?;
+        let (res_tx, res_rx) = mpsc::sync_channel::<Result<R, MlxError>>(1);
+        let task: GpuTask = Box::new(move || {
+            let outcome = f();
+            let _ = res_tx.send(outcome);
+        });
+        tx.send(task).map_err(|_| MlxError::ExecutorClosed)?;
+        Ok(GpuJob { rx: res_rx })
+    }
+}
+
+/// Pending job submitted to [`MlxGpuExecutor::submit`].
+pub struct GpuJob<R> {
+    rx: Receiver<Result<R, MlxError>>,
+}
+
+impl<R> GpuJob<R> {
+    /// Waits for the submitted GPU closure to finish and returns its result.
+    pub fn wait(self) -> Result<R, MlxError> {
+        self.rx.recv().map_err(|_| MlxError::ExecutorClosed)?
+    }
+}
+
+impl Drop for MlxGpuExecutor {
+    fn drop(&mut self) {
+        self.tx.take();
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Probes the host Apple Silicon [`HardwareProfile`] via `rumlx-core` and MLX Metal.
+///
+/// Ensure [`init_embedded_mlx_runtime`] has been called first.
+pub fn probe_hardware_profile() -> Result<HardwareProfile, MlxError> {
+    let chip_name = read_chip_name();
+    let total_ram_bytes = read_total_ram_bytes()?;
+    let metal_wired_limit_bytes = device_recommended_max_working_set_size();
+    let has_metal4_nax = is_nax_available();
+    Ok(HardwareProfile {
+        chip_name,
+        total_ram_bytes,
+        metal_wired_limit_bytes,
+        has_metal4_nax,
+    })
+}

@@ -1,0 +1,208 @@
+use std::sync::OnceLock;
+
+use crate::array::{Dtype, MlxArray};
+use crate::error::MlxError;
+use crate::fast::{MetalKernel, TemplateArg};
+use crate::metallib::metal_is_available;
+use crate::ops;
+
+/// Metal kernel body for the fused GatedDeltaNet delta-rule recurrence step.
+pub const DELTANET_STEP_METAL_SOURCE: &str = include_str!("deltanet_step.metal");
+
+static DELTANET_KERNEL: OnceLock<Result<MetalKernel, String>> = OnceLock::new();
+
+fn get_deltanet_kernel() -> Result<&'static MetalKernel, MlxError> {
+    let entry = DELTANET_KERNEL.get_or_init(|| {
+        MetalKernel::new(
+            "rumlx_gated_delta_step",
+            &["q", "k", "v", "decay", "beta", "state_in", "T_arr"],
+            &["y", "state_out"],
+            DELTANET_STEP_METAL_SOURCE,
+            "",
+            true,
+            false,
+        )
+        .map_err(|e| e.to_string())
+    });
+    entry.as_ref().map_err(|msg| MlxError::CApi(msg.clone()))
+}
+
+/// Runs the fused GatedDeltaNet delta-rule recurrence directly in a single
+/// Metal compute kernel when `Dk >= 32 && Dk % 32 == 0` and Metal is available,
+/// falling back cleanly to exact op-by-op MLX recurrence for tiny test shapes.
+///
+/// Expected shapes:
+/// - `q`, `k`: `[B, T, Hk, Dk]`
+/// - `v`: `[B, T, Hv, Dv]` (`Hv % Hk == 0`)
+/// - `decay`: `[B, T, Hv]` (already `exp(g)` in Float32)
+/// - `beta`: `[B, T, Hv]` (already `sigmoid(b)` in Float32)
+/// - `state`: `[B, Hv, Dv, Dk]` (Float32)
+///
+/// Returns `(y: [B, T, Hv, Dv], new_state: [B, Hv, Dv, Dk])`.
+#[allow(non_snake_case)]
+pub fn fused_gated_delta_step(
+    q: &MlxArray,
+    k: &MlxArray,
+    v: &MlxArray,
+    decay: &MlxArray,
+    beta: &MlxArray,
+    state: &MlxArray,
+) -> Result<(MlxArray, MlxArray), MlxError> {
+    let q_shape = q.shape();
+    let v_shape = v.shape();
+    let s_shape = state.shape();
+    if q_shape.len() != 4 || v_shape.len() != 4 || s_shape.len() != 4 {
+        return Err(MlxError::ShapeMismatch(format!(
+            "fused_gated_delta_step expects 4D q={q_shape:?}, v={v_shape:?}, state={s_shape:?}"
+        )));
+    }
+
+    let (B, T, Hk, Dk) = (q_shape[0], q_shape[1], q_shape[2], q_shape[3]);
+    let (Hv, Dv) = (v_shape[2], v_shape[3]);
+    if Hv % Hk != 0 || s_shape != [B, Hv, Dv, Dk] {
+        return Err(MlxError::ShapeMismatch(format!(
+            "incompatible DeltaNet shapes: q={q_shape:?}, v={v_shape:?}, state={s_shape:?}"
+        )));
+    }
+
+    if Dk >= 32 && Dk % 32 == 0 && metal_is_available() {
+        let kernel = get_deltanet_kernel()?;
+        let in_dtype = q.dtype();
+        let st_dtype = state.dtype();
+        let k_cast = k.astype(in_dtype)?;
+        let v_cast = v.astype(in_dtype)?;
+        let decay_f32 = decay.astype(Dtype::Float32)?;
+        let beta_f32 = beta.astype(Dtype::Float32)?;
+        let t_arr = MlxArray::from_slice_i32(&[T], &[1])?;
+
+        let tg_y = Dv.clamp(1, 4);
+        let out_y_shape = [B, T, Hv, Dv];
+        let out_s_shape = [B, Hv, Dv, Dk];
+        let outputs = kernel.apply(
+            &[&q.contiguous()?, &k_cast.contiguous()?, &v_cast.contiguous()?, &decay_f32.contiguous()?, &beta_f32.contiguous()?, &state.contiguous()?, &t_arr],
+            &[&out_y_shape, &out_s_shape],
+            &[in_dtype, st_dtype],
+            (32, Dv, B * Hv),
+            (32, tg_y, 1),
+            &[
+                ("InT", TemplateArg::Dtype(in_dtype)),
+                ("StT", TemplateArg::Dtype(st_dtype)),
+                ("Dk", TemplateArg::Int(Dk)),
+                ("Dv", TemplateArg::Int(Dv)),
+                ("Hk", TemplateArg::Int(Hk)),
+                ("Hv", TemplateArg::Int(Hv)),
+            ],
+            None,
+            false,
+        )?;
+        let mut iter = outputs.into_iter();
+        let y = iter.next().unwrap();
+        let new_state = iter.next().unwrap();
+        Ok((y, new_state))
+    } else {
+        gated_delta_recurrence_ops(q, k, v, decay, beta, state, false)
+            .map(|(y, st, _)| (y, st))
+    }
+}
+
+/// Op-by-op delta-rule recurrence in Float32, optionally capturing every
+/// intermediate step state `[B, Hv, Dv, Dk]` for exact MTP speculative rollback.
+///
+/// Shapes match [`fused_gated_delta_step`]:
+/// - `q`, `k`: `[B, T, Hk, Dk]`
+/// - `v`: `[B, T, Hv, Dv]`
+/// - `decay`: `[B, T, Hv]` (already `exp(g)`)
+/// - `beta`: `[B, T, Hv]` (already `sigmoid(b)`)
+/// - `state`: `[B, Hv, Dv, Dk]` (Float32)
+#[allow(non_snake_case)]
+pub fn gated_delta_recurrence_ops(
+    q: &MlxArray,
+    k: &MlxArray,
+    v: &MlxArray,
+    decay: &MlxArray,
+    beta: &MlxArray,
+    state: &MlxArray,
+    capture_step_states: bool,
+) -> Result<(MlxArray, MlxArray, Vec<MlxArray>), MlxError> {
+    let q_shape = q.shape();
+    let v_shape = v.shape();
+    let (B, T, Hk, Dk) = (q_shape[0], q_shape[1], q_shape[2], q_shape[3]);
+    let (Hv, Dv) = (v_shape[2], v_shape[3]);
+    let out_dtype = q.dtype();
+
+    let ratio = Hv / Hk;
+    let q_exp = repeat_interleave_heads(&q.astype(Dtype::Float32)?, ratio)?;
+    let k_exp = repeat_interleave_heads(&k.astype(Dtype::Float32)?, ratio)?;
+    let v_f32 = v.astype(Dtype::Float32)?;
+    let decay_f32 = decay.astype(Dtype::Float32)?;
+    let beta_f32 = beta.astype(Dtype::Float32)?;
+
+    // Layout [B, Hv, T, ...] for exact FP32 delta-rule scan: state is [B, Hv, Dv, Dk].
+    let q_row_all = q_exp.transpose_axes(&[0, 2, 1, 3])?.reshape(&[B, Hv, T, 1, Dk])?;
+    let k_row_all = k_exp.transpose_axes(&[0, 2, 1, 3])?.reshape(&[B, Hv, T, 1, Dk])?;
+    let v_col_all = v_f32.transpose_axes(&[0, 2, 1, 3])?.reshape(&[B, Hv, T, Dv, 1])?;
+    let decay_all = decay_f32.transpose_axes(&[0, 2, 1])?.reshape(&[B, Hv, T, 1, 1])?;
+    let beta_all = beta_f32.transpose_axes(&[0, 2, 1])?.reshape(&[B, Hv, T, 1, 1])?;
+
+    let mut cur_state = state.astype(Dtype::Float32)?;
+    let mut ys = Vec::with_capacity(T as usize);
+    let mut step_states = if capture_step_states {
+        Vec::with_capacity(T as usize)
+    } else {
+        Vec::new()
+    };
+
+    const EVAL_INTERVAL: i32 = 8;
+
+    for t in 0..T {
+        let dec_t = decay_all.slice_axis(2, t, t + 1)?.squeeze_axis(2)?; // [B, Hv, 1, 1]
+        let k_row = k_row_all.slice_axis(2, t, t + 1)?.squeeze_axis(2)?; // [B, Hv, 1, Dk]
+        let v_t = v_col_all.slice_axis(2, t, t + 1)?.squeeze_axis(2)?; // [B, Hv, Dv, 1]
+        let beta_t = beta_all.slice_axis(2, t, t + 1)?.squeeze_axis(2)?; // [B, Hv, 1, 1]
+        let q_row = q_row_all.slice_axis(2, t, t + 1)?.squeeze_axis(2)?; // [B, Hv, 1, Dk]
+
+        cur_state = cur_state.mul(&dec_t)?;
+        let kv_mem = cur_state.mul(&k_row)?.sum_axis(-1, true)?; // [B, Hv, Dv, 1]
+        let delta = v_t.sub(&kv_mem)?.mul(&beta_t)?; // [B, Hv, Dv, 1]
+        cur_state = cur_state.add(&delta.mul(&k_row)?)?; // [B, Hv, Dv, Dk]
+        ys.push(cur_state.mul(&q_row)?.sum_axis(-1, true)?); // [B, Hv, Dv, 1]
+
+        if capture_step_states {
+            step_states.push(cur_state.clone());
+        }
+
+        if T > EVAL_INTERVAL && (t + 1) % EVAL_INTERVAL == 0 {
+            crate::array::async_eval(&[&cur_state])?;
+        }
+    }
+
+    let y_refs: Vec<&MlxArray> = ys.iter().collect();
+    let y = ops::stack(&y_refs, 2)?
+        .reshape(&[B, Hv, T, Dv])?
+        .transpose_axes(&[0, 2, 1, 3])?
+        .astype(out_dtype)?;
+
+    Ok((y, cur_state, step_states))
+}
+
+/// Expands `[..., Hk, D]` -> `[..., Hk * ratio, D]` via repeat-interleave.
+pub(crate) fn repeat_interleave_heads(x: &MlxArray, ratio: i32) -> Result<MlxArray, MlxError> {
+    if ratio == 1 {
+        return Ok(x.clone());
+    }
+    let shape = x.shape();
+    let ndim = shape.len();
+    let heads = shape[ndim - 2];
+
+    let mut expanded = shape.clone();
+    expanded.insert(ndim - 1, 1);
+    let x = x.reshape(&expanded)?;
+
+    let mut bcast = expanded;
+    bcast[ndim - 1] = ratio;
+    let x = ops::broadcast_to(&x, &bcast)?;
+
+    let mut final_shape = shape;
+    final_shape[ndim - 2] = heads * ratio;
+    x.reshape(&final_shape)
+}

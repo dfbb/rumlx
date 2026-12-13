@@ -6,6 +6,21 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+mlx-sys.workspace = true
+rumlx-core.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+sha2.workspace = true
+hex.workspace = true
+safetensors.workspace = true
+memmap2.workspace = true
+half.workspace = true
+bytemuck.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
 
 [lints]
 workspace = true
