@@ -21,8 +21,8 @@ pub use gguf_meta::{
 pub use memory::{
     ActiveAllocation, AdmissionError, GIB, HardwareProfile, MIB, MachVmStats, MemoryBudget,
     MemorySnapshot, check_admission, compute_effective_available_bytes, metal_wired_cap_bytes,
-    read_chip_name, read_mach_vm_stats, read_memory_snapshot, read_process_rss_bytes,
-    read_total_ram_bytes, safety_margin_bytes,
+    read_chip_name, read_mach_vm_stats, read_memory_snapshot, read_process_peak_footprint_bytes,
+    read_process_rss_bytes, read_total_ram_bytes, safety_margin_bytes,
 };
 pub use model_kind::{ArchitectureId, CoreError, ModelCapabilities, ModelKind};
 pub use trace::{GraphEdge, GraphNode, ModelGraphSpec, TraceRegistry, TraceSnapshot};

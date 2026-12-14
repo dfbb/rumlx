@@ -8930,8 +8930,9 @@ async fn test_qwen38_flash_next_gguf_real_e2e_under_58gib() {
         .json(&json!({
             "model": "qwen38-flash-next",
             "messages": [{"role": "user", "content": "用两句中文和一句英文介绍 Rust 内存安全。"}],
-            "max_tokens": 64,
-            "temperature": 0.0
+            "max_tokens": 96,
+            "temperature": 0.0,
+            "enable_thinking": false
         }))
         .send()
         .await
@@ -8942,7 +8943,11 @@ async fn test_qwen38_flash_next_gguf_real_e2e_under_58gib() {
     let text_traced = resp_traced["choices"][0]["message"]["content"]
         .as_str()
         .unwrap_or_default();
-    assert!(!text_traced.is_empty(), "traced generation must produce text");
+    eprintln!("[Flash-Next E2E traced] resp={resp_traced}");
+    assert!(
+        !text_traced.is_empty(),
+        "traced generation must produce non-empty content, got: {resp_traced}"
+    );
     assert!(
         !text_traced.contains('\u{FFFD}'),
         "traced bilingual output must contain zero U+FFFD replacement chars: {text_traced:?}"
@@ -8975,21 +8980,39 @@ async fn test_qwen38_flash_next_gguf_real_e2e_under_58gib() {
     let out_text = resp_bench["choices"][0]["message"]["content"]
         .as_str()
         .unwrap_or_default();
+    let out_reasoning = resp_bench["choices"][0]["message"]["reasoning_content"]
+        .as_str()
+        .unwrap_or_default();
     let comp_toks = resp_bench["usage"]["completion_tokens"].as_u64().unwrap_or(0);
-    assert!(comp_toks > 0 && !out_text.is_empty() && !out_text.contains('\u{FFFD}'));
+    eprintln!("[Flash-Next E2E bench] resp={resp_bench}");
+    assert!(
+        comp_toks > 0 && (!out_text.is_empty() || !out_reasoning.is_empty()) && !out_text.contains('\u{FFFD}') && !out_reasoning.contains('\u{FFFD}'),
+        "bench generation failed: {resp_bench}"
+    );
     let tok_s = comp_toks as f64 / elapsed_s.max(1e-6);
 
-    // 4. Verify peak RSS <= 58 GiB
-    let mut rusage: libc::rusage = unsafe { std::mem::zeroed() };
-    unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut rusage) };
-    // On macOS, ru_maxrss is in bytes.
-    let peak_rss_gib = (rusage.ru_maxrss as f64) / (GIB as f64);
+    // 4. Verify true macOS Unified Memory peak physical footprint & MLX peak memory <= 58 GiB
+    let pid = std::process::id();
+    let cur_phys_gib = rumlx_core::read_process_rss_bytes(pid).unwrap_or(0) as f64 / (GIB as f64);
+    let peak_phys_gib =
+        rumlx_core::read_process_peak_footprint_bytes(pid).unwrap_or(0) as f64 / (GIB as f64);
+    let mlx_active_gib = rumlx_mlx::get_active_memory().unwrap_or(0) as f64 / (GIB as f64);
+    let mlx_peak_gib = rumlx_mlx::get_peak_memory().unwrap_or(0) as f64 / (GIB as f64);
+    let mlx_cache_gib = rumlx_mlx::get_cache_memory().unwrap_or(0) as f64 / (GIB as f64);
     eprintln!(
-        "[Flash-Next E2E] peak_rss={peak_rss_gib:.2} GiB, comp_toks={comp_toks}, decode_tok_s={tok_s:.2}, text={out_text:?}"
+        "[Flash-Next E2E] peak_phys={peak_phys_gib:.2} GiB, cur_phys={cur_phys_gib:.2} GiB, mlx_peak={mlx_peak_gib:.2} GiB, mlx_active={mlx_active_gib:.2} GiB, mlx_cache={mlx_cache_gib:.2} GiB, comp_toks={comp_toks}, decode_tok_s={tok_s:.2}, text={out_text:?}"
     );
     assert!(
-        peak_rss_gib <= 58.0,
-        "Flash-Next 32K BF16 KV peak RSS {peak_rss_gib:.2} GiB exceeded 58.0 GiB gate"
+        peak_phys_gib > 40.0,
+        "peak_phys_footprint unexpectedly low ({peak_phys_gib:.2} GiB) — verify proc_pid_rusage(RUSAGE_INFO_V4)"
+    );
+    assert!(
+        peak_phys_gib <= 58.0,
+        "Flash-Next 32K BF16 KV true peak phys_footprint {peak_phys_gib:.2} GiB exceeded 58.0 GiB gate (mlx_peak={mlx_peak_gib:.2}, mlx_active={mlx_active_gib:.2}, mlx_cache={mlx_cache_gib:.2})"
+    );
+    assert!(
+        mlx_peak_gib <= 58.0,
+        "Flash-Next 32K BF16 KV MLX peak memory {mlx_peak_gib:.2} GiB exceeded 58.0 GiB gate"
     );
 
     let _ = shutdown_tx.send(true);

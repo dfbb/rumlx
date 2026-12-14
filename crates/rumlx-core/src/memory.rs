@@ -492,6 +492,34 @@ mod platform {
             None
         }
     }
+
+    /// Reads a process's lifetime peak physical memory footprint
+    /// (`ri_lifetime_max_phys_footprint`, falling back to `ri_phys_footprint`)
+    /// via `proc_pid_rusage(RUSAGE_INFO_V4)`. On Apple Silicon this includes
+    /// Metal GPU / IOAccelerator unified memory buffers, unlike POSIX `ru_maxrss`.
+    pub fn read_process_peak_footprint_bytes(pid: u32) -> Option<u64> {
+        let pid_i32 = i32::try_from(pid).ok()?;
+        let mut info: RusageInfoV4 = unsafe { zeroed() };
+        let rc = unsafe {
+            proc_pid_rusage(
+                pid_i32,
+                RUSAGE_INFO_V4,
+                (&mut info as *mut RusageInfoV4).cast::<c_void>(),
+            )
+        };
+        if rc != 0 {
+            return None;
+        }
+        if info.ri_lifetime_max_phys_footprint > 0 {
+            Some(info.ri_lifetime_max_phys_footprint)
+        } else if info.ri_phys_footprint > 0 {
+            Some(info.ri_phys_footprint)
+        } else if info.ri_resident_size > 0 {
+            Some(info.ri_resident_size)
+        } else {
+            None
+        }
+    }
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -524,11 +552,15 @@ mod platform {
     pub fn read_process_rss_bytes(_pid: u32) -> Option<u64> {
         None
     }
+
+    pub fn read_process_peak_footprint_bytes(_pid: u32) -> Option<u64> {
+        None
+    }
 }
 
 pub use platform::{
-    read_chip_name, read_mach_vm_stats, read_memory_snapshot, read_process_rss_bytes,
-    read_total_ram_bytes,
+    read_chip_name, read_mach_vm_stats, read_memory_snapshot, read_process_peak_footprint_bytes,
+    read_process_rss_bytes, read_total_ram_bytes,
 };
 
 #[cfg(all(test, target_os = "macos"))]
