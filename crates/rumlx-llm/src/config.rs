@@ -1047,6 +1047,77 @@ fn inspect_safetensors_breakdown(
         }
     }
 
+    // Collect optional external DeepSeek-V4.1 `omlx_deepseek_v41.engram_tables` shards and keys
+    // so both `validate_deepseek_v41_flash_path` and `LlmFactory::resolve_with_breakdown` account
+    // for external Engram tables identically to indexed `.engram.embed.` tensors.
+    let mut manifest_engram_keys: std::collections::HashMap<(String, String), String> =
+        std::collections::HashMap::new();
+    let cfg_path = model_dir.join("config.json");
+    if cfg_path.is_file()
+        && let Ok(cfg_raw) = fs::read_to_string(&cfg_path)
+        && let Ok(cfg_val) = serde_json::from_str::<Value>(&cfg_raw)
+        && let Some(tables) = cfg_val
+            .get("omlx_deepseek_v41")
+            .and_then(|o| o.get("engram_tables"))
+            .and_then(Value::as_object)
+    {
+        for (module, spec_val) in tables {
+            let Some(spec) = spec_val.as_object() else {
+                continue;
+            };
+            let norm_mod = module
+                .strip_prefix("language_model.")
+                .or_else(|| module.strip_prefix("model."))
+                .unwrap_or(module)
+                .strip_suffix(".engram.embed")
+                .unwrap_or(module)
+                .to_string();
+            let wf = spec.get("weight_file").and_then(Value::as_str);
+            let sf = spec
+                .get("scale_file")
+                .or_else(|| spec.get("scales_file"))
+                .and_then(Value::as_str)
+                .or(wf);
+            let bf = spec
+                .get("bias_file")
+                .or_else(|| spec.get("biases_file"))
+                .and_then(Value::as_str)
+                .or(sf);
+            let gf = spec
+                .get("global_scale_file")
+                .and_then(Value::as_str)
+                .or(sf);
+            let pairs = [
+                (wf, spec.get("weight_key").and_then(Value::as_str)),
+                (
+                    sf,
+                    spec.get("scale_key")
+                        .or_else(|| spec.get("scales_key"))
+                        .and_then(Value::as_str),
+                ),
+                (
+                    bf,
+                    spec.get("bias_key")
+                        .or_else(|| spec.get("biases_key"))
+                        .and_then(Value::as_str),
+                ),
+                (gf, spec.get("global_scale_key").and_then(Value::as_str)),
+            ];
+            for (file_opt, key_opt) in pairs {
+                if let (Some(fname), Some(kname)) = (file_opt, key_opt) {
+                    let p = model_dir.join(fname);
+                    if p.is_file() && !shard_paths.contains(&p) {
+                        shard_paths.push(p);
+                    }
+                    manifest_engram_keys.insert(
+                        (fname.to_string(), kname.to_string()),
+                        norm_mod.clone(),
+                    );
+                }
+            }
+        }
+    }
+
     if shard_paths.is_empty() {
         return None;
     }
@@ -1066,17 +1137,23 @@ fn inspect_safetensors_breakdown(
     let mut engram_layer_prefixes: HashSet<String> = HashSet::new();
 
     for shard_path in shard_paths {
-        let is_mtp_shard = shard_path
+        let shard_fname = shard_path
             .file_name()
             .and_then(|s| s.to_str())
-            .is_some_and(|n| n.eq_ignore_ascii_case("mtp.safetensors"));
+            .unwrap_or("")
+            .to_string();
+        let is_mtp_shard = shard_fname.eq_ignore_ascii_case("mtp.safetensors");
         let file = File::open(&shard_path).ok()?;
         // SAFETY: Read-only header inspection of immutable safetensors shard.
         let mmap = unsafe { Mmap::map(&file).ok()? };
         let (_, meta) = SafeTensors::read_metadata(&mmap).ok()?;
         for (key, info) in meta.tensors() {
             let nb = info.data_offsets.1.saturating_sub(info.data_offsets.0) as u64;
-            if is_mtp_shard
+            if let Some(mod_id) = manifest_engram_keys.get(&(shard_fname.clone(), key.clone())) {
+                out.has_required_engram = true;
+                out.ple_shards_bytes = out.ple_shards_bytes.saturating_add(nb);
+                engram_layer_prefixes.insert(mod_id.clone());
+            } else if is_mtp_shard
                 || key.starts_with("mtp.")
                 || key.starts_with("language_model.mtp.")
                 || key.starts_with("model.mtp.")
@@ -1102,7 +1179,11 @@ fn inspect_safetensors_breakdown(
                 out.has_required_engram = true;
                 if let Some((layer_pfx, _)) = key.split_once(".engram.embed.") {
                     out.ple_shards_bytes = out.ple_shards_bytes.saturating_add(nb);
-                    engram_layer_prefixes.insert(layer_pfx.to_string());
+                    let norm_pfx = layer_pfx
+                        .strip_prefix("language_model.")
+                        .or_else(|| layer_pfx.strip_prefix("model."))
+                        .unwrap_or(layer_pfx);
+                    engram_layer_prefixes.insert(norm_pfx.to_string());
                 } else if key.contains(".engram.embed.") {
                     out.ple_shards_bytes = out.ple_shards_bytes.saturating_add(nb);
                 } else {

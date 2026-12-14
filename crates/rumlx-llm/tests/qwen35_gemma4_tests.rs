@@ -2001,7 +2001,13 @@ fn test_gemma4_donor_vs_non_donor_moe_fusion_and_stateless_assistant_logical_rin
         })
         .expect("gemma4 assistant state");
     moe_model
-        .observe_speculative_taps(&verify_out.hidden_taps, &[12, 13, 21, 22], 2, asst_state.as_mut())
+        .observe_speculative_taps_with_cache(
+            &verify_out.hidden_taps,
+            &[12, 13, 21, 22],
+            2,
+            moe_cache_spec.as_ref(),
+            asst_state.as_mut(),
+        )
         .unwrap();
     let g4_drafts = moe_model
         .propose_speculative_drafts(14, 3, None, &GpuSamplingConfig::default(), &[], asst_state.as_mut())
@@ -2054,7 +2060,14 @@ fn test_gemma4_donor_vs_non_donor_moe_fusion_and_stateless_assistant_logical_rin
         )
         .expect("encode gemma4 prompt");
     assert!(!g4_ids.is_empty());
+    assert_eq!(g4_ids[0], g4_tok.token_to_id("<bos>").unwrap_or(2));
     assert!(!g4_in_think, "Gemma 4 must not enter Qwen4 Thinking deadlock by default");
+    let ch_open = g4_tok.token_to_id("<|channel>").unwrap();
+    let ch_close = g4_tok.token_to_id("<channel|>").unwrap();
+    assert!(
+        g4_ids.contains(&ch_open) && g4_ids.last().copied() == Some(ch_close),
+        "non-thinking Gemma 4 prompt must end with empty `<|channel>thought\\n<channel|>` suppression block"
+    );
     let mut g4_parser = g4_adapter.build_response_parser(g4_in_think, Vec::new());
     let gd1 = g4_parser.push("<|channel>thought\nstep 1<channel|>The answer is 42<turn|>");
     let gd2 = g4_parser.finish();

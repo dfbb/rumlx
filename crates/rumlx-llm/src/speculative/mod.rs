@@ -52,3 +52,93 @@ pub use lightning_mtp::{
     LightningMtpCoordinator, LightningMtpVerifyOutput, LightningMtpVerifyRequest,
     commit_accepted_path, max_speculative_batch_size,
 };
+
+/// Builds the per-step GPU penalty history (`base_history ∪ prior_drafts`) when any
+/// repetition/presence/frequency penalty is active, returning `None` otherwise.
+pub fn build_draft_step_history(
+    history_gpu: Option<&rumlx_mlx::MlxArray>,
+    prior_drafts: &[rumlx_mlx::MlxArray],
+    sampling: &rumlx_mlx::kernels::GpuSamplingConfig,
+) -> Result<Option<rumlx_mlx::MlxArray>, rumlx_mlx::MlxError> {
+    let has_penalties = (sampling.repetition_penalty - 1.0).abs() >= 1e-6
+        || sampling.presence_penalty.abs() >= 1e-7
+        || sampling.frequency_penalty.abs() >= 1e-7;
+    if !has_penalties {
+        return Ok(None);
+    }
+    let mut parts: Vec<rumlx_mlx::MlxArray> = Vec::with_capacity(prior_drafts.len() + 1);
+    if let Some(h) = history_gpu
+        && h.size() > 0
+    {
+        parts.push(
+            h.reshape(&[h.size() as i32])?
+                .astype(rumlx_mlx::Dtype::Int32)?,
+        );
+    }
+    for t in prior_drafts {
+        parts.push(t.reshape(&[1])?.astype(rumlx_mlx::Dtype::Int32)?);
+    }
+    if parts.is_empty() {
+        Ok(None)
+    } else if parts.len() == 1 {
+        Ok(parts.pop())
+    } else {
+        let refs: Vec<&rumlx_mlx::MlxArray> = parts.iter().collect();
+        Ok(Some(rumlx_mlx::ops::concatenate(&refs, 0)?))
+    }
+}
+
+/// Samples a single speculative draft step, normalizing single-step logits to `[1, V]` before
+/// invoking `gpu_sample_with_density`:
+/// - Returns `GenericDraftDensity::Greedy` strictly when `sampling.temperature <= 0.0`.
+/// - Otherwise returns `GenericDraftDensity::TopK` (`[1, K]`) or `GenericDraftDensity::Full`
+///   (`res.full_log_density`, `[1, V]`) containing full penalties, top-p/min-p/top-k truncation,
+///   and temperature-scaled log-softmax normalization.
+pub fn sample_generic_draft_step(
+    logits: &rumlx_mlx::MlxArray,
+    step_hist: Option<&rumlx_mlx::MlxArray>,
+    sampling: &rumlx_mlx::kernels::GpuSamplingConfig,
+    rng_key: Option<&rumlx_mlx::MlxArray>,
+) -> Result<(rumlx_mlx::MlxArray, crate::traits::GenericDraftDensity), rumlx_mlx::MlxError> {
+    let shape = logits.shape();
+    let vocab = *shape.last().ok_or_else(|| {
+        rumlx_mlx::MlxError::ShapeMismatch(
+            "sample_generic_draft_step requires non-empty logits".into(),
+        )
+    })?;
+    let logits_1v = if shape.len() == 2 && shape[0] == 1 {
+        logits.clone()
+    } else if shape.len() == 3 && shape[0] == 1 && shape[1] > 1 {
+        logits
+            .slice_axis(1, shape[1] - 1, shape[1])?
+            .reshape(&[1, vocab])?
+    } else {
+        logits.reshape(&[1, vocab])?
+    };
+
+    if sampling.temperature <= 0.0 {
+        let tok = rumlx_mlx::kernels::gpu_sample(&logits_1v, step_hist, sampling, None)?
+            .reshape(&[1])?
+            .astype(rumlx_mlx::Dtype::UInt32)?;
+        return Ok((tok, crate::traits::GenericDraftDensity::Greedy));
+    }
+
+    let res = rumlx_mlx::kernels::gpu_sample_with_density(&logits_1v, step_hist, sampling, rng_key)?;
+    let tok = res.tokens.reshape(&[1])?.astype(rumlx_mlx::Dtype::UInt32)?;
+    let dens = if let (Some(ids), Some(ld)) = (res.topk_ids, res.topk_log_density) {
+        crate::traits::GenericDraftDensity::TopK {
+            ids,
+            log_density: ld,
+        }
+    } else if let Some(full_ld) = res.full_log_density {
+        crate::traits::GenericDraftDensity::Full {
+            log_density: full_ld,
+        }
+    } else {
+        return Err(rumlx_mlx::MlxError::InvalidArg(
+            "gpu_sample_with_density returned neither topk nor full_log_density for temperature > 0.0"
+                .into(),
+        ));
+    };
+    Ok((tok, dens))
+}

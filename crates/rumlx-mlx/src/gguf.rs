@@ -1082,6 +1082,86 @@ impl GgufArchive {
         })
     }
 
+    /// Streams a contiguous row slice `[row_start .. row_start + row_count)` of a 2D tensor
+    /// (`[K, N_total]` in GGUF, e.g. `llama.cpp` fused `attn_qkv_gate.weight`) through
+    /// `F_NOCACHE` <= 32 MiB staging with optional `tiled -> grouped` V-head permutation
+    /// directly into an `MDGG0001` [`GgufLinear`].
+    pub fn load_mdgg_linear_row_range_permuted(
+        &self,
+        name: &str,
+        row_start: usize,
+        row_count: usize,
+        order: Option<GgufTiledVHeadRowOrder>,
+    ) -> Result<GgufLinear, MlxError> {
+        let info = self.require_tensor(name)?;
+        if info.dims.len() != 2 {
+            return Err(MlxError::ShapeMismatch(format!(
+                "load_mdgg_linear_row_range_permuted expects 2-D tensor `[K, N]`, got `{name}` dims={:?}",
+                info.dims
+            )));
+        }
+        let k = info.dims[0] as usize;
+        let n_total = info.dims[1] as usize;
+        if row_count == 0
+            || !row_count.is_multiple_of(QUANT_TILE_ROWS)
+            || row_start.checked_add(row_count).is_none_or(|end| end > n_total)
+        {
+            return Err(MlxError::ShapeMismatch(format!(
+                "load_mdgg_linear_row_range_permuted invalid slice [{row_start}..+{row_count}) for `{name}` N={n_total}"
+            )));
+        }
+        if let Some(ord) = order {
+            ord.validate(row_count)?;
+        }
+        let fmt = GgufQuantFormat::from_ggml_type(info.ggml_type, k)?;
+        let src_row_bytes = info.ggml_type.row_bytes(k as u64)?;
+        let slice_offset = info
+            .file_offset
+            .checked_add((row_start as u64).checked_mul(src_row_bytes).ok_or_else(|| {
+                MlxError::InvalidArg("GGUF row-range byte offset overflow".into())
+            })?)
+            .ok_or_else(|| MlxError::InvalidArg("GGUF row-range file offset overflow".into()))?;
+        let companion_scales = self.read_companion_scales(name, 1)?;
+        let nvfp4_scales = if info.ggml_type == GgmlType::NVFP4 {
+            companion_scales.as_deref().map(|s| (s, row_count))
+        } else {
+            None
+        };
+        let file = &self.shard_files[info.shard_index];
+        let (p0, p1, meta, _stats) = match order {
+            Some(ord) => repack_file_rows_to_mdgg_permuted(
+                file,
+                slice_offset,
+                info.ggml_type,
+                fmt,
+                k,
+                row_count,
+                self.max_staging_bytes,
+                ord,
+                nvfp4_scales,
+            )?,
+            None => repack_file_rows_to_mdgg(
+                file,
+                slice_offset,
+                info.ggml_type,
+                fmt,
+                k,
+                row_count,
+                self.max_staging_bytes,
+                nvfp4_scales,
+            )?,
+        };
+        Ok(GgufLinear {
+            plane0: p0,
+            plane1: p1,
+            meta,
+            fmt,
+            in_features: k,
+            out_features: row_count,
+            bias: None,
+        })
+    }
+
     /// Streams a 3D MoE expert stack (`[K, N, E]` in GGUF -> logical `[E, N, K]`)
     /// through `F_NOCACHE` <= 32 MiB staging and GPU `gguf_repack.metal`.
     ///

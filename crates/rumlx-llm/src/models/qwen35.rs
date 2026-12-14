@@ -28,7 +28,7 @@ use rumlx_core::{
     ArchitectureId, CoreError, GraphEdge, GraphNode, ModelGraphSpec, TraceRegistry,
 };
 use rumlx_mlx::kernels::{
-    GpuSamplingConfig, GpuSampleResult, gpu_sample_with_density,
+    GpuSamplingConfig,
 };
 use rumlx_mlx::metallib::has_nax_jit_consecutive;
 use rumlx_mlx::nn::{
@@ -38,7 +38,8 @@ use rumlx_mlx::nn::{
 };
 use rumlx_mlx::{
     Dtype, GgufArchive, GgufEmbedding, GgufQuantFormat, GgufTensorClass, GgufTiledVHeadRowOrder,
-    MlxArray, MlxError, QuantMode, SafetensorsLoader, TrellisActivation, eval, fast, ops,
+    LinearWeightKind, MlxArray, MlxError, QuantMode, SafetensorsLoader, TrellisActivation, eval,
+    fast, ops,
 };
 use serde_json::Value;
 
@@ -48,7 +49,7 @@ use crate::tokenizer::{
     QWEN35_DEFAULT_ENDOFTEXT_ID, QWEN35_DEFAULT_IM_END_ID, Qwen35ChatAdapter,
 };
 use crate::traits::{
-    GenericDraftDensity, GenericDraftOutput, HiddenTap, HiddenTapKind, LlmCache, LlmForwardOutput,
+    GenericDraftOutput, HiddenTap, HiddenTapKind, LlmCache, LlmForwardOutput,
     LlmModel, LlmModelInfo, ModelChatAdapter, SpeculativeCapability, SpeculativeDraftState,
 };
 
@@ -1869,7 +1870,12 @@ pub struct Qwen35Model {
 }
 
 fn detect_qwen35_model_prefix(loader: &SafetensorsLoader) -> &'static str {
-    for cand in ["language_model.model", "model.language_model", "model"] {
+    for cand in [
+        "language_model.model",
+        "model.language_model",
+        "language_model",
+        "model",
+    ] {
         let probe = format!("{cand}.embed_tokens.weight");
         if loader.contains(&probe) || loader.has_trellis(&format!("{cand}.embed_tokens")) {
             return cand;
@@ -2133,23 +2139,79 @@ fn load_qwen35_switch_glu_safetensors(
         return Ok(sglu);
     }
 
-    // Per-expert `experts.{e}.{gate,up,down}_proj` stacking (`qwen35_moe_vlm_model.py:68-84`)
-    let mut gate_ws = Vec::with_capacity(num_experts);
-    let mut up_ws = Vec::with_capacity(num_experts);
-    let mut down_ws = Vec::with_capacity(num_experts);
-    for e in 0..num_experts {
-        gate_ws.push(loader.load_tensor(&format!("{mlp_prefix}.experts.{e}.gate_proj.weight"))?);
-        up_ws.push(loader.load_tensor(&format!("{mlp_prefix}.experts.{e}.up_proj.weight"))?);
-        down_ws.push(loader.load_tensor(&format!("{mlp_prefix}.experts.{e}.down_proj.weight"))?);
-    }
-    let stack = |arrs: &[MlxArray]| -> Result<MlxArray, MlxError> {
-        let refs: Vec<&MlxArray> = arrs.iter().collect();
-        ops::stack(&refs, 0)
+    // Per-expert `experts.{e}.{gate,up,down}_proj` stacking (dense OR quantized MLX weights
+    // including `.weight`, `.scales`, `.biases`, and NVFP4 `.global_scale`).
+    let stack_per_expert = |proj: &str| -> Result<SwitchLinear, MlxError> {
+        let first = format!("{mlp_prefix}.experts.0.{proj}");
+        match loader.inspect_linear(&first)? {
+            LinearWeightKind::Dense { .. } => {
+                let mut ws = Vec::with_capacity(num_experts);
+                for e in 0..num_experts {
+                    ws.push(loader.load_tensor(&format!("{mlp_prefix}.experts.{e}.{proj}.weight"))?);
+                }
+                let refs: Vec<&MlxArray> = ws.iter().collect();
+                SwitchLinear::from_dense_weight(ops::stack(&refs, 0)?)
+            }
+            LinearWeightKind::Quantized {
+                bits,
+                group_size,
+                mode,
+                has_biases,
+                has_global_scale,
+                ..
+            } => {
+                let mut ws = Vec::with_capacity(num_experts);
+                let mut ss = Vec::with_capacity(num_experts);
+                let mut bs = Vec::with_capacity(if has_biases { num_experts } else { 0 });
+                let mut gss = Vec::with_capacity(if mode == QuantMode::Nvfp4 && has_global_scale {
+                    num_experts
+                } else {
+                    0
+                });
+                for e in 0..num_experts {
+                    let ep = format!("{mlp_prefix}.experts.{e}.{proj}");
+                    ws.push(loader.load_tensor(&format!("{ep}.weight"))?);
+                    ss.push(loader.load_tensor(&format!("{ep}.scales"))?);
+                    if has_biases {
+                        bs.push(loader.load_tensor(&format!("{ep}.biases"))?);
+                    }
+                    if mode == QuantMode::Nvfp4 && has_global_scale {
+                        let mut g = loader.load_tensor(&format!("{ep}.global_scale"))?;
+                        if g.size() == 1 && g.ndim() > 0 {
+                            g = g.reshape(&[])?;
+                        }
+                        gss.push(g);
+                    }
+                }
+                let w_refs: Vec<&MlxArray> = ws.iter().collect();
+                let s_refs: Vec<&MlxArray> = ss.iter().collect();
+                let w = ops::stack(&w_refs, 0)?;
+                let s = ops::stack(&s_refs, 0)?;
+                let b = if has_biases {
+                    let b_refs: Vec<&MlxArray> = bs.iter().collect();
+                    Some(ops::stack(&b_refs, 0)?)
+                } else {
+                    None
+                };
+                let gs = if !gss.is_empty() {
+                    let g_refs: Vec<&MlxArray> = gss.iter().collect();
+                    Some(ops::stack(&g_refs, 0)?)
+                } else {
+                    None
+                };
+                Ok(SwitchLinear::from_quantized_with_global_scale(
+                    w, s, b, gs, group_size, bits, mode,
+                ))
+            }
+            other => Err(MlxError::InvalidArg(format!(
+                "unsupported per-expert carrier at '{first}': {other:?}"
+            ))),
+        }
     };
     let mut sglu = SwitchGlu {
-        gate_proj: SwitchLinear::from_dense_weight(stack(&gate_ws)?)?,
-        up_proj: SwitchLinear::from_dense_weight(stack(&up_ws)?)?,
-        down_proj: SwitchLinear::from_dense_weight(stack(&down_ws)?)?,
+        gate_proj: stack_per_expert("gate_proj")?,
+        up_proj: stack_per_expert("up_proj")?,
+        down_proj: stack_per_expert("down_proj")?,
     };
     let _ = sglu.fuse_gate_up();
     Ok(sglu)
@@ -2178,7 +2240,9 @@ fn load_qwen35_ffn_safetensors(
             None
         };
         let sg_prefix = format!("{mlp_prefix}.shared_expert_gate");
-        let shared_expert_gate = if loader.has_linear(&sg_prefix) {
+        let shared_expert_gate = if loader.has_linear(&sg_prefix)
+            || loader.contains(&format!("{sg_prefix}.weight_packed"))
+        {
             Some(Qwen35Linear::load_from_safetensors(loader, &sg_prefix, false)?)
         } else {
             None
@@ -2235,11 +2299,46 @@ fn load_gguf_linear_qwen35(
         return Ok(MaybeQuantizedLinear::Gguf(lin));
     }
     let mut w = match class {
-        GgufTensorClass::SmallQuantDequant => {
-            archive.load_small_quant_dequant(name, Dtype::BFloat16)?
-        }
-        _ => archive.load_native_float(name)?,
+        GgufTensorClass::NativeFloat => archive.load_native_float(name)?,
+        _ => archive.load_small_quant_dequant(name, Dtype::BFloat16)?,
     };
+    if let Some(ord) = order {
+        w = permute_qwen4exp_gdn_v_heads_grouped(
+            &w,
+            ord.from_row,
+            ord.num_k_heads,
+            ord.num_v_heads,
+            ord.head_rows,
+        )?;
+    }
+    Ok(MaybeQuantizedLinear::Dense(Linear::from_weights(w, None)))
+}
+
+fn load_gguf_linear_row_range_qwen35(
+    archive: &GgufArchive,
+    name: &str,
+    row_start: usize,
+    row_count: usize,
+    order: Option<GgufTiledVHeadRowOrder>,
+) -> Result<MaybeQuantizedLinear, MlxError> {
+    let info = archive
+        .index()
+        .tensor(name)
+        .ok_or_else(|| MlxError::InvalidArg(format!("GGUF tensor missing: `{name}`")))?;
+    let class = rumlx_mlx::gguf::classify_tensor(info);
+    if class == GgufTensorClass::MdggPlanar
+        && info.dims.len() == 2
+        && row_count.is_multiple_of(64)
+        && GgufQuantFormat::from_ggml_type(info.ggml_type, info.dims[0] as usize).is_ok()
+    {
+        let lin = archive.load_mdgg_linear_row_range_permuted(name, row_start, row_count, order)?;
+        return Ok(MaybeQuantizedLinear::Gguf(lin));
+    }
+    let full = match class {
+        GgufTensorClass::NativeFloat => archive.load_native_float(name)?,
+        _ => archive.load_small_quant_dequant(name, Dtype::BFloat16)?,
+    };
+    let mut w = full.slice_axis(0, row_start as i32, (row_start + row_count) as i32)?;
     if let Some(ord) = order {
         w = permute_qwen4exp_gdn_v_heads_grouped(
             &w,
@@ -2269,10 +2368,8 @@ fn load_gguf_switch_linear_qwen35(
         return Ok(SwitchLinear::Gguf(GgufSwitchLinear::from_experts(ge)));
     }
     let raw = match rumlx_mlx::gguf::classify_tensor(info) {
-        GgufTensorClass::SmallQuantDequant => {
-            archive.load_small_quant_dequant(name, Dtype::BFloat16)?
-        }
-        _ => archive.load_native_float(name)?,
+        GgufTensorClass::NativeFloat => archive.load_native_float(name)?,
+        _ => archive.load_small_quant_dequant(name, Dtype::BFloat16)?,
     };
     SwitchLinear::from_dense_weight(raw)
 }
@@ -2287,6 +2384,26 @@ impl Qwen35Model {
         mtp_enabled: bool,
         dflash_enabled: bool,
     ) -> Result<Self, MlxError> {
+        Self::load_from_path_with_context(
+            model_id,
+            path,
+            language_only,
+            mtp_enabled,
+            dflash_enabled,
+            None,
+        )
+    }
+
+    /// Same as [`Self::load_from_path`], optionally extending RoPE via static YaRN when
+    /// `max_context > config.max_position_embeddings` (preserving checkpoint-declared YaRN).
+    pub fn load_from_path_with_context(
+        model_id: impl Into<String>,
+        path: &Path,
+        language_only: bool,
+        mtp_enabled: bool,
+        dflash_enabled: bool,
+        max_context: Option<usize>,
+    ) -> Result<Self, MlxError> {
         let is_gguf = path.is_file()
             && path
                 .extension()
@@ -2294,9 +2411,16 @@ impl Qwen35Model {
                 .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
             || (path.is_dir() && !path.join("config.json").is_file() && GgufArchive::open(path).is_ok());
         if is_gguf {
-            Self::load_from_gguf(model_id, path)
+            Self::load_from_gguf_with_context(model_id, path, max_context)
         } else {
-            Self::load_from_dir(model_id, path, language_only, mtp_enabled, dflash_enabled)
+            Self::load_from_dir_with_context(
+                model_id,
+                path,
+                language_only,
+                mtp_enabled,
+                dflash_enabled,
+                max_context,
+            )
         }
     }
 
@@ -2307,10 +2431,34 @@ impl Qwen35Model {
         mtp_enabled: bool,
         dflash_enabled: bool,
     ) -> Result<Self, MlxError> {
+        Self::load_from_dir_with_context(
+            model_id,
+            model_dir,
+            language_only,
+            mtp_enabled,
+            dflash_enabled,
+            None,
+        )
+    }
+
+    pub fn load_from_dir_with_context(
+        model_id: impl Into<String>,
+        model_dir: &Path,
+        language_only: bool,
+        mtp_enabled: bool,
+        dflash_enabled: bool,
+        max_context: Option<usize>,
+    ) -> Result<Self, MlxError> {
         let model_id = model_id.into();
-        let cfg = Qwen35Config::from_model_dir(model_dir)?;
+        let mut cfg = Qwen35Config::from_model_dir(model_dir)?;
+        if let Some(ctx) = max_context {
+            cfg = cfg.with_yarn_context_window(ctx);
+        }
         let loader = SafetensorsLoader::open(model_dir)?;
         let prefix = detect_qwen35_model_prefix(&loader);
+        let has_any_linear = |p: &str| {
+            loader.has_linear(p) || loader.contains(&format!("{p}.weight_packed"))
+        };
 
         // Detect raw-HF vs already-sanitized MLX checkpoint via `conv1d.weight` shape[-1] != 1
         // (verbatim from `qwen35_model.py:717-721`).
@@ -2329,16 +2477,23 @@ impl Qwen35Model {
 
         let lm_head = if cfg.tie_word_embeddings {
             None
-        } else if loader.has_linear("language_model.lm_head")
-            || loader.contains("language_model.lm_head.weight_packed")
-        {
+        } else if has_any_linear("language_model.lm_head") {
             Some(Qwen35Linear::load_from_safetensors(
                 &loader,
                 "language_model.lm_head",
                 false,
             )?)
-        } else {
+        } else if has_any_linear("model.lm_head") {
+            Some(Qwen35Linear::load_from_safetensors(
+                &loader,
+                "model.lm_head",
+                false,
+            )?)
+        } else if has_any_linear("lm_head") {
             Some(Qwen35Linear::load_from_safetensors(&loader, "lm_head", false)?)
+        } else {
+            // Base VLM / tied checkpoints may omit `lm_head` even when `tie_word_embeddings` is false.
+            None
         };
 
         let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
@@ -2399,9 +2554,9 @@ impl Qwen35Model {
         };
 
         let mtp = if mtp_enabled && cfg.mtp_num_hidden_layers > 0 {
-            let mtp_prefix = if loader.contains("language_model.mtp.fc.weight") {
+            let mtp_prefix = if has_any_linear("language_model.mtp.fc") {
                 Some("language_model.mtp")
-            } else if loader.contains("mtp.fc.weight") {
+            } else if has_any_linear("mtp.fc") {
                 Some("mtp")
             } else {
                 None
@@ -2450,8 +2605,9 @@ impl Qwen35Model {
                         zero_centered_norms,
                     )?;
                     let mtp_is_moe = eff_exp > 0
-                        && (loader.has_linear(&format!("{mlp}.mlp.gate"))
-                            || loader.contains(&format!("{mlp}.mlp.experts.gate_up_proj")));
+                        && (has_any_linear(&format!("{mlp}.mlp.gate"))
+                            || loader.contains(&format!("{mlp}.mlp.experts.gate_up_proj"))
+                            || loader.has_trellis_experts(&format!("{mlp}.mlp.switch_mlp")));
                     let ffn = load_qwen35_ffn_safetensors(
                         &loader,
                         &format!("{mlp}.mlp"),
@@ -2517,24 +2673,63 @@ impl Qwen35Model {
 
     /// Loads a native GGUF `qwen35` (dense) or `qwen35moe` (MoE) checkpoint (`GgufImage.cpp:659-745`).
     pub fn load_from_gguf(model_id: impl Into<String>, path: &Path) -> Result<Self, MlxError> {
+        Self::load_from_gguf_with_context(model_id, path, None)
+    }
+
+    /// Same as [`Self::load_from_gguf`], optionally extending RoPE via static YaRN when
+    /// `max_context > config.max_position_embeddings` (preserving checkpoint-declared YaRN).
+    pub fn load_from_gguf_with_context(
+        model_id: impl Into<String>,
+        path: &Path,
+        max_context: Option<usize>,
+    ) -> Result<Self, MlxError> {
         let model_id = model_id.into();
         let archive = GgufArchive::open(path)?;
-        let cfg = Qwen35Config::from_gguf(&archive)?;
+        let mut cfg = Qwen35Config::from_gguf(&archive)?;
+        if let Some(ctx) = max_context {
+            cfg = cfg.with_yarn_context_window(ctx);
+        }
 
+        let has_output_weight = archive.index().tensor("output.weight").is_some();
         let embed_info = archive
             .index()
             .tensor("token_embd.weight")
             .ok_or_else(|| MlxError::InvalidArg("GGUF missing `token_embd.weight`".into()))?;
-        let embed_tokens = if rumlx_mlx::gguf::classify_tensor(embed_info) == GgufTensorClass::MdggPlanar
-            && GgufQuantFormat::from_ggml_type(embed_info.ggml_type, embed_info.dims[0] as usize).is_ok()
-        {
-            MaybeQuantizedEmbedding::Gguf(GgufEmbedding::from_raw_table(
-                archive.load_raw_embed_rows("token_embd.weight")?,
-            ))
-        } else {
-            MaybeQuantizedEmbedding::Dense(Embedding::from_weight(
+        let embed_class = rumlx_mlx::gguf::classify_tensor(embed_info);
+        let mut tied_fallback_head: Option<Qwen35Linear> = None;
+        let embed_tokens = match embed_class {
+            GgufTensorClass::RawEmbedRows => {
+                let raw = archive.load_raw_embed_rows("token_embd.weight")?;
+                let mut g_emb = GgufEmbedding::from_raw_table(raw);
+                if !has_output_weight {
+                    if embed_info.dims.len() == 2
+                        && (embed_info.dims[1] as usize).is_multiple_of(64)
+                        && GgufQuantFormat::from_ggml_type(
+                            embed_info.ggml_type,
+                            embed_info.dims[0] as usize,
+                        )
+                        .is_ok()
+                    {
+                        let tied = archive.load_mdgg_linear("token_embd.weight")?;
+                        g_emb = g_emb.with_tied_linear(tied);
+                    } else {
+                        let deq = archive
+                            .load_small_quant_dequant("token_embd.weight", Dtype::BFloat16)?;
+                        tied_fallback_head = Some(Qwen35Linear::from_inner(
+                            MaybeQuantizedLinear::Dense(Linear::from_weights(deq, None)),
+                        ));
+                    }
+                }
+                MaybeQuantizedEmbedding::Gguf(g_emb)
+            }
+            GgufTensorClass::SmallQuantDequant => MaybeQuantizedEmbedding::Dense(
+                Embedding::from_weight(
+                    archive.load_small_quant_dequant("token_embd.weight", Dtype::BFloat16)?,
+                ),
+            ),
+            _ => MaybeQuantizedEmbedding::Dense(Embedding::from_weight(
                 archive.load_native_float("token_embd.weight")?,
-            ))
+            )),
         };
 
         let norm = RmsNorm::from_weight(
@@ -2546,14 +2741,14 @@ impl Qwen35Model {
                 compute_f32: false,
             },
         )?;
-        let lm_head = if archive.index().tensor("output.weight").is_some() {
+        let lm_head = if has_output_weight {
             Some(Qwen35Linear::from_inner(load_gguf_linear_qwen35(
                 &archive,
                 "output.weight",
                 None,
             )?))
         } else {
-            None
+            tied_fallback_head
         };
 
         let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
@@ -2618,16 +2813,41 @@ impl Qwen35Model {
                         num_v_heads: hv,
                         head_rows: dv,
                     };
-                    let in_proj_qkv = load_gguf_linear_qwen35(
-                        &archive,
-                        &format!("{p}.attn_qkv.weight"),
-                        Some(qkv_order),
-                    )?;
-                    let in_proj_z = load_gguf_linear_qwen35(
-                        &archive,
-                        &format!("{p}.attn_gate.weight"),
-                        Some(gate_order),
-                    )?;
+                    let conv_dim = dn_cfg.conv_dim() as usize;
+                    let value_rows = hv * dv;
+                    let (in_proj_qkv, in_proj_z) =
+                        if archive.index().tensor(&format!("{p}.attn_qkv.weight")).is_some() {
+                            (
+                                load_gguf_linear_qwen35(
+                                    &archive,
+                                    &format!("{p}.attn_qkv.weight"),
+                                    Some(qkv_order),
+                                )?,
+                                load_gguf_linear_qwen35(
+                                    &archive,
+                                    &format!("{p}.attn_gate.weight"),
+                                    Some(gate_order),
+                                )?,
+                            )
+                        } else {
+                            // `llama.cpp` fused `ATTN_QKV_GATE`: qkv rows [0..conv_dim), then gate rows [conv_dim..conv_dim+value_rows).
+                            let fused_name = format!("{p}.attn_qkv_gate.weight");
+                            let qkv = load_gguf_linear_row_range_qwen35(
+                                &archive,
+                                &fused_name,
+                                0,
+                                conv_dim,
+                                Some(qkv_order),
+                            )?;
+                            let gate = load_gguf_linear_row_range_qwen35(
+                                &archive,
+                                &fused_name,
+                                conv_dim,
+                                value_rows,
+                                Some(gate_order),
+                            )?;
+                            (qkv, gate)
+                        };
                     let load_ab = |name: &str| -> Result<MaybeQuantizedLinear, MlxError> {
                         let info = archive.index().tensor(name).ok_or_else(|| {
                             MlxError::InvalidArg(format!("GGUF missing `{name}`"))
@@ -2639,8 +2859,41 @@ impl Qwen35Model {
                         let perm = permute_qwen4exp_gdn_v_heads_grouped(&raw, 0, hk, hv, 1)?;
                         Ok(MaybeQuantizedLinear::Dense(Linear::from_weights(perm, None)))
                     };
-                    let in_proj_a = load_ab(&format!("{p}.ssm_alpha.weight"))?;
-                    let in_proj_b = load_ab(&format!("{p}.ssm_beta.weight"))?;
+                    let (in_proj_a, in_proj_b) =
+                        if archive.index().tensor(&format!("{p}.ssm_alpha.weight")).is_some() {
+                            (
+                                load_ab(&format!("{p}.ssm_alpha.weight"))?,
+                                load_ab(&format!("{p}.ssm_beta.weight"))?,
+                            )
+                        } else {
+                            // `llama.cpp` fused `SSM_BETA_ALPHA_CAT`: beta rows [0..hv) FIRST, alpha rows [hv..2*hv) SECOND.
+                            let fused_name = format!("{p}.ssm_beta_alpha.weight");
+                            let info = archive.index().tensor(&fused_name).ok_or_else(|| {
+                                MlxError::InvalidArg(format!(
+                                    "GGUF missing `{p}.ssm_alpha.weight` and `{fused_name}`"
+                                ))
+                            })?;
+                            let raw = match rumlx_mlx::gguf::classify_tensor(info) {
+                                GgufTensorClass::NativeFloat => archive.load_native_float(&fused_name)?,
+                                _ => archive.load_small_quant_dequant(&fused_name, Dtype::BFloat16)?,
+                            };
+                            let hv_i32 = hv as i32;
+                            if raw.dim(0) < hv_i32 * 2 {
+                                return Err(MlxError::ShapeMismatch(format!(
+                                    "`{fused_name}` rows {} < 2*hv ({})",
+                                    raw.dim(0),
+                                    hv_i32 * 2
+                                )));
+                            }
+                            let raw_b = raw.slice_axis(0, 0, hv_i32)?;
+                            let raw_a = raw.slice_axis(0, hv_i32, hv_i32 * 2)?;
+                            let perm_a = permute_qwen4exp_gdn_v_heads_grouped(&raw_a, 0, hk, hv, 1)?;
+                            let perm_b = permute_qwen4exp_gdn_v_heads_grouped(&raw_b, 0, hk, hv, 1)?;
+                            (
+                                MaybeQuantizedLinear::Dense(Linear::from_weights(perm_a, None)),
+                                MaybeQuantizedLinear::Dense(Linear::from_weights(perm_b, None)),
+                            )
+                        };
 
                     let conv_raw = archive.load_native_float(&format!("{p}.ssm_conv1d.weight"))?;
                     let conv_2d = normalize_conv1d_weight(
@@ -2749,13 +3002,35 @@ impl Qwen35Model {
                     &format!("{p}.ffn_gate_inp.weight"),
                     None,
                 )?);
-                let gate_exps = load_gguf_switch_linear_qwen35(&archive, &format!("{p}.ffn_gate_exps.weight"))?;
-                let up_exps = load_gguf_switch_linear_qwen35(&archive, &format!("{p}.ffn_up_exps.weight"))?;
-                let down_exps = load_gguf_switch_linear_qwen35(&archive, &format!("{p}.ffn_down_exps.weight"))?;
-                let switch_mlp = SwitchGlu {
-                    gate_proj: gate_exps,
-                    up_proj: up_exps,
-                    down_proj: down_exps,
+                let switch_mlp = if archive
+                    .index()
+                    .tensor(&format!("{p}.ffn_gate_exps.weight"))
+                    .is_some()
+                {
+                    let gate_exps =
+                        load_gguf_switch_linear_qwen35(&archive, &format!("{p}.ffn_gate_exps.weight"))?;
+                    let up_exps =
+                        load_gguf_switch_linear_qwen35(&archive, &format!("{p}.ffn_up_exps.weight"))?;
+                    let down_exps =
+                        load_gguf_switch_linear_qwen35(&archive, &format!("{p}.ffn_down_exps.weight"))?;
+                    SwitchGlu {
+                        gate_proj: gate_exps,
+                        up_proj: up_exps,
+                        down_proj: down_exps,
+                    }
+                } else {
+                    // `llama.cpp` fused `ffn_gate_up_exps.weight` (`[K, 2*I, E]`): first I rows gate, next I rows up.
+                    let gate_up_exps = load_gguf_switch_linear_qwen35(
+                        &archive,
+                        &format!("{p}.ffn_gate_up_exps.weight"),
+                    )?;
+                    let down_exps =
+                        load_gguf_switch_linear_qwen35(&archive, &format!("{p}.ffn_down_exps.weight"))?;
+                    SwitchGlu {
+                        gate_proj: gate_up_exps,
+                        up_proj: SwitchLinear::FusedIntoGate,
+                        down_proj: down_exps,
+                    }
                 };
                 let shared_expert = if archive.index().tensor(&format!("{p}.ffn_gate_shexp.weight")).is_some() {
                     Some(SharedMlp {
@@ -3157,25 +3432,28 @@ impl LlmModel for Qwen35Model {
         let cur_h_last = cur_h.slice_axis(1, cur_h.dim(1) - 1, cur_h.dim(1))?;
         cur_h = cur_h_last;
 
-        let sample_step = |logits: &MlxArray, step_idx: usize| -> Result<(MlxArray, GenericDraftDensity), MlxError> {
-            let key_opt = rng_keys.get(step_idx);
-            let res: GpuSampleResult = gpu_sample_with_density(logits, history_gpu, sampling, key_opt)?;
-            let tok_u32 = res.tokens.reshape(&[1])?.astype(Dtype::UInt32)?;
-            let dens = match (res.topk_ids, res.topk_log_density) {
-                (Some(ids), Some(ld)) => GenericDraftDensity::TopK { ids, log_density: ld },
-                _ => GenericDraftDensity::Greedy,
-            };
-            Ok((tok_u32, dens))
-        };
-
-        let (mut prev_tok, dens0) = sample_step(&logits0, 0)?;
+        let step_hist0 =
+            crate::speculative::build_draft_step_history(history_gpu, &tokens, sampling)?;
+        let (mut prev_tok, dens0) = crate::speculative::sample_generic_draft_step(
+            &logits0,
+            step_hist0.as_ref(),
+            sampling,
+            rng_keys.first(),
+        )?;
         tokens.push(prev_tok.clone());
         densities.push(dens0);
 
         for s in 1..steps {
             let next_ids = prev_tok.reshape(&[1, 1])?.astype(Dtype::Int32)?;
             let (logits_s, next_h) = self.mtp_forward_step(&cur_h, &next_ids, &mut st.caches, 1)?;
-            let (tok_s, dens_s) = sample_step(&logits_s, s)?;
+            let step_hist_s =
+                crate::speculative::build_draft_step_history(history_gpu, &tokens, sampling)?;
+            let (tok_s, dens_s) = crate::speculative::sample_generic_draft_step(
+                &logits_s,
+                step_hist_s.as_ref(),
+                sampling,
+                rng_keys.get(s),
+            )?;
             tokens.push(tok_s.clone());
             densities.push(dens_s);
             prev_tok = tok_s;

@@ -18,7 +18,7 @@ use std::sync::Arc;
 
 use rumlx_core::{ArchitectureId, GraphEdge, GraphNode, ModelGraphSpec, TraceRegistry};
 use rumlx_mlx::fast;
-use rumlx_mlx::kernels::{GpuSamplingConfig, gpu_sample, gpu_sample_with_density};
+use rumlx_mlx::kernels::GpuSamplingConfig;
 use rumlx_mlx::nn::{
     Embedding, Linear, MaybeQuantizedEmbedding, MaybeQuantizedLinear, QuantizedEmbedding,
     QuantizedLinear, RmsNorm, RmsNormConfig, SwitchLinear,
@@ -32,19 +32,20 @@ use crate::config::LlmEffectiveParams;
 use crate::qwen4::model::LogitsMode;
 use crate::tokenizer::Inkling2ChatAdapter;
 use crate::traits::{
-    GenericDraftDensity, GenericDraftOutput, HiddenTap, HiddenTapKind, LlmCache, LlmForwardOutput,
+    GenericDraftOutput, HiddenTap, HiddenTapKind, LlmCache, LlmForwardOutput,
     LlmModel, LlmModelInfo, ModelChatAdapter, SpeculativeCapability, SpeculativeDraftState,
 };
 
 type LinearLike = MaybeQuantizedLinear;
 
-/// Parsed quantization specs from `config.json` (`quantization` / `quantization_config`).
-#[derive(Debug, Clone)]
+/// Parsed quantization specs from `config.json` (`quantization` / `quantization_config`)
+/// or fallback `hf_quant_config.json`.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InklingSmallQuantMeta {
-    default_bits: i32,
-    default_group_size: i32,
-    default_mode: QuantMode,
-    overrides: HashMap<String, (i32, i32, QuantMode)>,
+    pub default_bits: i32,
+    pub default_group_size: i32,
+    pub default_mode: QuantMode,
+    pub overrides: HashMap<String, (i32, i32, QuantMode)>,
 }
 
 fn parse_quant_mode(mode: Option<&str>, has_biases: bool) -> QuantMode {
@@ -63,12 +64,37 @@ fn build_quant_meta(root: &serde_json::Value) -> Option<InklingSmallQuantMeta> {
         .get("quantization")
         .or_else(|| root.get("quantization_config"))?
         .as_object()?;
-    let default_bits = qobj.get("bits").and_then(|v| v.as_i64()).unwrap_or(8) as i32;
+    let quant_algo = qobj.get("quant_algo").and_then(|v| v.as_str());
+    let mode_str = qobj.get("mode").and_then(|v| v.as_str()).or(quant_algo);
+    if quant_algo.is_some_and(|s| s.eq_ignore_ascii_case("nvfp4"))
+        && !qobj.contains_key("bits")
+        && !qobj.contains_key("group_size")
+        && !qobj.contains_key("mode")
+    {
+        return Some(InklingSmallQuantMeta {
+            default_bits: 4,
+            default_group_size: 16,
+            default_mode: QuantMode::Nvfp4,
+            overrides: HashMap::new(),
+        });
+    }
+    let default_mode = parse_quant_mode(mode_str, true);
+    let (fallback_bits, fallback_gs) = match default_mode {
+        QuantMode::Nvfp4 => (4, 16),
+        QuantMode::Mxfp4 => (4, 32),
+        QuantMode::Mxfp8 => (8, 32),
+        QuantMode::Affine => (8, 64),
+    };
+    let default_bits = qobj
+        .get("bits")
+        .and_then(|v| v.as_i64())
+        .map(|v| v as i32)
+        .unwrap_or(fallback_bits);
     let default_group_size = qobj
         .get("group_size")
         .and_then(|v| v.as_i64())
-        .unwrap_or(64) as i32;
-    let default_mode = parse_quant_mode(qobj.get("mode").and_then(|v| v.as_str()), true);
+        .map(|v| v as i32)
+        .unwrap_or(fallback_gs);
     let mut overrides = HashMap::new();
     for (k, v) in qobj {
         if let Some(ov) = v.as_object() {
@@ -96,6 +122,79 @@ fn build_quant_meta(root: &serde_json::Value) -> Option<InklingSmallQuantMeta> {
         default_mode,
         overrides,
     })
+}
+
+/// Fallback quantization metadata loader for checkpoints that omit `quantization` /
+/// `quantization_config` in `config.json` and carry a ModelOpt `hf_quant_config.json` sidecar
+/// (e.g., `quant_algo == "NVFP4"` -> `(4, 16, QuantMode::Nvfp4)`).
+pub fn load_hf_quant_config_fallback(dir: &Path) -> Option<InklingSmallQuantMeta> {
+    let raw = std::fs::read_to_string(dir.join("hf_quant_config.json")).ok()?;
+    let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let qobj = val
+        .get("quantization")
+        .and_then(|v| v.as_object())
+        .or_else(|| val.as_object())?;
+    if qobj
+        .get("quant_algo")
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| s.eq_ignore_ascii_case("nvfp4"))
+    {
+        return Some(InklingSmallQuantMeta {
+            default_bits: 4,
+            default_group_size: 16,
+            default_mode: QuantMode::Nvfp4,
+            overrides: HashMap::new(),
+        });
+    }
+    if qobj.contains_key("bits") || qobj.contains_key("group_size") || qobj.contains_key("mode") {
+        return build_quant_meta(&val);
+    }
+    None
+}
+
+/// Flattens a 3D shared SwitchGLU tensor (`[S, I, ...]` for `gate_proj`/`up_proj`, or
+/// `[S, D, ...]` for `down_proj`) into the 2D dense concatenated layout (`[S*I, ...]` or
+/// `[D, S*...]`), matching `mlx_vlm/models/inkling/language.py::shared_experts_to_dense`.
+pub fn shared_experts_to_dense_tensor(t: MlxArray, is_down: bool) -> Result<MlxArray, MlxError> {
+    if t.ndim() != 3 {
+        return Ok(t);
+    }
+    if is_down {
+        let tr = t.transpose_axes(&[1, 0, 2])?;
+        tr.reshape(&[tr.dim(0), tr.dim(1) * tr.dim(2)])
+    } else {
+        t.reshape(&[t.dim(0) * t.dim(1), t.dim(2)])
+    }
+}
+
+fn flatten_shared_expert_linear(lin: LinearLike, is_down: bool) -> Result<LinearLike, MlxError> {
+    match lin {
+        LinearLike::Dense(l) => Ok(LinearLike::Dense(Linear::from_weights(
+            shared_experts_to_dense_tensor(l.weight, is_down)?,
+            l.bias,
+        ))),
+        LinearLike::Quantized(ql) => {
+            let w = shared_experts_to_dense_tensor(ql.weight, is_down)?;
+            let s = shared_experts_to_dense_tensor(ql.scales, is_down)?;
+            let b = match ql.biases {
+                Some(bi) => Some(shared_experts_to_dense_tensor(bi, is_down)?),
+                None => None,
+            };
+            Ok(LinearLike::Quantized(
+                QuantizedLinear::from_parts_with_global_scale(
+                    w,
+                    s,
+                    b,
+                    ql.bias,
+                    ql.global_scale,
+                    ql.group_size,
+                    ql.bits,
+                    ql.mode,
+                ),
+            ))
+        }
+        other => Ok(other),
+    }
 }
 
 fn quant_spec_for_path(
@@ -1402,6 +1501,22 @@ impl InklingSmallMtpState {
         self.pending_tok_chunks.clear();
         self.dangling_hid = None;
     }
+
+    pub fn base(&self) -> &[usize] {
+        &self.base
+    }
+
+    pub fn valid_rows(&self) -> &[usize] {
+        &self.valid_rows
+    }
+
+    pub fn offsets(&self) -> Vec<usize> {
+        self.caches.iter().map(|c| c.offset).collect()
+    }
+
+    pub fn frontier(&self) -> usize {
+        self.frontier
+    }
 }
 
 impl SpeculativeDraftState for InklingSmallMtpState {
@@ -1632,7 +1747,10 @@ impl InklingSmallModel {
                 dir.display()
             ))
         })?;
-        let config = InklingSmallConfig::from_json_str(&cfg_raw)?;
+        let mut config = InklingSmallConfig::from_json_str(&cfg_raw)?;
+        if config.quant_meta.is_none() {
+            config.quant_meta = load_hf_quant_config_fallback(dir);
+        }
         let tc = &config.text_config;
         let loader = SafetensorsLoader::open(dir)?;
         let all_keys: HashSet<String> = loader.keys().map(|s| s.to_string()).collect();
@@ -1651,11 +1769,24 @@ impl InklingSmallModel {
 
         let load_linear_candidates = |prefixes: &[String]| -> Result<LinearLike, MlxError> {
             for prefix in prefixes {
+                if loader.has_trellis(prefix) {
+                    return loader.load_linear(prefix);
+                }
                 let w_key = format!("{prefix}.weight");
                 if all_keys.contains(&w_key) {
+                    if loader.has_oqh_v1(prefix) {
+                        return loader.load_linear(prefix);
+                    }
                     let s_key = format!("{prefix}.scales");
                     let b_key = format!("{prefix}.biases");
+                    let gs_key = format!("{prefix}.global_scale");
+                    let bias_key = format!("{prefix}.bias");
                     let w = loader.load_tensor(&w_key)?;
+                    let linear_bias = if all_keys.contains(&bias_key) {
+                        Some(loader.load_tensor(&bias_key)?)
+                    } else {
+                        None
+                    };
                     if all_keys.contains(&s_key) {
                         let s = loader.load_tensor(&s_key)?;
                         let b = if all_keys.contains(&b_key) {
@@ -1668,11 +1799,25 @@ impl InklingSmallModel {
                             prefix,
                             b.is_some(),
                         );
-                        return Ok(LinearLike::Quantized(QuantizedLinear::from_parts(
-                            w, s, b, None, gs, bits, mode,
-                        )));
+                        let global_scale = if all_keys.contains(&gs_key) {
+                            Some(loader.load_tensor(&gs_key)?)
+                        } else {
+                            None
+                        };
+                        return Ok(LinearLike::Quantized(
+                            QuantizedLinear::from_parts_with_global_scale(
+                                w,
+                                s,
+                                b,
+                                linear_bias,
+                                global_scale,
+                                gs,
+                                bits,
+                                mode,
+                            ),
+                        ));
                     }
-                    return Ok(LinearLike::Dense(Linear::from_weights(w, None)));
+                    return Ok(LinearLike::Dense(Linear::from_weights(w, linear_bias)));
                 }
             }
             Err(MlxError::InvalidArg(format!(
@@ -1773,7 +1918,7 @@ impl InklingSmallModel {
 
             let qkvr = if prefixes
                 .iter()
-                .any(|p| all_keys.contains(&format!("{p}.self_attn.qkvr_proj.weight")))
+                .any(|p| loader.has_linear(&format!("{p}.self_attn.qkvr_proj")))
             {
                 QkvrProj::Fused(load_linear_candidates(&p_map("self_attn.qkvr_proj"))?)
             } else {
@@ -1817,6 +1962,7 @@ impl InklingSmallModel {
             )?;
 
             let mut rp_c = p_map("self_attn.rel_proj");
+            rp_c.extend(p_map("attn.rel_logits_proj.proj"));
             rp_c.extend(p_map("attn.rel_logits_proj"));
             let rel_proj = loader.load_tensor(&pick(&rp_c)?)?;
 
@@ -1997,31 +2143,34 @@ impl InklingSmallModel {
                     let sw13 = loader.load_tensor(&sw13_k)?;
                     let (sg, su) = split_interleaved_gate_up(&sw13)?;
                     let sd = loader.load_tensor(&pick(&p_map("mlp.shared_experts.shared_w2_weight"))?)?;
-                    let flatten_in = |t: MlxArray| -> Result<MlxArray, MlxError> {
-                        if t.ndim() == 3 {
-                            t.reshape(&[t.dim(0) * t.dim(1), t.dim(2)])
-                        } else {
-                            Ok(t)
-                        }
-                    };
-                    let flatten_down = |t: MlxArray| -> Result<MlxArray, MlxError> {
-                        if t.ndim() == 3 {
-                            let tr = t.transpose_axes(&[1, 0, 2])?;
-                            tr.reshape(&[tr.dim(0), tr.dim(1) * tr.dim(2)])
-                        } else {
-                            Ok(t)
-                        }
-                    };
                     InklingSmallSharedExperts {
-                        gate_proj: LinearLike::Dense(Linear::from_weights(flatten_in(sg)?, None)),
-                        up_proj: LinearLike::Dense(Linear::from_weights(flatten_in(su)?, None)),
-                        down_proj: LinearLike::Dense(Linear::from_weights(flatten_down(sd)?, None)),
+                        gate_proj: LinearLike::Dense(Linear::from_weights(
+                            shared_experts_to_dense_tensor(sg, false)?,
+                            None,
+                        )),
+                        up_proj: LinearLike::Dense(Linear::from_weights(
+                            shared_experts_to_dense_tensor(su, false)?,
+                            None,
+                        )),
+                        down_proj: LinearLike::Dense(Linear::from_weights(
+                            shared_experts_to_dense_tensor(sd, true)?,
+                            None,
+                        )),
                     }
                 } else {
                     InklingSmallSharedExperts {
-                        gate_proj: load_linear_candidates(&p_map("mlp.shared_experts.gate_proj"))?,
-                        up_proj: load_linear_candidates(&p_map("mlp.shared_experts.up_proj"))?,
-                        down_proj: load_linear_candidates(&p_map("mlp.shared_experts.down_proj"))?,
+                        gate_proj: flatten_shared_expert_linear(
+                            load_linear_candidates(&p_map("mlp.shared_experts.gate_proj"))?,
+                            false,
+                        )?,
+                        up_proj: flatten_shared_expert_linear(
+                            load_linear_candidates(&p_map("mlp.shared_experts.up_proj"))?,
+                            false,
+                        )?,
+                        down_proj: flatten_shared_expert_linear(
+                            load_linear_candidates(&p_map("mlp.shared_experts.down_proj"))?,
+                            true,
+                        )?,
                     }
                 };
 
@@ -2289,10 +2438,18 @@ impl InklingSmallModel {
             w0 = floor;
         }
 
-        // Trim provisional rows from each active block back to `w0`
+        // Anchor empty head caches to `w0`, reset heads with a cache gap (`end_j < w0`) or
+        // backward underflow (`w0 < base[j]`), and trim provisional rows back to `w0`.
         for j in 0..active {
+            if st.caches[j].offset == 0 {
+                st.base[j] = w0;
+                continue;
+            }
             let end_j = st.base[j] + st.caches[j].offset;
-            if end_j > w0 {
+            if end_j < w0 || w0 < st.base[j] {
+                st.caches[j].reset();
+                st.base[j] = w0;
+            } else if end_j > w0 {
                 let r = end_j - w0;
                 if st.caches[j].conv.trim_rolling(r as i32)? {
                     st.caches[j].trim_kv(r)?;
@@ -2310,7 +2467,6 @@ impl InklingSmallModel {
 
         let mut tokens = Vec::with_capacity(active);
         let mut densities = Vec::with_capacity(active);
-        let is_greedy = sampling.temperature <= 0.0;
         let vocab = self.config.text_config.vocab_size as i32;
 
         for j in 0..active {
@@ -2319,22 +2475,14 @@ impl InklingSmallModel {
             let last_h = out_h.slice_axis(1, win_len - 1, win_len)?;
             // Raw LM head readout — explicitly skips trunk final norm!
             let logits = self.logits_from_hidden_raw(&last_h)?.reshape(&[1, vocab])?;
-            let (tok, density) = if is_greedy {
-                let t = gpu_sample(&logits, history_gpu, sampling, None)?.reshape(&[1])?;
-                (t, GenericDraftDensity::Greedy)
-            } else {
-                let rk = rng_keys.get(j);
-                let res = gpu_sample_with_density(&logits, history_gpu, sampling, rk)?;
-                let t = res.tokens.reshape(&[1])?;
-                if let (Some(ids), Some(ld)) = (res.topk_ids, res.topk_log_density) {
-                    (t, GenericDraftDensity::TopK { ids, log_density: ld })
-                } else {
-                    let lf = logits.astype(Dtype::Float32)?;
-                    let lse = ops::logsumexp_axis(&lf, -1, true)?;
-                    let full_ld = ops::subtract(&lf, &lse)?;
-                    (t, GenericDraftDensity::Full { log_density: full_ld })
-                }
-            };
+            let step_hist =
+                crate::speculative::build_draft_step_history(history_gpu, &tokens, sampling)?;
+            let (tok, density) = crate::speculative::sample_generic_draft_step(
+                &logits,
+                step_hist.as_ref(),
+                sampling,
+                rng_keys.get(j),
+            )?;
             tokens.push(tok.clone());
             densities.push(density);
 

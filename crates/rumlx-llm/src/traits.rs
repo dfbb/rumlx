@@ -488,6 +488,21 @@ pub trait LlmModel: Send {
         Ok(())
     }
 
+    /// Cache-aware variant of [`Self::observe_speculative_taps`] for models (such as Gemma 4)
+    /// whose stateless assistant drafter consumes request-private shared KV banks directly from
+    /// `cache` rather than shared model state. Defaults to calling [`Self::observe_speculative_taps`].
+    fn observe_speculative_taps_with_cache(
+        &self,
+        taps: &[HiddenTap],
+        token_ids: &[u32],
+        committed_count: usize,
+        cache: &dyn LlmCache,
+        state: &mut dyn SpeculativeDraftState,
+    ) -> Result<(), MlxError> {
+        let _ = cache;
+        self.observe_speculative_taps(taps, token_ids, committed_count, state)
+    }
+
     /// Proposes up to `max_drafts` speculative tokens starting from `anchor_tok`.
     fn propose_speculative_drafts(
         &self,

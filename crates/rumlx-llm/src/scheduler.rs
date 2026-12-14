@@ -1103,6 +1103,13 @@ impl RequestCache {
         }
     }
 
+    fn as_dyn(&self) -> &dyn LlmCache {
+        match self {
+            Self::Qwen4(c) => c,
+            Self::Generic(c) => c.as_ref(),
+        }
+    }
+
     fn as_dyn_mut(&mut self) -> &mut dyn LlmCache {
         match self {
             Self::Qwen4(c) => c,
@@ -2949,10 +2956,11 @@ fn step_prefill_chunk(
             )?
         };
         if let Some(ref mut spec_st) = pre.generic_spec_state {
-            model.observe_speculative_taps(
+            model.observe_speculative_taps_with_cache(
                 &out.hidden_taps,
                 &chunk_tokens,
                 chunk_tokens.len(),
+                pre.cache.as_dyn(),
                 spec_st.as_mut(),
             )?;
         }
@@ -4066,7 +4074,13 @@ fn step_generic_speculative_round(
                 .reshape(&[1])?
                 .astype(Dtype::UInt32)?;
         if let DecodeMode::GenericSpeculative { state, .. } = &mut req.mode {
-            model.observe_speculative_taps(&out.hidden_taps, &[anchor], 1, state.as_mut())?;
+            model.observe_speculative_taps_with_cache(
+                &out.hidden_taps,
+                &[anchor],
+                1,
+                req.cache.as_dyn(),
+                state.as_mut(),
+            )?;
         }
         eval_and_record_experts(&[&tok_arr], &out.expert_indices, trace)?;
         let tok = tok_arr.item_u32()?;
@@ -4112,7 +4126,13 @@ fn step_generic_speculative_round(
                 .reshape(&[1])?
                 .astype(Dtype::UInt32)?;
         if let DecodeMode::GenericSpeculative { state, .. } = &mut req.mode {
-            model.observe_speculative_taps(&out.hidden_taps, &[anchor], 1, state.as_mut())?;
+            model.observe_speculative_taps_with_cache(
+                &out.hidden_taps,
+                &[anchor],
+                1,
+                req.cache.as_dyn(),
+                state.as_mut(),
+            )?;
         }
         eval_and_record_experts(&[&tok_arr], &out.expert_indices, trace)?;
         let tok = tok_arr.item_u32()?;
@@ -4199,10 +4219,11 @@ fn step_generic_speculative_round(
     //    into the drafter state.
     model.rollback_cache(req.cache.as_dyn_mut(), accepted, actual_k)?;
     if let DecodeMode::GenericSpeculative { state, .. } = &mut req.mode {
-        model.observe_speculative_taps(
+        model.observe_speculative_taps_with_cache(
             &verify_out.hidden_taps,
             &verify_seq,
             accepted + 1,
+            req.cache.as_dyn(),
             state.as_mut(),
         )?;
         let mut st_evals: Vec<&MlxArray> = Vec::new();

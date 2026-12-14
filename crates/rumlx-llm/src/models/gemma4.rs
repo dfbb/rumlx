@@ -21,12 +21,12 @@
 use std::any::Any;
 use std::fs;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use rumlx_core::{
     ArchitectureId, CoreError, GraphEdge, GraphNode, ModelGraphSpec, TraceRegistry,
 };
-use rumlx_mlx::kernels::{GpuSampleResult, GpuSamplingConfig, gpu_sample_with_density};
+use rumlx_mlx::kernels::GpuSamplingConfig;
 use rumlx_mlx::metallib::metal_is_available;
 use rumlx_mlx::nn::{
     KvCache, MaybeQuantizedEmbedding, MaybeQuantizedLinear, RmsNorm, RmsNormConfig, SwitchLinear,
@@ -45,7 +45,7 @@ use crate::speculative::gemma4_assistant::{
 };
 use crate::tokenizer::{GEMMA4_DEFAULT_EOS_ID, GEMMA4_DEFAULT_TURN_END_ID, Gemma4ChatAdapter};
 use crate::traits::{
-    GenericDraftDensity, GenericDraftOutput, HiddenTap, HiddenTapKind, LlmCache, LlmForwardOutput,
+    GenericDraftOutput, HiddenTap, HiddenTapKind, LlmCache, LlmForwardOutput,
     LlmModel, LlmModelInfo, ModelChatAdapter, SpeculativeCapability, SpeculativeDraftState,
 };
 
@@ -488,14 +488,15 @@ impl Gemma4Config {
 
     /// Computes the donor layer map (`3rd/mlx-audio/mlx_audio/lm/models/gemma4_text.py:433-443`):
     /// - When `num_kv_shared_layers == 0` (26B/31B): every entry is `None` (no donor).
-    /// - When `num_kv_shared_layers > 0` (E2B/E4B): each layer `j >= first_kv_shared` maps to
+    /// - When `num_kv_shared_layers > 0` (E2B/E4B): each layer `j >= first_kv_shared` MUST map to
     ///   `Some(donor_idx)` where `donor_idx` is the last non-shared layer `< first_kv_shared`
-    ///   with matching `layer_type` (`sliding_attention` or `full_attention`).
-    pub fn donor_layer_map(&self) -> Vec<Option<usize>> {
+    ///   with matching `layer_type` (`sliding_attention` or `full_attention`); returns `Err` if
+    ///   no same-type non-shared donor exists.
+    pub fn donor_layer_map(&self) -> Result<Vec<Option<usize>>, MlxError> {
         let n = self.num_hidden_layers;
         let mut map = vec![None; n];
         if self.num_kv_shared_layers == 0 {
-            return map;
+            return Ok(map);
         }
         let m = self.first_kv_shared_layer();
         let mut last_sliding: Option<usize> = None;
@@ -508,13 +509,23 @@ impl Gemma4Config {
             }
         }
         for (j, slot) in map.iter_mut().enumerate().take(n).skip(m) {
-            *slot = if self.layer_types.get(j).map(String::as_str) == Some("full_attention") {
-                last_full
-            } else {
-                last_sliding
-            };
+            let is_full = self.layer_types.get(j).map(String::as_str) == Some("full_attention");
+            let donor = if is_full { last_full } else { last_sliding };
+            match donor {
+                Some(d) => *slot = Some(d),
+                None => {
+                    return Err(MlxError::InvalidArg(format!(
+                        "Gemma4 shared KV layer {j} (type={}) has no same-type non-shared donor in layers 0..{m}",
+                        if is_full {
+                            "full_attention"
+                        } else {
+                            "sliding_attention"
+                        }
+                    )));
+                }
+            }
         }
-        map
+        Ok(map)
     }
 }
 
@@ -569,6 +580,18 @@ impl Gemma4SlidingRingCache {
         self.is_wrapped = false;
         self.offset = 0;
         self.pre_verify_snap = None;
+    }
+
+    pub fn write_ptr(&self) -> usize {
+        self.write_ptr
+    }
+
+    pub fn is_wrapped(&self) -> bool {
+        self.is_wrapped
+    }
+
+    pub fn stored_len(&self) -> usize {
+        self.keys.as_ref().map(|k| k.dim(2) as usize).unwrap_or(0)
     }
 
     pub fn collect_eval_arrays<'a>(&'a self, out: &mut Vec<&'a MlxArray>) {
@@ -631,10 +654,10 @@ impl Gemma4SlidingRingCache {
             logical_v.slice_axis(2, start, total_i32)?
         };
 
-        if new_offset <= w {
+        if new_offset <= w || keep < w {
             self.keys = Some(tail_k.contiguous()?);
             self.values = Some(tail_v.contiguous()?);
-            self.write_ptr = keep % w;
+            self.write_ptr = if keep < w { keep } else { keep % w };
             self.is_wrapped = false;
             self.offset = new_offset;
         } else {
@@ -817,6 +840,9 @@ pub struct Gemma4Cache {
     pub last_sliding_slot: Option<usize>,
     pub last_full_slot: Option<usize>,
     pub max_context: Option<usize>,
+    /// Request-private post-forward / post-rollback logical-time shared K/V bank consumed by
+    /// stateless `Gemma4AssistantDrafter` (isolated per request; never shared on `Gemma4Model`).
+    pub latest_shared_kv: Option<Gemma4SharedKvBank>,
 }
 
 impl Gemma4Cache {
@@ -841,6 +867,7 @@ impl Gemma4Cache {
             last_sliding_slot,
             last_full_slot,
             max_context: None,
+            latest_shared_kv: None,
         }
     }
 
@@ -915,6 +942,7 @@ impl LlmCache for Gemma4Cache {
         for s in &mut self.slots {
             s.reset();
         }
+        self.latest_shared_kv = None;
     }
 
     fn collect_eval_arrays<'a>(&'a self, out: &mut Vec<&'a MlxArray>) {
@@ -1504,7 +1532,9 @@ pub fn build_gemma4_graph_spec(
         None
     };
 
-    let donor_map = config.donor_layer_map();
+    let donor_map = config
+        .donor_layer_map()
+        .unwrap_or_else(|_| vec![None; config.num_hidden_layers]);
     let mut layer_ids = Vec::with_capacity(config.num_hidden_layers);
     let mut prev_id = embed_id;
     for (idx, &donor_opt) in donor_map.iter().enumerate().take(config.num_hidden_layers) {
@@ -1674,9 +1704,6 @@ pub struct Gemma4Model {
     pub graph_spec: ModelGraphSpec,
     pub graph_ids: Gemma4GraphNodeIds,
     chat_adapter: Arc<dyn ModelChatAdapter>,
-    /// Hands the latest post-forward / post-rollback logical-time shared K/V bank from
-    /// `forward_tokens_mode` / `rollback_cache` to `observe_speculative_taps` on the GPU thread.
-    latest_shared_kv: Mutex<Option<Gemma4SharedKvBank>>,
 }
 
 impl Gemma4Model {
@@ -1728,7 +1755,7 @@ impl Gemma4Model {
         };
 
         let first_shared = cfg.first_kv_shared_layer();
-        let donor_map = cfg.donor_layer_map();
+        let donor_map = cfg.donor_layer_map()?;
         let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
 
         for l in 0..cfg.num_hidden_layers {
@@ -1969,7 +1996,6 @@ impl Gemma4Model {
             graph_spec,
             graph_ids,
             chat_adapter,
-            latest_shared_kv: Mutex::new(None),
         })
     }
 
@@ -2116,7 +2142,12 @@ impl LlmModel for Gemma4Model {
                 None => None,
             };
 
-            let (next_h, kv_out, used_off, exp_opt) = if let Some(donor_idx) = self.donor_map[idx] {
+            let (next_h, kv_out, used_off, exp_opt) = if idx >= first_shared {
+                let donor_idx = self.donor_map[idx].ok_or_else(|| {
+                    MlxError::InvalidArg(format!(
+                        "Gemma4 shared KV layer {idx} has no same-type non-shared donor (first_shared={first_shared})"
+                    ))
+                })?;
                 let (donor_kv, donor_off) = donor_outputs[donor_idx]
                     .as_ref()
                     .ok_or_else(|| {
@@ -2160,10 +2191,8 @@ impl LlmModel for Gemma4Model {
             }
         }
 
-        // Capture live shared K/V bank for stateless assistant drafter.
-        if let Ok(mut guard) = self.latest_shared_kv.lock() {
-            *guard = gcache.shared_kv_bank();
-        }
+        // Capture live shared K/V bank strictly inside request-private `Gemma4Cache`.
+        gcache.latest_shared_kv = gcache.shared_kv_bank();
 
         // PostFinalNorm hidden state (`HiddenTapKind::PostFinalNorm`) consumed by Gemma4AssistantDrafter.
         let post_norm_hidden = self.norm.forward(&hidden)?;
@@ -2211,10 +2240,8 @@ impl LlmModel for Gemma4Model {
             .downcast_mut::<Gemma4Cache>()
             .ok_or_else(|| MlxError::InvalidArg("expected Gemma4Cache".into()))?;
         gcache.rollback_speculative(accepted, num_drafts)?;
-        // Refresh latest shared K/V bank with the exact post-rollback logical-time ring!
-        if let Ok(mut guard) = self.latest_shared_kv.lock() {
-            *guard = gcache.shared_kv_bank();
-        }
+        // Refresh request-private shared K/V bank with the exact post-rollback logical-time ring!
+        gcache.latest_shared_kv = gcache.shared_kv_bank();
         Ok(())
     }
 
@@ -2255,10 +2282,29 @@ impl LlmModel for Gemma4Model {
             let last_h = tap.tensor.slice_axis(1, last_idx.max(0), last_idx.max(0) + 1)?;
             st.last_post_norm_hidden = Some(last_h);
         }
-        if let Ok(guard) = self.latest_shared_kv.lock()
-            && let Some(ref bank) = *guard
-        {
-            st.shared_kv = Some(bank.clone());
+        Ok(())
+    }
+
+    fn observe_speculative_taps_with_cache(
+        &self,
+        taps: &[HiddenTap],
+        token_ids: &[u32],
+        committed_count: usize,
+        cache: &dyn LlmCache,
+        state: &mut dyn SpeculativeDraftState,
+    ) -> Result<(), MlxError> {
+        self.observe_speculative_taps(taps, token_ids, committed_count, state)?;
+        if committed_count == 0 {
+            return Ok(());
+        }
+        if let (Some(st), Some(gcache)) = (
+            state.as_any_mut().downcast_mut::<Gemma4AssistantState>(),
+            cache.as_any().downcast_ref::<Gemma4Cache>(),
+        ) {
+            st.shared_kv = gcache
+                .latest_shared_kv
+                .clone()
+                .or_else(|| gcache.shared_kv_bank());
         }
         Ok(())
     }
@@ -2310,14 +2356,14 @@ impl LlmModel for Gemma4Model {
                 |h| self.project_logits(h),
                 shared_kv,
             )?;
-            let key_opt = rng_keys.get(s);
-            let res: GpuSampleResult =
-                gpu_sample_with_density(&logits, history_gpu, sampling, key_opt)?;
-            let tok_u32 = res.tokens.reshape(&[1])?.astype(Dtype::UInt32)?;
-            let dens = match (res.topk_ids, res.topk_log_density) {
-                (Some(ids), Some(ld)) => GenericDraftDensity::TopK { ids, log_density: ld },
-                _ => GenericDraftDensity::Greedy,
-            };
+            let step_hist =
+                crate::speculative::build_draft_step_history(history_gpu, &tokens, sampling)?;
+            let (tok_u32, dens) = crate::speculative::sample_generic_draft_step(
+                &logits,
+                step_hist.as_ref(),
+                sampling,
+                rng_keys.get(s),
+            )?;
             tokens.push(tok_u32.clone());
             densities.push(dens);
             cur_tok_arr = tok_u32.reshape(&[1, 1])?.astype(Dtype::Int32)?;

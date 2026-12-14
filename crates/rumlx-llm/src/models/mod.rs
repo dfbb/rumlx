@@ -43,12 +43,13 @@ pub fn load_llm_model(
             Ok(Box::new(model))
         }
         ArchitectureId::Qwen35 => {
-            let model = Qwen35Model::load_from_path(
+            let model = Qwen35Model::load_from_path_with_context(
                 &entry.id,
                 &entry.path,
                 params.language_only,
                 params.mtp_enabled,
                 params.dflash_enabled,
+                Some(params.max_context),
             )?;
             Ok(Box::new(model))
         }

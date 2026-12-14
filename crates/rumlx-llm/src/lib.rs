@@ -46,16 +46,17 @@ pub use config::{
 };
 pub use models::deepseek_v41::{
     DEEPSEEK_ENGRAM_SSD_CACHE_MAX_BYTES, DeepSeekEngramHasher, DeepSeekEngramLayer,
-    DeepSeekEngramTable, DeepSeekSsdEngramTable, DeepSeekV41Attention, DeepSeekV41Block,
-    DeepSeekV41Cache, DeepSeekV41Compressor, DeepSeekV41Config, DeepSeekV41FlashModel,
-    DeepSeekV41Gate, DeepSeekV41GraphNodeIds, DeepSeekV41Indexer, DeepSeekV41LayerCache,
-    DeepSeekV41LayerVerifyState, DeepSeekV41MoE, DeepSeekV41RoutedExperts,
+    DeepSeekEngramTable, DeepSeekEngramTableManifest, DeepSeekSsdEngramTable, DeepSeekV41Attention,
+    DeepSeekV41Block, DeepSeekV41Cache, DeepSeekV41Compressor, DeepSeekV41Config,
+    DeepSeekV41FlashModel, DeepSeekV41Gate, DeepSeekV41GraphNodeIds, DeepSeekV41Indexer,
+    DeepSeekV41LayerCache, DeepSeekV41LayerVerifyState, DeepSeekV41MoE, DeepSeekV41RoutedExperts,
     DeepSeekV41SharedAttnState, DeepSeekV41SharedExpert, DeepSeekV41VerifyStash, NumpyPcg64,
     apply_rope_v41, build_deepseek_compressed_token_map,
     build_deepseek_compressed_token_map_from_pieces, build_deepseek_v41_graph_spec,
     clamped_swiglu_v41, compute_deepseek_v41_rope_freqs, dense_embedding, dense_linear,
-    hc_mixes_v41, hc_post_v41, hc_pre_v41, normalize_deepseek_engram_token, quantized_embedding,
-    quantized_linear, rms_norm_v41, sinkhorn_knopp_mhc,
+    extract_wo_a_weight_3d, hc_mixes_v41, hc_post_v41, hc_pre_v41,
+    normalize_deepseek_engram_token, quantized_embedding, quantized_linear, rms_norm_v41,
+    sinkhorn_knopp_mhc,
 };
 pub use models::gemma4::{
     Gemma4AudioConfig, Gemma4AudioEncoder, Gemma4Cache, Gemma4Config, Gemma4GraphNodeIds,
@@ -75,8 +76,9 @@ pub use models::inkling2::{
 };
 pub use models::inkling_small::{
     InklingSmallCache, InklingSmallConfig, InklingSmallModel, InklingSmallMtp,
-    InklingSmallMtpConfig, InklingSmallMtpState, InklingSmallTextConfig, InklingSmallVisionConfig,
-    InklingSmallVisionTower, build_inkling_small_graph_spec,
+    InklingSmallMtpConfig, InklingSmallMtpState, InklingSmallQuantMeta, InklingSmallTextConfig,
+    InklingSmallVisionConfig, InklingSmallVisionTower, build_inkling_small_graph_spec,
+    load_hf_quant_config_fallback, shared_experts_to_dense_tensor,
 };
 pub use models::load_llm_model;
 pub use models::qwen35::{
@@ -123,9 +125,10 @@ pub use speculative::{
     Gemma4AssistantConfig, Gemma4AssistantDrafter, Gemma4AssistantLayer, Gemma4AssistantState,
     Gemma4Rope, Gemma4SharedKvBank, Gemma4SharedKvSlice, Inkling2DSparkConfig,
     Inkling2DSparkDrafter, LightningMtpCoordinator, LightningMtpVerifyOutput,
-    LightningMtpVerifyRequest, MAX_COPY, NARROW_COPY, ParkMemory,
+    LightningMtpVerifyRequest, MAX_COPY, NARROW_COPY, ParkMemory, build_draft_step_history,
     coarse_rescore_quantized_dispatch_count, commit_accepted_path, compute_proportional_rope_freqs,
     max_speculative_batch_size, reset_coarse_rescore_quantized_dispatch_count,
+    sample_generic_draft_step,
 };
 pub use tokenizer::{
     ChatMessage, ChatOptions, ChatPart, ChatRole, ChatToolCall, DEEPSEEK_V41_ASSISTANT_TOKEN,
@@ -133,7 +136,8 @@ pub use tokenizer::{
     DEEPSEEK_V41_DSML_TOKEN, DEEPSEEK_V41_EOS_TOKEN, DEEPSEEK_V41_IMAGE_PLACEHOLDER,
     DEEPSEEK_V41_SYSTEM_TOKEN, DEEPSEEK_V41_TOOL_CALLS_END, DEEPSEEK_V41_TOOL_CALLS_START,
     DEEPSEEK_V41_USER_TOKEN, DeepSeekV41ChatAdapter, DeepSeekV41ResponseParser,
-    GEMMA4_DEFAULT_EOS_ID, GEMMA4_DEFAULT_TURN_END_ID, Gemma4ChatAdapter, Gemma4ResponseParser,
+    GEMMA4_CHANNEL_CLOSE, GEMMA4_CHANNEL_OPEN, GEMMA4_DEFAULT_BOS_ID, GEMMA4_DEFAULT_EOS_ID,
+    GEMMA4_DEFAULT_TURN_END_ID, Gemma4ChatAdapter, Gemma4ResponseParser,
     HY_V3_BOS_ID, HY_V3_EOS_ID, HyV3ChatAdapter, HyV3ResponseParser, HyV3TemplateVariant,
     INKLING2_EOS_ID, INKLING2_IMAGE_PAD_ID, INKLING2_PAD_ID, IncrementalTokenDecoder,
     Inkling2ChatAdapter, Inkling2ResponseParser, ParsedToolCall, QWEN35_DEFAULT_ENDOFTEXT_ID,

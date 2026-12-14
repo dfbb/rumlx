@@ -50,7 +50,7 @@ use rumlx_mlx::nn::{
 };
 use rumlx_mlx::oqh::{TrellisExperts, TrellisFoldedMoE};
 use rumlx_mlx::{
-    Dtype, MlxArray, MlxError, QmmDispatchMode, QuantMode, SafetensorsLoader,
+    Dtype, LinearWeightKind, MlxArray, MlxError, QmmDispatchMode, QuantMode, SafetensorsLoader,
     current_qmm_dispatch_mode, eval, ops, with_qmm_dispatch_mode,
 };
 use safetensors::SafeTensors;
@@ -89,6 +89,108 @@ const ENGRAM_PREAD_MAX_SPAN: usize = 4 * 1024 * 1024;
 // ============================================================================
 // 1. Configuration & Single-Machine Flash Hard Gate (`config.py`)
 // ============================================================================
+
+/// Per-table Engram storage specification parsed from `config.json -> omlx_deepseek_v41.engram_tables`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeepSeekEngramTableManifest {
+    pub weight_key: String,
+    pub weight_file: String,
+    pub scale_key: Option<String>,
+    pub scale_file: Option<String>,
+    pub bias_key: Option<String>,
+    pub bias_file: Option<String>,
+    pub global_scale_key: Option<String>,
+    pub global_scale_file: Option<String>,
+    pub bits: Option<i32>,
+    pub group_size: Option<i32>,
+    pub mode: Option<QuantMode>,
+}
+
+fn parse_engram_quant_mode(s: &str) -> Option<QuantMode> {
+    match s.to_ascii_lowercase().as_str() {
+        "affine" => Some(QuantMode::Affine),
+        "nvfp4" => Some(QuantMode::Nvfp4),
+        "mxfp4" => Some(QuantMode::Mxfp4),
+        "mxfp8" => Some(QuantMode::Mxfp8),
+        _ => None,
+    }
+}
+
+fn parse_engram_tables_manifest(root: &Value) -> HashMap<String, DeepSeekEngramTableManifest> {
+    let mut out = HashMap::new();
+    let Some(tables) = root
+        .get("omlx_deepseek_v41")
+        .and_then(|o| o.get("engram_tables"))
+        .and_then(Value::as_object)
+    else {
+        return out;
+    };
+    for (module, spec_val) in tables {
+        let Some(spec) = spec_val.as_object() else {
+            continue;
+        };
+        let Some(weight_key) = spec.get("weight_key").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(weight_file) = spec.get("weight_file").and_then(Value::as_str) else {
+            continue;
+        };
+        let scale_key = spec
+            .get("scale_key")
+            .or_else(|| spec.get("scales_key"))
+            .and_then(Value::as_str)
+            .map(String::from);
+        let scale_file = spec
+            .get("scale_file")
+            .or_else(|| spec.get("scales_file"))
+            .and_then(Value::as_str)
+            .map(String::from);
+        let bias_key = spec
+            .get("bias_key")
+            .or_else(|| spec.get("biases_key"))
+            .and_then(Value::as_str)
+            .map(String::from);
+        let bias_file = spec
+            .get("bias_file")
+            .or_else(|| spec.get("biases_file"))
+            .and_then(Value::as_str)
+            .map(String::from);
+        let global_scale_key = spec
+            .get("global_scale_key")
+            .and_then(Value::as_str)
+            .map(String::from);
+        let global_scale_file = spec
+            .get("global_scale_file")
+            .and_then(Value::as_str)
+            .map(String::from);
+        let bits = spec.get("bits").and_then(Value::as_i64).map(|v| v as i32);
+        let group_size = spec
+            .get("group_size")
+            .and_then(Value::as_i64)
+            .map(|v| v as i32);
+        let mode = spec
+            .get("mode")
+            .and_then(Value::as_str)
+            .and_then(parse_engram_quant_mode);
+        out.insert(
+            module.clone(),
+            DeepSeekEngramTableManifest {
+                weight_key: weight_key.to_string(),
+                weight_file: weight_file.to_string(),
+                scale_key,
+                scale_file,
+                bias_key,
+                bias_file,
+                global_scale_key,
+                global_scale_file,
+                bits,
+                group_size,
+                mode,
+            },
+        );
+    }
+    out
+}
 
 /// Full `DeepSeek-V4.1 Flash` model configuration (`3rd/omlx/omlx/patches/deepseek_v41/config.py`).
 #[derive(Debug, Clone)]
@@ -149,6 +251,7 @@ pub struct DeepSeekV41Config {
     pub engram_head_dim: usize,
     pub engram_pad_id: usize,
     pub engram_compressed_vocab_size: usize,
+    pub engram_tables: HashMap<String, DeepSeekEngramTableManifest>,
     // Vision / Multimodal flags
     pub vision_n_layers: usize,
     pub image_token_id: u32,
@@ -219,6 +322,7 @@ impl Default for DeepSeekV41Config {
             engram_head_dim: 0,
             engram_pad_id: 2,
             engram_compressed_vocab_size: 0,
+            engram_tables: HashMap::new(),
             vision_n_layers: 0,
             image_token_id: DEEPSEEK_V41_DEFAULT_IMAGE_TOKEN_ID,
             preserve_mtp: false,
@@ -458,6 +562,7 @@ impl DeepSeekV41Config {
             engram_head_dim: get_usize(&["engram_head_dim"], 0),
             engram_pad_id: get_usize(&["engram_pad_token_id", "engram_pad_id"], 2),
             engram_compressed_vocab_size: get_usize(&["engram_compressed_vocab_size"], 0),
+            engram_tables: parse_engram_tables_manifest(root),
             vision_n_layers,
             image_token_id: get_usize(
                 &["image_token_id"],
@@ -1638,6 +1743,7 @@ impl SsdEngramShardMeta {
 struct SsdEngramQuantMeta {
     scales: SsdEngramShardMeta,
     biases: Option<SsdEngramShardMeta>,
+    global_scale: Option<MlxArray>,
     bits: i32,
     group_size: i32,
     mode: QuantMode,
@@ -1701,12 +1807,46 @@ impl DeepSeekSsdEngramTable {
         head_dim: usize,
         cache_cap_bytes: usize,
     ) -> Result<Self, MlxError> {
+        Self::open_quantized_with_global_scale(
+            weight_path,
+            weight_key,
+            scales_path,
+            scales_key,
+            biases,
+            None,
+            bits,
+            group_size,
+            mode,
+            head_dim,
+            cache_cap_bytes,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_quantized_with_global_scale(
+        weight_path: &Path,
+        weight_key: &str,
+        scales_path: &Path,
+        scales_key: &str,
+        biases: Option<(&Path, &str)>,
+        global_scale: Option<MlxArray>,
+        bits: i32,
+        group_size: i32,
+        mode: QuantMode,
+        head_dim: usize,
+        cache_cap_bytes: usize,
+    ) -> Result<Self, MlxError> {
         let cap = cache_cap_bytes.clamp(4096, DEEPSEEK_ENGRAM_SSD_CACHE_MAX_BYTES);
         let weight = SsdEngramShardMeta::open(weight_path, weight_key)?;
         let scales = SsdEngramShardMeta::open(scales_path, scales_key)?;
         let biases_meta = match biases {
             Some((bp, bk)) => Some(SsdEngramShardMeta::open(bp, bk)?),
             None => None,
+        };
+        let gs = if mode == QuantMode::Nvfp4 {
+            global_scale
+        } else {
+            None
         };
         let row_entry_bytes = (weight.row_bytes
             + scales.row_bytes
@@ -1718,6 +1858,7 @@ impl DeepSeekSsdEngramTable {
             quant: Some(SsdEngramQuantMeta {
                 scales,
                 biases: biases_meta,
+                global_scale: gs,
                 bits,
                 group_size,
                 mode,
@@ -1857,13 +1998,19 @@ impl DeepSeekSsdEngramTable {
                 )?),
                 None => None,
             };
-            ops::dequantize(
+            let gs = if q.mode == QuantMode::Nvfp4 {
+                q.global_scale.as_ref()
+            } else {
+                None
+            };
+            ops::dequantize_with_global_scale(
                 &w_arr,
                 &s_arr,
                 b_arr.as_ref(),
                 Some(q.group_size),
                 Some(q.bits),
                 q.mode.as_str(),
+                gs,
                 Some(Dtype::BFloat16),
             )?
         } else {
@@ -1912,7 +2059,32 @@ impl DeepSeekEngramTable {
                     inverse.push(pos);
                 }
                 let u_arr = MlxArray::from_slice_i32(&unique_ids, &[unique_ids.len() as i32])?;
-                let u_emb = embed.forward(&u_arr)?;
+                let u_emb = match embed {
+                    MaybeQuantizedEmbedding::Quantized(qe) => {
+                        let w_sel = ops::take_axis(&qe.weight, &u_arr, 0)?;
+                        let s_sel = ops::take_axis(&qe.scales, &u_arr, 0)?;
+                        let b_sel = match &qe.biases {
+                            Some(b) => Some(ops::take_axis(b, &u_arr, 0)?),
+                            None => None,
+                        };
+                        let gs = if qe.mode == QuantMode::Nvfp4 {
+                            qe.global_scale.as_ref()
+                        } else {
+                            None
+                        };
+                        ops::dequantize_with_global_scale(
+                            &w_sel,
+                            &s_sel,
+                            b_sel.as_ref(),
+                            Some(qe.group_size),
+                            Some(qe.bits),
+                            qe.mode.as_str(),
+                            gs,
+                            Some(Dtype::BFloat16),
+                        )?
+                    }
+                    _ => embed.forward(&u_arr)?,
+                };
                 let inv_arr = MlxArray::from_slice_i32(&inverse, &[inverse.len() as i32])?;
                 let gathered = ops::take_axis(&u_emb, &inv_arr, 0)?;
                 gathered.reshape(&[1, seq_len as i32, (total_heads * *head_dim) as i32])
@@ -2302,6 +2474,7 @@ pub struct DeepSeekV41LayerVerifyState {
 pub struct DeepSeekV41VerifyStash {
     pub before: usize,
     pub input_ids: Vec<u32>,
+    pub image_mask: Option<Vec<bool>>,
     pub prev_engram_history: Vec<i64>,
     pub layer_states: Vec<DeepSeekV41LayerVerifyState>,
 }
@@ -2438,10 +2611,14 @@ impl DeepSeekV41Cache {
         let end = stash.before + count;
 
         if let Some(h) = hasher {
+            let mask_slice = stash
+                .image_mask
+                .as_deref()
+                .map(|m| &m[..count.min(m.len())]);
             let (_, next_hist) = h.hash_sequence(
                 &stash.input_ids[..count],
                 Some(&stash.prev_engram_history),
-                None,
+                mask_slice,
             )?;
             self.engram_history = next_hist;
         }
@@ -2898,15 +3075,23 @@ pub fn extract_wo_a_weight_3d(
 ) -> Result<MlxArray, MlxError> {
     let w2d = match wo_a {
         MaybeQuantizedLinear::Dense(l) => l.weight.clone(),
-        MaybeQuantizedLinear::Quantized(ql) => ops::dequantize(
-            &ql.weight,
-            &ql.scales,
-            ql.biases.as_ref(),
-            Some(ql.group_size),
-            Some(ql.bits),
-            ql.mode.as_str(),
-            Some(Dtype::BFloat16),
-        )?,
+        MaybeQuantizedLinear::Quantized(ql) => {
+            let gs = if ql.mode == QuantMode::Nvfp4 {
+                ql.global_scale.as_ref()
+            } else {
+                None
+            };
+            ops::dequantize_with_global_scale(
+                &ql.weight,
+                &ql.scales,
+                ql.biases.as_ref(),
+                Some(ql.group_size),
+                Some(ql.bits),
+                ql.mode.as_str(),
+                gs,
+                Some(Dtype::BFloat16),
+            )?
+        }
         MaybeQuantizedLinear::Oqh(ol) => ol.dequantize()?,
         MaybeQuantizedLinear::Trellis(tl) => tl.dequantize_bf16()?,
         MaybeQuantizedLinear::Gguf(_) => {
@@ -3576,6 +3761,325 @@ fn find_shard_for_key(loader: &SafetensorsLoader, key: &str) -> Option<PathBuf> 
         .map(|p| p.to_path_buf())
 }
 
+fn load_tensor_from_safetensors_file(path: &Path, key: &str) -> Result<MlxArray, MlxError> {
+    let file = File::open(path)?;
+    // SAFETY: Read-only mmap of immutable safetensors shard file.
+    let mmap = unsafe { Mmap::map(&file)? };
+    let (header_len, meta) = SafeTensors::read_metadata(&mmap).map_err(|e| {
+        MlxError::Safetensors(format!(
+            "failed to read safetensors metadata {}: {e}",
+            path.display()
+        ))
+    })?;
+    let data_base = 8 + header_len;
+    let info = meta.tensors().get(key).cloned().ok_or_else(|| {
+        MlxError::Safetensors(format!("tensor '{key}' missing in {}", path.display()))
+    })?;
+    let dtype = Dtype::from_safetensors(info.dtype)?;
+    let shape: Vec<i32> = info.shape.iter().map(|&d| d as i32).collect();
+    let raw = &mmap[data_base + info.data_offsets.0..data_base + info.data_offsets.1];
+    MlxArray::from_raw_bytes(raw, &shape, dtype)
+}
+
+fn lookup_engram_manifest<'a>(
+    config: &'a DeepSeekV41Config,
+    layer_idx: usize,
+    embed_prefix: &str,
+) -> Option<&'a DeepSeekEngramTableManifest> {
+    if let Some(m) = config.engram_tables.get(embed_prefix) {
+        return Some(m);
+    }
+    let candidates = [
+        format!("language_model.layers.{layer_idx}.engram.embed"),
+        format!("model.layers.{layer_idx}.engram.embed"),
+        format!("layers.{layer_idx}.engram.embed"),
+        format!("{layer_idx}"),
+    ];
+    for c in &candidates {
+        if let Some(m) = config.engram_tables.get(c) {
+            return Some(m);
+        }
+    }
+    let suffix = format!(".layers.{layer_idx}.engram.embed");
+    config
+        .engram_tables
+        .iter()
+        .find(|(k, _)| k.ends_with(&suffix))
+        .map(|(_, v)| v)
+}
+
+struct ResolvedEngramQuantSpec {
+    scales_path: PathBuf,
+    scales_key: String,
+    biases: Option<(PathBuf, String)>,
+    global_scale: Option<(PathBuf, String)>,
+    bits: i32,
+    group_size: i32,
+    mode: QuantMode,
+}
+
+struct ResolvedEngramTableSpec {
+    weight_path: PathBuf,
+    weight_key: String,
+    quant: Option<ResolvedEngramQuantSpec>,
+}
+
+fn deduce_exact_engram_bits_gs(
+    weight_cols: usize,
+    weight_elem_bits: usize,
+    scales_cols: usize,
+    head_dim: usize,
+    mode: QuantMode,
+    manifest_bits: Option<i32>,
+    manifest_gs: Option<i32>,
+) -> (i32, i32) {
+    let gs = manifest_gs.unwrap_or_else(|| {
+        if head_dim > 0 && scales_cols > 0 && head_dim.is_multiple_of(scales_cols) {
+            (head_dim / scales_cols) as i32
+        } else {
+            match mode {
+                QuantMode::Nvfp4 => 16,
+                QuantMode::Mxfp4 | QuantMode::Mxfp8 => 32,
+                QuantMode::Affine => 32,
+            }
+        }
+    });
+    let bits = manifest_bits.unwrap_or_else(|| {
+        let total_bits = weight_cols.saturating_mul(weight_elem_bits);
+        if head_dim > 0 && total_bits.is_multiple_of(head_dim) {
+            (total_bits / head_dim) as i32
+        } else {
+            match mode {
+                QuantMode::Nvfp4 | QuantMode::Mxfp4 => 4,
+                QuantMode::Mxfp8 | QuantMode::Affine => 8,
+            }
+        }
+    });
+    (bits, gs)
+}
+
+fn resolve_engram_table_spec(
+    model_dir: &Path,
+    loader: &SafetensorsLoader,
+    config: &DeepSeekV41Config,
+    layer_idx: usize,
+    embed_prefix: &str,
+) -> Result<ResolvedEngramTableSpec, MlxError> {
+    if let Some(m) = lookup_engram_manifest(config, layer_idx, embed_prefix) {
+        let weight_path = model_dir.join(&m.weight_file);
+        let quant = if let Some(ref sk) = m.scale_key {
+            let scales_path = model_dir.join(m.scale_file.as_deref().unwrap_or(&m.weight_file));
+            let biases = m.bias_key.as_ref().map(|bk| {
+                let bf = m
+                    .bias_file
+                    .as_deref()
+                    .or(m.scale_file.as_deref())
+                    .unwrap_or(&m.weight_file);
+                (model_dir.join(bf), bk.clone())
+            });
+            let global_scale = m.global_scale_key.as_ref().map(|gk| {
+                let gf = m
+                    .global_scale_file
+                    .as_deref()
+                    .or(m.scale_file.as_deref())
+                    .unwrap_or(&m.weight_file);
+                (model_dir.join(gf), gk.clone())
+            });
+            let mode = m.mode.unwrap_or_else(|| {
+                if biases.is_some() {
+                    QuantMode::Affine
+                } else if global_scale.is_some()
+                    || (m.bits == Some(4) && m.group_size == Some(16))
+                {
+                    QuantMode::Nvfp4
+                } else if m.bits == Some(4) && m.group_size == Some(32) {
+                    QuantMode::Mxfp4
+                } else {
+                    QuantMode::Mxfp8
+                }
+            });
+            let (bits, group_size) = if let (Some(b), Some(gs)) = (m.bits, m.group_size) {
+                (b, gs)
+            } else {
+                let wm = SsdEngramShardMeta::open(&weight_path, &m.weight_key)?;
+                let sm = SsdEngramShardMeta::open(&scales_path, sk)?;
+                deduce_exact_engram_bits_gs(
+                    wm.cols,
+                    wm.dtype.item_size() * 8,
+                    sm.cols,
+                    config.engram_head_dim,
+                    mode,
+                    m.bits,
+                    m.group_size,
+                )
+            };
+            Some(ResolvedEngramQuantSpec {
+                scales_path,
+                scales_key: sk.clone(),
+                biases,
+                global_scale,
+                bits,
+                group_size,
+                mode,
+            })
+        } else {
+            None
+        };
+        return Ok(ResolvedEngramTableSpec {
+            weight_path,
+            weight_key: m.weight_key.clone(),
+            quant,
+        });
+    }
+
+    // No manifest entry: probe exact per-table metadata via `loader.inspect_linear` (never
+    // relying on global quantization defaults or blind GS64 heuristics).
+    let weight_key = format!("{embed_prefix}.weight");
+    let weight_path = find_shard_for_key(loader, &weight_key).ok_or_else(|| {
+        MlxError::Safetensors(format!("Engram weight tensor '{weight_key}' not found"))
+    })?;
+    match loader.inspect_linear(embed_prefix)? {
+        LinearWeightKind::Quantized {
+            mut bits,
+            mut group_size,
+            mode,
+            packed_shape,
+            scales_shape,
+            has_biases,
+            has_global_scale,
+            ..
+        } => {
+            let scales_key = format!("{embed_prefix}.scales");
+            let scales_path = find_shard_for_key(loader, &scales_key).ok_or_else(|| {
+                MlxError::Safetensors(format!("Engram scales tensor '{scales_key}' not found"))
+            })?;
+            // Cross-check against known `engram_head_dim` so unconfigured affine tables
+            // (e.g. 4-bit GS32 vs 2-bit GS64) always resolve their unique exact `(bits, group_size)`.
+            let s_cols = scales_shape.last().copied().unwrap_or(0) as usize;
+            let w_cols = packed_shape.last().copied().unwrap_or(0) as usize;
+            let w_elem_bits = loader
+                .tensor_meta(&weight_key)
+                .map(|m| m.dtype.item_size() * 8)
+                .unwrap_or(32);
+            if config.engram_head_dim > 0
+                && s_cols > 0
+                && config.engram_head_dim.is_multiple_of(s_cols)
+            {
+                let exact_gs = (config.engram_head_dim / s_cols) as i32;
+                let total_bits = w_cols.saturating_mul(w_elem_bits);
+                if group_size != exact_gs && total_bits.is_multiple_of(config.engram_head_dim) {
+                    group_size = exact_gs;
+                    bits = (total_bits / config.engram_head_dim) as i32;
+                }
+            }
+            let biases = if has_biases {
+                let bk = format!("{embed_prefix}.biases");
+                find_shard_for_key(loader, &bk).map(|p| (p, bk))
+            } else {
+                None
+            };
+            let global_scale = if mode == QuantMode::Nvfp4 && has_global_scale {
+                let gk = format!("{embed_prefix}.global_scale");
+                find_shard_for_key(loader, &gk).map(|p| (p, gk))
+            } else {
+                None
+            };
+            Ok(ResolvedEngramTableSpec {
+                weight_path,
+                weight_key,
+                quant: Some(ResolvedEngramQuantSpec {
+                    scales_path,
+                    scales_key,
+                    biases,
+                    global_scale,
+                    bits,
+                    group_size,
+                    mode,
+                }),
+            })
+        }
+        LinearWeightKind::Dense { .. } => Ok(ResolvedEngramTableSpec {
+            weight_path,
+            weight_key,
+            quant: None,
+        }),
+        other => Err(MlxError::InvalidArg(format!(
+            "unsupported Engram table carrier at '{embed_prefix}': {other:?}"
+        ))),
+    }
+}
+
+fn load_engram_table(
+    model_dir: &Path,
+    loader: &SafetensorsLoader,
+    config: &DeepSeekV41Config,
+    layer_idx: usize,
+    embed_prefix: &str,
+    ple_mode: ResolvedPleMode,
+) -> Result<DeepSeekEngramTable, MlxError> {
+    let spec = resolve_engram_table_spec(model_dir, loader, config, layer_idx, embed_prefix)?;
+    if ple_mode == ResolvedPleMode::Ssd {
+        if let Some(q) = spec.quant {
+            let global_scale = match &q.global_scale {
+                Some((gp, gk)) => Some(load_tensor_from_safetensors_file(gp, gk)?),
+                None => None,
+            };
+            Ok(DeepSeekEngramTable::SsdStreaming(
+                DeepSeekSsdEngramTable::open_quantized_with_global_scale(
+                    &spec.weight_path,
+                    &spec.weight_key,
+                    &q.scales_path,
+                    &q.scales_key,
+                    q.biases.as_ref().map(|(p, k)| (p.as_path(), k.as_str())),
+                    global_scale,
+                    q.bits,
+                    q.group_size,
+                    q.mode,
+                    config.engram_head_dim,
+                    DEEPSEEK_ENGRAM_SSD_CACHE_MAX_BYTES,
+                )?,
+            ))
+        } else {
+            Ok(DeepSeekEngramTable::SsdStreaming(
+                DeepSeekSsdEngramTable::open_dense(
+                    &spec.weight_path,
+                    &spec.weight_key,
+                    config.engram_head_dim,
+                    DEEPSEEK_ENGRAM_SSD_CACHE_MAX_BYTES,
+                )?,
+            ))
+        }
+    } else {
+        let w = load_tensor_from_safetensors_file(&spec.weight_path, &spec.weight_key)?;
+        let embed = if let Some(q) = spec.quant {
+            let s = load_tensor_from_safetensors_file(&q.scales_path, &q.scales_key)?;
+            let b = match &q.biases {
+                Some((bp, bk)) => Some(load_tensor_from_safetensors_file(bp, bk)?),
+                None => None,
+            };
+            let gs = match &q.global_scale {
+                Some((gp, gk)) => Some(load_tensor_from_safetensors_file(gp, gk)?),
+                None => None,
+            };
+            MaybeQuantizedEmbedding::Quantized(QuantizedEmbedding::from_parts_with_global_scale(
+                w,
+                s,
+                b,
+                gs,
+                q.group_size,
+                q.bits,
+                q.mode,
+            ))
+        } else {
+            MaybeQuantizedEmbedding::Dense(Embedding::from_weight(w))
+        };
+        Ok(DeepSeekEngramTable::InRam {
+            embed,
+            head_dim: config.engram_head_dim,
+        })
+    }
+}
+
 impl DeepSeekV41FlashModel {
     /// Constructs a model from pre-built components (for synthetic TDD tests and custom builders).
     #[allow(clippy::too_many_arguments)]
@@ -3746,46 +4250,9 @@ impl DeepSeekV41FlashModel {
 
             let engram = if config.engram_layer_ids.contains(&i) {
                 let ep = format!("{lp}.engram");
-                let embed_key = format!("{ep}.embed.weight");
-                let scales_key = format!("{ep}.embed.scales");
-                let biases_key = format!("{ep}.embed.biases");
-                let table = if ple_mode == ResolvedPleMode::Ssd
-                    && let Some(w_shard) = find_shard_for_key(&loader, &embed_key)
-                {
-                    if let Some(s_shard) = find_shard_for_key(&loader, &scales_key) {
-                        let b_shard = find_shard_for_key(&loader, &biases_key);
-                        let qcfg = loader.default_quant_config().unwrap_or_default();
-                        let mode = if b_shard.is_some() {
-                            QuantMode::Affine
-                        } else {
-                            qcfg.mode
-                        };
-                        DeepSeekEngramTable::SsdStreaming(DeepSeekSsdEngramTable::open_quantized(
-                            &w_shard,
-                            &embed_key,
-                            &s_shard,
-                            &scales_key,
-                            b_shard.as_deref().map(|p| (p, biases_key.as_str())),
-                            qcfg.bits,
-                            qcfg.group_size,
-                            mode,
-                            config.engram_head_dim,
-                            DEEPSEEK_ENGRAM_SSD_CACHE_MAX_BYTES,
-                        )?)
-                    } else {
-                        DeepSeekEngramTable::SsdStreaming(DeepSeekSsdEngramTable::open_dense(
-                            &w_shard,
-                            &embed_key,
-                            config.engram_head_dim,
-                            DEEPSEEK_ENGRAM_SSD_CACHE_MAX_BYTES,
-                        )?)
-                    }
-                } else {
-                    DeepSeekEngramTable::InRam {
-                        embed: loader.load_embedding(&format!("{ep}.embed"))?,
-                        head_dim: config.engram_head_dim,
-                    }
-                };
+                let embed_prefix = format!("{ep}.embed");
+                let table =
+                    load_engram_table(model_dir, &loader, &config, i, &embed_prefix, ple_mode)?;
                 Some(DeepSeekEngramLayer {
                     table,
                     wkv: loader.load_linear(&format!("{ep}.wkv"))?,
@@ -3832,7 +4299,7 @@ impl DeepSeekV41FlashModel {
         // Optional bidirectional DSpark stages (`{prefix}mtp.0..`).
         let dspark = if enable_dspark
             && let Some(ds_cfg) = config.dspark_config()
-            && loader.contains(&format!("{prefix}mtp.0.attn.wq_a.weight"))
+            && loader.has_linear(&format!("{prefix}mtp.0.attn.wq_a"))
         {
             Some(DeepSeekV41DSparkDrafter::load_from_loader(
                 &loader,
@@ -4047,6 +4514,7 @@ impl DeepSeekV41FlashModel {
             cache.verify_stash = Some(DeepSeekV41VerifyStash {
                 before: start,
                 input_ids: token_ids.to_vec(),
+                image_mask: image_mask.map(|m| m.to_vec()),
                 prev_engram_history: prev_history,
                 layer_states: vstates,
             });

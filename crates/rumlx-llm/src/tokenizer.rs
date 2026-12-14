@@ -4013,9 +4013,12 @@ impl crate::traits::ChatResponseParser for Qwen35ResponseParser {
 // Gemma 4 Chat Adapter & Streaming Response Parser (`omlx/adapter/gemma4.py`)
 // ============================================================================
 
-/// Default Gemma 4 EOS (`<eos>`) and end-of-turn (`<turn|>`) token IDs when config omits them.
+/// Default Gemma 4 EOS (`<eos>`), BOS (`<bos>`), end-of-turn (`<turn|>`) token IDs and channel delimiters.
 pub const GEMMA4_DEFAULT_EOS_ID: u32 = 1;
+pub const GEMMA4_DEFAULT_BOS_ID: u32 = 2;
 pub const GEMMA4_DEFAULT_TURN_END_ID: u32 = 106;
+pub const GEMMA4_CHANNEL_OPEN: &str = "<|channel>";
+pub const GEMMA4_CHANNEL_CLOSE: &str = "<channel|>";
 
 /// Removes leading `<think>...</think>` or `<|channel>...<channel|>` spans and stray
 /// `<|tool_call>` / `<tool_call|>` markers from prior assistant messages, matching
@@ -4110,7 +4113,10 @@ impl crate::traits::ModelChatAdapter for Gemma4ChatAdapter {
         options: &ChatOptions,
         tokenizer: &Qwen4Tokenizer,
     ) -> Result<(Vec<u32>, bool), CoreError> {
-        let mut out: Vec<u32> = Vec::new();
+        let bos_id = tokenizer
+            .token_to_id("<bos>")
+            .unwrap_or(GEMMA4_DEFAULT_BOS_ID);
+        let mut out: Vec<u32> = vec![bos_id];
 
         // Consolidate leading system/developer messages and optional tool declarations.
         let mut system_parts: Vec<String> = Vec::new();
@@ -4274,9 +4280,15 @@ impl crate::traits::ModelChatAdapter for Gemma4ChatAdapter {
             Self::push_tag(&mut out, "<|turn>", tokenizer)?;
             out.extend(tokenizer.tokenize_segment("model\n", false)?);
             if options.enable_thinking == Some(true) {
-                Self::push_tag(&mut out, "<|channel>", tokenizer)?;
+                Self::push_tag(&mut out, GEMMA4_CHANNEL_OPEN, tokenizer)?;
                 out.extend(tokenizer.tokenize_segment("thought\n", false)?);
                 starts_in_thinking = true;
+            } else {
+                // Non-thinking mode requires an explicit empty `<|channel>thought\n<channel|>`
+                // suppression block so Gemma 4 emits answer content directly.
+                Self::push_tag(&mut out, GEMMA4_CHANNEL_OPEN, tokenizer)?;
+                out.extend(tokenizer.tokenize_segment("thought\n", false)?);
+                Self::push_tag(&mut out, GEMMA4_CHANNEL_CLOSE, tokenizer)?;
             }
         }
 

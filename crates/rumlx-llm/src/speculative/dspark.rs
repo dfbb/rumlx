@@ -19,7 +19,7 @@
 use std::any::Any;
 use std::path::Path;
 
-use rumlx_mlx::kernels::{GpuSamplingConfig, fused_swiglu, gpu_sample, gpu_sample_with_density};
+use rumlx_mlx::kernels::{GpuSamplingConfig, fused_swiglu};
 use rumlx_mlx::{
     Dtype, Embedding, Linear, MaybeQuantizedEmbedding, MaybeQuantizedLinear, MlxArray, MlxError,
     QuantMode, RmsNorm, RmsNormConfig, SafetensorsLoader, eval, fast, ops, primitives,
@@ -1014,11 +1014,6 @@ impl Inkling2DSparkDrafter {
         let mut state = MlxArray::zeros(&[1, self.markov_head.rank], hid_k.dtype())?;
         let mut prev = MlxArray::from_slice_u32(&[anchor_tok], &[1])?;
 
-        let is_greedy = sampling.temperature <= 1e-5;
-        let has_penalties = (sampling.repetition_penalty - 1.0).abs() >= 1e-6
-            || sampling.presence_penalty.abs() >= 1e-7
-            || sampling.frequency_penalty.abs() >= 1e-7;
-
         let mut tokens: Vec<MlxArray> = Vec::with_capacity(k);
         let mut densities: Vec<GenericDraftDensity> = Vec::with_capacity(k);
 
@@ -1034,55 +1029,17 @@ impl Inkling2DSparkDrafter {
                     .apply_step_logits(&bl, &dh, &rows_f, &prev, &state)?;
             state = next_state;
 
-            let step_hist = if has_penalties {
-                let mut parts: Vec<MlxArray> = Vec::new();
-                if let Some(h) = history_gpu {
-                    parts.push(h.reshape(&[h.size() as i32])?.astype(Dtype::Int32)?);
-                }
-                for t in &tokens {
-                    parts.push(t.reshape(&[1])?.astype(Dtype::Int32)?);
-                }
-                if parts.is_empty() {
-                    None
-                } else if parts.len() == 1 {
-                    Some(parts.pop().unwrap())
-                } else {
-                    let refs: Vec<&MlxArray> = parts.iter().collect();
-                    Some(ops::concatenate(&refs, 0)?)
-                }
-            } else {
-                None
-            };
-
-            if is_greedy {
-                let tok = gpu_sample(&step_logits, step_hist.as_ref(), sampling, None)?
-                    .reshape(&[1])?
-                    .astype(Dtype::UInt32)?;
-                prev = tok.clone();
-                tokens.push(tok);
-                densities.push(GenericDraftDensity::Greedy);
-            } else {
-                let rng = rng_keys.get(step);
-                let res =
-                    gpu_sample_with_density(&step_logits, step_hist.as_ref(), sampling, rng)?;
-                let tok = res.tokens.reshape(&[1])?.astype(Dtype::UInt32)?;
-                prev = tok.clone();
-                tokens.push(tok);
-                if let (Some(ids), Some(ld)) = (res.topk_ids, res.topk_log_density) {
-                    densities.push(GenericDraftDensity::TopK {
-                        ids,
-                        log_density: ld,
-                    });
-                } else {
-                    let scaled = step_logits
-                        .astype(Dtype::Float32)?
-                        .div(&MlxArray::from_f32(sampling.temperature.max(1e-6)))?;
-                    let lse = ops::logsumexp_axis(&scaled, -1, true)?;
-                    densities.push(GenericDraftDensity::Full {
-                        log_density: scaled.sub(&lse)?,
-                    });
-                }
-            }
+            let step_hist =
+                crate::speculative::build_draft_step_history(history_gpu, &tokens, sampling)?;
+            let (tok, dens) = crate::speculative::sample_generic_draft_step(
+                &step_logits,
+                step_hist.as_ref(),
+                sampling,
+                rng_keys.get(step),
+            )?;
+            prev = tok.clone();
+            tokens.push(tok);
+            densities.push(dens);
         }
 
         Ok(GenericDraftOutput { tokens, densities })
@@ -1790,11 +1747,6 @@ impl DeepSeekV41DSparkDrafter {
         let normed = rms_norm_v41(&h, &self.final_norm_weight, self.config.norm_eps)?;
         let base_logits = linear_forward_v41(lm_head, &normed)?; // [1, k, V]
 
-        let is_greedy = sampling.temperature <= 1e-5;
-        let has_penalties = (sampling.repetition_penalty - 1.0).abs() >= 1e-6
-            || sampling.presence_penalty.abs() >= 1e-7
-            || sampling.frequency_penalty.abs() >= 1e-7;
-
         let mut prev = MlxArray::from_slice_i32(&[anchor_tok as i32], &[1])?;
         let mut tokens: Vec<MlxArray> = Vec::with_capacity(k);
         let mut densities: Vec<GenericDraftDensity> = Vec::with_capacity(k);
@@ -1809,54 +1761,17 @@ impl DeepSeekV41DSparkDrafter {
             let step_logits = bl.add(&bias.astype(Dtype::Float32)?)?;
             markov_embs.push(memb.expand_dims(1)?); // [1, 1, rank]
 
-            let step_hist = if has_penalties {
-                let mut parts: Vec<MlxArray> = Vec::new();
-                if let Some(hg) = history_gpu {
-                    parts.push(hg.reshape(&[hg.size() as i32])?.astype(Dtype::Int32)?);
-                }
-                for t in &tokens {
-                    parts.push(t.reshape(&[1])?.astype(Dtype::Int32)?);
-                }
-                if parts.is_empty() {
-                    None
-                } else if parts.len() == 1 {
-                    Some(parts.pop().unwrap())
-                } else {
-                    let refs: Vec<&MlxArray> = parts.iter().collect();
-                    Some(ops::concatenate(&refs, 0)?)
-                }
-            } else {
-                None
-            };
-
-            if is_greedy {
-                let tok = gpu_sample(&step_logits, step_hist.as_ref(), sampling, None)?
-                    .reshape(&[1])?
-                    .astype(Dtype::UInt32)?;
-                prev = tok.astype(Dtype::Int32)?;
-                tokens.push(tok);
-                densities.push(GenericDraftDensity::Greedy);
-            } else {
-                let rng = rng_keys.get(step);
-                let res =
-                    gpu_sample_with_density(&step_logits, step_hist.as_ref(), sampling, rng)?;
-                let tok = res.tokens.reshape(&[1])?.astype(Dtype::UInt32)?;
-                prev = tok.astype(Dtype::Int32)?;
-                tokens.push(tok);
-                if let (Some(ids), Some(ld)) = (res.topk_ids, res.topk_log_density) {
-                    densities.push(GenericDraftDensity::TopK {
-                        ids,
-                        log_density: ld,
-                    });
-                } else {
-                    let scaled = step_logits
-                        .div(&MlxArray::from_f32(sampling.temperature.max(1e-6)))?;
-                    let lse = ops::logsumexp_axis(&scaled, -1, true)?;
-                    densities.push(GenericDraftDensity::Full {
-                        log_density: scaled.sub(&lse)?,
-                    });
-                }
-            }
+            let step_hist =
+                crate::speculative::build_draft_step_history(history_gpu, &tokens, sampling)?;
+            let (tok, dens) = crate::speculative::sample_generic_draft_step(
+                &step_logits,
+                step_hist.as_ref(),
+                sampling,
+                rng_keys.get(step),
+            )?;
+            prev = tok.astype(Dtype::Int32)?;
+            tokens.push(tok);
+            densities.push(dens);
         }
 
         let memb_refs: Vec<&MlxArray> = markov_embs.iter().collect();
