@@ -10954,12 +10954,15 @@ async fn test_llm_model_trait_adapter_removes_hardcoded_qwen4_stops_and_thinking
             .unwrap_or_else(|e| panic!("LlmFactory::estimate_budget must succeed for {arch:?}: {e}"));
         assert!(factory_budget.resident_weights_bytes > 0);
 
-        // Implemented architectures (Qwen4Moe, Inkling2Loop, InklingSmall) route to their
-        // concrete loaders; remaining unimplemented modern architectures must fail cleanly via
+        // Implemented architectures (Qwen4Moe, Inkling2Loop, InklingSmall, Glm4MoeHyV3) route to
+        // their concrete loaders; remaining unimplemented modern architectures must fail cleanly via
         // load_llm_model with an explicit UnsupportedCapability error.
         if !matches!(
             arch,
-            ArchitectureId::Qwen4Moe | ArchitectureId::Inkling2Loop | ArchitectureId::InklingSmall
+            ArchitectureId::Qwen4Moe
+                | ArchitectureId::Inkling2Loop
+                | ArchitectureId::InklingSmall
+                | ArchitectureId::Glm4MoeHyV3
         ) {
             let err = match load_llm_model(
                 &entry,

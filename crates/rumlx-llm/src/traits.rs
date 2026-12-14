@@ -318,6 +318,13 @@ pub trait LlmModel: Send {
         SpeculativeCapability::None
     }
 
+    /// Returns `true` when this non-Qwen4 model opts into zero-draft-forward 3-gram
+    /// `ContextCopy-15` speculative verification during greedy standard decoding
+    /// (requires [`Self::rollback_cache`] support).
+    fn supports_context_copy(&self) -> bool {
+        false
+    }
+
     /// Declares which [`HiddenTapKind`]s this model can emit for speculative drafters.
     fn supported_hidden_taps(&self) -> &[HiddenTapKind] {
         &[]

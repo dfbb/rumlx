@@ -39,6 +39,11 @@ pub use config::{
     per_token_kv_indexer_bytes, per_token_kv_indexer_bytes_for_config, plan_runtime_memory_caps,
     plan_runtime_memory_caps_for_config, should_quantize_kv_layer,
 };
+pub use models::glm4_moe::{
+    Glm4MoeCheckpointAuditReport, Glm4MoeConfig, Glm4MoeGraphNodeIds, Glm4MoeModel,
+    build_glm4_moe_graph_spec, noaux_tc_route_f32, resolve_glm4_moe_dir,
+    validate_glm4_moe_checkpoint_layout,
+};
 pub use models::inkling2::{
     Inkling2Cache, Inkling2CheckpointAuditReport, Inkling2Config, Inkling2GgufKeyMap,
     Inkling2LoopConfig, Inkling2Model, Inkling2TextConfig, Inkling2VisionConfig,
@@ -87,10 +92,12 @@ pub use speculative::{
     max_speculative_batch_size, reset_coarse_rescore_quantized_dispatch_count,
 };
 pub use tokenizer::{
-    ChatMessage, ChatOptions, ChatPart, ChatRole, ChatToolCall, INKLING2_EOS_ID,
+    ChatMessage, ChatOptions, ChatPart, ChatRole, ChatToolCall, HY_V3_BOS_ID, HY_V3_EOS_ID,
+    HyV3ChatAdapter, HyV3ResponseParser, HyV3TemplateVariant, INKLING2_EOS_ID,
     INKLING2_IMAGE_PAD_ID, INKLING2_PAD_ID, IncrementalTokenDecoder, Inkling2ChatAdapter,
     Inkling2ResponseParser, ParsedToolCall, Qwen4ChatEncoder, Qwen4Tokenizer, ReasoningEffort,
-    StreamingDelta, StreamingResponseParser, TiktokenBpe, ToolDefinition,
+    StreamingDelta, StreamingResponseParser, TiktokenBpe, ToolDefinition, detect_hy_v3_variant,
+    detect_hy_v3_variant_from_metadata,
 };
 pub use traits::{
     ChatResponseParser, GenericDraftDensity, GenericDraftOutput, HiddenTap, HiddenTapKind,

@@ -711,6 +711,10 @@ pub struct LlmEffectiveParams {
     /// buffers are released back to macOS unified memory.
     #[serde(default)]
     pub idle_release_secs: Option<u64>,
+    /// Optional explicit toggle for zero-draft-forward 3-gram `ContextCopy-15` speculative
+    /// acceleration on compatible generic models (`Glm4MoeModel`, etc.).
+    #[serde(default)]
+    pub context_copy_enabled: Option<bool>,
 }
 
 impl Default for LlmEffectiveParams {
@@ -736,6 +740,7 @@ impl Default for LlmEffectiveParams {
             tree_verify_enabled: false,
             row_exact_verify: false,
             idle_release_secs: None,
+            context_copy_enabled: None,
         }
     }
 }
@@ -912,6 +917,13 @@ impl LlmEffectiveParams {
         }
         if let Some(v) = obj.get("idle_release_secs").and_then(Value::as_u64) {
             cfg.idle_release_secs = (v > 0).then_some(v);
+        }
+        if let Some(v) = obj
+            .get("context_copy_enabled")
+            .or_else(|| obj.get("enable_context_copy"))
+            .and_then(Value::as_bool)
+        {
+            cfg.context_copy_enabled = Some(v);
         }
 
         Ok(cfg)

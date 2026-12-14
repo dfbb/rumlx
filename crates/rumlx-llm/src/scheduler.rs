@@ -3619,8 +3619,8 @@ fn step_single_decode_request(
     }
 }
 
-/// Generic single-token GPU-sampled decode step with `async_eval` pipelining for any
-/// non-Qwen4 [`LlmModel`] implementation.
+/// Generic single-token GPU-sampled decode step with `async_eval` pipelining and optional
+/// 3-gram `ContextCopy-15` acceleration for any non-Qwen4 [`LlmModel`] implementation.
 fn step_generic_standard_decode(
     engine: &LlmEngine,
     model: &dyn LlmModel,
@@ -3628,6 +3628,29 @@ fn step_generic_standard_decode(
     allow_async_prefetch: bool,
 ) -> Result<Option<String>, MlxError> {
     let trace = &engine.base_state.trace;
+
+    // Optional 3-gram ContextCopy-15 fast draft on greedy prompts when supported by the model!
+    let has_pending = matches!(&req.mode, DecodeMode::Standard { pending_tok: Some(_) });
+    if !has_pending && model.supports_context_copy() && req.sampling.is_greedy() {
+        let remaining_budget = req.effective_max_tokens.saturating_sub(req.generated_ids.len());
+        let max_ctx_draft = engine
+            .params
+            .max_context
+            .saturating_sub(req.cache.token_pos() + 1);
+        let max_cc = MAX_COPY
+            .min(remaining_budget.max(1))
+            .min(max_ctx_draft);
+        let cc_opt = req.pending_context_copy.take().or_else(|| {
+            if max_cc >= 2 {
+                req.context_copy.propose_window(max_cc, Some(max_cc))
+            } else {
+                None
+            }
+        });
+        if let Some(cc_drafts) = cc_opt {
+            return execute_generic_context_copy_verify_round(engine, model, req, &cc_drafts);
+        }
+    }
 
     let (tok_arr, expert_indices) = match &mut req.mode {
         DecodeMode::Standard { pending_tok } => match pending_tok.take() {
@@ -3643,13 +3666,39 @@ fn step_generic_standard_decode(
     eval_and_record_experts(&[&tok_arr], &expert_indices, trace)?;
     let tok = tok_arr.item_u32()?;
     req.last_tok = tok;
+    req.decode_round += 1;
 
     let is_stop_id = req.stop_ids.contains(&tok);
     let will_hit_max = req.generated_ids.len() + 1 >= req.effective_max_tokens;
     let has_ctx_room = req.cache.token_pos() < engine.params.max_context;
     let next_cancelled = req.is_cancelled();
 
-    if allow_async_prefetch && !is_stop_id && !will_hit_max && has_ctx_room && !next_cancelled {
+    let mut pushed_cc = false;
+    if model.supports_context_copy() && !is_stop_id && !will_hit_max && has_ctx_room && !next_cancelled {
+        req.context_copy.push_token(tok);
+        pushed_cc = true;
+        if req.sampling.is_greedy() {
+            let next_rem = req
+                .effective_max_tokens
+                .saturating_sub(req.generated_ids.len() + 1);
+            let next_ctx = engine
+                .params
+                .max_context
+                .saturating_sub(req.cache.token_pos() + 1);
+            let max_cc = MAX_COPY.min(next_rem).min(next_ctx);
+            if max_cc >= 2 {
+                req.pending_context_copy = req.context_copy.propose_window(max_cc, Some(max_cc));
+            }
+        }
+    }
+
+    if allow_async_prefetch
+        && req.pending_context_copy.is_none()
+        && !is_stop_id
+        && !will_hit_max
+        && has_ctx_room
+        && !next_cancelled
+    {
         let mut next_hist = req.generated_ids.clone();
         next_hist.push(tok);
         let next_pending = launch_generic_gpu_decode_step(model, req, &next_hist, trace)?;
@@ -3659,7 +3708,84 @@ fn step_generic_standard_decode(
     }
 
     engine.maybe_periodic_cache_sweep(1);
-    Ok(req.emit_tokens_coalesced(&[tok], &engine.tokenizer))
+    Ok(req.emit_tokens_coalesced_ex(&[tok], &engine.tokenizer, pushed_cc))
+}
+
+/// Runs a 0-draft-forward 3-gram `ContextCopy-15` speculative verify round on any generic
+/// [`LlmModel`] supporting [`LlmModel::rollback_cache`].
+fn execute_generic_context_copy_verify_round(
+    engine: &LlmEngine,
+    model: &dyn LlmModel,
+    req: &mut ActiveDecodeRequest,
+    draft_tokens: &[u32],
+) -> Result<Option<String>, MlxError> {
+    let trace = &engine.base_state.trace;
+    let draft_k = draft_tokens.len();
+    let mut verify_ids = Vec::with_capacity(draft_k + 1);
+    verify_ids.push(req.last_tok);
+    verify_ids.extend_from_slice(draft_tokens);
+    let verify_out = with_qmm_dispatch_mode(engine.verify_dispatch_mode(), || {
+        model.forward_tokens_mode(
+            &verify_ids,
+            req.cache.as_dyn_mut(),
+            true,
+            LogitsMode::AllTokens,
+            Some(trace),
+        )
+    })?;
+
+    let mut draft_arrs = Vec::with_capacity(draft_k);
+    let mut densities = Vec::with_capacity(draft_k);
+    for &t in draft_tokens {
+        draft_arrs.push(MlxArray::from_slice_i32(&[t as i32], &[1])?);
+        densities.push(DraftDensityGpu::Greedy);
+    }
+
+    let summary_arr = gpu_verify_speculative_round(
+        &verify_out.logits,
+        &draft_arrs,
+        &densities,
+        &req.generated_ids,
+        &req.sampling,
+        &mut req.key_gen,
+    )?;
+    eval_and_record_experts(&[&summary_arr], &verify_out.expert_indices, trace)?;
+    let summary = summary_arr.to_vec_i32()?;
+    let accepted = (summary[0].max(0) as usize).min(draft_k);
+    let final_tok = summary[1] as u32;
+
+    model.rollback_cache(req.cache.as_dyn_mut(), accepted, draft_k)?;
+
+    req.context_copy.observe(accepted, draft_k);
+    if req.decode_round >= 1 {
+        engine
+            .context_copy_warm_hits
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    let mut emitted_round = Vec::with_capacity(accepted + 1);
+    emitted_round.extend_from_slice(&draft_tokens[..accepted]);
+    emitted_round.push(final_tok);
+    req.mtp_drafted += draft_k as u64;
+    req.mtp_accepted += accepted as u64;
+    req.last_tok = final_tok;
+    req.context_copy.push_tokens(&emitted_round);
+    req.decode_round += 1;
+
+    engine.maybe_periodic_cache_sweep(emitted_round.len() as u64);
+    let stop_reason = req.emit_tokens_coalesced_ex(&emitted_round, &engine.tokenizer, true);
+    if stop_reason.is_none() && req.sampling.is_greedy() {
+        let next_rem = req.effective_max_tokens.saturating_sub(req.generated_ids.len());
+        let next_ctx = engine
+            .params
+            .max_context
+            .saturating_sub(req.cache.token_pos() + 1);
+        let max_cc = MAX_COPY.min(next_rem).min(next_ctx);
+        if max_cc >= 2 {
+            req.pending_context_copy = req.context_copy.propose_window(max_cc, Some(max_cc));
+        }
+    }
+    Ok(stop_reason)
 }
 
 fn launch_generic_gpu_decode_step(

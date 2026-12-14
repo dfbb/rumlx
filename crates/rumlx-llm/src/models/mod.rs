@@ -4,6 +4,7 @@
 //! Preserves 100% of Phase 1 & Phase 2 Qwen4 hot paths while routing modern families
 //! (`inkling2_loop`, `inkling_small`, ...) to their native pure-Rust MLX implementations.
 
+pub mod glm4_moe;
 pub mod inkling2;
 pub mod inkling_small;
 
@@ -11,6 +12,7 @@ use rumlx_core::{ArchitectureId, CoreError, ModelEntry};
 use rumlx_mlx::MlxError;
 
 use crate::config::{LlmEffectiveParams, ResolvedPleMode};
+use crate::models::glm4_moe::Glm4MoeModel;
 use crate::models::inkling2::Inkling2Model;
 use crate::models::inkling_small::InklingSmallModel;
 use crate::qwen4::model::Qwen4Model;
@@ -56,9 +58,15 @@ pub fn load_llm_model(
             )?;
             Ok(Box::new(model))
         }
-        ArchitectureId::Glm4MoeHyV3 => Err(MlxError::Core(CoreError::UnsupportedCapability(
-            "architecture `glm4_moe_hy_v3` (Hy-MT3 / GLM4-MoE / Hy-V3) is recognized by Discovery v2 but its runtime loader is not yet implemented (scheduled for Task 11)".into(),
-        ))),
+        ArchitectureId::Glm4MoeHyV3 => {
+            let context_copy_enabled = params.context_copy_enabled.unwrap_or(params.mtp_enabled);
+            let model = Glm4MoeModel::load_from_dir(
+                &entry.id,
+                &entry.path,
+                context_copy_enabled,
+            )?;
+            Ok(Box::new(model))
+        }
         ArchitectureId::Gemma4 => Err(MlxError::Core(CoreError::UnsupportedCapability(
             "architecture `gemma4` (Gemma 4) is recognized by Discovery v2 but its runtime loader is not yet implemented (scheduled for Task 12)".into(),
         ))),
