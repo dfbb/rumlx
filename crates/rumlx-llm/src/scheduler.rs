@@ -1037,6 +1037,112 @@ struct PendingMtpDraft {
     expert_indices: Vec<(usize, MlxArray)>,
 }
 
+/// Per-position conditional acceptance + round-cost adaptive draft depth controller for
+/// generic speculative models (e.g. Inkling-2-Mini bidirectional DSpark, Inkling Small MTP),
+/// inspired by `3rd/omlx/omlx/speculative/dflash/depth.py`.
+///
+/// Tracks per-position conditional acceptance rates `P(pos j accepted | 0..j-1 accepted)` and
+/// per-depth measured round latency `T(d)` to maximize `E[tokens(d)] / T(d)` on the fly:
+/// stays wide (`k = max_drafts`) on high-acceptance prose/code, shrinks to `k = 2..3` when
+/// acceptance dips (e.g., terse reasoning), and probes upward immediately after full accepts.
+#[derive(Debug, Clone)]
+struct GenericSpecDepthController {
+    max_depth: usize,
+    cond_p: Vec<f64>,
+    cost_ms: Vec<f64>,
+    samples: Vec<u32>,
+    rounds: usize,
+    last_full_accept: bool,
+}
+
+impl GenericSpecDepthController {
+    fn new(max_depth: usize) -> Self {
+        let m = max_depth.clamp(1, 16);
+        let default_priors = [0.65, 0.58, 0.52, 0.48, 0.44, 0.40, 0.36, 0.32];
+        let mut cond_p = Vec::with_capacity(m);
+        for j in 0..m {
+            cond_p.push(default_priors[j.min(default_priors.len() - 1)]);
+        }
+        Self {
+            max_depth: m,
+            cond_p,
+            cost_ms: vec![0.0; m + 1],
+            samples: vec![0; m + 1],
+            rounds: 0,
+            last_full_accept: false,
+        }
+    }
+
+    fn choose_depth(&self, limit: usize) -> usize {
+        let max_d = self.max_depth.min(limit);
+        if max_d <= 1 {
+            return max_d;
+        }
+        if self.rounds == 0 {
+            return max_d;
+        }
+        // Fallback linear cost anchor in ms from any measured depth so measured and unmeasured
+        // depths share a consistent time scale (`cost_rel(d) = 1.0 + 0.25 * d`).
+        let mut unit_ms = 1.0f64;
+        for d in 1..=self.max_depth {
+            if self.samples[d] > 0 && self.cost_ms[d] > 0.0 {
+                unit_ms = self.cost_ms[d] / (1.0 + 0.25 * (d as f64));
+                break;
+            }
+        }
+        let mut best_d = 1usize;
+        let mut best_tps = -1.0f64;
+        let mut survival = 1.0f64;
+        let mut expected = 1.0f64;
+        for d in 1..=max_d {
+            survival *= self.cond_p[d - 1];
+            expected += survival;
+            let t_ms = if self.samples[d] > 0 && self.cost_ms[d] > 0.0 {
+                self.cost_ms[d]
+            } else {
+                unit_ms * (1.0 + 0.25 * (d as f64))
+            };
+            let tps = expected / t_ms.max(1e-3);
+            if tps > best_tps {
+                best_tps = tps;
+                best_d = d;
+            }
+        }
+        if self.last_full_accept && best_d < max_d {
+            return (best_d + 1).min(max_d);
+        }
+        if self.rounds.is_multiple_of(12) && best_d < max_d && self.samples[best_d + 1] == 0 {
+            return (best_d + 1).min(max_d);
+        }
+        best_d
+    }
+
+    fn observe(&mut self, drafted: usize, accepted: usize, cycle_ms: f64) {
+        if drafted == 0 || drafted > self.max_depth {
+            return;
+        }
+        self.rounds += 1;
+        let alpha_p = 0.25;
+        for j in 0..accepted.min(self.max_depth) {
+            self.cond_p[j] = (1.0 - alpha_p) * self.cond_p[j] + alpha_p * 1.0;
+        }
+        if accepted < drafted && accepted < self.max_depth {
+            self.cond_p[accepted] *= 1.0 - alpha_p;
+        }
+        self.last_full_accept = accepted >= drafted;
+        if cycle_ms > 0.0 {
+            let n = self.samples[drafted];
+            if n == 0 {
+                self.cost_ms[drafted] = cycle_ms;
+            } else {
+                let w = (1.0 / ((n + 1) as f64)).max(0.20);
+                self.cost_ms[drafted] = (1.0 - w) * self.cost_ms[drafted] + w * cycle_ms;
+            }
+            self.samples[drafted] = n.saturating_add(1);
+        }
+    }
+}
+
 /// Per-request speculative decoding mode.
 enum DecodeMode {
     Standard {
@@ -1060,6 +1166,7 @@ enum DecodeMode {
     GenericSpeculative {
         state: Box<dyn SpeculativeDraftState>,
         max_drafts: usize,
+        depth_ctrl: GenericSpecDepthController,
     },
 }
 
@@ -3020,7 +3127,11 @@ fn step_prefill_chunk(
     let mode = if max_drafts > 0
         && let Some(state) = pre.generic_spec_state.take()
     {
-        DecodeMode::GenericSpeculative { state, max_drafts }
+        DecodeMode::GenericSpeculative {
+            state,
+            max_drafts,
+            depth_ctrl: GenericSpecDepthController::new(max_drafts),
+        }
     } else {
         DecodeMode::Standard { pending_tok: None }
     };
@@ -3885,6 +3996,59 @@ fn step_generic_standard_decode(
         }
     }
 
+    // Zero-bubble 1-ahead GPU-tensor pipeline for models supporting `forward_token_array_mode`
+    // (e.g. Inkling-2-Mini): launches token `t+1` directly from the in-flight GPU `tok_arr` of
+    // token `t` BEFORE waiting for `tok_arr.item_u32()`, completely hiding 48-visit host graph
+    // construction (~2.5–3 ms/tok) behind GPU execution of token `t`!
+    if allow_async_prefetch
+        && model.supports_gpu_token_array_forward()
+        && !model.supports_context_copy()
+        && !req.sampling.has_penalties()
+    {
+        let (cur_tok_arr, cur_experts) = match &mut req.mode {
+            DecodeMode::Standard { pending_tok } => match pending_tok.take() {
+                Some(p) => p,
+                None => launch_generic_gpu_decode_step(model, req, &[], trace)?,
+            },
+            _ => unreachable!(),
+        };
+
+        let can_prefetch_next = req.generated_ids.len() + 1 < req.effective_max_tokens
+            && req.cache.token_pos() + 1 < engine.params.max_context
+            && !req.is_cancelled();
+        if can_prefetch_next {
+            let next_out = model.forward_token_array_mode(
+                &cur_tok_arr,
+                req.cache.as_dyn_mut(),
+                false,
+                LogitsMode::LastTokenOnly,
+                Some(trace),
+            )?;
+            let next_key = req.key_gen.next_key()?;
+            let next_tok_arr =
+                gpu_sample_from_logits(&next_out.logits, &[], &req.sampling, Some(&next_key))?
+                    .reshape(&[1])?
+                    .astype(Dtype::UInt32)?;
+            let mut async_refs: Vec<&MlxArray> = vec![&next_tok_arr];
+            if trace.expert_tracing_enabled() {
+                for (_, tk) in &next_out.expert_indices {
+                    async_refs.push(tk);
+                }
+            }
+            async_eval(&async_refs)?;
+            if let DecodeMode::Standard { pending_tok } = &mut req.mode {
+                *pending_tok = Some((next_tok_arr, next_out.expert_indices));
+            }
+        }
+
+        eval_and_record_experts(&[&cur_tok_arr], &cur_experts, trace)?;
+        let tok = cur_tok_arr.item_u32()?;
+        req.last_tok = tok;
+        req.decode_round += 1;
+        engine.maybe_periodic_cache_sweep(1);
+        return Ok(req.emit_tokens_coalesced(&[tok], &engine.tokenizer));
+    }
+
     let (tok_arr, expert_indices) = match &mut req.mode {
         DecodeMode::Standard { pending_tok } => match pending_tok.take() {
             Some(p) => p,
@@ -4050,22 +4214,28 @@ fn step_generic_speculative_round(
     model: &dyn LlmModel,
     req: &mut ActiveDecodeRequest,
 ) -> Result<Option<String>, MlxError> {
+    let t_round = Instant::now();
     let trace = &engine.base_state.trace;
     let remaining_budget = req.effective_max_tokens.saturating_sub(req.generated_ids.len());
     let max_draft_by_ctx = engine
         .params
         .max_context
         .saturating_sub(req.cache.token_pos() + 1);
-    let max_drafts = match &req.mode {
-        DecodeMode::GenericSpeculative { max_drafts, .. } => *max_drafts,
+    let max_limit = remaining_budget.saturating_sub(1).min(max_draft_by_ctx);
+    let (max_drafts, chosen_k) = match &req.mode {
+        DecodeMode::GenericSpeculative {
+            max_drafts,
+            depth_ctrl,
+            ..
+        } => {
+            let cap = (*max_drafts).min(max_limit);
+            (*max_drafts, depth_ctrl.choose_depth(cap))
+        }
         _ => unreachable!(),
     };
-    let draft_k = max_drafts
-        .min(remaining_budget.saturating_sub(1))
-        .min(max_draft_by_ctx);
 
     // Tail token fallback when remaining budget or context room allows only 1 token.
-    if draft_k == 0 {
+    if max_drafts.min(max_limit) == 0 || chosen_k == 0 {
         let anchor = req.last_tok;
         let out = model.forward_decode_step(anchor, req.cache.as_dyn_mut(), Some(trace))?;
         let key = req.key_gen.next_key()?;
@@ -4090,90 +4260,142 @@ fn step_generic_speculative_round(
         return Ok(req.emit_tokens_coalesced(&[tok], &engine.tokenizer));
     }
 
-    // 1. Propose `draft_k` tokens on GPU from the model's speculative drafter.
-    let hist_gpu = if req.sampling.has_penalties() {
-        history_slice_to_gpu(&req.generated_ids, req.sampling.repetition_context_size)?
+    // 1. Optional zero-draft-forward 3-gram ContextCopy fast path on greedy prompts
+    //    (mirrors `3rd/omlx/omlx/patches/inkling2/dspark.py:380`: `drafter.context_copy = True`).
+    //    Allows up to `MAX_COPY` (15) tokens per verify pass (matching oMLX's 16-row verify cap).
+    let cc_enabled = engine.params.context_copy_enabled.unwrap_or(true);
+    let cc_drafts_opt = if cc_enabled && req.sampling.is_greedy() {
+        let cc_cap = MAX_COPY.min(max_limit);
+        if cc_cap >= 2 {
+            req.context_copy.propose_window(cc_cap, Some(cc_cap))
+        } else {
+            None
+        }
     } else {
         None
     };
-    let gpu_cfg = req.sampling.to_gpu_config();
-    let mut rng_keys = Vec::new();
-    if !req.sampling.is_greedy() {
-        rng_keys.reserve(draft_k);
-        for _ in 0..draft_k {
-            rng_keys.push(req.key_gen.next_key()?);
-        }
-    }
-    let proposal = match &mut req.mode {
-        DecodeMode::GenericSpeculative { state, .. } => model.propose_speculative_drafts(
-            req.last_tok,
-            draft_k,
-            hist_gpu.as_ref(),
-            &gpu_cfg,
-            &rng_keys,
-            state.as_mut(),
-        )?,
-        _ => unreachable!(),
-    };
 
-    let actual_k = proposal.tokens.len();
-    if actual_k == 0 {
-        let anchor = req.last_tok;
-        let out = model.forward_decode_step(anchor, req.cache.as_dyn_mut(), Some(trace))?;
-        let key = req.key_gen.next_key()?;
-        let tok_arr =
-            gpu_sample_from_logits(&out.logits, &req.generated_ids, &req.sampling, Some(&key))?
-                .reshape(&[1])?
-                .astype(Dtype::UInt32)?;
-        if let DecodeMode::GenericSpeculative { state, .. } = &mut req.mode {
-            model.observe_speculative_taps_with_cache(
-                &out.hidden_taps,
-                &[anchor],
-                1,
-                req.cache.as_dyn(),
-                state.as_mut(),
-            )?;
+    let (used_context_copy, draft_tokens_opt, draft_cat_opt, proposal_tokens, raw_densities) =
+        if let Some(cc_toks) = cc_drafts_opt {
+        let mut arrs = Vec::with_capacity(cc_toks.len());
+        let mut dens = Vec::with_capacity(cc_toks.len());
+        for &t in &cc_toks {
+            arrs.push(MlxArray::from_slice_i32(&[t as i32], &[1])?);
+            dens.push(GenericDraftDensity::Greedy);
         }
-        eval_and_record_experts(&[&tok_arr], &out.expert_indices, trace)?;
-        let tok = tok_arr.item_u32()?;
-        req.last_tok = tok;
-        req.decode_round += 1;
-        engine.maybe_periodic_cache_sweep(1);
-        return Ok(req.emit_tokens_coalesced(&[tok], &engine.tokenizer));
-    }
-
-    let d_refs: Vec<&MlxArray> = proposal.tokens.iter().collect();
-    let draft_toks_cat = if d_refs.len() == 1 {
-        d_refs[0].reshape(&[1])?.astype(Dtype::Int32)?
+        (true, Some(cc_toks), None, arrs, dens)
     } else {
-        ops::concatenate(&d_refs, 0)?
-            .reshape(&[actual_k as i32])?
-            .astype(Dtype::Int32)?
+        let draft_k = chosen_k;
+        // Propose `draft_k` tokens on GPU from the model's speculative drafter.
+        let hist_gpu = if req.sampling.has_penalties() {
+            history_slice_to_gpu(&req.generated_ids, req.sampling.repetition_context_size)?
+        } else {
+            None
+        };
+        let gpu_cfg = req.sampling.to_gpu_config();
+        let mut rng_keys = Vec::new();
+        if !req.sampling.is_greedy() {
+            rng_keys.reserve(draft_k);
+            for _ in 0..draft_k {
+                rng_keys.push(req.key_gen.next_key()?);
+            }
+        }
+        let proposal = match &mut req.mode {
+            DecodeMode::GenericSpeculative { state, .. } => model.propose_speculative_drafts(
+                req.last_tok,
+                draft_k,
+                hist_gpu.as_ref(),
+                &gpu_cfg,
+                &rng_keys,
+                state.as_mut(),
+            )?,
+            _ => unreachable!(),
+        };
+
+        let actual_k = proposal.tokens.len();
+        if actual_k == 0 {
+            let anchor = req.last_tok;
+            let out = model.forward_decode_step(anchor, req.cache.as_dyn_mut(), Some(trace))?;
+            let key = req.key_gen.next_key()?;
+            let tok_arr =
+                gpu_sample_from_logits(&out.logits, &req.generated_ids, &req.sampling, Some(&key))?
+                    .reshape(&[1])?
+                    .astype(Dtype::UInt32)?;
+            if let DecodeMode::GenericSpeculative { state, .. } = &mut req.mode {
+                model.observe_speculative_taps_with_cache(
+                    &out.hidden_taps,
+                    &[anchor],
+                    1,
+                    req.cache.as_dyn(),
+                    state.as_mut(),
+                )?;
+            }
+            eval_and_record_experts(&[&tok_arr], &out.expert_indices, trace)?;
+            let tok = tok_arr.item_u32()?;
+            req.last_tok = tok;
+            req.decode_round += 1;
+            engine.maybe_periodic_cache_sweep(1);
+            return Ok(req.emit_tokens_coalesced(&[tok], &engine.tokenizer));
+        }
+
+        let d_refs: Vec<&MlxArray> = proposal.tokens.iter().collect();
+        let draft_toks_cat = if d_refs.len() == 1 {
+            d_refs[0].reshape(&[1])?.astype(Dtype::Int32)?
+        } else {
+            ops::concatenate(&d_refs, 0)?
+                .reshape(&[actual_k as i32])?
+                .astype(Dtype::Int32)?
+        };
+        if model.supports_gpu_token_array_forward() {
+            // Kick off drafter GPU execution asynchronously while host builds the 48-visit verify
+            // graph directly from `draft_toks_cat` — eliminates the mid-round GPU idle bubble!
+            async_eval(&[&draft_toks_cat])?;
+            (false, None, Some(draft_toks_cat), proposal.tokens, proposal.densities)
+        } else {
+            eval_with_retry(&[&draft_toks_cat], 2)?;
+            let draft_tokens: Vec<u32> = draft_toks_cat
+                .to_vec_i32()?
+                .into_iter()
+                .map(|x| x as u32)
+                .collect();
+            (false, Some(draft_tokens), None, proposal.tokens, proposal.densities)
+        }
     };
-    eval_with_retry(&[&draft_toks_cat], 2)?;
-    let draft_tokens: Vec<u32> = draft_toks_cat
-        .to_vec_i32()?
-        .into_iter()
-        .map(|x| x as u32)
-        .collect();
+
+    let actual_k = proposal_tokens.len();
 
     // 2. Verify `[last_tok, d_0 .. d_{k-1}]` in ONE target forward pass!
-    let mut verify_seq = Vec::with_capacity(actual_k + 1);
-    verify_seq.push(req.last_tok);
-    verify_seq.extend_from_slice(&draft_tokens);
-    let verify_out = with_qmm_dispatch_mode(engine.verify_dispatch_mode(), || {
-        model.forward_tokens_mode(
-            &verify_seq,
-            req.cache.as_dyn_mut(),
-            true,
-            LogitsMode::AllTokens,
-            Some(trace),
-        )
-    })?;
+    let verify_out = if let Some(ref draft_cat) = draft_cat_opt {
+        let anchor_arr = MlxArray::from_slice_i32(&[req.last_tok as i32], &[1])?;
+        let verify_arr = ops::concatenate(&[&anchor_arr, draft_cat], 0)?;
+        with_qmm_dispatch_mode(engine.verify_dispatch_mode(), || {
+            model.forward_token_array_mode(
+                &verify_arr,
+                req.cache.as_dyn_mut(),
+                true,
+                LogitsMode::AllTokens,
+                Some(trace),
+            )
+        })?
+    } else {
+        let draft_tokens = draft_tokens_opt.as_ref().unwrap();
+        let mut verify_seq = Vec::with_capacity(actual_k + 1);
+        verify_seq.push(req.last_tok);
+        verify_seq.extend_from_slice(draft_tokens);
+        with_qmm_dispatch_mode(engine.verify_dispatch_mode(), || {
+            model.forward_tokens_mode(
+                &verify_seq,
+                req.cache.as_dyn_mut(),
+                true,
+                LogitsMode::AllTokens,
+                Some(trace),
+            )
+        })?
+    };
 
     let verify_vocab = verify_out.logits.dim(2);
-    let mut draft_densities: Vec<DraftDensityGpu> = Vec::with_capacity(proposal.densities.len());
-    for d in proposal.densities {
+    let mut draft_densities: Vec<DraftDensityGpu> = Vec::with_capacity(raw_densities.len());
+    for d in raw_densities {
         match d {
             GenericDraftDensity::Greedy => draft_densities.push(DraftDensityGpu::Greedy),
             GenericDraftDensity::TopK { ids, log_density } => {
@@ -4199,7 +4421,7 @@ fn step_generic_speculative_round(
 
     let summary_arr = gpu_verify_speculative_round(
         &verify_out.logits,
-        &proposal.tokens,
+        &proposal_tokens,
         &draft_densities,
         &req.generated_ids,
         &req.sampling,
@@ -4207,6 +4429,9 @@ fn step_generic_speculative_round(
     )?;
 
     let mut to_eval: Vec<&MlxArray> = vec![&summary_arr];
+    if let Some(ref draft_cat) = draft_cat_opt {
+        to_eval.push(draft_cat);
+    }
     for tap in &verify_out.hidden_taps {
         to_eval.push(&tap.tensor);
     }
@@ -4214,11 +4439,31 @@ fn step_generic_speculative_round(
     let summary = summary_arr.to_vec_i32()?;
     let accepted = (summary[0].max(0) as usize).min(actual_k);
     let final_tok = summary[1] as u32;
+    let draft_tokens: Vec<u32> = match draft_tokens_opt {
+        Some(v) => v,
+        None => draft_cat_opt
+            .as_ref()
+            .unwrap()
+            .to_vec_i32()?
+            .into_iter()
+            .map(|x| x as u32)
+            .collect(),
+    };
+    let mut verify_seq = Vec::with_capacity(actual_k + 1);
+    verify_seq.push(req.last_tok);
+    verify_seq.extend_from_slice(&draft_tokens);
 
     // 3. Roll back rejected target KV/conv states and feed ONLY committed taps (`accepted + 1`)
-    //    into the drafter state.
+    //    into the drafter state (even after ContextCopy rounds so the drafter stays in lockstep!).
     model.rollback_cache(req.cache.as_dyn_mut(), accepted, actual_k)?;
-    if let DecodeMode::GenericSpeculative { state, .. } = &mut req.mode {
+    let round_ms = t_round.elapsed().as_secs_f64() * 1000.0;
+    if let DecodeMode::GenericSpeculative {
+        state, depth_ctrl, ..
+    } = &mut req.mode
+    {
+        if !used_context_copy {
+            depth_ctrl.observe(actual_k, accepted, round_ms);
+        }
         model.observe_speculative_taps_with_cache(
             &verify_out.hidden_taps,
             &verify_seq,
@@ -4230,6 +4475,14 @@ fn step_generic_speculative_round(
         state.collect_eval_arrays(&mut st_evals);
         if !st_evals.is_empty() {
             let _ = async_eval(&st_evals);
+        }
+    }
+    if used_context_copy {
+        req.context_copy.observe(accepted, actual_k);
+        if req.decode_round >= 1 {
+            engine
+                .context_copy_warm_hits
+                .fetch_add(1, Ordering::Relaxed);
         }
     }
 

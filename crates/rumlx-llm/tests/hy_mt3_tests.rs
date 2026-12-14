@@ -1152,8 +1152,10 @@ async fn test_hy_mt3_30b_a3b_real_e2e() {
     let trace_url = format!("{base}/api/trace/stream");
     let (stop_trace_tx, mut stop_trace_rx) = tokio::sync::oneshot::channel::<()>();
     let trace_task = tokio::spawn(async move {
+        use std::collections::BTreeMap;
         let mut resp = trace_client.get(&trace_url).send().await.unwrap();
-        let mut saw_nonzero_experts = false;
+        let mut accum_experts: BTreeMap<usize, Vec<u64>> = BTreeMap::new();
+        let mut saw_delta_event = false;
         let mut line_buf = String::new();
         loop {
             tokio::select! {
@@ -1166,19 +1168,46 @@ async fn test_hy_mt3_30b_a3b_real_e2e() {
                             line_buf.drain(..=nl);
                             if let Some(payload) = line.strip_prefix("data:")
                                 && let Ok(v) = serde_json::from_str::<Value>(payload.trim())
-                                && let Some(ec) = v.get("expert_counts").and_then(Value::as_object)
                             {
-                                let active_layers = ec
-                                    .values()
-                                    .filter(|arr| {
-                                        arr.as_array().is_some_and(|xs| {
-                                            xs.len() == 128
-                                                && xs.iter().filter_map(Value::as_u64).sum::<u64>() > 0
-                                        })
-                                    })
-                                    .count();
-                                if active_layers == 47 {
-                                    saw_nonzero_experts = true;
+                                let kind = v["kind"].as_str().unwrap_or("");
+                                if kind == "snapshot" || kind == "reset" {
+                                    accum_experts.clear();
+                                    if let Some(ec) = v.get("expert_counts").and_then(Value::as_object) {
+                                        for (node_k, arr) in ec {
+                                            if let Ok(nid) = node_k.parse::<usize>()
+                                                && let Some(xs) = arr.as_array()
+                                            {
+                                                let vec: Vec<u64> = xs
+                                                    .iter()
+                                                    .map(|x| x.as_u64().unwrap_or(0))
+                                                    .collect();
+                                                accum_experts.insert(nid, vec);
+                                            }
+                                        }
+                                    }
+                                } else if kind == "delta"
+                                    && let Some(ed) = v.get("expert_deltas").and_then(Value::as_object)
+                                {
+                                    saw_delta_event = true;
+                                    for (node_k, emap) in ed {
+                                        if let Ok(nid) = node_k.parse::<usize>()
+                                            && let Some(obj) = emap.as_object()
+                                        {
+                                            let counts = accum_experts
+                                                .entry(nid)
+                                                .or_insert_with(|| vec![0u64; 128]);
+                                            for (exp_k, dval) in obj {
+                                                if let Ok(eid) = exp_k.parse::<usize>()
+                                                    && let Some(delta) = dval.as_u64()
+                                                {
+                                                    if eid >= counts.len() {
+                                                        counts.resize(eid + 1, 0);
+                                                    }
+                                                    counts[eid] = counts[eid].saturating_add(delta);
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -1187,7 +1216,11 @@ async fn test_hy_mt3_30b_a3b_real_e2e() {
                 }
             }
         }
-        saw_nonzero_experts
+        let active_layers = accum_experts
+            .values()
+            .filter(|xs| xs.len() == 128 && xs.iter().sum::<u64>() > 0)
+            .count();
+        (saw_delta_event, active_layers)
     });
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
 
@@ -1227,11 +1260,39 @@ async fn test_hy_mt3_30b_a3b_real_e2e() {
         "expected EOS 120025 stop, got {traced_finish} (content={traced_content:?})"
     );
 
+    // Wait >1 SSE 4 Hz tick so final expert_deltas flush, and query GET /api/trace BEFORE closing SSE.
+    tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+    let trace_snap: Value = client
+        .get(format!("{base}/api/trace"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let snap_active_layers = trace_snap
+        .get("expert_counts")
+        .and_then(Value::as_object)
+        .map(|ec| {
+            ec.values()
+                .filter(|arr| {
+                    arr.as_array().is_some_and(|xs| {
+                        xs.len() == 128 && xs.iter().filter_map(Value::as_u64).sum::<u64>() > 0
+                    })
+                })
+                .count()
+        })
+        .unwrap_or(0);
+    assert_eq!(
+        snap_active_layers, 47,
+        "GET /api/trace must report non-zero 128-expert counts across all 47 MoE layers (L1..47), got {snap_active_layers}"
+    );
+
     let _ = stop_trace_tx.send(());
-    let saw_experts = trace_task.await.unwrap();
+    let (saw_delta_event, sse_active_layers) = trace_task.await.unwrap();
     assert!(
-        saw_experts,
-        "SSE /api/trace/stream must observe non-zero 48-layer / 128-expert counts"
+        saw_delta_event && sse_active_layers == 47,
+        "SSE /api/trace/stream must observe non-zero 48-layer (47 MoE) / 128-expert expert_deltas (saw_delta={saw_delta_event}, active_layers={sse_active_layers})"
     );
 
     // 4. Close SSE subscription and measure independent unsubscribed decode tok/s + peak footprint

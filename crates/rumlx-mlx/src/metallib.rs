@@ -233,7 +233,9 @@ pub fn init_embedded_mlx_runtime(
         init_embedded_mlx_runtime_locked()?
     };
 
-    if let Some(mem_cap) = memory_cap_bytes {
+    if let Some(mem_cap) = memory_cap_bytes
+        && mem_cap > 0
+    {
         let prev = set_memory_limit(mem_cap)?;
         debug!(
             memory_cap_bytes = mem_cap,
@@ -241,7 +243,9 @@ pub fn init_embedded_mlx_runtime(
             "Set MLX advisory memory limit"
         );
     }
-    if let Some(cache_cap) = cache_cap_bytes {
+    if let Some(cache_cap) = cache_cap_bytes
+        && cache_cap > 0
+    {
         let prev = set_cache_limit(cache_cap)?;
         debug!(
             cache_cap_bytes = cache_cap,

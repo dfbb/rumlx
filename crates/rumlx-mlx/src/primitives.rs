@@ -2394,6 +2394,320 @@ pub fn inkling2_situ_interleaved(
     Ok(unsafe { MlxArray::from_raw(out) })
 }
 
+fn inkling2_float_dtype_code(dt: Dtype) -> Result<c_int, MlxError> {
+    match dt {
+        Dtype::BFloat16 => Ok(0),
+        Dtype::Float16 => Ok(1),
+        Dtype::Float32 => Ok(2),
+        other => Err(MlxError::InvalidArg(format!(
+            "inkling2 fused primitive requires BF16/FP16/F32 out_dtype, got {other:?}"
+        ))),
+    }
+}
+
+/// Metal 3.2 Inkling-2 fused Attention-Residuals + unit-RMS + optional RMSNorm & cast.
+///
+/// Returns `(out, out_f32_if_wanted, out_pn_if_wanted)`:
+/// - When `norm_w.is_some()`: `out` is `[Q, B, L, H]` in `out_dtype`, and `out_f32` (if `want_f32`)
+///   is `[Q, B, L, H]` FP32.
+/// - When `norm_w.is_none()`: `out` is `[B, L, Q, H]` in `out_dtype`.
+/// - When `want_pn`: `out_pn` is `[B, L, H]` FP32 unit-RMS of `partial`.
+#[allow(clippy::too_many_arguments)]
+pub fn inkling2_attn_res_fused(
+    partial: &MlxArray,
+    query: &MlxArray,
+    norm_w: Option<&MlxArray>,
+    blocks: &[MlxArray],
+    scale: f32,
+    unit_eps: f32,
+    norm_eps: f32,
+    out_dtype: Dtype,
+    want_f32: bool,
+    want_pn: bool,
+    skip_partial_norm: bool,
+) -> Result<(MlxArray, Option<MlxArray>, Option<MlxArray>), MlxError> {
+    let _ = ensure_all_metallibs_loaded()?;
+    if blocks.len() > 6 {
+        return Err(MlxError::InvalidArg(format!(
+            "inkling2_attn_res_fused supports at most 6 blocks, got {}",
+            blocks.len()
+        )));
+    }
+    let dt_code = inkling2_float_dtype_code(out_dtype)?;
+    let nw_ref = norm_w.unwrap_or(query);
+    let b0 = blocks.first().unwrap_or(query);
+    let b1 = blocks.get(1).unwrap_or(query);
+    let b2 = blocks.get(2).unwrap_or(query);
+    let b3 = blocks.get(3).unwrap_or(query);
+    let b4 = blocks.get(4).unwrap_or(query);
+    let b5 = blocks.get(5).unwrap_or(query);
+
+    let mut out = MlxArray::new_empty_raw();
+    let mut out_f32 = MlxArray::new_empty_raw();
+    let mut out_pn = MlxArray::new_empty_raw();
+    clear_last_error();
+    let rc = unsafe {
+        mlx_sys::rumlx_prim_inkling2_attn_res_fused(
+            &mut out,
+            &mut out_f32,
+            &mut out_pn,
+            partial.raw(),
+            query.raw(),
+            nw_ref.raw(),
+            b0.raw(),
+            b1.raw(),
+            b2.raw(),
+            b3.raw(),
+            b4.raw(),
+            b5.raw(),
+            blocks.len() as c_int,
+            scale,
+            unit_eps,
+            norm_eps,
+            norm_w.is_some(),
+            dt_code,
+            want_f32,
+            want_pn,
+            skip_partial_norm,
+            default_gpu_stream(),
+        )
+    };
+    if let Err(e) = check_status(rc, "rumlx_prim_inkling2_attn_res_fused") {
+        unsafe {
+            mlx_sys::mlx_array_free(out);
+            mlx_sys::mlx_array_free(out_f32);
+            mlx_sys::mlx_array_free(out_pn);
+        }
+        return Err(e);
+    }
+    let a_out = unsafe { MlxArray::from_raw(out) };
+    let a_f32 = unsafe { MlxArray::from_raw(out_f32) };
+    let a_pn = unsafe { MlxArray::from_raw(out_pn) };
+    Ok((
+        a_out,
+        (norm_w.is_some() && want_f32).then_some(a_f32),
+        want_pn.then_some(a_pn),
+    ))
+}
+
+/// Metal 3.2 Inkling-2 fused 3-pass BF16 loop controller (`loop_down_bf16` +
+/// `loop_gates_bf16` + `loop_out` with RMSNorm & optional F32 mirror).
+/// Returns `(out [n_streams, B, L, H], Option<out_f32 [n_streams, B, L, H]>)`.
+#[allow(clippy::too_many_arguments)]
+pub fn inkling2_loop_mix(
+    mixed: &MlxArray,
+    messages: &MlxArray,
+    down_t_bf16: &MlxArray,
+    gf_t_bf16: &MlxArray,
+    norm_w: &MlxArray,
+    m0: i32,
+    n_streams: i32,
+    unit_eps: f32,
+    norm_eps: f32,
+    out_dtype: Dtype,
+    want_f32: bool,
+) -> Result<(MlxArray, Option<MlxArray>), MlxError> {
+    let _ = ensure_all_metallibs_loaded()?;
+    let dt_code = inkling2_float_dtype_code(out_dtype)?;
+    let mut out = MlxArray::new_empty_raw();
+    let mut out_f32 = MlxArray::new_empty_raw();
+    clear_last_error();
+    let rc = unsafe {
+        mlx_sys::rumlx_prim_inkling2_loop_mix(
+            &mut out,
+            &mut out_f32,
+            mixed.raw(),
+            messages.raw(),
+            down_t_bf16.raw(),
+            gf_t_bf16.raw(),
+            norm_w.raw(),
+            m0 as c_int,
+            n_streams as c_int,
+            unit_eps,
+            norm_eps,
+            dt_code,
+            want_f32,
+            default_gpu_stream(),
+        )
+    };
+    if let Err(e) = check_status(rc, "rumlx_prim_inkling2_loop_mix") {
+        unsafe {
+            mlx_sys::mlx_array_free(out);
+            mlx_sys::mlx_array_free(out_f32);
+        }
+        return Err(e);
+    }
+    let a_out = unsafe { MlxArray::from_raw(out) };
+    let a_f32 = unsafe { MlxArray::from_raw(out_f32) };
+    Ok((a_out, want_f32.then_some(a_f32)))
+}
+
+/// Metal 3.2 Inkling-2 fused attention output transpose + sigmoid output gate.
+pub fn inkling2_output_gate(
+    attended: &MlxArray,
+    gate: &MlxArray,
+) -> Result<MlxArray, MlxError> {
+    let _ = ensure_all_metallibs_loaded()?;
+    let gate_cast;
+    let gate_ref = if gate.dtype() == attended.dtype() {
+        gate
+    } else {
+        gate_cast = gate.astype(attended.dtype())?;
+        &gate_cast
+    };
+    let mut out = MlxArray::new_empty_raw();
+    clear_last_error();
+    let rc = unsafe {
+        mlx_sys::rumlx_prim_inkling2_output_gate(
+            &mut out,
+            attended.raw(),
+            gate_ref.raw(),
+            default_gpu_stream(),
+        )
+    };
+    if let Err(e) = check_status(rc, "rumlx_prim_inkling2_output_gate") {
+        unsafe { mlx_sys::mlx_array_free(out) };
+        return Err(e);
+    }
+    Ok(unsafe { MlxArray::from_raw(out) })
+}
+
+/// Metal 3.2 Inkling-2 row-exact FP32 MoE router GEMV (`x[N,H] @ w^T[H,E]`).
+pub fn inkling2_router_gemv(x_f32: &MlxArray, w_f32: &MlxArray) -> Result<MlxArray, MlxError> {
+    let _ = ensure_all_metallibs_loaded()?;
+    let x_cast;
+    let x_ref = if x_f32.dtype() == Dtype::Float32 {
+        x_f32
+    } else {
+        x_cast = x_f32.astype(Dtype::Float32)?;
+        &x_cast
+    };
+    let mut out = MlxArray::new_empty_raw();
+    clear_last_error();
+    let rc = unsafe {
+        mlx_sys::rumlx_prim_inkling2_router_gemv(
+            &mut out,
+            x_ref.raw(),
+            w_f32.raw(),
+            default_gpu_stream(),
+        )
+    };
+    if let Err(e) = check_status(rc, "rumlx_prim_inkling2_router_gemv") {
+        unsafe { mlx_sys::mlx_array_free(out) };
+        return Err(e);
+    }
+    Ok(unsafe { MlxArray::from_raw(out) })
+}
+
+/// Metal 3.2 Inkling-2 fused MoE weighted sum + optional NVFP4 scale + causal
+/// short convolution + FP32 residual add. Returns `(out [B,L,C], out_xp [B,L+K-1,C])`.
+#[allow(clippy::too_many_arguments)]
+pub fn inkling2_moe_short_conv(
+    z: &MlxArray,
+    weights: &MlxArray,
+    gscale: Option<&MlxArray>,
+    inds: Option<&MlxArray>,
+    w: &MlxArray,
+    state: &MlxArray,
+    residual: &MlxArray,
+    b: i32,
+    l: i32,
+    conv_scale: f32,
+) -> Result<(MlxArray, MlxArray), MlxError> {
+    let _ = ensure_all_metallibs_loaded()?;
+    let has_gs = gscale.is_some() && inds.is_some();
+    let w_cast;
+    let w_ref = if w.dtype() == z.dtype() {
+        w
+    } else {
+        w_cast = w.astype(z.dtype())?;
+        &w_cast
+    };
+    let gs_ref = gscale.unwrap_or(state);
+    let inds_ref = inds.unwrap_or(state);
+    let mut out = MlxArray::new_empty_raw();
+    let mut xp = MlxArray::new_empty_raw();
+    clear_last_error();
+    let rc = unsafe {
+        mlx_sys::rumlx_prim_inkling2_moe_short_conv(
+            &mut out,
+            &mut xp,
+            z.raw(),
+            weights.raw(),
+            gs_ref.raw(),
+            inds_ref.raw(),
+            w_ref.raw(),
+            state.raw(),
+            residual.raw(),
+            b as c_int,
+            l as c_int,
+            conv_scale,
+            has_gs,
+            default_gpu_stream(),
+        )
+    };
+    if let Err(e) = check_status(rc, "rumlx_prim_inkling2_moe_short_conv") {
+        unsafe {
+            mlx_sys::mlx_array_free(out);
+            mlx_sys::mlx_array_free(xp);
+        }
+        return Err(e);
+    }
+    Ok(unsafe { (MlxArray::from_raw(out), MlxArray::from_raw(xp)) })
+}
+
+/// Metal 3.2 Inkling-2 expert-grouped NVFP4 (`bits=4`) / MXFP8 (`bits=8`) MoE GEMV +
+/// optional fused interleaved SiTU(gcap, ucap), using zero-copy 1-expert views to avoid
+/// MLX's 50 MiB command-buffer auto-flush cap.
+#[allow(clippy::too_many_arguments)]
+pub fn inkling2_fp_experts(
+    x: &MlxArray,
+    w_view1: &MlxArray,
+    scales_view1: &MlxArray,
+    gscale: Option<&MlxArray>,
+    rhs: &MlxArray,
+    num_experts: i32,
+    n_out: i32,
+    k_in: i32,
+    bits: i32,
+    lhs_div: i32,
+    fused_situ: bool,
+    apply_scale_in_out: bool,
+    gcap: f32,
+    ucap: f32,
+) -> Result<MlxArray, MlxError> {
+    let _ = ensure_all_metallibs_loaded()?;
+    let gs_ref = gscale.unwrap_or(rhs);
+    let mut out = MlxArray::new_empty_raw();
+    clear_last_error();
+    let rc = unsafe {
+        mlx_sys::rumlx_prim_inkling2_fp_experts(
+            &mut out,
+            x.raw(),
+            w_view1.raw(),
+            scales_view1.raw(),
+            gs_ref.raw(),
+            rhs.raw(),
+            num_experts as c_int,
+            n_out as c_int,
+            k_in as c_int,
+            bits as c_int,
+            lhs_div as c_int,
+            fused_situ,
+            gscale.is_some(),
+            apply_scale_in_out,
+            gcap,
+            ucap,
+            default_gpu_stream(),
+        )
+    };
+    if let Err(e) = check_status(rc, "rumlx_prim_inkling2_fp_experts") {
+        unsafe { mlx_sys::mlx_array_free(out) };
+        return Err(e);
+    }
+    Ok(unsafe { MlxArray::from_raw(out) })
+}
+
 /// Metal 3.2 Gemma 4 fused MoE router Top-K + softmax over kept logits +
 /// `per_expert_scale` product (`metal/base/gemma4_qwen35.metal`, bit-identical
 /// to `3rd/omlx/omlx/patches/gemma4_moe_decode.py`).

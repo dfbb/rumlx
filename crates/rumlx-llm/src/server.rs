@@ -580,7 +580,7 @@ where
 /// Launches the `rumlx-llm` OS-isolated worker process on `host:port`.
 ///
 /// **Hard invariants**:
-/// 1. Invokes `rumlx_mlx::init_embedded_mlx_runtime(Some(memory_cap_bytes), None)?`
+/// 1. Invokes `rumlx_mlx::init_embedded_mlx_runtime((memory_cap_bytes > 0).then_some(memory_cap_bytes), None)?`
 ///    as its very first operation before touching any MLX symbol.
 /// 2. Computes `ResolvedPleMode` & `MemoryBudget` via [`LlmFactory`] and caps the
 ///    prefix cache pool strictly inside `memory_cap_bytes`.
@@ -598,7 +598,9 @@ pub async fn run_worker(
     shutdown_rx: watch::Receiver<bool>,
 ) -> anyhow::Result<()> {
     // 1. MUST be first MLX call: extract embedded `mlx.metallib` by SHA-256 and inject path.
-    let metallib_path = rumlx_mlx::init_embedded_mlx_runtime(Some(memory_cap_bytes), None)?;
+    //    Never pass `Some(0)` to `mlx_set_memory_limit`, which would evict MLX's Metal buffer cache on every allocation.
+    let mem_cap_opt = (memory_cap_bytes > 0).then_some(memory_cap_bytes);
+    let metallib_path = rumlx_mlx::init_embedded_mlx_runtime(mem_cap_opt, None)?;
     let hw = rumlx_mlx::probe_hardware_profile()?;
     // Bound MLX free-buffer cache & clamp Metal wired limit to macOS safe ceiling (P0-8).
     let _ = rumlx_mlx::set_cache_limit(hw.total_ram_bytes);

@@ -893,12 +893,14 @@ async fn test_inkling2_mini_real_e2e_with_dspark() {
             assert_eq!(visits[0]["num_experts"].as_u64(), Some(128));
 
             // 2. Hold `/api/trace/stream` SSE subscription FIRST and verify non-zero experts
+            //    (handles both initial `"snapshot"` `expert_counts` and 4 Hz `"delta"` `expert_deltas`).
             let trace_client = client.clone();
             let trace_url = format!("{base}/api/trace/stream");
             let (stop_trace_tx, mut stop_trace_rx) = tokio::sync::oneshot::channel::<()>();
             let trace_task = tokio::spawn(async move {
                 let mut resp = trace_client.get(&trace_url).send().await.unwrap();
-                let mut saw_nonzero_experts = false;
+                let mut sse_experts: std::collections::BTreeMap<usize, u64> =
+                    std::collections::BTreeMap::new();
                 let mut buf = String::new();
                 loop {
                     tokio::select! {
@@ -906,15 +908,41 @@ async fn test_inkling2_mini_real_e2e_with_dspark() {
                         chunk = resp.chunk() => match chunk {
                             Ok(Some(bytes)) => {
                                 buf.push_str(&String::from_utf8_lossy(&bytes));
-                                if buf.contains("\"expert_counts\"") && !buf.contains("\"expert_counts\":{}") {
-                                    saw_nonzero_experts = true;
+                                while let Some(nl) = buf.find('\n') {
+                                    let line = buf[..nl].trim().to_string();
+                                    buf.drain(..=nl);
+                                    let Some(payload) = line.strip_prefix("data:") else {
+                                        continue;
+                                    };
+                                    let Ok(v) = serde_json::from_str::<Value>(payload.trim()) else {
+                                        continue;
+                                    };
+                                    for field in ["expert_counts", "expert_deltas"] {
+                                        if let Some(obj) = v.get(field).and_then(|x| x.as_object()) {
+                                            for (node_k, val) in obj {
+                                                let Ok(nid) = node_k.parse::<usize>() else {
+                                                    continue;
+                                                };
+                                                let sum: u64 = if let Some(arr) = val.as_array() {
+                                                    arr.iter().filter_map(|c| c.as_u64()).sum()
+                                                } else if let Some(m) = val.as_object() {
+                                                    m.values().filter_map(|c| c.as_u64()).sum()
+                                                } else {
+                                                    0
+                                                };
+                                                if sum > 0 {
+                                                    *sse_experts.entry(nid).or_insert(0) += sum;
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                             }
                             _ => break,
                         }
                     }
                 }
-                saw_nonzero_experts
+                sse_experts
             });
             tokio::time::sleep(std::time::Duration::from_millis(200)).await;
 
@@ -923,7 +951,7 @@ async fn test_inkling2_mini_real_e2e_with_dspark() {
                 .json(&json!({
                     "model": "inkling-2-mini-e2e",
                     "messages": [{"role": "user", "content": "Say hello in one short sentence."}],
-                    "max_tokens": 64,
+                    "max_tokens": 192,
                     "temperature": 0.0,
                     "enable_thinking": false
                 }))
@@ -941,13 +969,40 @@ async fn test_inkling2_mini_real_e2e_with_dspark() {
                 .as_str()
                 .unwrap_or_default()
                 .to_string();
+            eprintln!("[Inkling-2-Mini E2E traced dspark={dspark_on}] resp={resp_traced}");
             assert!(!traced_content.is_empty(), "traced content empty: {resp_traced}");
             assert!(!traced_content.contains('\u{FFFD}'));
+            // Allow at least one 4 Hz SSE delta tick to flush before stopping stream
+            tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+            let trace_snap: Value = client
+                .get(format!("{base}/api/trace"))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
             let _ = stop_trace_tx.send(());
-            let saw_experts = trace_task.await.unwrap();
+            let sse_experts = trace_task.await.unwrap();
             assert!(
-                saw_experts,
+                !sse_experts.is_empty(),
                 "SSE /api/trace/stream must observe non-zero 48-visit / 128-expert counts"
+            );
+            let snap_nonzero_visits = trace_snap["expert_counts"]
+                .as_object()
+                .map(|m| {
+                    m.values()
+                        .filter(|em| {
+                            em.as_array().is_some_and(|xs| {
+                                xs.len() == 128 && xs.iter().filter_map(|c| c.as_u64()).sum::<u64>() > 0
+                            })
+                        })
+                        .count()
+                })
+                .unwrap_or(0);
+            assert_eq!(
+                snap_nonzero_visits, 48,
+                "GET /api/trace must record non-zero 128-expert distributions on all 48 visits"
             );
 
             // 3. Drop SSE subscription and run independent unsubscribed greedy benchmark
@@ -958,7 +1013,7 @@ async fn test_inkling2_mini_real_e2e_with_dspark() {
                 .json(&json!({
                     "model": "inkling-2-mini-e2e",
                     "messages": [{"role": "user", "content": "Explain why Rust prevents data races at compile time in three concise sentences."}],
-                    "max_tokens": 96,
+                    "max_tokens": 512,
                     "temperature": 0.0,
                     "enable_thinking": false
                 }))
@@ -973,25 +1028,44 @@ async fn test_inkling2_mini_real_e2e_with_dspark() {
                 .as_str()
                 .unwrap_or_default()
                 .to_string();
+            let bench_finish = resp_bench["choices"][0]["finish_reason"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string();
             let comp_toks = resp_bench["usage"]["completion_tokens"].as_u64().unwrap_or(0);
-            let tok_s = comp_toks as f64 / elapsed.max(1e-6);
+            let wall_tok_s = comp_toks as f64 / elapsed.max(1e-6);
+            let stats: Value = client
+                .get(format!("{base}/api/stats"))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            let decode_tok_s = stats["decode_tok_s"].as_f64().unwrap_or(wall_tok_s);
+            let accept_rate = stats["mtp_acceptance_rate"].as_f64();
+            let peak_phys_gib = rumlx_core::read_process_peak_footprint_bytes(std::process::id())
+                .unwrap_or(0) as f64
+                / (rumlx_core::GIB as f64);
             eprintln!(
-                "[Inkling-2-Mini E2E dspark={dspark_on}] finish={traced_finish} comp_toks={comp_toks} tok/s={tok_s:.2} content={bench_content:?}"
+                "[Inkling-2-Mini E2E dspark={dspark_on}] traced_finish={traced_finish} bench_finish={bench_finish} comp_toks={comp_toks} wall_tok/s={wall_tok_s:.2} decode_tok/s={decode_tok_s:.2} accept_rate={accept_rate:?} peak_phys={peak_phys_gib:.2} GiB content={bench_content:?}"
             );
             assert!(!bench_content.is_empty(), "bench content empty: {resp_bench}");
             assert!(!bench_content.contains('\u{FFFD}'));
 
             let _ = tx.send(true);
             let _ = worker_task.await;
-            (traced_content, bench_content, tok_s)
+            (traced_content, bench_content, wall_tok_s, decode_tok_s, accept_rate)
         }
     };
 
-    let (std_short, std_bench, std_tps) = run_server_case(false, 19101).await;
-    let (dsp_short, dsp_bench, dsp_tps) = run_server_case(true, 19102).await;
+    let (std_short, std_bench, std_wall_tps, std_dec_tps, _) = run_server_case(false, 19101).await;
+    let (dsp_short, dsp_bench, dsp_wall_tps, dsp_dec_tps, dsp_acc) =
+        run_server_case(true, 19102).await;
     eprintln!(
-        "[Inkling-2-Mini E2E SUMMARY] standard={std_tps:.2} tok/s, dspark={dsp_tps:.2} tok/s, speedup={:.2}x",
-        dsp_tps / std_tps.max(1e-6)
+        "[Inkling-2-Mini E2E SUMMARY] standard_wall={std_wall_tps:.2} tok/s (decode={std_dec_tps:.2}), dspark_wall={dsp_wall_tps:.2} tok/s (decode={dsp_dec_tps:.2}), speedup_wall={:.2}x (speedup_decode={:.2}x), accept_rate={dsp_acc:?}",
+        dsp_wall_tps / std_wall_tps.max(1e-6),
+        dsp_dec_tps / std_dec_tps.max(1e-6),
     );
     assert_eq!(
         std_short, dsp_short,

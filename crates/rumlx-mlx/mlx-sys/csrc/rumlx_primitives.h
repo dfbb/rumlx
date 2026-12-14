@@ -867,6 +867,121 @@ int rumlx_prim_inkling2_situ_interleaved(
     const mlx_stream s);
 
 /**
+ * Metal 3.2 Inkling-2 fused Attention-Residuals + unit-RMS + optional output
+ * RMSNorm & cast (`rumlx_inkling2_attn_res_fused_*`).
+ * `out_dtype`: 0 = BF16, 1 = FP16, 2 = F32.
+ */
+int rumlx_prim_inkling2_attn_res_fused(
+    mlx_array* out,
+    mlx_array* out_f32,
+    mlx_array* out_pn,
+    const mlx_array partial,
+    const mlx_array query,
+    const mlx_array norm_w,
+    const mlx_array b0,
+    const mlx_array b1,
+    const mlx_array b2,
+    const mlx_array b3,
+    const mlx_array b4,
+    const mlx_array b5,
+    int num_blocks,
+    float scale,
+    float unit_eps,
+    float norm_eps,
+    bool has_norm,
+    int out_dtype,
+    bool want_f32,
+    bool want_pn,
+    bool skip_partial_norm,
+    const mlx_stream s);
+
+/**
+ * Metal 3.2 Inkling-2 fused 3-pass BF16 loop controller (`loop_down_bf16` +
+ * `loop_gates_bf16` + `loop_out` with RMSNorm & optional F32 mirror).
+ * `out_dtype`: 0 = BF16, 1 = FP16, 2 = F32.
+ */
+int rumlx_prim_inkling2_loop_mix(
+    mlx_array* out,
+    mlx_array* out_f32,
+    const mlx_array mixed,
+    const mlx_array messages,
+    const mlx_array down_t_bf16,
+    const mlx_array gf_t_bf16,
+    const mlx_array norm_w,
+    int m0,
+    int n_streams,
+    float unit_eps,
+    float norm_eps,
+    int out_dtype,
+    bool want_f32,
+    const mlx_stream s);
+
+/**
+ * Metal 3.2 Inkling-2 fused attention output transpose + sigmoid output gate
+ * (`attended [B,HQ,L,D] * sigmoid(gate [B,L,HQ*D]) -> [B,L,HQ*D]`).
+ */
+int rumlx_prim_inkling2_output_gate(
+    mlx_array* out,
+    const mlx_array attended,
+    const mlx_array gate,
+    const mlx_stream s);
+
+/**
+ * Metal 3.2 Inkling-2 row-exact FP32 MoE router GEMV (`x[N,H] @ w^T[H,E]`),
+ * bit-identical across decode (N=1) and speculative verify (N=2..16).
+ */
+int rumlx_prim_inkling2_router_gemv(
+    mlx_array* out_logits,
+    const mlx_array x,
+    const mlx_array w,
+    const mlx_stream s);
+
+/**
+ * Metal 3.2 Inkling-2 fused MoE weighted sum + optional NVFP4 scale + causal
+ * short convolution + FP32 residual add (`out [B,L,C]`, `out_xp [B,L+K-1,C]`).
+ */
+int rumlx_prim_inkling2_moe_short_conv(
+    mlx_array* out,
+    mlx_array* out_xp,
+    const mlx_array z,
+    const mlx_array weights,
+    const mlx_array gscale,
+    const mlx_array inds,
+    const mlx_array w,
+    const mlx_array state,
+    const mlx_array residual,
+    int B,
+    int L,
+    float conv_scale,
+    bool has_gs,
+    const mlx_stream s);
+
+/**
+ * Metal 3.2 Inkling-2 expert-grouped NVFP4 (`bits=4, gs=16`) / MXFP8
+ * (`bits=8, gs=32`) MoE GEMV + optional fused interleaved SiTU(gcap, ucap),
+ * accepting zero-copy 1-expert views (`w_view1`, `scales_view1`) to bypass
+ * MLX's 50 MiB command-buffer auto-flush cap.
+ */
+int rumlx_prim_inkling2_fp_experts(
+    mlx_array* out,
+    const mlx_array x,
+    const mlx_array w_view1,
+    const mlx_array scales_view1,
+    const mlx_array gscale,
+    const mlx_array rhs,
+    int num_experts,
+    int n_out,
+    int k_in,
+    int bits,
+    int lhs_div,
+    bool fused_situ,
+    bool has_gs,
+    bool apply_scale_in_out,
+    float gcap,
+    float ucap,
+    const mlx_stream s);
+
+/**
  * Metal 3.2 Gemma 4 fused MoE router Top-K + softmax over kept logits +
  * `per_expert_scale` product (bit-identical to `gemma4_moe_decode.py`).
  */

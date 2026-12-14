@@ -17,8 +17,9 @@ use rumlx_core::{
 use rumlx_mlx::kernels::{GpuSamplingConfig, TrellisActivation};
 use rumlx_mlx::{
     Dtype, GgufArchive, GgufEmbedding, LayerNorm, Linear, MaybeQuantizedEmbedding,
-    MaybeQuantizedLinear, MlxArray, MlxError, QuantMode, QuantizedLinear, RmsNorm, RmsNormConfig,
-    SafetensorsLoader, SwitchLinear, TrellisExperts, eval, fast, ops, primitives,
+    MaybeQuantizedLinear, MlxArray, MlxError, QmmDispatchMode, QuantMode, QuantizedLinear,
+    RmsNorm, RmsNormConfig, SafetensorsLoader, SwitchLinear, TrellisExperts, async_eval, eval,
+    fast, grouped_linear_forward, make_one_expert_view, ops, primitives, with_qmm_dispatch_mode,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -962,6 +963,8 @@ pub struct Inkling2VisitCache {
     pub window: usize,
     pub keys: Option<MlxArray>,
     pub values: Option<MlxArray>,
+    /// Start index of valid keys inside the preallocated sliding buffer (0 for full layers).
+    pub buf_start: usize,
     pub kv_len: usize,
     /// Total logical tokens processed by this visit (used for `log_tau` on full layers).
     pub logical_len: usize,
@@ -979,6 +982,7 @@ impl Inkling2VisitCache {
             window: if is_sliding { window } else { 0 },
             keys: None,
             values: None,
+            buf_start: 0,
             kv_len: 0,
             logical_len: 0,
             conv_states: [None, None, None, None],
@@ -990,13 +994,15 @@ impl Inkling2VisitCache {
     pub fn reset(&mut self) {
         self.keys = None;
         self.values = None;
+        self.buf_start = 0;
         self.kv_len = 0;
         self.logical_len = 0;
         self.conv_states = [None, None, None, None];
         self.verify_xp = None;
     }
 
-    /// Appends `[B, Hkv, L, D]` keys and values and returns active `[B, Hkv, S, D]` views.
+    /// Appends `[B, Hkv, L, D]` keys and values into a preallocated growth buffer and returns
+    /// zero-copy strided `[B, Hkv, S, D]` views consumed directly by `inkling2_banded_sink_attn`.
     ///
     /// During speculative verify (`preserve_for_rollback == true`), sliding visits keep
     /// enough historical keys so rolling back `L - 1` tokens preserves the full `window - 1`
@@ -1014,39 +1020,86 @@ impl Inkling2VisitCache {
         let dt = new_k.dtype();
 
         if self.is_sliding && self.window > 0 {
-            let (cat_k, cat_v) = match (&self.keys, &self.values) {
-                (Some(old_k), Some(old_v)) if self.kv_len > 0 => {
-                    let ok = old_k.slice_axis(2, 0, self.kv_len as i32)?;
-                    let ov = old_v.slice_axis(2, 0, self.kv_len as i32)?;
-                    (
-                        ops::concatenate(&[&ok, new_k], 2)?,
-                        ops::concatenate(&[&ov, new_v], 2)?,
-                    )
-                }
-                _ => (new_k.clone(), new_v.clone()),
-            };
-            let total = cat_k.dim(2) as usize;
-            // Keep `window - 1 + l` keys so BOTH current attention (`window`) AND any
-            // rollback up to `l - 1` drafts still retain all `window - 1` reachable keys!
             let max_keep = if preserve_for_rollback {
                 self.window + l + 16
             } else {
                 self.window + l
             };
-            let (kept_k, kept_v) = if total > max_keep {
-                let start = (total - max_keep) as i32;
-                (
-                    cat_k.slice_axis(2, start, total as i32)?,
-                    cat_v.slice_axis(2, start, total as i32)?,
-                )
-            } else {
-                (cat_k, cat_v)
-            };
-            self.kv_len = kept_k.dim(2) as usize;
+            let prev_end = self.buf_start + self.kv_len;
+            let next_end = prev_end + l;
+            let cur_cap = self.keys.as_ref().map(|k| k.dim(2) as usize).unwrap_or(0);
+
+            if next_end > cur_cap {
+                let keep_old = self.kv_len.min(self.window + 32);
+                let needed = keep_old + l;
+                let new_cap = if needed <= self.window + 256 {
+                    needed.div_ceil(KV_ALLOC_STEP) * KV_ALLOC_STEP
+                } else {
+                    (self.window + 512).max(needed.div_ceil(KV_ALLOC_STEP) * KV_ALLOC_STEP)
+                };
+                let mut k_buf = MlxArray::zeros(&[b, hkv, new_cap as i32, d], dt)?;
+                let mut v_buf = MlxArray::zeros(&[b, hkv, new_cap as i32, d], dt)?;
+                if keep_old > 0
+                    && let (Some(old_k), Some(old_v)) = (&self.keys, &self.values)
+                {
+                    let src_start = (prev_end - keep_old) as i32;
+                    let src_end = prev_end as i32;
+                    let ok = old_k.slice_axis(2, src_start, src_end)?;
+                    let ov = old_v.slice_axis(2, src_start, src_end)?;
+                    k_buf = ops::slice_update(
+                        &k_buf,
+                        &ok,
+                        &[0, 0, 0, 0],
+                        &[b, hkv, keep_old as i32, d],
+                        &[1, 1, 1, 1],
+                    )?;
+                    v_buf = ops::slice_update(
+                        &v_buf,
+                        &ov,
+                        &[0, 0, 0, 0],
+                        &[b, hkv, keep_old as i32, d],
+                        &[1, 1, 1, 1],
+                    )?;
+                }
+                self.keys = Some(k_buf);
+                self.values = Some(v_buf);
+                self.buf_start = 0;
+                self.kv_len = keep_old;
+            }
+
+            let write_start = self.buf_start + self.kv_len;
+            let write_end = write_start + l;
+            let k_buf = self.keys.take().unwrap();
+            let v_buf = self.values.take().unwrap();
+            let k_upd = ops::slice_update(
+                &k_buf,
+                new_k,
+                &[0, 0, write_start as i32, 0],
+                &[b, hkv, write_end as i32, d],
+                &[1, 1, 1, 1],
+            )?;
+            let v_upd = ops::slice_update(
+                &v_buf,
+                new_v,
+                &[0, 0, write_start as i32, 0],
+                &[b, hkv, write_end as i32, d],
+                &[1, 1, 1, 1],
+            )?;
+
+            self.kv_len += l;
+            if self.kv_len > max_keep {
+                let drop = self.kv_len - max_keep;
+                self.buf_start += drop;
+                self.kv_len = max_keep;
+            }
+            let view_start = self.buf_start as i32;
+            let view_end = (self.buf_start + self.kv_len) as i32;
+            let k_view = k_upd.slice_axis(2, view_start, view_end)?;
+            let v_view = v_upd.slice_axis(2, view_start, view_end)?;
+            self.keys = Some(k_upd);
+            self.values = Some(v_upd);
             self.logical_len += l;
-            self.keys = Some(kept_k.clone());
-            self.values = Some(kept_v.clone());
-            return Ok((kept_k, kept_v));
+            return Ok((k_view, v_view));
         }
 
         // Full-attention visit: growable step-allocated buffer (zero per-token full copy!)
@@ -1119,12 +1172,6 @@ impl Inkling2VisitCache {
         }
         self.kv_len -= rejected;
         self.logical_len -= rejected;
-        if self.is_sliding
-            && let (Some(k), Some(v)) = (&self.keys, &self.values)
-        {
-            self.keys = Some(k.slice_axis(2, 0, self.kv_len as i32)?);
-            self.values = Some(v.slice_axis(2, 0, self.kv_len as i32)?);
-        }
         let xp = self.verify_xp.take().ok_or_else(|| {
             MlxError::InvalidArg(
                 "Inkling2VisitCache rollback found no saved verify_xp conv windows".into(),
@@ -1842,8 +1889,6 @@ impl Inkling2Attention {
         visit_cache: &mut Inkling2VisitCache,
         is_speculative_verify: bool,
     ) -> Result<(MlxArray, MlxArray, MlxArray), MlxError> {
-        let b = xq.dim(0);
-        let l = xq.dim(1);
         let dq = self.n_heads * self.head_dim;
         let dkv = self.n_kv * self.head_dim;
         let dr = self.n_heads * self.d_rel;
@@ -1866,10 +1911,11 @@ impl Inkling2Attention {
                             if let (Some(qv), Some(kv), Some(vv), Some(tv)) =
                                 (q_view, k_view, v_view, tail_view)
                             {
-                                let q = qv.forward(xq)?;
+                                let mut qt = grouped_linear_forward(&[qv, tv], xq)?;
+                                let tail = qt.pop().unwrap();
+                                let q = qt.pop().unwrap();
                                 let k = kv.forward(xk_in)?;
                                 let v = vv.forward(xv_in)?;
-                                let tail = tv.forward(xq)?;
                                 let r = tail.slice_axis(-1, 0, dr)?;
                                 let gate = tail.slice_axis(-1, dr, dr + dq)?;
                                 let sink = tail.slice_axis(-1, dr + dq, dr + dq + self.n_heads)?;
@@ -2022,7 +2068,11 @@ impl Inkling2Attention {
             self.qk_clip,
             self.r_clip,
         )?;
-        let rel = r_h.matmul(&self.rel_proj.astype(r_h.dtype())?)?; // [B, L, Hq, rel_extent]
+        let rel = if self.rel_proj.dtype() == r_h.dtype() {
+            r_h.matmul(&self.rel_proj)?
+        } else {
+            r_h.matmul(&self.rel_proj.astype(r_h.dtype())?)?
+        }; // [B, L, Hq, rel_extent]
         let q_bhld = q_h.transpose_axes(&[0, 2, 1, 3])?;
         let k_bhld = k_h.transpose_axes(&[0, 2, 1, 3])?;
         let v_bhld = v_h.transpose_axes(&[0, 2, 1, 3])?;
@@ -2038,13 +2088,7 @@ impl Inkling2Attention {
             self.scale,
             self.window,
         )?; // [B, Hq, L, D]
-        let attn_flat = attended
-            .transpose_axes(&[0, 2, 1, 3])?
-            .reshape(&[b, l, dq])?;
-        let gated = attn_flat
-            .astype(Dtype::Float32)?
-            .mul(&ops::sigmoid(&gate.astype(Dtype::Float32)?)?)?
-            .astype(gate.dtype())?;
+        let gated = primitives::inkling2_output_gate(&attended, &gate)?;
         let out = self.o_proj.forward(&gated)?;
         Ok((out, k_xp, v_xp))
     }
@@ -2059,6 +2103,10 @@ struct ExpertSwitchProj {
     /// Per-expert `[E]` F32 amax (NVFP4 only; `None` for MXFP8, Affine, GGUF, Dense).
     nvfp4_global_scale: Option<MlxArray>,
     quant_mode: Option<QuantMode>,
+    /// Zero-copy 1-expert `(weight_view1, scales_view1)` for NVFP4/MXFP8 flush-free dispatch.
+    fp_views: Option<(MlxArray, MlxArray)>,
+    /// `(num_experts, n_out, k_in, bits)` for `inkling2_fp_experts`.
+    fp_meta: Option<(i32, i32, i32, i32)>,
 }
 
 impl ExpertSwitchProj {
@@ -2096,14 +2144,50 @@ impl ExpertSwitchProj {
                     linear,
                     nvfp4_global_scale: gs,
                     quant_mode: Some(mode),
+                    fp_views: None,
+                    fp_meta: None,
                 })
             }
             _ => Ok(Self {
                 linear: loader.load_switch_linear(prefix)?,
                 nvfp4_global_scale: None,
                 quant_mode: None,
+                fp_views: None,
+                fp_meta: None,
             }),
         }
+    }
+
+    fn attach_fp_views(&mut self) -> Result<(), MlxError> {
+        if let SwitchLinear::Quantized {
+            weight,
+            scales,
+            biases: None,
+            group_size,
+            bits,
+            mode,
+            ..
+        } = &mut self.linear
+        {
+            let is_fp = (*mode == QuantMode::Nvfp4 && *bits == 4 && *group_size == 16)
+                || (*mode == QuantMode::Mxfp8 && *bits == 8 && *group_size == 32);
+            if is_fp && weight.ndim() == 3 && scales.ndim() == 3 && scales.dtype() == Dtype::UInt8
+            {
+                let w_c = weight.contiguous()?;
+                let s_c = scales.contiguous()?;
+                eval(&[&w_c, &s_c])?;
+                let w_v1 = make_one_expert_view(&w_c)?;
+                let s_v1 = make_one_expert_view(&s_c)?;
+                let num_experts = w_c.dim(0);
+                let n_out = w_c.dim(1);
+                let k_in = s_c.dim(2) * *group_size;
+                *weight = w_c;
+                *scales = s_c;
+                self.fp_views = Some((w_v1, s_v1));
+                self.fp_meta = Some((num_experts, n_out, k_in, *bits));
+            }
+        }
+        Ok(())
     }
 
     fn apply_raw(
@@ -2179,15 +2263,25 @@ impl Inkling2MoE {
         }
     }
 
-    /// Returns `(fp32_out [B, L, H], topk_inds [B*L, K])`.
-    fn forward(&self, x: &MlxArray) -> Result<(MlxArray, MlxArray), MlxError> {
+    fn forward_inner(
+        &self,
+        x: &MlxArray,
+        x_f32_flat: Option<&MlxArray>,
+    ) -> Result<(MlxArray, MlxArray), MlxError> {
         let b = x.dim(0);
         let l = x.dim(1);
         let h = x.dim(2);
         let n_tok = b * l;
         let flat = x.reshape(&[n_tok, h])?;
-        let flat_f32 = flat.astype(Dtype::Float32)?;
-        let logits = flat_f32.matmul(&self.router_weight.transpose()?)?; // [N, E] F32
+        let flat_f32_owned;
+        let flat_f32 = match x_f32_flat {
+            Some(f) => f,
+            None => {
+                flat_f32_owned = flat.astype(Dtype::Float32)?;
+                &flat_f32_owned
+            }
+        };
+        let logits = primitives::inkling2_router_gemv(flat_f32, &self.router_weight)?; // [N, E] F32
         let (inds, mut weights) =
             primitives::inkling2_route_topk(&logits, &self.router_bias, self.top_k, self.route_scale)?;
 
@@ -2234,6 +2328,119 @@ impl Inkling2MoE {
         };
         Ok((out_f32.reshape(&[b, l, h])?, inds))
     }
+
+    /// Fused MoE + post-MLP causal short conv + FP32 residual add:
+    /// Uses `inkling2_fp_experts` (1-expert view + RB=4 grouped + fused SiTU) +
+    /// `inkling2_moe_short_conv` on NVFP4/MXFP8 decode & verify (`n_routes <= 256`),
+    /// falling back cleanly for GGUF, Trellis, FP32, or long prefill.
+    #[allow(clippy::too_many_arguments)]
+    fn forward_with_short_conv(
+        &self,
+        x: &MlxArray,
+        x_f32_flat: Option<&MlxArray>,
+        mlp_conv: &MlxArray,
+        state: &MlxArray,
+        residual_f32: &MlxArray,
+        conv_scale: f32,
+    ) -> Result<(MlxArray, MlxArray, MlxArray), MlxError> {
+        let b = x.dim(0);
+        let l = x.dim(1);
+        let h = x.dim(2);
+        let n_tok = b * l;
+        let n_routes = n_tok * self.top_k;
+
+        if matches!(x.dtype(), Dtype::BFloat16 | Dtype::Float16)
+            && n_routes > 0
+            && n_routes <= 256
+            && let Inkling2ExpertBackend::Switch {
+                w13,
+                w2,
+                is_interleaved: true,
+                gcap,
+                ucap,
+            } = &self.backend
+            && let (Some((w13_v1, s13_v1)), Some((e13, n13, k13, b13))) =
+                (&w13.fp_views, w13.fp_meta)
+            && let (Some((w2_v1, s2_v1)), Some((e2, n2, k2, b2))) = (&w2.fp_views, w2.fp_meta)
+            && n13 % 8 == 0
+            && n2 % 4 == 0
+            && e13 <= 512
+        {
+            let flat = x.reshape(&[n_tok, h])?;
+            let flat_f32_owned;
+            let flat_f32 = match x_f32_flat {
+                Some(f) => f,
+                None => {
+                    flat_f32_owned = flat.astype(Dtype::Float32)?;
+                    &flat_f32_owned
+                }
+            };
+            let logits = primitives::inkling2_router_gemv(flat_f32, &self.router_weight)?;
+            let (inds, weights) = primitives::inkling2_route_topk(
+                &logits,
+                &self.router_bias,
+                self.top_k,
+                self.route_scale,
+            )?;
+            let act = primitives::inkling2_fp_experts(
+                &flat,
+                w13_v1,
+                s13_v1,
+                w13.nvfp4_global_scale.as_ref(),
+                &inds,
+                e13,
+                n13,
+                k13,
+                b13,
+                self.top_k,
+                true,
+                false,
+                *gcap,
+                *ucap,
+            )?;
+            let z = primitives::inkling2_fp_experts(
+                &act,
+                w2_v1,
+                s2_v1,
+                w2.nvfp4_global_scale.as_ref(),
+                &inds,
+                e2,
+                n2,
+                k2,
+                b2,
+                1,
+                false,
+                true,
+                0.0,
+                0.0,
+            )?;
+            let (next_h, xp3) = primitives::inkling2_moe_short_conv(
+                &z,
+                &weights,
+                None,
+                None,
+                mlp_conv,
+                state,
+                residual_f32,
+                b,
+                l,
+                conv_scale,
+            )?;
+            return Ok((next_h, xp3, inds));
+        }
+
+        let (moe_f32, inds) = self.forward_inner(x, x_f32_flat)?;
+        let moe_dt = moe_f32.astype(x.dtype())?;
+        let (next_h, xp3) = primitives::inkling2_short_conv(
+            &moe_dt,
+            mlp_conv,
+            state,
+            Some(residual_f32),
+            conv_scale,
+            false,
+        )?;
+        Ok((next_h, xp3, inds))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -2241,6 +2448,39 @@ struct LoopControllerWeights {
     message_query: MlxArray, // [4, H] F32
     down: MlxArray,          // [4, 2, H, r] F32
     gain_forget: MlxArray,   // [4, r, 2H] F32
+    /// Pre-packed lossless BF16 `(down_t_pre [3,2,R,H], gf_t_pre [3,H,2,R],
+    /// down_t_post [1,2,R,H], gf_t_post [1,H,2,R])` for fused `inkling2_loop_mix`.
+    bf16_packed: Option<(MlxArray, MlxArray, MlxArray, MlxArray)>,
+}
+
+impl LoopControllerWeights {
+    fn maybe_pack_bf16(&mut self) -> Result<(), MlxError> {
+        let h = self.down.dim(2);
+        let r = self.down.dim(3);
+        if h <= 0 || h > 4096 || h % 4 != 0 || r <= 0 || r % 2 != 0 {
+            return Ok(());
+        }
+        let d_bf = self.down.astype(Dtype::BFloat16)?;
+        let gf_bf = self.gain_forget.astype(Dtype::BFloat16)?;
+        let d_err = d_bf.astype(Dtype::Float32)?.sub(&self.down)?.abs()?.max_all()?;
+        let gf_err = gf_bf
+            .astype(Dtype::Float32)?
+            .sub(&self.gain_forget)?
+            .abs()?
+            .max_all()?;
+        eval(&[&d_err, &gf_err])?;
+        if d_err.item_f32()? == 0.0 && gf_err.item_f32()? == 0.0 {
+            let down_t = d_bf.transpose_axes(&[0, 1, 3, 2])?; // [4, 2, R, H]
+            let gf_t = gf_bf.reshape(&[4, r, 2, h])?.transpose_axes(&[0, 3, 2, 1])?; // [4, H, 2, R]
+            let d_pre = down_t.slice_axis(0, 0, 3)?.contiguous()?;
+            let d_post = down_t.slice_axis(0, 3, 4)?.contiguous()?;
+            let gf_pre = gf_t.slice_axis(0, 0, 3)?.contiguous()?;
+            let gf_post = gf_t.slice_axis(0, 3, 4)?.contiguous()?;
+            eval(&[&d_pre, &d_post, &gf_pre, &gf_post])?;
+            self.bf16_packed = Some((d_pre, gf_pre, d_post, gf_post));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -2266,9 +2506,63 @@ struct Inkling2Layer {
     mlp_conv: MlxArray,  // [H, K]
     conv_scale: f32,
     conv_k: i32,
+    /// Pre-cached FP32 norm weights `[1, H]` (sliding) or `[3, H]` (global) for fused kernels.
+    attn_norm_w_f32: Option<MlxArray>,
+    /// Pre-cached FP32 MLP norm weights `[1, H]`.
+    mlp_norm_w_f32: Option<MlxArray>,
+    rms_norm_eps: f32,
 }
 
 impl Inkling2Layer {
+    fn prepare_runtime(&mut self, rms_norm_eps: f32) -> Result<Vec<MlxArray>, MlxError> {
+        self.rms_norm_eps = rms_norm_eps;
+        let mut to_eval: Vec<MlxArray> = Vec::new();
+        let h = self.mlp_input_query.dim(1);
+
+        let anw = match &self.attn_norms {
+            LayerInputNorms::Sliding(n) => n.weight.astype(Dtype::Float32)?.reshape(&[1, h])?,
+            LayerInputNorms::Global { q, k, v } => {
+                let qw = q.weight.astype(Dtype::Float32)?.reshape(&[1, h])?;
+                let kw = k.weight.astype(Dtype::Float32)?.reshape(&[1, h])?;
+                let vw = v.weight.astype(Dtype::Float32)?.reshape(&[1, h])?;
+                ops::concatenate(&[&qw, &kw, &vw], 0)?
+            }
+        };
+        let mnw = self.mlp_norm.weight.astype(Dtype::Float32)?.reshape(&[1, h])?;
+        to_eval.push(anw.clone());
+        to_eval.push(mnw.clone());
+        self.attn_norm_w_f32 = Some(anw);
+        self.mlp_norm_w_f32 = Some(mnw);
+
+        let target_dt = self.attn.q_scale.dtype();
+        if self.attn.rel_proj.dtype() != target_dt {
+            self.attn.rel_proj = self.attn.rel_proj.astype(target_dt)?;
+        }
+        to_eval.push(self.attn.rel_proj.clone());
+        to_eval.push(self.mlp.router_weight.clone());
+        to_eval.push(self.mlp.router_bias.clone());
+        to_eval.push(self.mlp_input_query.clone());
+        if let Some(ref q) = self.attn_input_query {
+            to_eval.push(q.clone());
+        }
+
+        if let Some(ref mut ctrl) = self.loop_ctrl {
+            ctrl.maybe_pack_bf16()?;
+            to_eval.push(ctrl.message_query.clone());
+        }
+        if let Inkling2ExpertBackend::Switch { w13, w2, .. } = &mut self.mlp.backend {
+            w13.attach_fp_views()?;
+            w2.attach_fp_views()?;
+            if let Some(ref gs) = w13.nvfp4_global_scale {
+                to_eval.push(gs.clone());
+            }
+            if let Some(ref gs) = w2.nvfp4_global_scale {
+                to_eval.push(gs.clone());
+            }
+        }
+        Ok(to_eval)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn forward(
         &self,
@@ -2285,6 +2579,7 @@ impl Inkling2Layer {
         let dt = h.dtype();
         let dkv = self.attn.n_kv * self.attn.head_dim;
         let k_minus_1 = self.conv_k - 1;
+        let can_fused_ar = blocks.len() <= 6 && hidden <= 4096;
 
         let get_state = |slot: usize, width: i32| -> Result<MlxArray, MlxError> {
             match &visit_cache.conv_states[slot] {
@@ -2298,68 +2593,182 @@ impl Inkling2Layer {
         let s3 = get_state(3, hidden)?;
 
         let messages = match (bank, &self.loop_ctrl) {
-            (Some((bank_blocks, bank_partial)), Some(ctrl)) => Some(attn_res_mix(
-                bank_blocks,
-                bank_partial,
-                &ctrl.message_query,
-                self.attn_res_scale,
-            )?), // [B, L, 4, H] F32
+            (Some((bank_blocks, bank_partial)), Some(ctrl)) => {
+                if bank_blocks.len() <= 6 && hidden <= 4096 {
+                    let (msg, _, _) = primitives::inkling2_attn_res_fused(
+                        bank_partial,
+                        &ctrl.message_query,
+                        None,
+                        bank_blocks,
+                        self.attn_res_scale,
+                        UNIT_RMS_EPS,
+                        self.rms_norm_eps,
+                        Dtype::Float32,
+                        false,
+                        false,
+                        true,
+                    )?;
+                    Some(msg)
+                } else {
+                    Some(attn_res_mix(
+                        bank_blocks,
+                        bank_partial,
+                        &ctrl.message_query,
+                        self.attn_res_scale,
+                    )?)
+                }
+            }
             _ => None,
         };
 
-        let h_f32 = h.astype(Dtype::Float32)?;
-        let h_n = unit_rms_f32(&h_f32)?;
-
-        let (xq_f32, xk_f32, xv_f32) = if self.layer_idx == 0 {
-            (h_f32.clone(), h_f32.clone(), h_f32.clone())
-        } else {
+        let mut h_f32_opt: Option<MlxArray> = None;
+        let (xq, xk_opt, xv_opt, h_n_for_boundary) = if self.layer_idx > 0
+            && can_fused_ar
+            && let Some(ref anw) = self.attn_norm_w_f32
+        {
             let q_arr = self.attn_input_query.as_ref().unwrap();
-            let mixed = attn_res_mix(blocks, &h_n, q_arr, self.attn_res_scale)?; // [B, L, 1|3, H]
-            if self.sliding {
-                let m0 = mixed.slice_axis(2, 0, 1)?.reshape(&[b, l, hidden])?;
-                (m0.clone(), m0.clone(), m0)
-            } else {
-                (
-                    mixed.slice_axis(2, 0, 1)?.reshape(&[b, l, hidden])?,
-                    mixed.slice_axis(2, 1, 2)?.reshape(&[b, l, hidden])?,
-                    mixed.slice_axis(2, 2, 3)?.reshape(&[b, l, hidden])?,
-                )
-            }
-        };
-
-        let (xq_f32, xk_f32, xv_f32, has_distinct_kv) =
             if let (Some(msg), Some(ctrl)) = (&messages, &self.loop_ctrl) {
-                let x_stack = ops::stack(&[&xq_f32, &xk_f32, &xv_f32], 0)?; // [3, B, L, H]
-                let m_stack = msg.slice_axis(2, 0, 3)?.transpose_axes(&[2, 0, 1, 3])?; // [3, B, L, H]
-                let d3 = ctrl.down.slice_axis(0, 0, 3)?;
-                let gf3 = ctrl.gain_forget.slice_axis(0, 0, 3)?;
-                let mixed3 = mix_loop_messages(&x_stack, &m_stack, &d3, &gf3)?;
-                (
-                    mixed3.slice_axis(0, 0, 1)?.reshape(&[b, l, hidden])?,
-                    mixed3.slice_axis(0, 1, 2)?.reshape(&[b, l, hidden])?,
-                    mixed3.slice_axis(0, 2, 3)?.reshape(&[b, l, hidden])?,
-                    true,
-                )
-            } else {
-                (xq_f32, xk_f32, xv_f32, !self.sliding)
-            };
-
-        let (xq, xk_opt, xv_opt) = match &self.attn_norms {
-            LayerInputNorms::Sliding(norm) => {
-                let xq = norm.forward(&xq_f32)?.astype(dt)?;
-                if has_distinct_kv {
-                    let xk = norm.forward(&xk_f32)?.astype(dt)?;
-                    let xv = norm.forward(&xv_f32)?.astype(dt)?;
-                    (xq, Some(xk), Some(xv))
+                let (attn_mixed, _, pn_opt) = primitives::inkling2_attn_res_fused(
+                    h,
+                    q_arr,
+                    None,
+                    blocks,
+                    self.attn_res_scale,
+                    UNIT_RMS_EPS,
+                    self.rms_norm_eps,
+                    Dtype::Float32,
+                    false,
+                    self.is_boundary,
+                    false,
+                )?;
+                if let Some((ref d_pre, ref gf_pre, _, _)) = ctrl.bf16_packed {
+                    let (out3, _) = primitives::inkling2_loop_mix(
+                        &attn_mixed,
+                        msg,
+                        d_pre,
+                        gf_pre,
+                        anw,
+                        0,
+                        3,
+                        UNIT_RMS_EPS,
+                        self.rms_norm_eps,
+                        dt,
+                        false,
+                    )?;
+                    let xq = out3.slice_axis(0, 0, 1)?.reshape(&[b, l, hidden])?;
+                    let xk = out3.slice_axis(0, 1, 2)?.reshape(&[b, l, hidden])?;
+                    let xv = out3.slice_axis(0, 2, 3)?.reshape(&[b, l, hidden])?;
+                    (xq, Some(xk), Some(xv), pn_opt)
                 } else {
-                    (xq, None, None)
+                    let (xq_f, xk_f, xv_f) = if self.sliding {
+                        let m0 = attn_mixed.slice_axis(2, 0, 1)?.reshape(&[b, l, hidden])?;
+                        (m0.clone(), m0.clone(), m0)
+                    } else {
+                        (
+                            attn_mixed.slice_axis(2, 0, 1)?.reshape(&[b, l, hidden])?,
+                            attn_mixed.slice_axis(2, 1, 2)?.reshape(&[b, l, hidden])?,
+                            attn_mixed.slice_axis(2, 2, 3)?.reshape(&[b, l, hidden])?,
+                        )
+                    };
+                    let x_stack = ops::stack(&[&xq_f, &xk_f, &xv_f], 0)?;
+                    let m_stack = msg.slice_axis(2, 0, 3)?.transpose_axes(&[2, 0, 1, 3])?;
+                    let d3 = ctrl.down.slice_axis(0, 0, 3)?;
+                    let gf3 = ctrl.gain_forget.slice_axis(0, 0, 3)?;
+                    let mixed3 = mix_loop_messages(&x_stack, &m_stack, &d3, &gf3)?;
+                    let mxq = mixed3.slice_axis(0, 0, 1)?.reshape(&[b, l, hidden])?;
+                    let mxk = mixed3.slice_axis(0, 1, 2)?.reshape(&[b, l, hidden])?;
+                    let mxv = mixed3.slice_axis(0, 2, 3)?.reshape(&[b, l, hidden])?;
+                    let (xq, xk, xv) = match &self.attn_norms {
+                        LayerInputNorms::Sliding(norm) => (
+                            norm.forward(&mxq)?.astype(dt)?,
+                            norm.forward(&mxk)?.astype(dt)?,
+                            norm.forward(&mxv)?.astype(dt)?,
+                        ),
+                        LayerInputNorms::Global { q, k, v } => (
+                            q.forward(&mxq)?.astype(dt)?,
+                            k.forward(&mxk)?.astype(dt)?,
+                            v.forward(&mxv)?.astype(dt)?,
+                        ),
+                    };
+                    (xq, Some(xk), Some(xv), pn_opt)
+                }
+            } else {
+                let (out_q, _, pn_opt) = primitives::inkling2_attn_res_fused(
+                    h,
+                    q_arr,
+                    Some(anw),
+                    blocks,
+                    self.attn_res_scale,
+                    UNIT_RMS_EPS,
+                    self.rms_norm_eps,
+                    dt,
+                    false,
+                    self.is_boundary,
+                    false,
+                )?;
+                if self.sliding {
+                    (out_q.reshape(&[b, l, hidden])?, None, None, pn_opt)
+                } else {
+                    let xq = out_q.slice_axis(0, 0, 1)?.reshape(&[b, l, hidden])?;
+                    let xk = out_q.slice_axis(0, 1, 2)?.reshape(&[b, l, hidden])?;
+                    let xv = out_q.slice_axis(0, 2, 3)?.reshape(&[b, l, hidden])?;
+                    (xq, Some(xk), Some(xv), pn_opt)
                 }
             }
-            LayerInputNorms::Global { q, k, v } => (
-                q.forward(&xq_f32)?.astype(dt)?,
-                Some(k.forward(&xk_f32)?.astype(dt)?),
-                Some(v.forward(&xv_f32)?.astype(dt)?),
-            ),
+        } else {
+            let h_f32 = h.astype(Dtype::Float32)?;
+            let h_n = unit_rms_f32(&h_f32)?;
+            let (xq_f32, xk_f32, xv_f32) = if self.layer_idx == 0 {
+                (h_f32.clone(), h_f32.clone(), h_f32.clone())
+            } else {
+                let q_arr = self.attn_input_query.as_ref().unwrap();
+                let mixed = attn_res_mix(blocks, &h_n, q_arr, self.attn_res_scale)?;
+                if self.sliding {
+                    let m0 = mixed.slice_axis(2, 0, 1)?.reshape(&[b, l, hidden])?;
+                    (m0.clone(), m0.clone(), m0)
+                } else {
+                    (
+                        mixed.slice_axis(2, 0, 1)?.reshape(&[b, l, hidden])?,
+                        mixed.slice_axis(2, 1, 2)?.reshape(&[b, l, hidden])?,
+                        mixed.slice_axis(2, 2, 3)?.reshape(&[b, l, hidden])?,
+                    )
+                }
+            };
+            h_f32_opt = Some(h_f32);
+            let (xq_f32, xk_f32, xv_f32, has_distinct_kv) =
+                if let (Some(msg), Some(ctrl)) = (&messages, &self.loop_ctrl) {
+                    let x_stack = ops::stack(&[&xq_f32, &xk_f32, &xv_f32], 0)?;
+                    let m_stack = msg.slice_axis(2, 0, 3)?.transpose_axes(&[2, 0, 1, 3])?;
+                    let d3 = ctrl.down.slice_axis(0, 0, 3)?;
+                    let gf3 = ctrl.gain_forget.slice_axis(0, 0, 3)?;
+                    let mixed3 = mix_loop_messages(&x_stack, &m_stack, &d3, &gf3)?;
+                    (
+                        mixed3.slice_axis(0, 0, 1)?.reshape(&[b, l, hidden])?,
+                        mixed3.slice_axis(0, 1, 2)?.reshape(&[b, l, hidden])?,
+                        mixed3.slice_axis(0, 2, 3)?.reshape(&[b, l, hidden])?,
+                        true,
+                    )
+                } else {
+                    (xq_f32, xk_f32, xv_f32, !self.sliding)
+                };
+            let (xq, xk_opt, xv_opt) = match &self.attn_norms {
+                LayerInputNorms::Sliding(norm) => {
+                    let xq = norm.forward(&xq_f32)?.astype(dt)?;
+                    if has_distinct_kv {
+                        let xk = norm.forward(&xk_f32)?.astype(dt)?;
+                        let xv = norm.forward(&xv_f32)?.astype(dt)?;
+                        (xq, Some(xk), Some(xv))
+                    } else {
+                        (xq, None, None)
+                    }
+                }
+                LayerInputNorms::Global { q, k, v } => (
+                    q.forward(&xq_f32)?.astype(dt)?,
+                    Some(k.forward(&xk_f32)?.astype(dt)?),
+                    Some(v.forward(&xv_f32)?.astype(dt)?),
+                ),
+            };
+            (xq, xk_opt, xv_opt, self.is_boundary.then_some(h_n))
         };
 
         let (a_out, xp0, xp1) = self.attn.forward(
@@ -2375,45 +2784,119 @@ impl Inkling2Layer {
 
         // Block boundary: push unit-RMS partial sum BEFORE post-attention residual!
         if self.is_boundary {
+            let h_n = match h_n_for_boundary {
+                Some(pn) => pn,
+                None => unit_rms_f32(h)?,
+            };
             blocks.push(h_n);
         }
 
+        let res_for_attn = if self.is_boundary {
+            None
+        } else if let Some(ref hf) = h_f32_opt {
+            Some(hf.clone())
+        } else {
+            Some(h.astype(Dtype::Float32)?)
+        };
         let (residual_f32, xp2) = primitives::inkling2_short_conv(
             &a_out,
             &self.attn_conv,
             &s2,
-            if self.is_boundary { None } else { Some(&h_f32) },
+            res_for_attn.as_ref(),
             self.conv_scale,
             true,
         )?;
 
-        let mut mlp_y = attn_res_mix(
-            blocks,
-            &unit_rms_f32(&residual_f32)?,
-            &self.mlp_input_query,
-            self.attn_res_scale,
-        )?
-        .slice_axis(2, 0, 1)?
-        .reshape(&[b, l, hidden])?;
+        let can_fused_mlp_ar = blocks.len() <= 6 && hidden <= 4096;
+        let (mlp_in, mlp_in_f32) = if can_fused_mlp_ar
+            && let Some(ref mnw) = self.mlp_norm_w_f32
+        {
+            if let (Some(msg), Some(ctrl)) = (&messages, &self.loop_ctrl) {
+                let (mlp_mixed, _, _) = primitives::inkling2_attn_res_fused(
+                    &residual_f32,
+                    &self.mlp_input_query,
+                    None,
+                    blocks,
+                    self.attn_res_scale,
+                    UNIT_RMS_EPS,
+                    self.rms_norm_eps,
+                    Dtype::Float32,
+                    false,
+                    false,
+                    false,
+                )?;
+                if let Some((_, _, ref d_post, ref gf_post)) = ctrl.bf16_packed {
+                    let (m_out, m_f32) = primitives::inkling2_loop_mix(
+                        &mlp_mixed,
+                        msg,
+                        d_post,
+                        gf_post,
+                        mnw,
+                        3,
+                        1,
+                        UNIT_RMS_EPS,
+                        self.rms_norm_eps,
+                        dt,
+                        true,
+                    )?;
+                    (
+                        m_out.reshape(&[b, l, hidden])?,
+                        m_f32.map(|a| a.reshape(&[b * l, hidden])).transpose()?,
+                    )
+                } else {
+                    let y1 = mlp_mixed.slice_axis(2, 0, 1)?.reshape(&[1, b, l, hidden])?;
+                    let m3 = msg.slice_axis(2, 3, 4)?.transpose_axes(&[2, 0, 1, 3])?;
+                    let d1 = ctrl.down.slice_axis(0, 3, 4)?;
+                    let gf1 = ctrl.gain_forget.slice_axis(0, 3, 4)?;
+                    let mlp_y = mix_loop_messages(&y1, &m3, &d1, &gf1)?.reshape(&[b, l, hidden])?;
+                    (self.mlp_norm.forward(&mlp_y)?.astype(dt)?, None)
+                }
+            } else {
+                let (m_out, m_f32, _) = primitives::inkling2_attn_res_fused(
+                    &residual_f32,
+                    &self.mlp_input_query,
+                    Some(mnw),
+                    blocks,
+                    self.attn_res_scale,
+                    UNIT_RMS_EPS,
+                    self.rms_norm_eps,
+                    dt,
+                    true,
+                    false,
+                    false,
+                )?;
+                (
+                    m_out.reshape(&[b, l, hidden])?,
+                    m_f32.map(|a| a.reshape(&[b * l, hidden])).transpose()?,
+                )
+            }
+        } else {
+            let mut mlp_y = attn_res_mix(
+                blocks,
+                &unit_rms_f32(&residual_f32)?,
+                &self.mlp_input_query,
+                self.attn_res_scale,
+            )?
+            .slice_axis(2, 0, 1)?
+            .reshape(&[b, l, hidden])?;
 
-        if let (Some(msg), Some(ctrl)) = (&messages, &self.loop_ctrl) {
-            let y1 = mlp_y.reshape(&[1, b, l, hidden])?;
-            let m3 = msg.slice_axis(2, 3, 4)?.transpose_axes(&[2, 0, 1, 3])?; // [1, B, L, H]
-            let d1 = ctrl.down.slice_axis(0, 3, 4)?;
-            let gf1 = ctrl.gain_forget.slice_axis(0, 3, 4)?;
-            mlp_y = mix_loop_messages(&y1, &m3, &d1, &gf1)?.reshape(&[b, l, hidden])?;
-        }
+            if let (Some(msg), Some(ctrl)) = (&messages, &self.loop_ctrl) {
+                let y1 = mlp_y.reshape(&[1, b, l, hidden])?;
+                let m3 = msg.slice_axis(2, 3, 4)?.transpose_axes(&[2, 0, 1, 3])?;
+                let d1 = ctrl.down.slice_axis(0, 3, 4)?;
+                let gf1 = ctrl.gain_forget.slice_axis(0, 3, 4)?;
+                mlp_y = mix_loop_messages(&y1, &m3, &d1, &gf1)?.reshape(&[b, l, hidden])?;
+            }
+            (self.mlp_norm.forward(&mlp_y)?.astype(dt)?, None)
+        };
 
-        let mlp_in = self.mlp_norm.forward(&mlp_y)?.astype(dt)?;
-        let (moe_f32, topk_inds) = self.mlp.forward(&mlp_in)?;
-        let moe_dt = moe_f32.astype(dt)?;
-        let (next_h, xp3) = primitives::inkling2_short_conv(
-            &moe_dt,
+        let (next_h, xp3, topk_inds) = self.mlp.forward_with_short_conv(
+            &mlp_in,
+            mlp_in_f32.as_ref(),
             &self.mlp_conv,
             &s3,
-            Some(&residual_f32),
+            &residual_f32,
             self.conv_scale,
-            false,
         )?;
 
         let next_start = l;
@@ -2448,6 +2931,8 @@ pub struct Inkling2Model {
     layers: Vec<Inkling2Layer>,
     final_input_query: MlxArray, // [1, H] F32
     final_attn_res_scale: f32,
+    final_norm_w_f32: MlxArray,  // [1, H] F32
+    final_norm_eps: f32,
     norm: RmsNorm,
     lm_head: MaybeQuantizedLinear,
     vocab_bias_f32: Option<MlxArray>,
@@ -2565,6 +3050,7 @@ impl Inkling2Model {
                     gain_forget: loader
                         .load_tensor(&format!("{p}.loop_gain_forget"))?
                         .astype(Dtype::Float32)?,
+                    bf16_packed: None,
                 })
             } else {
                 None
@@ -2746,6 +3232,9 @@ impl Inkling2Model {
                 mlp_conv,
                 conv_scale: sconv_scale,
                 conv_k,
+                attn_norm_w_f32: None,
+                mlp_norm_w_f32: None,
+                rms_norm_eps: tc.rms_norm_eps,
             });
         }
 
@@ -3062,6 +3551,7 @@ impl Inkling2Model {
                     message_query: mq,
                     down: ops::stack(&d_refs, 0)?,
                     gain_forget: ops::stack(&g_refs, 0)?,
+                    bf16_packed: None,
                 })
             } else {
                 None
@@ -3214,6 +3704,8 @@ impl Inkling2Model {
                         linear: SwitchLinear::from_dense_weight(w)?,
                         nvfp4_global_scale: None,
                         quant_mode: None,
+                        fp_views: None,
+                        fp_meta: None,
                     })
                 } else {
                     let exps = archive.load_mdgg_experts(name)?;
@@ -3221,6 +3713,8 @@ impl Inkling2Model {
                         linear: SwitchLinear::from_gguf_experts(exps),
                         nvfp4_global_scale: None,
                         quant_mode: None,
+                        fp_views: None,
+                        fp_meta: None,
                     })
                 }
             };
@@ -3268,6 +3762,9 @@ impl Inkling2Model {
                 mlp_conv,
                 conv_scale: sconv_scale,
                 conv_k: conv_k_i,
+                attn_norm_w_f32: None,
+                mlp_norm_w_f32: None,
+                rms_norm_eps: rms_eps,
             });
         }
 
@@ -3303,7 +3800,7 @@ impl Inkling2Model {
         core_start: Option<usize>,
         embed: MaybeQuantizedEmbedding,
         embed_norm: RmsNorm,
-        layers: Vec<Inkling2Layer>,
+        mut layers: Vec<Inkling2Layer>,
         final_input_query: MlxArray,
         norm: RmsNorm,
         lm_head: MaybeQuantizedLinear,
@@ -3311,6 +3808,20 @@ impl Inkling2Model {
         dspark: Option<Inkling2DSparkDrafter>,
     ) -> Result<Self, MlxError> {
         let tc = &config.text_config;
+        let mut to_eval: Vec<MlxArray> = Vec::new();
+        for layer in &mut layers {
+            to_eval.extend(layer.prepare_runtime(tc.rms_norm_eps)?);
+        }
+        let final_norm_w_f32 = norm
+            .weight
+            .astype(Dtype::Float32)?
+            .reshape(&[1, tc.hidden_size as i32])?;
+        to_eval.push(final_norm_w_f32.clone());
+        to_eval.push(final_input_query.clone());
+        if !to_eval.is_empty() {
+            let refs: Vec<&MlxArray> = to_eval.iter().collect();
+            eval(&refs)?;
+        }
         let vocab_bias_f32 = if tc.unpadded_vocab_size < tc.vocab_size {
             let mut v = vec![0.0f32; tc.vocab_size];
             for slot in &mut v[tc.unpadded_vocab_size..] {
@@ -3337,6 +3848,8 @@ impl Inkling2Model {
         Ok(Self {
             model_id,
             final_attn_res_scale: (tc.hidden_size as f32).powf(-0.5),
+            final_norm_w_f32,
+            final_norm_eps: tc.rms_norm_eps,
             config,
             schedule,
             core_start,
@@ -3435,6 +3948,23 @@ impl Inkling2Model {
         logits_mode: LogitsMode,
         trace: Option<&TraceRegistry>,
     ) -> Result<LlmForwardOutput, MlxError> {
+        if is_speculative_verify {
+            with_qmm_dispatch_mode(QmmDispatchMode::VerifyRowExact, || {
+                self.forward_embeddings_inner(embeds, cache, true, logits_mode, trace)
+            })
+        } else {
+            self.forward_embeddings_inner(embeds, cache, false, logits_mode, trace)
+        }
+    }
+
+    fn forward_embeddings_inner(
+        &self,
+        embeds: &MlxArray,
+        cache: &mut Inkling2Cache,
+        is_speculative_verify: bool,
+        logits_mode: LogitsMode,
+        trace: Option<&TraceRegistry>,
+    ) -> Result<LlmForwardOutput, MlxError> {
         let tracing_experts = trace.is_some_and(|t| t.expert_tracing_enabled());
         if let Some(t) = trace {
             t.inc_node(self.graph_ids.embed);
@@ -3512,18 +4042,40 @@ impl Inkling2Model {
             if tracing_experts {
                 expert_indices.push((node_id, topk_inds));
             }
+            // Flush GPU command buffer asynchronously every 12 visits during decode/verify
+            // (matching `3rd/omlx/omlx/patches/inkling2/model.py::_EVAL_EVERY = 12`).
+            if seq_len <= 16 && (visit_idx + 1).is_multiple_of(12) && visit_idx + 1 < self.schedule.len() {
+                async_eval(&[&h])?;
+            }
         }
 
         // Final Attention-Residuals readout + final RMSNorm
-        let final_mixed = attn_res_mix(
-            &blocks,
-            &unit_rms_f32(&h)?,
-            &self.final_input_query,
-            self.final_attn_res_scale,
-        )?
-        .slice_axis(2, 0, 1)?
-        .reshape(&[h.dim(0), h.dim(1), h.dim(2)])?;
-        let post_final = self.norm.forward(&final_mixed)?.astype(h.dtype())?;
+        let post_final = if blocks.len() <= 6 && h.dim(2) <= 4096 {
+            let (out_f, _, _) = primitives::inkling2_attn_res_fused(
+                &h,
+                &self.final_input_query,
+                Some(&self.final_norm_w_f32),
+                &blocks,
+                self.final_attn_res_scale,
+                UNIT_RMS_EPS,
+                self.final_norm_eps,
+                h.dtype(),
+                false,
+                false,
+                false,
+            )?;
+            out_f.reshape(&[h.dim(0), h.dim(1), h.dim(2)])?
+        } else {
+            let final_mixed = attn_res_mix(
+                &blocks,
+                &unit_rms_f32(&h)?,
+                &self.final_input_query,
+                self.final_attn_res_scale,
+            )?
+            .slice_axis(2, 0, 1)?
+            .reshape(&[h.dim(0), h.dim(1), h.dim(2)])?;
+            self.norm.forward(&final_mixed)?.astype(h.dtype())?
+        };
 
         if want_taps.contains(&self.schedule.len()) {
             captured_map.insert(
@@ -4155,6 +4707,8 @@ impl Inkling2Model {
                 linear: SwitchLinear::from_quantized(bank_w, bank_s, None, group_size, bits, mode),
                 nvfp4_global_scale: gs_opt,
                 quant_mode: Some(mode),
+                fp_views: None,
+                fp_meta: None,
             })
         };
 
@@ -4191,6 +4745,7 @@ impl Inkling2Model {
                         0.05,
                         None,
                     )?,
+                    bf16_packed: None,
                 })
             } else {
                 None
@@ -4319,6 +4874,9 @@ impl Inkling2Model {
                 mlp_conv: ops::random_normal(&[hidden as i32, conv_k as i32], Dtype::BFloat16, 0.0, 0.05, None)?,
                 conv_scale: sconv_scale,
                 conv_k: conv_k as i32,
+                attn_norm_w_f32: None,
+                mlp_norm_w_f32: None,
+                rms_norm_eps: 1e-6,
             });
         }
 
@@ -4624,6 +5182,30 @@ impl LlmModel for Inkling2Model {
         self.forward_embeddings_mode(&embeds, ic, is_speculative_verify, logits_mode, trace)
     }
 
+    fn supports_gpu_token_array_forward(&self) -> bool {
+        true
+    }
+
+    fn forward_token_array_mode(
+        &self,
+        token_ids: &MlxArray,
+        cache: &mut dyn LlmCache,
+        is_speculative_verify: bool,
+        logits_mode: LogitsMode,
+        trace: Option<&TraceRegistry>,
+    ) -> Result<LlmForwardOutput, MlxError> {
+        let ic = cache
+            .as_any_mut()
+            .downcast_mut::<Inkling2Cache>()
+            .ok_or_else(|| {
+                MlxError::InvalidArg("Inkling2Model requires Inkling2Cache".into())
+            })?;
+        let n_toks = token_ids.size() as i32;
+        let ids_2d = token_ids.reshape(&[1, n_toks])?.astype(Dtype::UInt32)?;
+        let embeds = self.embed_norm.forward(&self.embed.forward(&ids_2d)?)?;
+        self.forward_embeddings_mode(&embeds, ic, is_speculative_verify, logits_mode, trace)
+    }
+
     fn encode_vision_image(&self, raw_bytes: &[u8]) -> Result<(MlxArray, usize), MlxError> {
         let vt = self.vision_tower.as_ref().ok_or_else(|| {
             MlxError::Core(CoreError::UnsupportedCapability(format!(
@@ -4744,3 +5326,4 @@ impl LlmModel for Inkling2Model {
         dspark.propose_drafts(anchor_tok, max_drafts, history_gpu, sampling, rng_keys, sess)
     }
 }
+

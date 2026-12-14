@@ -764,6 +764,99 @@ unsafe extern "C" {
         s: mlx_stream,
     ) -> c_int;
 
+    pub fn rumlx_prim_inkling2_attn_res_fused(
+        out: *mut mlx_array,
+        out_f32: *mut mlx_array,
+        out_pn: *mut mlx_array,
+        partial: mlx_array,
+        query: mlx_array,
+        norm_w: mlx_array,
+        b0: mlx_array,
+        b1: mlx_array,
+        b2: mlx_array,
+        b3: mlx_array,
+        b4: mlx_array,
+        b5: mlx_array,
+        num_blocks: c_int,
+        scale: f32,
+        unit_eps: f32,
+        norm_eps: f32,
+        has_norm: bool,
+        out_dtype: c_int,
+        want_f32: bool,
+        want_pn: bool,
+        skip_partial_norm: bool,
+        s: mlx_stream,
+    ) -> c_int;
+
+    pub fn rumlx_prim_inkling2_loop_mix(
+        out: *mut mlx_array,
+        out_f32: *mut mlx_array,
+        mixed: mlx_array,
+        messages: mlx_array,
+        down_t_bf16: mlx_array,
+        gf_t_bf16: mlx_array,
+        norm_w: mlx_array,
+        m0: c_int,
+        n_streams: c_int,
+        unit_eps: f32,
+        norm_eps: f32,
+        out_dtype: c_int,
+        want_f32: bool,
+        s: mlx_stream,
+    ) -> c_int;
+
+    pub fn rumlx_prim_inkling2_output_gate(
+        out: *mut mlx_array,
+        attended: mlx_array,
+        gate: mlx_array,
+        s: mlx_stream,
+    ) -> c_int;
+
+    pub fn rumlx_prim_inkling2_router_gemv(
+        out_logits: *mut mlx_array,
+        x: mlx_array,
+        w: mlx_array,
+        s: mlx_stream,
+    ) -> c_int;
+
+    pub fn rumlx_prim_inkling2_moe_short_conv(
+        out: *mut mlx_array,
+        out_xp: *mut mlx_array,
+        z: mlx_array,
+        weights: mlx_array,
+        gscale: mlx_array,
+        inds: mlx_array,
+        w: mlx_array,
+        state: mlx_array,
+        residual: mlx_array,
+        b: c_int,
+        l: c_int,
+        conv_scale: f32,
+        has_gs: bool,
+        s: mlx_stream,
+    ) -> c_int;
+
+    pub fn rumlx_prim_inkling2_fp_experts(
+        out: *mut mlx_array,
+        x: mlx_array,
+        w_view1: mlx_array,
+        scales_view1: mlx_array,
+        gscale: mlx_array,
+        rhs: mlx_array,
+        num_experts: c_int,
+        n_out: c_int,
+        k_in: c_int,
+        bits: c_int,
+        lhs_div: c_int,
+        fused_situ: bool,
+        has_gs: bool,
+        apply_scale_in_out: bool,
+        gcap: f32,
+        ucap: f32,
+        s: mlx_stream,
+    ) -> c_int;
+
     pub fn rumlx_prim_gemma4_moe_router_topk(
         out_inds: *mut mlx_array,
         out_weights: *mut mlx_array,

@@ -270,7 +270,10 @@ struct Inkling2MarkovHead {
     /// `[V]` FP32 bias (`0.0` for `< unpadded_vocab_size`, `-inf` for `[unpadded..vocab)`).
     vocab_bias_f32: Option<MlxArray>,
     /// Folded `lm_head @ hidden_out.weight`: `[V, rank]` (BF16 or F32).
+    #[allow(dead_code)]
     fold_weight: MlxArray,
+    /// Pre-transposed `[rank, V]` view of `fold_weight` to avoid per-step transpose ops.
+    fold_weight_t: MlxArray,
     /// Folded `lm_head @ hidden_out.bias`: `[V]` (BF16 or F32).
     fold_bias: MlxArray,
 }
@@ -407,9 +410,9 @@ impl Inkling2MarkovHead {
         let blend = one.sub(&gate)?.mul(&cand)?;
         let next_state = kept.add(&blend)?;
 
-        let latent = ops::tanh(&p_lat)?.astype(self.fold_weight.dtype())?;
+        let latent = ops::tanh(&p_lat)?.astype(self.fold_weight_t.dtype())?;
         let bias_out = latent
-            .matmul(&self.fold_weight.transpose()?)?
+            .matmul(&self.fold_weight_t)?
             .add(&self.fold_bias)?; // [1, V]
 
         let mut logits = base_logits_1v
@@ -429,10 +432,15 @@ impl Inkling2MarkovHead {
 /// Per-request sliding context state for [`Inkling2DSparkDrafter`] (capped at `1023` positions).
 #[derive(Debug, Clone)]
 pub struct DSparkSession {
-    /// Per-layer chronological newest context keys `[1, n_kv, C, D]` (`C <= sliding_window - 1`).
+    /// Per-layer preallocated context key buffers `[1, n_kv, cap, D]`; active slice is
+    /// `[buf_start..buf_start + ctx_len]` (zero per-round full KV concatenation copies).
     pub ctx_k: Vec<Option<MlxArray>>,
-    /// Per-layer chronological newest context values `[1, n_kv, C, D]`.
+    /// Per-layer preallocated context value buffers `[1, n_kv, cap, D]`.
     pub ctx_v: Vec<Option<MlxArray>>,
+    /// Start offset of the active window inside `ctx_k`/`ctx_v`.
+    pub buf_start: usize,
+    /// Number of valid context positions currently held (`<= sliding_window - 1`).
+    pub ctx_len: usize,
     /// Total committed logical target positions ingested so far (RoPE offset for next anchor).
     pub fed: usize,
     /// Mixed & RMS-normed newest committed tap row `[1, H]` for the RNN Markov head.
@@ -444,8 +452,23 @@ impl DSparkSession {
         Self {
             ctx_k: vec![None; num_layers],
             ctx_v: vec![None; num_layers],
+            buf_start: 0,
+            ctx_len: 0,
             fed: 0,
             last_f_rnn: None,
+        }
+    }
+
+    /// Returns zero-copy strided views of the active `[buf_start..buf_start + ctx_len]` context K/V.
+    fn active_layer_kv(&self, l_idx: usize) -> Result<(Option<MlxArray>, Option<MlxArray>), MlxError> {
+        if self.ctx_len == 0 {
+            return Ok((None, None));
+        }
+        let s = self.buf_start as i32;
+        let e = (self.buf_start + self.ctx_len) as i32;
+        match (&self.ctx_k[l_idx], &self.ctx_v[l_idx]) {
+            (Some(k), Some(v)) => Ok((Some(k.slice_axis(2, s, e)?), Some(v.slice_axis(2, s, e)?))),
+            _ => Ok((None, None)),
         }
     }
 
@@ -759,6 +782,7 @@ impl Inkling2DSparkDrafter {
     ) -> Result<Self, MlxError> {
         let (fold_weight, fold_bias) =
             Inkling2MarkovHead::fold_lm_head(&target_lm_head, &hidden_out)?;
+        let fold_weight_t = fold_weight.transpose()?;
         let vocab_bias_f32 = if config.unpadded_vocab_size < config.vocab_size {
             let mut v = vec![0.0f32; config.vocab_size];
             for slot in &mut v[config.unpadded_vocab_size..] {
@@ -782,6 +806,7 @@ impl Inkling2DSparkDrafter {
             softcap: config.final_logit_softcapping,
             vocab_bias_f32,
             fold_weight,
+            fold_weight_t,
             fold_bias,
         };
 
@@ -862,30 +887,100 @@ impl Inkling2DSparkDrafter {
         let last_row = raw_ctx.slice_axis(1, (take_len - 1) as i32, take_len as i32)?;
         session.last_f_rnn = Some(self.markov_head.compute_rows_f(&last_row)?);
 
-        // Project context K/V for each layer and maintain newest `slots` (`1023`) chronological keys.
+        // Project context K/V for each layer into preallocated growth buffers (zero per-round copy).
+        const CTX_ALLOC_STEP: usize = 256;
+        let prev_end = session.buf_start + session.ctx_len;
+        let cur_cap = session
+            .ctx_k
+            .first()
+            .and_then(|o| o.as_ref())
+            .map(|k| k.dim(2) as usize)
+            .unwrap_or(0);
+        let need_realloc = prev_end + take_len > cur_cap;
+        let keep_old = if need_realloc {
+            session.ctx_len.min(slots.saturating_sub(take_len))
+        } else {
+            session.ctx_len
+        };
+        let write_start = if need_realloc { keep_old } else { prev_end };
+        let write_end = write_start + take_len;
+        let new_cap = if need_realloc {
+            let needed = write_end;
+            needed.div_ceil(CTX_ALLOC_STEP) * CTX_ALLOC_STEP
+        } else {
+            cur_cap
+        };
+
         for (l_idx, layer) in self.layers.iter().enumerate() {
             let (ck, cv) = layer.project_context_kv(&raw_ctx, rope_base, self.config.rope_theta)?;
-            let (new_k, new_v) = match (&session.ctx_k[l_idx], &session.ctx_v[l_idx]) {
-                (Some(old_k), Some(old_v)) => {
-                    let cat_k = ops::concatenate(&[old_k, &ck], 2)?;
-                    let cat_v = ops::concatenate(&[old_v, &cv], 2)?;
-                    let tot = cat_k.dim(2) as usize;
-                    if tot > slots {
-                        let drop = (tot - slots) as i32;
-                        (
-                            cat_k.slice_axis(2, drop, tot as i32)?,
-                            cat_v.slice_axis(2, drop, tot as i32)?,
-                        )
-                    } else {
-                        (cat_k, cat_v)
-                    }
+            let b = ck.dim(0);
+            let nkv = ck.dim(1);
+            let d = ck.dim(3);
+            let dt = ck.dtype();
+
+            let (mut k_buf, mut v_buf) = if need_realloc {
+                let mut kb = MlxArray::zeros(&[b, nkv, new_cap as i32, d], dt)?;
+                let mut vb = MlxArray::zeros(&[b, nkv, new_cap as i32, d], dt)?;
+                if keep_old > 0
+                    && let (Some(old_k), Some(old_v)) =
+                        (session.ctx_k[l_idx].take(), session.ctx_v[l_idx].take())
+                {
+                    let src_s = (prev_end - keep_old) as i32;
+                    let src_e = prev_end as i32;
+                    let ok = old_k.slice_axis(2, src_s, src_e)?;
+                    let ov = old_v.slice_axis(2, src_s, src_e)?;
+                    kb = ops::slice_update(
+                        &kb,
+                        &ok,
+                        &[0, 0, 0, 0],
+                        &[b, nkv, keep_old as i32, d],
+                        &[1, 1, 1, 1],
+                    )?;
+                    vb = ops::slice_update(
+                        &vb,
+                        &ov,
+                        &[0, 0, 0, 0],
+                        &[b, nkv, keep_old as i32, d],
+                        &[1, 1, 1, 1],
+                    )?;
                 }
-                _ => (ck, cv),
+                (kb, vb)
+            } else {
+                (
+                    session.ctx_k[l_idx].take().unwrap(),
+                    session.ctx_v[l_idx].take().unwrap(),
+                )
             };
-            session.ctx_k[l_idx] = Some(new_k);
-            session.ctx_v[l_idx] = Some(new_v);
+
+            k_buf = ops::slice_update(
+                &k_buf,
+                &ck,
+                &[0, 0, write_start as i32, 0],
+                &[b, nkv, write_end as i32, d],
+                &[1, 1, 1, 1],
+            )?;
+            v_buf = ops::slice_update(
+                &v_buf,
+                &cv,
+                &[0, 0, write_start as i32, 0],
+                &[b, nkv, write_end as i32, d],
+                &[1, 1, 1, 1],
+            )?;
+            session.ctx_k[l_idx] = Some(k_buf);
+            session.ctx_v[l_idx] = Some(v_buf);
         }
 
+        if need_realloc {
+            session.buf_start = 0;
+            session.ctx_len = write_end;
+        } else {
+            session.ctx_len += take_len;
+        }
+        if session.ctx_len > slots {
+            let drop = session.ctx_len - slots;
+            session.buf_start += drop;
+            session.ctx_len = slots;
+        }
         session.fed += committed_count;
         Ok(())
     }
@@ -905,26 +1000,32 @@ impl Inkling2DSparkDrafter {
         let h_dim = anchor_emb.dim(2);
         let mask_row = self.mask_embed.astype(dtype)?.reshape(&[1, 1, h_dim])?;
 
-        let mut slots: Vec<MlxArray> = Vec::with_capacity(block);
-        slots.push(anchor_emb);
-        for s in 1..block {
-            if let Some((ps, delta)) = perturb_slot
-                && ps == s
-            {
-                slots.push(mask_row.add(&delta.astype(dtype)?)?);
-            } else {
-                slots.push(mask_row.clone());
+        let mut h = if perturb_slot.is_none() && block > 1 {
+            let masks = ops::broadcast_to(&mask_row, &[1, (block - 1) as i32, h_dim])?;
+            ops::concatenate(&[&anchor_emb, &masks], 1)?
+        } else {
+            let mut slots: Vec<MlxArray> = Vec::with_capacity(block);
+            slots.push(anchor_emb);
+            for s in 1..block {
+                if let Some((ps, delta)) = perturb_slot
+                    && ps == s
+                {
+                    slots.push(mask_row.add(&delta.astype(dtype)?)?);
+                } else {
+                    slots.push(mask_row.clone());
+                }
             }
-        }
-        let s_refs: Vec<&MlxArray> = slots.iter().collect();
-        let mut h = ops::concatenate(&s_refs, 1)?; // [1, block, H]
+            let s_refs: Vec<&MlxArray> = slots.iter().collect();
+            ops::concatenate(&s_refs, 1)?
+        }; // [1, block, H]
         let query_offset = session.fed as i32;
 
         for (l_idx, layer) in self.layers.iter().enumerate() {
+            let (ck_opt, cv_opt) = session.active_layer_kv(l_idx)?;
             h = layer.forward_block(
                 &h,
-                session.ctx_k[l_idx].as_ref(),
-                session.ctx_v[l_idx].as_ref(),
+                ck_opt.as_ref(),
+                cv_opt.as_ref(),
                 query_offset,
                 self.config.rope_theta,
             )?;

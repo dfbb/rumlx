@@ -126,7 +126,20 @@ pub(crate) fn record_dispatched_kernel(kind: VerifyQmmKernelKind) {
     });
 }
 
-/// Exact MLX v0.32.5 `qmv_fast` layout predicate (`quantized.cpp:259`).
+/// Exact MLX v0.32.5 `qmv_fast` K-alignment predicate (`quantized.cpp:151,487`):
+/// `K % (pack_factor * (bits == 2 ? 1 : 2) * 32) == 0` (512 for 2/3/4/5-bit, 256 for 6/8-bit).
+#[inline]
+pub fn mlx_qmv_fast_layout_for_bits(k: i32, bits: i32) -> bool {
+    let pack = match bits {
+        3 | 5 => 8,
+        6 => 4,
+        _ => 32 / bits,
+    };
+    let align = pack * if bits == 2 { 1 } else { 2 } * 32;
+    k % align == 0
+}
+
+/// Legacy helper kept for backward compatibility (4-bit `K % 512 == 0 && N % 8 == 0`).
 #[inline]
 pub fn mlx_qmv_fast_layout(k: i32, n: i32) -> bool {
     n % 8 == 0 && k % 512 == 0
@@ -166,7 +179,7 @@ fn affine_common_eligible<'a>(
     Some((m, n, k, biases))
 }
 
-fn row_exact_eligible(bits: i32, gs: i32, k: i32, n: i32) -> bool {
+fn row_exact_eligible(bits: i32, gs: i32, k: i32, _n: i32) -> bool {
     if !matches!(bits, 2 | 3 | 4 | 5 | 6 | 8) || !matches!(gs, 32 | 64 | 128) || k % 8 != 0 {
         return false;
     }
@@ -174,7 +187,7 @@ fn row_exact_eligible(bits: i32, gs: i32, k: i32, n: i32) -> bool {
     if matches!(k, 64 | 128) && matches!(bits, 2 | 4 | 8) {
         return false;
     }
-    let fast = mlx_qmv_fast_layout(k, n);
+    let fast = mlx_qmv_fast_layout_for_bits(k, bits);
     let pack = if bits == 3 || bits == 5 {
         8
     } else if bits == 6 {
@@ -286,7 +299,7 @@ pub fn quantized_linear_forward_dispatched(
         match mode {
             QmmDispatchMode::VerifyRowExact => {
                 if (2..=16).contains(&m) && row_exact_eligible(ql.bits, ql.group_size, k, n) {
-                    let fast = mlx_qmv_fast_layout(k, n);
+                    let fast = mlx_qmv_fast_layout_for_bits(k, ql.bits);
                     record_dispatched_kernel(VerifyQmmKernelKind::RowExactQmv);
                     let mut outs = primitives::row_exact_qmv(
                         x,
@@ -460,7 +473,7 @@ pub fn grouped_linear_forward(
                         && lk == k
                         && row_exact_eligible(ql.bits, ql.group_size, k, n)
                     {
-                        let key = (ql.bits, ql.group_size, mlx_qmv_fast_layout(k, n));
+                        let key = (ql.bits, ql.group_size, mlx_qmv_fast_layout_for_bits(k, ql.bits));
                         if let Some((_, list)) = buckets.iter_mut().find(|(bk, _)| *bk == key) {
                             list.push(idx);
                         } else {

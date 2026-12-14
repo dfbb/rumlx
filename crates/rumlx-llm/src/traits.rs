@@ -332,6 +332,28 @@ pub trait LlmModel: Send {
         false
     }
 
+    /// Returns `true` when this model implements [`Self::forward_token_array_mode`] so the
+    /// scheduler can feed a still-in-flight GPU token `MlxArray` directly into the next step's
+    /// embedding without stalling the host for `item_u32()` / `to_vec_i32()`.
+    fn supports_gpu_token_array_forward(&self) -> bool {
+        false
+    }
+
+    /// Runs forward directly from a `[1, L]` (or `[L]`) GPU token-ID `MlxArray` without host sync.
+    fn forward_token_array_mode(
+        &self,
+        _token_ids: &MlxArray,
+        _cache: &mut dyn LlmCache,
+        _is_speculative_verify: bool,
+        _logits_mode: LogitsMode,
+        _trace: Option<&TraceRegistry>,
+    ) -> Result<LlmForwardOutput, MlxError> {
+        Err(MlxError::InvalidArg(format!(
+            "model `{}` does not implement forward_token_array_mode",
+            self.info().model_id
+        )))
+    }
+
     /// Declares which [`HiddenTapKind`]s this model can emit for speculative drafters.
     fn supported_hidden_taps(&self) -> &[HiddenTapKind] {
         &[]
