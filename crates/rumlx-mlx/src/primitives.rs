@@ -1985,3 +1985,411 @@ pub fn trellis_moe_combine_prim(
     }
     Ok(unsafe { MlxArray::from_raw(res) })
 }
+
+// ============================================================================
+// Inkling-2-Mini Baseline Metal 3.2 Primitives (`inkling2_kernels.metal`)
+// ============================================================================
+
+/// Metal 3.2 Inkling-2 causal short convolution (`sconv(k=4)`) with weight-dtype
+/// rounding before residual add, optional FP32 external residual add, and full
+/// FP32 padded window `xp` (`[B, L+K-1, C]`) for O(1) speculative verify rollback.
+pub fn inkling2_short_conv(
+    x: &MlxArray,
+    w: &MlxArray,
+    state: &MlxArray,
+    residual: Option<&MlxArray>,
+    scale: f32,
+    out_f32: bool,
+) -> Result<(MlxArray, MlxArray), MlxError> {
+    let _ = ensure_all_metallibs_loaded()?;
+    let target_dt = w.dtype();
+    let x_cast;
+    let x_ref = if x.dtype() == target_dt {
+        x
+    } else {
+        x_cast = x.astype(target_dt)?;
+        &x_cast
+    };
+    let st_cast;
+    let st_ref = if state.dtype() == Dtype::Float32 {
+        state
+    } else {
+        st_cast = state.astype(Dtype::Float32)?;
+        &st_cast
+    };
+    let res_cast;
+    let res_ref = match residual {
+        Some(r) if r.dtype() == Dtype::Float32 => r,
+        Some(r) => {
+            res_cast = r.astype(Dtype::Float32)?;
+            &res_cast
+        }
+        None => st_ref,
+    };
+
+    let mut out = MlxArray::new_empty_raw();
+    let mut xp = MlxArray::new_empty_raw();
+    clear_last_error();
+    let rc = unsafe {
+        mlx_sys::rumlx_prim_inkling2_short_conv(
+            &mut out,
+            &mut xp,
+            x_ref.raw(),
+            w.raw(),
+            st_ref.raw(),
+            res_ref.raw(),
+            scale,
+            residual.is_some(),
+            out_f32,
+            default_gpu_stream(),
+        )
+    };
+    if let Err(e) = check_status(rc, "rumlx_prim_inkling2_short_conv") {
+        unsafe {
+            mlx_sys::mlx_array_free(out);
+            mlx_sys::mlx_array_free(xp);
+        }
+        return Err(e);
+    }
+    Ok(unsafe { (MlxArray::from_raw(out), MlxArray::from_raw(xp)) })
+}
+
+/// Metal 3.2 Inkling-2 full-attention K/V dynamic causal short convolution
+/// (`static_w[lag] + dyn[head, lag]`, lag 0 = current) + FP32 rollback window.
+#[allow(clippy::too_many_arguments)]
+pub fn inkling2_dynamic_conv(
+    x: &MlxArray,
+    dyn_taps: &MlxArray,
+    static_w: &MlxArray,
+    state: &MlxArray,
+    heads: i32,
+    scale: f32,
+    out_f32: bool,
+) -> Result<(MlxArray, MlxArray), MlxError> {
+    let _ = ensure_all_metallibs_loaded()?;
+    let dt = x.dtype();
+    let dyn_cast;
+    let dyn_ref = if dyn_taps.dtype() == dt {
+        dyn_taps
+    } else {
+        dyn_cast = dyn_taps.astype(dt)?;
+        &dyn_cast
+    };
+    let sw_cast;
+    let sw_ref = if static_w.dtype() == dt {
+        static_w
+    } else {
+        sw_cast = static_w.astype(dt)?;
+        &sw_cast
+    };
+    let st_cast;
+    let st_ref = if state.dtype() == Dtype::Float32 {
+        state
+    } else {
+        st_cast = state.astype(Dtype::Float32)?;
+        &st_cast
+    };
+
+    let mut out = MlxArray::new_empty_raw();
+    let mut xp = MlxArray::new_empty_raw();
+    clear_last_error();
+    let rc = unsafe {
+        mlx_sys::rumlx_prim_inkling2_dynamic_conv(
+            &mut out,
+            &mut xp,
+            x.raw(),
+            dyn_ref.raw(),
+            sw_ref.raw(),
+            st_ref.raw(),
+            heads as c_int,
+            scale,
+            out_f32,
+            default_gpu_stream(),
+        )
+    };
+    if let Err(e) = check_status(rc, "rumlx_prim_inkling2_dynamic_conv") {
+        unsafe {
+            mlx_sys::mlx_array_free(out);
+            mlx_sys::mlx_array_free(xp);
+        }
+        return Err(e);
+    }
+    Ok(unsafe { (MlxArray::from_raw(out), MlxArray::from_raw(xp)) })
+}
+
+/// Metal 3.2 Inkling-2 fused Q/R scale + L2 clip, K L2 clip, V weightless unit-RMS,
+/// and optional long-context log-tau scaling.
+#[allow(clippy::too_many_arguments)]
+pub fn inkling2_qkv_post(
+    q: &MlxArray,
+    k: &MlxArray,
+    v_f32: &MlxArray,
+    r: &MlxArray,
+    q_scale: &MlxArray,
+    r_scale: &MlxArray,
+    tau: Option<&MlxArray>,
+    n_heads: i32,
+    n_kv_heads: i32,
+    qk_clip: f32,
+    r_clip: f32,
+) -> Result<(MlxArray, MlxArray, MlxArray, MlxArray), MlxError> {
+    let _ = ensure_all_metallibs_loaded()?;
+    let dt = q.dtype();
+    let k_cast;
+    let k_ref = if k.dtype() == dt {
+        k
+    } else {
+        k_cast = k.astype(dt)?;
+        &k_cast
+    };
+    let v_cast;
+    let v_ref = if v_f32.dtype() == Dtype::Float32 {
+        v_f32
+    } else {
+        v_cast = v_f32.astype(Dtype::Float32)?;
+        &v_cast
+    };
+    let r_cast;
+    let r_ref = if r.dtype() == dt {
+        r
+    } else {
+        r_cast = r.astype(dt)?;
+        &r_cast
+    };
+    let qs_cast;
+    let qs_ref = if q_scale.dtype() == dt {
+        q_scale
+    } else {
+        qs_cast = q_scale.astype(dt)?;
+        &qs_cast
+    };
+    let rs_cast;
+    let rs_ref = if r_scale.dtype() == dt {
+        r_scale
+    } else {
+        rs_cast = r_scale.astype(dt)?;
+        &rs_cast
+    };
+    let tau_cast;
+    let tau_ref = match tau {
+        Some(t) if t.dtype() == Dtype::Float32 => t,
+        Some(t) => {
+            tau_cast = t.astype(Dtype::Float32)?;
+            &tau_cast
+        }
+        None => v_ref,
+    };
+
+    let mut out_q = MlxArray::new_empty_raw();
+    let mut out_k = MlxArray::new_empty_raw();
+    let mut out_v = MlxArray::new_empty_raw();
+    let mut out_r = MlxArray::new_empty_raw();
+    clear_last_error();
+    let rc = unsafe {
+        mlx_sys::rumlx_prim_inkling2_qkv_post(
+            &mut out_q,
+            &mut out_k,
+            &mut out_v,
+            &mut out_r,
+            q.raw(),
+            k_ref.raw(),
+            v_ref.raw(),
+            r_ref.raw(),
+            qs_ref.raw(),
+            rs_ref.raw(),
+            tau_ref.raw(),
+            n_heads as c_int,
+            n_kv_heads as c_int,
+            qk_clip,
+            r_clip,
+            tau.is_some(),
+            default_gpu_stream(),
+        )
+    };
+    if let Err(e) = check_status(rc, "rumlx_prim_inkling2_qkv_post") {
+        unsafe {
+            mlx_sys::mlx_array_free(out_q);
+            mlx_sys::mlx_array_free(out_k);
+            mlx_sys::mlx_array_free(out_v);
+            mlx_sys::mlx_array_free(out_r);
+        }
+        return Err(e);
+    }
+    Ok(unsafe {
+        (
+            MlxArray::from_raw(out_q),
+            MlxArray::from_raw(out_k),
+            MlxArray::from_raw(out_v),
+            MlxArray::from_raw(out_r),
+        )
+    })
+}
+
+/// Metal 3.2 Inkling-2 No-RoPE GQA attention with `rel_extent` backward-distance
+/// relative bias, per-query zero-value sink logit, and optional sliding window
+/// (`window == 0` for full attention, `window > 0` for sliding attention).
+#[allow(clippy::too_many_arguments)]
+pub fn inkling2_banded_sink_attn(
+    q: &MlxArray,
+    k: &MlxArray,
+    v: &MlxArray,
+    rel: &MlxArray,
+    sink: &MlxArray,
+    scale: f32,
+    window: i32,
+) -> Result<MlxArray, MlxError> {
+    let _ = ensure_all_metallibs_loaded()?;
+    let dt = q.dtype();
+    let k_cast;
+    let k_ref = if k.dtype() == dt {
+        k
+    } else {
+        k_cast = k.astype(dt)?;
+        &k_cast
+    };
+    let v_cast;
+    let v_ref = if v.dtype() == dt {
+        v
+    } else {
+        v_cast = v.astype(dt)?;
+        &v_cast
+    };
+    let rel_cast;
+    let rel_ref = if rel.dtype() == dt {
+        rel
+    } else {
+        rel_cast = rel.astype(dt)?;
+        &rel_cast
+    };
+    let sink_cast;
+    let sink_ref = if sink.dtype() == dt {
+        sink
+    } else {
+        sink_cast = sink.astype(dt)?;
+        &sink_cast
+    };
+
+    let mut out = MlxArray::new_empty_raw();
+    clear_last_error();
+    let rc = unsafe {
+        mlx_sys::rumlx_prim_inkling2_banded_sink_attn(
+            &mut out,
+            q.raw(),
+            k_ref.raw(),
+            v_ref.raw(),
+            rel_ref.raw(),
+            sink_ref.raw(),
+            scale,
+            window as c_int,
+            default_gpu_stream(),
+        )
+    };
+    if let Err(e) = check_status(rc, "rumlx_prim_inkling2_banded_sink_attn") {
+        unsafe { mlx_sys::mlx_array_free(out) };
+        return Err(e);
+    }
+    Ok(unsafe { MlxArray::from_raw(out) })
+}
+
+/// Metal 3.2 Inkling-2 FP32 unbiased sigmoid MoE router:
+/// `sigmoid(logits) + bias` selects Top-K; returned weights use unbiased
+/// `sigmoid(logits)[inds]` normalized * `route_scale`.
+pub fn inkling2_route_topk(
+    logits: &MlxArray,
+    bias: &MlxArray,
+    top_k: i32,
+    route_scale: f32,
+) -> Result<(MlxArray, MlxArray), MlxError> {
+    let _ = ensure_all_metallibs_loaded()?;
+    let log_cast;
+    let log_ref = if logits.dtype() == Dtype::Float32 {
+        logits
+    } else {
+        log_cast = logits.astype(Dtype::Float32)?;
+        &log_cast
+    };
+    let bias_cast;
+    let bias_ref = if bias.dtype() == Dtype::Float32 {
+        bias
+    } else {
+        bias_cast = bias.astype(Dtype::Float32)?;
+        &bias_cast
+    };
+
+    let mut out_inds = MlxArray::new_empty_raw();
+    let mut out_weights = MlxArray::new_empty_raw();
+    clear_last_error();
+    let rc = unsafe {
+        mlx_sys::rumlx_prim_inkling2_route_topk(
+            &mut out_inds,
+            &mut out_weights,
+            log_ref.raw(),
+            bias_ref.raw(),
+            top_k as c_int,
+            route_scale,
+            default_gpu_stream(),
+        )
+    };
+    if let Err(e) = check_status(rc, "rumlx_prim_inkling2_route_topk") {
+        unsafe {
+            mlx_sys::mlx_array_free(out_inds);
+            mlx_sys::mlx_array_free(out_weights);
+        }
+        return Err(e);
+    }
+    Ok(unsafe { (MlxArray::from_raw(out_inds), MlxArray::from_raw(out_weights)) })
+}
+
+/// Metal 3.2 Inkling-2 interleaved (Safetensors `w13`) or split-half (GGUF
+/// `ffn_gate_up_exps`) `SiTU(gcap, ucap)` activation with optional NVFP4
+/// `global_scale / 2688.0` applied strictly BEFORE softcapping.
+pub fn inkling2_situ_interleaved(
+    w13_out: &MlxArray,
+    global_scale: Option<&MlxArray>,
+    expert_inds: Option<&MlxArray>,
+    gcap: f32,
+    ucap: f32,
+    is_interleaved: bool,
+) -> Result<MlxArray, MlxError> {
+    let _ = ensure_all_metallibs_loaded()?;
+    let has_gs = global_scale.is_some() && expert_inds.is_some();
+    let gs_cast;
+    let gs_ref = match global_scale {
+        Some(g) if has_gs && g.dtype() == Dtype::Float32 => g,
+        Some(g) if has_gs => {
+            gs_cast = g.astype(Dtype::Float32)?;
+            &gs_cast
+        }
+        _ => w13_out,
+    };
+    let inds_cast;
+    let inds_ref = match expert_inds {
+        Some(idx) if has_gs && idx.dtype() == Dtype::UInt32 => idx,
+        Some(idx) if has_gs => {
+            inds_cast = idx.astype(Dtype::UInt32)?;
+            &inds_cast
+        }
+        _ => w13_out,
+    };
+
+    let mut out = MlxArray::new_empty_raw();
+    clear_last_error();
+    let rc = unsafe {
+        mlx_sys::rumlx_prim_inkling2_situ_interleaved(
+            &mut out,
+            w13_out.raw(),
+            gs_ref.raw(),
+            inds_ref.raw(),
+            gcap,
+            ucap,
+            has_gs,
+            is_interleaved,
+            default_gpu_stream(),
+        )
+    };
+    if let Err(e) = check_status(rc, "rumlx_prim_inkling2_situ_interleaved") {
+        unsafe { mlx_sys::mlx_array_free(out) };
+        return Err(e);
+    }
+    Ok(unsafe { MlxArray::from_raw(out) })
+}

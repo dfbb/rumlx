@@ -14,7 +14,13 @@ pub mod batch_policy;
 pub mod coarse_head;
 pub mod context_copy;
 pub mod dflash_turbo;
+pub mod dspark;
 pub mod lightning_mtp;
+
+pub use dspark::{
+    DSPARK_WEIGHTS_FILENAME, DSparkSession, Inkling2DSparkConfig, Inkling2DSparkDrafter,
+    mix_rmsnorm,
+};
 
 pub use batch_policy::{
     BatchPolicy, CLEAR_LOSS_STREAK_LIMIT, CLEAR_LOSS_THRESHOLD, HELD_UP_DECISIONS,

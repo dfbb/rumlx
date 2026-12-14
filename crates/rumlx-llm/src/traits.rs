@@ -13,6 +13,7 @@ use std::any::Any;
 use std::sync::Arc;
 
 use rumlx_core::{ArchitectureId, CoreError, ModelGraphSpec, TraceRegistry};
+use rumlx_mlx::kernels::GpuSamplingConfig;
 use rumlx_mlx::{MlxArray, MlxError};
 pub use rumlx_mlx::VerifyTree;
 use serde::{Deserialize, Serialize};
@@ -41,6 +42,8 @@ pub enum HiddenTapKind {
     NextLayerMix,
     /// Per-visit Attention-Residuals hidden tap (Inkling-2 looped backbone visits `[5, 23, 41]`).
     AttnResVisit,
+    /// Pre-final-norm trunk hidden state (consumed by Inkling Small 8-head chained MTP).
+    PreFinalNorm,
     /// Standard post-final-norm hidden state (Gemma 4 stateless assistant head, Inkling-2
     /// DSpark 4th tap `48`, and standard transformer heads).
     PostFinalNorm,
@@ -264,6 +267,38 @@ pub struct LlmForwardOutput {
     pub expert_indices: Vec<(usize, MlxArray)>,
 }
 
+/// Opaque per-request state owned by a non-Qwen4 [`LlmModel`] speculative drafter
+/// (e.g., Inkling-2 bidirectional DSpark ring buffer, Inkling Small 8-head MTP cache,
+/// Gemma 4 stateless assistant).
+pub trait SpeculativeDraftState: Send + Any {
+    fn as_any(&self) -> &dyn Any;
+    fn as_any_mut(&mut self) -> &mut dyn Any;
+    fn collect_eval_arrays<'a>(&'a self, _out: &mut Vec<&'a MlxArray>) {}
+}
+
+/// Per-draft-step sampling density returned by [`LlmModel::propose_speculative_drafts`] for
+/// lossless GPU rejection/residual verification in [`crate::scheduler`].
+#[derive(Debug, Clone)]
+pub enum GenericDraftDensity {
+    Greedy,
+    TopK {
+        ids: MlxArray,
+        log_density: MlxArray,
+    },
+    Full {
+        log_density: MlxArray,
+    },
+}
+
+/// Output of a single generic speculative draft proposal round (`1..=max_drafts` tokens).
+#[derive(Debug, Clone)]
+pub struct GenericDraftOutput {
+    /// Proposed draft tokens, each a `[1]` `UInt32` GPU array.
+    pub tokens: Vec<MlxArray>,
+    /// Matching per-step sampling densities for lossless verification.
+    pub densities: Vec<GenericDraftDensity>,
+}
+
 /// Unified `Send` trait implemented by all 7 modern LLM model families in `rumlx-llm`.
 ///
 /// Because `MlxArray` is `Send` and `!Sync`, `LlmModel` requires `Send` only and executes
@@ -381,6 +416,50 @@ pub trait LlmModel: Send {
     ) -> Result<(), MlxError> {
         Err(MlxError::Core(CoreError::UnsupportedCapability(format!(
             "model `{}` does not support VerifyTree path commit",
+            self.info().model_id
+        ))))
+    }
+
+    /// Maximum draft tokens proposed per generic speculative round (e.g., `block_size - 1 = 7`
+    /// for Inkling-2 DSpark or `8` for Inkling Small 8-head MTP).
+    fn speculative_max_draft_tokens(&self) -> usize {
+        0
+    }
+
+    /// Allocates per-request speculative drafter state when speculative decoding is enabled for
+    /// this model (returns `None` when speculative drafting is inactive or handled via `as_qwen4`).
+    fn make_speculative_state(
+        &self,
+        _params: &LlmEffectiveParams,
+    ) -> Option<Box<dyn SpeculativeDraftState>> {
+        None
+    }
+
+    /// Feeds newly committed target hidden taps and tokens into the per-request speculative state
+    /// (called after each prefill chunk and after each verify+rollback round with
+    /// `committed_count = accepted + 1`).
+    fn observe_speculative_taps(
+        &self,
+        _taps: &[HiddenTap],
+        _token_ids: &[u32],
+        _committed_count: usize,
+        _state: &mut dyn SpeculativeDraftState,
+    ) -> Result<(), MlxError> {
+        Ok(())
+    }
+
+    /// Proposes up to `max_drafts` speculative tokens starting from `anchor_tok`.
+    fn propose_speculative_drafts(
+        &self,
+        _anchor_tok: u32,
+        _max_drafts: usize,
+        _history_gpu: Option<&MlxArray>,
+        _sampling: &GpuSamplingConfig,
+        _rng_keys: &[MlxArray],
+        _state: &mut dyn SpeculativeDraftState,
+    ) -> Result<GenericDraftOutput, MlxError> {
+        Err(MlxError::Core(CoreError::UnsupportedCapability(format!(
+            "model `{}` does not implement generic speculative drafting",
             self.info().model_id
         ))))
     }

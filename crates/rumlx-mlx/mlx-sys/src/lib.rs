@@ -683,4 +683,84 @@ unsafe extern "C" {
         out_dtype: c_int,
         s: mlx_stream,
     ) -> c_int;
+
+    pub fn rumlx_prim_inkling2_short_conv(
+        out: *mut mlx_array,
+        out_xp: *mut mlx_array,
+        x: mlx_array,
+        w: mlx_array,
+        state: mlx_array,
+        residual: mlx_array,
+        scale: f32,
+        has_residual: bool,
+        out_f32: bool,
+        s: mlx_stream,
+    ) -> c_int;
+
+    pub fn rumlx_prim_inkling2_dynamic_conv(
+        out: *mut mlx_array,
+        out_xp: *mut mlx_array,
+        x: mlx_array,
+        dyn_taps: mlx_array,
+        static_w: mlx_array,
+        state: mlx_array,
+        heads: c_int,
+        scale: f32,
+        out_f32: bool,
+        s: mlx_stream,
+    ) -> c_int;
+
+    pub fn rumlx_prim_inkling2_qkv_post(
+        out_q: *mut mlx_array,
+        out_k: *mut mlx_array,
+        out_v: *mut mlx_array,
+        out_r: *mut mlx_array,
+        q: mlx_array,
+        k: mlx_array,
+        v: mlx_array,
+        r: mlx_array,
+        q_scale: mlx_array,
+        r_scale: mlx_array,
+        tau: mlx_array,
+        n_heads: c_int,
+        n_kv_heads: c_int,
+        qk_clip: f32,
+        r_clip: f32,
+        has_tau: bool,
+        s: mlx_stream,
+    ) -> c_int;
+
+    pub fn rumlx_prim_inkling2_banded_sink_attn(
+        out: *mut mlx_array,
+        q: mlx_array,
+        k: mlx_array,
+        v: mlx_array,
+        rel: mlx_array,
+        sink: mlx_array,
+        scale: f32,
+        window: c_int,
+        s: mlx_stream,
+    ) -> c_int;
+
+    pub fn rumlx_prim_inkling2_route_topk(
+        out_inds: *mut mlx_array,
+        out_weights: *mut mlx_array,
+        logits: mlx_array,
+        bias: mlx_array,
+        top_k: c_int,
+        route_scale: f32,
+        s: mlx_stream,
+    ) -> c_int;
+
+    pub fn rumlx_prim_inkling2_situ_interleaved(
+        out: *mut mlx_array,
+        w13_out: mlx_array,
+        global_scale: mlx_array,
+        expert_inds: mlx_array,
+        gcap: f32,
+        ucap: f32,
+        has_global_scale: bool,
+        is_interleaved: bool,
+        s: mlx_stream,
+    ) -> c_int;
 }

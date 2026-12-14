@@ -8969,3 +8969,951 @@ extern "C" int rumlx_prim_trellis_moe_combine(
     return 1;
   }
 }
+
+// ============================================================================
+// Inkling-2-Mini Baseline Metal 3.2 Primitives (`inkling2_kernels.metal`)
+// ============================================================================
+
+namespace rumlx {
+namespace {
+
+struct Inkling2ShortConvParamsHost {
+  int32_t B;
+  int32_t L;
+  int32_t C;
+  int32_t K;
+  float scale;
+  int32_t has_residual;
+  int32_t _pad0;
+  int32_t _pad1;
+};
+
+struct Inkling2DynamicConvParamsHost {
+  int32_t B;
+  int32_t L;
+  int32_t C;
+  int32_t K;
+  int32_t H;
+  float scale;
+};
+
+struct Inkling2QkvPostParamsHost {
+  int32_t B;
+  int32_t L;
+  int32_t HQ;
+  int32_t HKV;
+  int32_t D;
+  int32_t R;
+  float qk_clip;
+  float r_clip;
+  int32_t has_tau;
+  int32_t _pad0;
+};
+
+struct Inkling2BandedAttnParamsHost {
+  int32_t B;
+  int32_t HQ;
+  int32_t HKV;
+  int32_t L;
+  int32_t S;
+  int32_t D;
+  int32_t R;
+  int32_t window;
+  float scale;
+  int32_t _pad0;
+};
+
+struct Inkling2RouteParamsHost {
+  int32_t N;
+  int32_t E;
+  int32_t K;
+  float route_scale;
+};
+
+struct Inkling2SituParamsHost {
+  int32_t N_routes;
+  int32_t I;
+  float gcap;
+  float ucap;
+  float inv_denom;
+  int32_t has_global_scale;
+  int32_t is_interleaved;
+  int32_t num_experts;
+};
+
+class RumlxInkling2ShortConvPrimitive final : public RumlxMetalPrimitive {
+ public:
+  RumlxInkling2ShortConvPrimitive(
+      mlx::core::Stream stream,
+      float scale,
+      bool has_residual,
+      bool out_f32)
+      : RumlxMetalPrimitive(stream),
+        scale_(scale),
+        has_residual_(has_residual),
+        out_f32_(out_f32) {}
+
+  const char* name() const override {
+    return "RumlxInkling2ShortConv";
+  }
+
+  std::vector<mlx::core::Shape> output_shapes(
+      const std::vector<mlx::core::array>& inputs) override {
+    const int B = inputs[0].shape(0);
+    const int L = inputs[0].shape(1);
+    const int C = inputs[0].shape(2);
+    const int K = inputs[1].shape(1);
+    return {
+        mlx::core::Shape{B, L, C},
+        mlx::core::Shape{B, L + K - 1, C},
+    };
+  }
+
+  bool is_equivalent(const mlx::core::Primitive& other) const override {
+    const auto* o = dynamic_cast<const RumlxInkling2ShortConvPrimitive*>(&other);
+    return o != nullptr && scale_ == o->scale_ &&
+        has_residual_ == o->has_residual_ && out_f32_ == o->out_f32_;
+  }
+
+  void eval_gpu(
+      const std::vector<mlx::core::array>& inputs,
+      std::vector<mlx::core::array>& outputs) override {
+    auto& enc = command_encoder();
+    mlx::core::array x = ensure_row_contiguous(inputs[0], enc);
+    mlx::core::array w = ensure_row_contiguous(inputs[1], enc);
+    mlx::core::array state = ensure_row_contiguous(inputs[2], enc);
+    mlx::core::array residual = ensure_row_contiguous(inputs[3], enc);
+
+    mlx::core::array& out = outputs[0];
+    mlx::core::array& xp = outputs[1];
+    allocate_output(out);
+    allocate_output(xp);
+
+    const int B = x.shape(0);
+    const int L = x.shape(1);
+    const int C = x.shape(2);
+    const int K = w.shape(1);
+    if (B == 0 || C == 0 || (L + K - 1) <= 0) {
+      return;
+    }
+
+    const char* dt_tag = metal_float_dtype_tag(x.dtype());
+    const bool need_f32out = out_f32_ && (x.dtype() != mlx::core::float32);
+    const std::string kname = std::string("rumlx_inkling2_short_conv_") + dt_tag +
+        (need_f32out ? "_f32out" : "");
+    auto* kernel = get_kernel("rumlx_mlx_base", kname);
+
+    Inkling2ShortConvParamsHost p{};
+    p.B = B;
+    p.L = L;
+    p.C = C;
+    p.K = K;
+    p.scale = scale_;
+    p.has_residual = has_residual_ ? 1 : 0;
+
+    enc.set_compute_pipeline_state(kernel);
+    enc.set_input_array(x, 0);
+    enc.set_input_array(w, 1);
+    enc.set_input_array(state, 2);
+    enc.set_input_array(residual, 3);
+    enc.set_output_array(out, 4);
+    enc.set_output_array(xp, 5);
+    enc.set_bytes(p, 6);
+
+    const NS::UInteger tg_x = std::min<NS::UInteger>(256u, static_cast<NS::UInteger>(C));
+    enc.dispatch_threads(
+        MTL::Size(
+            static_cast<NS::UInteger>(C),
+            static_cast<NS::UInteger>(L + K - 1),
+            static_cast<NS::UInteger>(B)),
+        MTL::Size(tg_x, 1, 1));
+  }
+
+ private:
+  float scale_;
+  bool has_residual_;
+  bool out_f32_;
+};
+
+class RumlxInkling2DynamicConvPrimitive final : public RumlxMetalPrimitive {
+ public:
+  RumlxInkling2DynamicConvPrimitive(
+      mlx::core::Stream stream,
+      int heads,
+      float scale,
+      bool out_f32)
+      : RumlxMetalPrimitive(stream),
+        heads_(heads),
+        scale_(scale),
+        out_f32_(out_f32) {}
+
+  const char* name() const override {
+    return "RumlxInkling2DynamicConv";
+  }
+
+  std::vector<mlx::core::Shape> output_shapes(
+      const std::vector<mlx::core::array>& inputs) override {
+    const int B = inputs[0].shape(0);
+    const int L = inputs[0].shape(1);
+    const int C = inputs[0].shape(2);
+    const int K = inputs[2].shape(0);
+    return {
+        mlx::core::Shape{B, L, C},
+        mlx::core::Shape{B, L + K - 1, C},
+    };
+  }
+
+  bool is_equivalent(const mlx::core::Primitive& other) const override {
+    const auto* o = dynamic_cast<const RumlxInkling2DynamicConvPrimitive*>(&other);
+    return o != nullptr && heads_ == o->heads_ && scale_ == o->scale_ &&
+        out_f32_ == o->out_f32_;
+  }
+
+  void eval_gpu(
+      const std::vector<mlx::core::array>& inputs,
+      std::vector<mlx::core::array>& outputs) override {
+    auto& enc = command_encoder();
+    mlx::core::array x = ensure_row_contiguous(inputs[0], enc);
+    mlx::core::array dyn = ensure_row_contiguous(inputs[1], enc);
+    mlx::core::array static_w = ensure_row_contiguous(inputs[2], enc);
+    mlx::core::array state = ensure_row_contiguous(inputs[3], enc);
+
+    mlx::core::array& out = outputs[0];
+    mlx::core::array& xp = outputs[1];
+    allocate_output(out);
+    allocate_output(xp);
+
+    const int B = x.shape(0);
+    const int L = x.shape(1);
+    const int C = x.shape(2);
+    const int K = static_w.shape(0);
+    if (B == 0 || C == 0 || (L + K - 1) <= 0) {
+      return;
+    }
+
+    const char* dt_tag = metal_float_dtype_tag(x.dtype());
+    const bool need_f32out = out_f32_ && (x.dtype() != mlx::core::float32);
+    const std::string kname = std::string("rumlx_inkling2_dynamic_conv_") + dt_tag +
+        (need_f32out ? "_f32out" : "");
+    auto* kernel = get_kernel("rumlx_mlx_base", kname);
+
+    Inkling2DynamicConvParamsHost p{};
+    p.B = B;
+    p.L = L;
+    p.C = C;
+    p.K = K;
+    p.H = heads_;
+    p.scale = scale_;
+
+    enc.set_compute_pipeline_state(kernel);
+    enc.set_input_array(x, 0);
+    enc.set_input_array(dyn, 1);
+    enc.set_input_array(static_w, 2);
+    enc.set_input_array(state, 3);
+    enc.set_output_array(out, 4);
+    enc.set_output_array(xp, 5);
+    enc.set_bytes(p, 6);
+
+    const NS::UInteger tg_x = std::min<NS::UInteger>(256u, static_cast<NS::UInteger>(C));
+    enc.dispatch_threads(
+        MTL::Size(
+            static_cast<NS::UInteger>(C),
+            static_cast<NS::UInteger>(L + K - 1),
+            static_cast<NS::UInteger>(B)),
+        MTL::Size(tg_x, 1, 1));
+  }
+
+ private:
+  int heads_;
+  float scale_;
+  bool out_f32_;
+};
+
+class RumlxInkling2QkvPostPrimitive final : public RumlxMetalPrimitive {
+ public:
+  RumlxInkling2QkvPostPrimitive(
+      mlx::core::Stream stream,
+      int n_heads,
+      int n_kv_heads,
+      float qk_clip,
+      float r_clip,
+      bool has_tau)
+      : RumlxMetalPrimitive(stream),
+        n_heads_(n_heads),
+        n_kv_heads_(n_kv_heads),
+        qk_clip_(qk_clip),
+        r_clip_(r_clip),
+        has_tau_(has_tau) {}
+
+  const char* name() const override {
+    return "RumlxInkling2QkvPost";
+  }
+
+  std::vector<mlx::core::Shape> output_shapes(
+      const std::vector<mlx::core::array>& inputs) override {
+    const int B = inputs[0].shape(0);
+    const int L = inputs[0].shape(1);
+    const int D = inputs[0].shape(2) / n_heads_;
+    const int R = inputs[3].shape(2) / n_heads_;
+    return {
+        mlx::core::Shape{B, L, n_heads_, D},
+        mlx::core::Shape{B, L, n_kv_heads_, D},
+        mlx::core::Shape{B, L, n_kv_heads_, D},
+        mlx::core::Shape{B, L, n_heads_, R},
+    };
+  }
+
+  bool is_equivalent(const mlx::core::Primitive& other) const override {
+    const auto* o = dynamic_cast<const RumlxInkling2QkvPostPrimitive*>(&other);
+    return o != nullptr && n_heads_ == o->n_heads_ && n_kv_heads_ == o->n_kv_heads_ &&
+        qk_clip_ == o->qk_clip_ && r_clip_ == o->r_clip_ && has_tau_ == o->has_tau_;
+  }
+
+  void eval_gpu(
+      const std::vector<mlx::core::array>& inputs,
+      std::vector<mlx::core::array>& outputs) override {
+    auto& enc = command_encoder();
+    mlx::core::array q = ensure_row_contiguous(inputs[0], enc);
+    mlx::core::array k = ensure_row_contiguous(inputs[1], enc);
+    mlx::core::array v = ensure_row_contiguous(inputs[2], enc);
+    mlx::core::array r = ensure_row_contiguous(inputs[3], enc);
+    mlx::core::array q_scale = ensure_row_contiguous(inputs[4], enc);
+    mlx::core::array r_scale = ensure_row_contiguous(inputs[5], enc);
+    mlx::core::array tau = ensure_row_contiguous(inputs[6], enc);
+
+    for (auto& o : outputs) {
+      allocate_output(o);
+    }
+
+    const int B = q.shape(0);
+    const int L = q.shape(1);
+    const int D = q.shape(2) / n_heads_;
+    const int R = r.shape(2) / n_heads_;
+    if (B == 0 || L == 0 || D == 0 || R == 0) {
+      return;
+    }
+
+    const char* dt_tag = metal_float_dtype_tag(q.dtype());
+    const std::string kname = std::string("rumlx_inkling2_qkv_post_") + dt_tag;
+    auto* kernel = get_kernel("rumlx_mlx_base", kname);
+
+    Inkling2QkvPostParamsHost p{};
+    p.B = B;
+    p.L = L;
+    p.HQ = n_heads_;
+    p.HKV = n_kv_heads_;
+    p.D = D;
+    p.R = R;
+    p.qk_clip = qk_clip_;
+    p.r_clip = r_clip_;
+    p.has_tau = has_tau_ ? 1 : 0;
+
+    enc.set_compute_pipeline_state(kernel);
+    enc.set_input_array(q, 0);
+    enc.set_input_array(k, 1);
+    enc.set_input_array(v, 2);
+    enc.set_input_array(r, 3);
+    enc.set_input_array(q_scale, 4);
+    enc.set_input_array(r_scale, 5);
+    enc.set_input_array(tau, 6);
+    enc.set_output_array(outputs[0], 7);
+    enc.set_output_array(outputs[1], 8);
+    enc.set_output_array(outputs[2], 9);
+    enc.set_output_array(outputs[3], 10);
+    enc.set_bytes(p, 11);
+
+    const int tasks = n_heads_ + 2 * n_kv_heads_ + (n_heads_ + 31) / 32;
+    enc.dispatch_threadgroups(
+        MTL::Size(static_cast<NS::UInteger>(tasks), static_cast<NS::UInteger>(B * L), 1),
+        MTL::Size(32, 1, 1));
+  }
+
+ private:
+  int n_heads_;
+  int n_kv_heads_;
+  float qk_clip_;
+  float r_clip_;
+  bool has_tau_;
+};
+
+class RumlxInkling2BandedSinkAttnPrimitive final : public RumlxMetalPrimitive {
+ public:
+  RumlxInkling2BandedSinkAttnPrimitive(
+      mlx::core::Stream stream,
+      float scale,
+      int window)
+      : RumlxMetalPrimitive(stream), scale_(scale), window_(window) {}
+
+  const char* name() const override {
+    return "RumlxInkling2BandedSinkAttn";
+  }
+
+  std::vector<mlx::core::Shape> output_shapes(
+      const std::vector<mlx::core::array>& inputs) override {
+    return {inputs[0].shape()};
+  }
+
+  bool is_equivalent(const mlx::core::Primitive& other) const override {
+    const auto* o = dynamic_cast<const RumlxInkling2BandedSinkAttnPrimitive*>(&other);
+    return o != nullptr && scale_ == o->scale_ && window_ == o->window_;
+  }
+
+  void eval_gpu(
+      const std::vector<mlx::core::array>& inputs,
+      std::vector<mlx::core::array>& outputs) override {
+    auto& enc = command_encoder();
+    mlx::core::array q = ensure_row_contiguous(inputs[0], enc);
+    mlx::core::array k = ensure_row_contiguous(inputs[1], enc);
+    mlx::core::array v = ensure_row_contiguous(inputs[2], enc);
+    mlx::core::array rel = ensure_row_contiguous(inputs[3], enc);
+    mlx::core::array sink = ensure_row_contiguous(inputs[4], enc);
+
+    mlx::core::array& out = outputs[0];
+    allocate_output(out);
+
+    const int B = q.shape(0);
+    const int HQ = q.shape(1);
+    const int L = q.shape(2);
+    const int D = q.shape(3);
+    const int HKV = k.shape(1);
+    const int S = k.shape(2);
+    const int R = rel.shape(3);
+    if (B == 0 || HQ == 0 || L == 0 || D == 0) {
+      return;
+    }
+
+    const char* dt_tag = metal_float_dtype_tag(q.dtype());
+    const std::string kname = std::string("rumlx_inkling2_banded_sink_attn_") + dt_tag;
+    auto* kernel = get_kernel("rumlx_mlx_base", kname);
+
+    Inkling2BandedAttnParamsHost p{};
+    p.B = B;
+    p.HQ = HQ;
+    p.HKV = HKV;
+    p.L = L;
+    p.S = S;
+    p.D = D;
+    p.R = R;
+    p.window = window_;
+    p.scale = scale_;
+
+    enc.set_compute_pipeline_state(kernel);
+    enc.set_input_array(q, 0);
+    enc.set_input_array(k, 1);
+    enc.set_input_array(v, 2);
+    enc.set_input_array(rel, 3);
+    enc.set_input_array(sink, 4);
+    enc.set_output_array(out, 5);
+    enc.set_bytes(p, 6);
+
+    enc.dispatch_threadgroups(
+        MTL::Size(
+            static_cast<NS::UInteger>(HQ),
+            static_cast<NS::UInteger>(L),
+            static_cast<NS::UInteger>(B)),
+        MTL::Size(32, 4, 1));
+  }
+
+ private:
+  float scale_;
+  int window_;
+};
+
+class RumlxInkling2RouteTopkPrimitive final : public RumlxMetalPrimitive {
+ public:
+  RumlxInkling2RouteTopkPrimitive(
+      mlx::core::Stream stream,
+      int top_k,
+      float route_scale)
+      : RumlxMetalPrimitive(stream), top_k_(top_k), route_scale_(route_scale) {}
+
+  const char* name() const override {
+    return "RumlxInkling2RouteTopk";
+  }
+
+  std::vector<mlx::core::Shape> output_shapes(
+      const std::vector<mlx::core::array>& inputs) override {
+    const int N = inputs[0].shape(0);
+    return {
+        mlx::core::Shape{N, top_k_},
+        mlx::core::Shape{N, top_k_},
+    };
+  }
+
+  bool is_equivalent(const mlx::core::Primitive& other) const override {
+    const auto* o = dynamic_cast<const RumlxInkling2RouteTopkPrimitive*>(&other);
+    return o != nullptr && top_k_ == o->top_k_ && route_scale_ == o->route_scale_;
+  }
+
+  void eval_gpu(
+      const std::vector<mlx::core::array>& inputs,
+      std::vector<mlx::core::array>& outputs) override {
+    auto& enc = command_encoder();
+    mlx::core::array logits = ensure_row_contiguous(inputs[0], enc);
+    mlx::core::array bias = ensure_row_contiguous(inputs[1], enc);
+
+    allocate_output(outputs[0]);
+    allocate_output(outputs[1]);
+
+    const int N = logits.shape(0);
+    const int E = logits.shape(1);
+    if (N == 0 || E == 0) {
+      return;
+    }
+
+    auto* kernel = get_kernel("rumlx_mlx_base", "rumlx_inkling2_route_topk");
+    Inkling2RouteParamsHost p{};
+    p.N = N;
+    p.E = E;
+    p.K = top_k_;
+    p.route_scale = route_scale_;
+
+    enc.set_compute_pipeline_state(kernel);
+    enc.set_input_array(logits, 0);
+    enc.set_input_array(bias, 1);
+    enc.set_output_array(outputs[0], 2);
+    enc.set_output_array(outputs[1], 3);
+    enc.set_bytes(p, 4);
+
+    enc.dispatch_threadgroups(
+        MTL::Size(static_cast<NS::UInteger>(N), 1, 1),
+        MTL::Size(32, 1, 1));
+  }
+
+ private:
+  int top_k_;
+  float route_scale_;
+};
+
+class RumlxInkling2SituInterleavedPrimitive final : public RumlxMetalPrimitive {
+ public:
+  RumlxInkling2SituInterleavedPrimitive(
+      mlx::core::Stream stream,
+      float gcap,
+      float ucap,
+      bool has_global_scale,
+      bool is_interleaved)
+      : RumlxMetalPrimitive(stream),
+        gcap_(gcap),
+        ucap_(ucap),
+        has_global_scale_(has_global_scale),
+        is_interleaved_(is_interleaved) {}
+
+  const char* name() const override {
+    return "RumlxInkling2SituInterleaved";
+  }
+
+  std::vector<mlx::core::Shape> output_shapes(
+      const std::vector<mlx::core::array>& inputs) override {
+    auto sh = inputs[0].shape();
+    sh.back() /= 2;
+    return {sh};
+  }
+
+  bool is_equivalent(const mlx::core::Primitive& other) const override {
+    const auto* o = dynamic_cast<const RumlxInkling2SituInterleavedPrimitive*>(&other);
+    return o != nullptr && gcap_ == o->gcap_ && ucap_ == o->ucap_ &&
+        has_global_scale_ == o->has_global_scale_ &&
+        is_interleaved_ == o->is_interleaved_;
+  }
+
+  void eval_gpu(
+      const std::vector<mlx::core::array>& inputs,
+      std::vector<mlx::core::array>& outputs) override {
+    auto& enc = command_encoder();
+    mlx::core::array w13 = ensure_row_contiguous(inputs[0], enc);
+    mlx::core::array gs = ensure_row_contiguous(inputs[1], enc);
+    mlx::core::array inds = ensure_row_contiguous(inputs[2], enc);
+
+    mlx::core::array& out = outputs[0];
+    allocate_output(out);
+
+    const int two_i = w13.shape(-1);
+    const int I = two_i / 2;
+    const int N_routes = (two_i > 0) ? static_cast<int>(w13.size() / static_cast<size_t>(two_i)) : 0;
+    if (N_routes == 0 || I == 0) {
+      return;
+    }
+
+    const char* dt_tag = metal_float_dtype_tag(w13.dtype());
+    const std::string kname = std::string("rumlx_inkling2_situ_interleaved_") + dt_tag;
+    auto* kernel = get_kernel("rumlx_mlx_base", kname);
+
+    Inkling2SituParamsHost p{};
+    p.N_routes = N_routes;
+    p.I = I;
+    p.gcap = gcap_;
+    p.ucap = ucap_;
+    p.inv_denom = 1.0f / (448.0f * 6.0f);
+    p.has_global_scale = has_global_scale_ ? 1 : 0;
+    p.is_interleaved = is_interleaved_ ? 1 : 0;
+    p.num_experts = has_global_scale_ ? static_cast<int32_t>(gs.size()) : 0;
+
+    enc.set_compute_pipeline_state(kernel);
+    enc.set_input_array(w13, 0);
+    enc.set_input_array(gs, 1);
+    enc.set_input_array(inds, 2);
+    enc.set_output_array(out, 3);
+    enc.set_bytes(p, 4);
+
+    const NS::UInteger tg_x = std::min<NS::UInteger>(256u, static_cast<NS::UInteger>(I));
+    enc.dispatch_threads(
+        MTL::Size(static_cast<NS::UInteger>(I), static_cast<NS::UInteger>(N_routes), 1),
+        MTL::Size(tg_x, 1, 1));
+  }
+
+ private:
+  float gcap_;
+  float ucap_;
+  bool has_global_scale_;
+  bool is_interleaved_;
+};
+
+} // namespace
+} // namespace rumlx
+
+extern "C" int rumlx_prim_inkling2_short_conv(
+    mlx_array* out,
+    mlx_array* out_xp,
+    const mlx_array x,
+    const mlx_array w,
+    const mlx_array state,
+    const mlx_array residual,
+    float scale,
+    bool has_residual,
+    bool out_f32,
+    const mlx_stream s) {
+  try {
+    if (!out || !out_xp) {
+      throw std::invalid_argument("[rumlx_prim_inkling2_short_conv] null output handle");
+    }
+    const auto& ax = mlx_array_get_(x);
+    const auto& aw = mlx_array_get_(w);
+    const auto& ast = mlx_array_get_(state);
+    const auto& ares = mlx_array_get_(residual);
+    (void)rumlx::metal_float_dtype_tag(ax.dtype());
+    if (ax.ndim() != 3 || aw.ndim() != 2 || ast.ndim() != 3) {
+      throw std::invalid_argument("[rumlx_prim_inkling2_short_conv] rank mismatch (expected 3D x/state, 2D w)");
+    }
+    const int B = ax.shape(0);
+    const int L = ax.shape(1);
+    const int C = ax.shape(2);
+    const int K = aw.shape(1);
+    if (aw.shape(0) != C || K < 1 || K > 8 || aw.dtype() != ax.dtype()) {
+      throw std::invalid_argument("[rumlx_prim_inkling2_short_conv] weight shape/dtype mismatch");
+    }
+    if (ast.dtype() != mlx::core::float32 || ast.shape(0) != B || ast.shape(1) != (K - 1) || ast.shape(2) != C) {
+      throw std::invalid_argument("[rumlx_prim_inkling2_short_conv] state shape/dtype mismatch");
+    }
+    if (has_residual &&
+        (ares.dtype() != mlx::core::float32 || ares.ndim() != 3 ||
+         ares.shape(0) != B || ares.shape(1) != L || ares.shape(2) != C)) {
+      throw std::invalid_argument("[rumlx_prim_inkling2_short_conv] residual must be F32 [B,L,C]");
+    }
+    auto stream = mlx_stream_get_(s);
+    auto prim = std::make_shared<rumlx::RumlxInkling2ShortConvPrimitive>(
+        stream, scale, has_residual, out_f32);
+    auto out_dt = out_f32 ? mlx::core::float32 : ax.dtype();
+    auto outputs = mlx::core::array::make_arrays(
+        {mlx::core::Shape{B, L, C}, mlx::core::Shape{B, L + K - 1, C}},
+        {out_dt, mlx::core::float32},
+        prim,
+        {ax, aw, ast, has_residual ? ares : ast});
+    mlx_array_set_(*out, std::move(outputs[0]));
+    mlx_array_set_(*out_xp, std::move(outputs[1]));
+    return 0;
+  } catch (const std::exception& e) {
+    mlx_error(e.what());
+    return 1;
+  } catch (...) {
+    mlx_error("rumlx_prim_inkling2_short_conv: unknown C++ exception");
+    return 1;
+  }
+}
+
+extern "C" int rumlx_prim_inkling2_dynamic_conv(
+    mlx_array* out,
+    mlx_array* out_xp,
+    const mlx_array x,
+    const mlx_array dyn,
+    const mlx_array static_w,
+    const mlx_array state,
+    int heads,
+    float scale,
+    bool out_f32,
+    const mlx_stream s) {
+  try {
+    if (!out || !out_xp) {
+      throw std::invalid_argument("[rumlx_prim_inkling2_dynamic_conv] null output handle");
+    }
+    const auto& ax = mlx_array_get_(x);
+    const auto& adyn = mlx_array_get_(dyn);
+    const auto& asw = mlx_array_get_(static_w);
+    const auto& ast = mlx_array_get_(state);
+    (void)rumlx::metal_float_dtype_tag(ax.dtype());
+    if (ax.ndim() != 3 || adyn.ndim() != 3 || asw.ndim() != 2 || ast.ndim() != 3) {
+      throw std::invalid_argument("[rumlx_prim_inkling2_dynamic_conv] rank mismatch");
+    }
+    const int B = ax.shape(0);
+    const int L = ax.shape(1);
+    const int C = ax.shape(2);
+    const int K = asw.shape(0);
+    if (heads <= 0 || (C % heads) != 0 || K < 1 || K > 8 ||
+        asw.shape(1) != C || asw.dtype() != ax.dtype() ||
+        adyn.dtype() != ax.dtype() || adyn.shape(0) != B ||
+        adyn.shape(1) != L || adyn.shape(2) != heads * K ||
+        ast.dtype() != mlx::core::float32 || ast.shape(0) != B ||
+        ast.shape(1) != (K - 1) || ast.shape(2) != C) {
+      throw std::invalid_argument("[rumlx_prim_inkling2_dynamic_conv] input shape/dtype mismatch");
+    }
+    auto stream = mlx_stream_get_(s);
+    auto prim = std::make_shared<rumlx::RumlxInkling2DynamicConvPrimitive>(
+        stream, heads, scale, out_f32);
+    auto out_dt = out_f32 ? mlx::core::float32 : ax.dtype();
+    auto outputs = mlx::core::array::make_arrays(
+        {mlx::core::Shape{B, L, C}, mlx::core::Shape{B, L + K - 1, C}},
+        {out_dt, mlx::core::float32},
+        prim,
+        {ax, adyn, asw, ast});
+    mlx_array_set_(*out, std::move(outputs[0]));
+    mlx_array_set_(*out_xp, std::move(outputs[1]));
+    return 0;
+  } catch (const std::exception& e) {
+    mlx_error(e.what());
+    return 1;
+  } catch (...) {
+    mlx_error("rumlx_prim_inkling2_dynamic_conv: unknown C++ exception");
+    return 1;
+  }
+}
+
+extern "C" int rumlx_prim_inkling2_qkv_post(
+    mlx_array* out_q,
+    mlx_array* out_k,
+    mlx_array* out_v,
+    mlx_array* out_r,
+    const mlx_array q,
+    const mlx_array k,
+    const mlx_array v,
+    const mlx_array r,
+    const mlx_array q_scale,
+    const mlx_array r_scale,
+    const mlx_array tau,
+    int n_heads,
+    int n_kv_heads,
+    float qk_clip,
+    float r_clip,
+    bool has_tau,
+    const mlx_stream s) {
+  try {
+    if (!out_q || !out_k || !out_v || !out_r) {
+      throw std::invalid_argument("[rumlx_prim_inkling2_qkv_post] null output handle");
+    }
+    const auto& aq = mlx_array_get_(q);
+    const auto& ak = mlx_array_get_(k);
+    const auto& av = mlx_array_get_(v);
+    const auto& ar = mlx_array_get_(r);
+    const auto& aqs = mlx_array_get_(q_scale);
+    const auto& ars = mlx_array_get_(r_scale);
+    const auto& atau = mlx_array_get_(tau);
+    (void)rumlx::metal_float_dtype_tag(aq.dtype());
+    if (aq.ndim() != 3 || ak.ndim() != 3 || av.ndim() != 3 || ar.ndim() != 3) {
+      throw std::invalid_argument("[rumlx_prim_inkling2_qkv_post] q/k/v/r must be 3D");
+    }
+    const int B = aq.shape(0);
+    const int L = aq.shape(1);
+    if (n_heads <= 0 || n_kv_heads <= 0 ||
+        (aq.shape(2) % n_heads) != 0 || (ar.shape(2) % n_heads) != 0) {
+      throw std::invalid_argument("[rumlx_prim_inkling2_qkv_post] invalid head counts");
+    }
+    const int D = aq.shape(2) / n_heads;
+    const int R = ar.shape(2) / n_heads;
+    if (D <= 0 || D > 256 || R <= 0 || R > 64 ||
+        ak.dtype() != aq.dtype() || ar.dtype() != aq.dtype() ||
+        av.dtype() != mlx::core::float32 ||
+        aqs.dtype() != aq.dtype() || ars.dtype() != aq.dtype() ||
+        ak.shape(0) != B || ak.shape(1) != L || ak.shape(2) != n_kv_heads * D ||
+        av.shape(0) != B || av.shape(1) != L || av.shape(2) != n_kv_heads * D ||
+        ar.shape(0) != B || ar.shape(1) != L ||
+        static_cast<int>(aqs.size()) != n_heads * D ||
+        static_cast<int>(ars.size()) != n_heads * R) {
+      throw std::invalid_argument("[rumlx_prim_inkling2_qkv_post] input shape/dtype mismatch");
+    }
+    if (has_tau && (atau.dtype() != mlx::core::float32 || static_cast<int>(atau.size()) != B * L)) {
+      throw std::invalid_argument("[rumlx_prim_inkling2_qkv_post] tau must be F32 with B*L elements");
+    }
+    auto stream = mlx_stream_get_(s);
+    auto prim = std::make_shared<rumlx::RumlxInkling2QkvPostPrimitive>(
+        stream, n_heads, n_kv_heads, qk_clip, r_clip, has_tau);
+    auto dt = aq.dtype();
+    auto outputs = mlx::core::array::make_arrays(
+        {
+            mlx::core::Shape{B, L, n_heads, D},
+            mlx::core::Shape{B, L, n_kv_heads, D},
+            mlx::core::Shape{B, L, n_kv_heads, D},
+            mlx::core::Shape{B, L, n_heads, R},
+        },
+        {dt, dt, dt, dt},
+        prim,
+        {aq, ak, av, ar, aqs, ars, has_tau ? atau : av});
+    mlx_array_set_(*out_q, std::move(outputs[0]));
+    mlx_array_set_(*out_k, std::move(outputs[1]));
+    mlx_array_set_(*out_v, std::move(outputs[2]));
+    mlx_array_set_(*out_r, std::move(outputs[3]));
+    return 0;
+  } catch (const std::exception& e) {
+    mlx_error(e.what());
+    return 1;
+  } catch (...) {
+    mlx_error("rumlx_prim_inkling2_qkv_post: unknown C++ exception");
+    return 1;
+  }
+}
+
+extern "C" int rumlx_prim_inkling2_banded_sink_attn(
+    mlx_array* out,
+    const mlx_array q,
+    const mlx_array k,
+    const mlx_array v,
+    const mlx_array rel,
+    const mlx_array sink,
+    float scale,
+    int window,
+    const mlx_stream s) {
+  try {
+    if (!out) {
+      throw std::invalid_argument("[rumlx_prim_inkling2_banded_sink_attn] null output handle");
+    }
+    const auto& aq = mlx_array_get_(q);
+    const auto& ak = mlx_array_get_(k);
+    const auto& av = mlx_array_get_(v);
+    const auto& arel = mlx_array_get_(rel);
+    const auto& asink = mlx_array_get_(sink);
+    (void)rumlx::metal_float_dtype_tag(aq.dtype());
+    if (aq.ndim() != 4 || ak.ndim() != 4 || av.ndim() != 4 || arel.ndim() != 4 || asink.ndim() != 3) {
+      throw std::invalid_argument("[rumlx_prim_inkling2_banded_sink_attn] rank mismatch");
+    }
+    const int B = aq.shape(0);
+    const int HQ = aq.shape(1);
+    const int L = aq.shape(2);
+    const int D = aq.shape(3);
+    const int HKV = ak.shape(1);
+    const int S = ak.shape(2);
+    if (HQ <= 0 || HKV <= 0 || (HQ % HKV) != 0 || D <= 0 || D > 256 || window < 0 ||
+        ak.dtype() != aq.dtype() || av.dtype() != aq.dtype() ||
+        arel.dtype() != aq.dtype() || asink.dtype() != aq.dtype() ||
+        ak.shape(0) != B || ak.shape(3) != D ||
+        av.shape(0) != B || av.shape(1) != HKV || av.shape(2) != S || av.shape(3) != D ||
+        arel.shape(0) != B || arel.shape(1) != L || arel.shape(2) != HQ ||
+        asink.shape(0) != B || asink.shape(1) != L || asink.shape(2) != HQ) {
+      throw std::invalid_argument("[rumlx_prim_inkling2_banded_sink_attn] shape/dtype mismatch");
+    }
+    auto stream = mlx_stream_get_(s);
+    auto prim = std::make_shared<rumlx::RumlxInkling2BandedSinkAttnPrimitive>(
+        stream, scale, window);
+    auto outputs = mlx::core::array::make_arrays(
+        {aq.shape()}, {aq.dtype()}, prim, {aq, ak, av, arel, asink});
+    mlx_array_set_(*out, std::move(outputs[0]));
+    return 0;
+  } catch (const std::exception& e) {
+    mlx_error(e.what());
+    return 1;
+  } catch (...) {
+    mlx_error("rumlx_prim_inkling2_banded_sink_attn: unknown C++ exception");
+    return 1;
+  }
+}
+
+extern "C" int rumlx_prim_inkling2_route_topk(
+    mlx_array* out_inds,
+    mlx_array* out_weights,
+    const mlx_array logits,
+    const mlx_array bias,
+    int top_k,
+    float route_scale,
+    const mlx_stream s) {
+  try {
+    if (!out_inds || !out_weights) {
+      throw std::invalid_argument("[rumlx_prim_inkling2_route_topk] null output handle");
+    }
+    const auto& alog = mlx_array_get_(logits);
+    const auto& abias = mlx_array_get_(bias);
+    if (alog.ndim() != 2 || abias.ndim() != 1 ||
+        alog.dtype() != mlx::core::float32 || abias.dtype() != mlx::core::float32) {
+      throw std::invalid_argument("[rumlx_prim_inkling2_route_topk] expects F32 logits[N,E] and bias[E]");
+    }
+    const int N = alog.shape(0);
+    const int E = alog.shape(1);
+    if (E <= 0 || E > 512 || abias.shape(0) != E || top_k <= 0 || top_k > 16 || top_k > E) {
+      throw std::invalid_argument("[rumlx_prim_inkling2_route_topk] invalid E/top_k bounds");
+    }
+    auto stream = mlx_stream_get_(s);
+    auto prim = std::make_shared<rumlx::RumlxInkling2RouteTopkPrimitive>(
+        stream, top_k, route_scale);
+    auto outputs = mlx::core::array::make_arrays(
+        {mlx::core::Shape{N, top_k}, mlx::core::Shape{N, top_k}},
+        {mlx::core::uint32, mlx::core::float32},
+        prim,
+        {alog, abias});
+    mlx_array_set_(*out_inds, std::move(outputs[0]));
+    mlx_array_set_(*out_weights, std::move(outputs[1]));
+    return 0;
+  } catch (const std::exception& e) {
+    mlx_error(e.what());
+    return 1;
+  } catch (...) {
+    mlx_error("rumlx_prim_inkling2_route_topk: unknown C++ exception");
+    return 1;
+  }
+}
+
+extern "C" int rumlx_prim_inkling2_situ_interleaved(
+    mlx_array* out,
+    const mlx_array w13_out,
+    const mlx_array global_scale,
+    const mlx_array expert_inds,
+    float gcap,
+    float ucap,
+    bool has_global_scale,
+    bool is_interleaved,
+    const mlx_stream s) {
+  try {
+    if (!out) {
+      throw std::invalid_argument("[rumlx_prim_inkling2_situ_interleaved] null output handle");
+    }
+    const auto& aw13 = mlx_array_get_(w13_out);
+    const auto& ags = mlx_array_get_(global_scale);
+    const auto& ainds = mlx_array_get_(expert_inds);
+    (void)rumlx::metal_float_dtype_tag(aw13.dtype());
+    if (aw13.ndim() < 1 || (aw13.shape(-1) % 2) != 0 || gcap <= 0.0f || ucap <= 0.0f) {
+      throw std::invalid_argument("[rumlx_prim_inkling2_situ_interleaved] invalid w13_out or softcap");
+    }
+    const size_t two_i = static_cast<size_t>(aw13.shape(-1));
+    const size_t n_routes = (two_i > 0u) ? (aw13.size() / two_i) : 0u;
+    if (has_global_scale) {
+      if (ags.dtype() != mlx::core::float32 || ainds.dtype() != mlx::core::uint32 ||
+          ainds.size() != n_routes) {
+        throw std::invalid_argument(
+            "[rumlx_prim_inkling2_situ_interleaved] global_scale (F32) or expert_inds (U32) mismatch");
+      }
+    }
+    auto out_sh = aw13.shape();
+    out_sh.back() /= 2;
+    auto stream = mlx_stream_get_(s);
+    auto prim = std::make_shared<rumlx::RumlxInkling2SituInterleavedPrimitive>(
+        stream, gcap, ucap, has_global_scale, is_interleaved);
+    auto outputs = mlx::core::array::make_arrays(
+        {out_sh},
+        {aw13.dtype()},
+        prim,
+        {aw13, has_global_scale ? ags : aw13, has_global_scale ? ainds : aw13});
+    mlx_array_set_(*out, std::move(outputs[0]));
+    return 0;
+  } catch (const std::exception& e) {
+    mlx_error(e.what());
+    return 1;
+  } catch (...) {
+    mlx_error("rumlx_prim_inkling2_situ_interleaved: unknown C++ exception");
+    return 1;
+  }
+}

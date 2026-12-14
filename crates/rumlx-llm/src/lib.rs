@@ -39,6 +39,16 @@ pub use config::{
     per_token_kv_indexer_bytes, per_token_kv_indexer_bytes_for_config, plan_runtime_memory_caps,
     plan_runtime_memory_caps_for_config, should_quantize_kv_layer,
 };
+pub use models::inkling2::{
+    Inkling2Cache, Inkling2CheckpointAuditReport, Inkling2Config, Inkling2GgufKeyMap,
+    Inkling2LoopConfig, Inkling2Model, Inkling2TextConfig, Inkling2VisionConfig,
+    Inkling2VisionTower, build_inkling2_graph_spec, validate_inkling2_checkpoint_layout,
+};
+pub use models::inkling_small::{
+    InklingSmallCache, InklingSmallConfig, InklingSmallModel, InklingSmallMtp,
+    InklingSmallMtpConfig, InklingSmallMtpState, InklingSmallTextConfig, InklingSmallVisionConfig,
+    InklingSmallVisionTower, build_inkling_small_graph_spec,
+};
 pub use models::load_llm_model;
 pub use qwen4::dflash::{
     CandidateSelector, DFlash2DraftModel, DFlashConfidenceSizer, DFlashSelectedPosition,
@@ -70,18 +80,20 @@ pub use server::{build_llm_router, run_worker};
 pub use speculative::{
     BatchPolicy, CoarseDraftHead, CoarseRescoreOutput, CoarseStochasticSample,
     DEFAULT_CAUSAL_DFLASH2_BLOCK, DFlashPredraft, DFlashRingCache, DFlashRingUpdate,
-    DFlashTurboDraft, DFlashTurboSession, DraftVocabSelection, DraftVocabulary,
+    DFlashTurboDraft, DFlashTurboSession, DSPARK_WEIGHTS_FILENAME, DSparkSession,
+    DraftVocabSelection, DraftVocabulary, Inkling2DSparkConfig, Inkling2DSparkDrafter,
     LightningMtpCoordinator, LightningMtpVerifyOutput, LightningMtpVerifyRequest, MAX_COPY,
     NARROW_COPY, ParkMemory, coarse_rescore_quantized_dispatch_count, commit_accepted_path,
     max_speculative_batch_size, reset_coarse_rescore_quantized_dispatch_count,
 };
 pub use tokenizer::{
-    ChatMessage, ChatOptions, ChatPart, ChatRole, ChatToolCall, IncrementalTokenDecoder,
-    ParsedToolCall, Qwen4ChatEncoder, Qwen4Tokenizer, ReasoningEffort, StreamingDelta,
-    StreamingResponseParser, TiktokenBpe, ToolDefinition,
+    ChatMessage, ChatOptions, ChatPart, ChatRole, ChatToolCall, INKLING2_EOS_ID,
+    INKLING2_IMAGE_PAD_ID, INKLING2_PAD_ID, IncrementalTokenDecoder, Inkling2ChatAdapter,
+    Inkling2ResponseParser, ParsedToolCall, Qwen4ChatEncoder, Qwen4Tokenizer, ReasoningEffort,
+    StreamingDelta, StreamingResponseParser, TiktokenBpe, ToolDefinition,
 };
 pub use traits::{
-    ChatResponseParser, HiddenTap, HiddenTapKind, LlmCache, LlmForwardOutput, LlmModel,
-    LlmModelInfo, ModelChatAdapter, PlainTextResponseParser, Qwen4ChatAdapter,
-    SpeculativeCapability, VerifyTree,
+    ChatResponseParser, GenericDraftDensity, GenericDraftOutput, HiddenTap, HiddenTapKind,
+    LlmCache, LlmForwardOutput, LlmModel, LlmModelInfo, ModelChatAdapter, PlainTextResponseParser,
+    Qwen4ChatAdapter, SpeculativeCapability, SpeculativeDraftState, VerifyTree,
 };

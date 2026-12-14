@@ -1,14 +1,18 @@
 //! Dynamic model loader routing discovered [`ArchitectureId`] families to concrete
 //! [`LlmModel`] implementations.
 //!
-//! Currently routes [`ArchitectureId::Qwen4Moe`] to [`Qwen4Model`] (preserving 100% of
-//! Phase 1 & Phase 2 hot paths) and returns explicit [`CoreError::UnsupportedCapability`]
-//! errors for the remaining 6 modern families until Tasks 10–13 populate their loaders.
+//! Preserves 100% of Phase 1 & Phase 2 Qwen4 hot paths while routing modern families
+//! (`inkling2_loop`, `inkling_small`, ...) to their native pure-Rust MLX implementations.
+
+pub mod inkling2;
+pub mod inkling_small;
 
 use rumlx_core::{ArchitectureId, CoreError, ModelEntry};
 use rumlx_mlx::MlxError;
 
 use crate::config::{LlmEffectiveParams, ResolvedPleMode};
+use crate::models::inkling2::Inkling2Model;
+use crate::models::inkling_small::InklingSmallModel;
 use crate::qwen4::model::Qwen4Model;
 use crate::traits::LlmModel;
 
@@ -33,12 +37,25 @@ pub fn load_llm_model(
         ArchitectureId::Qwen35 => Err(MlxError::Core(CoreError::UnsupportedCapability(
             "architecture `qwen3_5` (Qwen3.5/3.6/3.8 / Qwen3-Next) is recognized by Discovery v2 but its runtime loader is not yet implemented (scheduled for Task 12)".into(),
         ))),
-        ArchitectureId::Inkling2Loop => Err(MlxError::Core(CoreError::UnsupportedCapability(
-            "architecture `inkling2_loop` (Inkling-2-Mini) is recognized by Discovery v2 but its runtime loader is not yet implemented (scheduled for Task 10)".into(),
-        ))),
-        ArchitectureId::InklingSmall => Err(MlxError::Core(CoreError::UnsupportedCapability(
-            "architecture `inkling_small` (Inkling Small) is recognized by Discovery v2 but its runtime loader is not yet implemented (scheduled for Task 10)".into(),
-        ))),
+        ArchitectureId::Inkling2Loop => {
+            let load_dspark = params.dflash_enabled || params.mtp_enabled;
+            let model = Inkling2Model::load_from_path(
+                &entry.id,
+                &entry.path,
+                params.language_only,
+                load_dspark,
+            )?;
+            Ok(Box::new(model))
+        }
+        ArchitectureId::InklingSmall => {
+            let model = InklingSmallModel::load_from_dir(
+                &entry.id,
+                &entry.path,
+                params.language_only,
+                params.mtp_enabled,
+            )?;
+            Ok(Box::new(model))
+        }
         ArchitectureId::Glm4MoeHyV3 => Err(MlxError::Core(CoreError::UnsupportedCapability(
             "architecture `glm4_moe_hy_v3` (Hy-MT3 / GLM4-MoE / Hy-V3) is recognized by Discovery v2 but its runtime loader is not yet implemented (scheduled for Task 11)".into(),
         ))),

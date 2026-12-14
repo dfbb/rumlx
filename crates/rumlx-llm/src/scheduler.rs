@@ -52,7 +52,10 @@ use crate::tokenizer::{
     ChatMessage, ChatOptions, ChatPart, IncrementalTokenDecoder, Qwen4Tokenizer, StreamingDelta,
     ToolDefinition,
 };
-use crate::traits::{ChatResponseParser, LlmCache, LlmModel, ModelChatAdapter};
+use crate::traits::{
+    ChatResponseParser, GenericDraftDensity, LlmCache, LlmModel, ModelChatAdapter,
+    SpeculativeDraftState,
+};
 
 /// Temperature threshold at or below which greedy argmax sampling is used.
 const GREEDY_TEMP_EPS: f32 = 1e-5;
@@ -937,6 +940,12 @@ enum DecodeMode {
         pending_draft: Option<DFlashTurboDraft>,
         sizer: DFlashConfidenceSizer,
     },
+    /// Generic model-driven speculative decoding mode for non-Qwen4 families
+    /// (e.g., Inkling-2-Mini bidirectional DSpark, Inkling Small 8-head MTP).
+    GenericSpeculative {
+        state: Box<dyn SpeculativeDraftState>,
+        max_drafts: usize,
+    },
 }
 
 /// Per-request cache container preserving zero-overhead typed access for Qwen4's specialized
@@ -1017,6 +1026,7 @@ struct PrefillingRequest {
     mtp_cache: Option<Vec<QsaCache>>,
     dflash_cache: Option<Vec<RotatingKvCache>>,
     dflash_target_chunks: Vec<MlxArray>,
+    generic_spec_state: Option<Box<dyn SpeculativeDraftState>>,
     prev_last_hc: Option<MlxArray>,
     multimodal: Option<MultimodalPrefillContext>,
     key_gen: GpuKeyGen,
@@ -2241,7 +2251,8 @@ fn prepare_prefilling_request(
     let mut pinned_prefix_blocks = Vec::new();
     let mut prev_last_hc: Option<MlxArray> = None;
 
-    let (cache, mtp_cache, dflash_cache, multimodal) = if let Some(q4) = model.as_qwen4() {
+    let (cache, mtp_cache, dflash_cache, generic_spec_state, multimodal) =
+        if let Some(q4) = model.as_qwen4() {
         let use_dflash = params.dflash_enabled && q4.dflash.is_some();
         let use_mtp = params.mtp_enabled && !use_dflash && q4.mtp.is_some();
         let kv_format = params.effective_kv_format(Some(&q4.config.text_config));
@@ -2362,11 +2373,28 @@ fn prepare_prefilling_request(
             None
         };
 
-        (RequestCache::Qwen4(cache), mtp_cache, dflash_cache, multimodal)
+        (
+            RequestCache::Qwen4(cache),
+            mtp_cache,
+            dflash_cache,
+            None,
+            multimodal,
+        )
     } else {
         let mut generic_cache = model.make_llm_cache(params);
         generic_cache.set_max_context(params.max_context);
-        (RequestCache::Generic(generic_cache), None, None, None)
+        let spec_state = if model.speculative_max_draft_tokens() > 0 {
+            model.make_speculative_state(params)
+        } else {
+            None
+        };
+        (
+            RequestCache::Generic(generic_cache),
+            None,
+            None,
+            spec_state,
+            None,
+        )
     };
 
     Ok(PrefillingRequest {
@@ -2389,6 +2417,7 @@ fn prepare_prefilling_request(
         mtp_cache,
         dflash_cache,
         dflash_target_chunks: Vec::new(),
+        generic_spec_state,
         prev_last_hc,
         multimodal,
         key_gen: GpuKeyGen::new(seed),
@@ -2694,6 +2723,14 @@ fn step_prefill_chunk(
             logits_mode,
             Some(trace.as_ref()),
         )?;
+        if let Some(ref mut spec_st) = pre.generic_spec_state {
+            model.observe_speculative_taps(
+                &out.hidden_taps,
+                &chunk_tokens,
+                chunk_tokens.len(),
+                spec_st.as_mut(),
+            )?;
+        }
         let first_tok_arr = if is_final {
             let key = pre.key_gen.next_key()?;
             Some(gpu_sample_from_logits(
@@ -2710,6 +2747,9 @@ fn step_prefill_chunk(
             to_eval.push(ft);
         }
         pre.cache.collect_eval_arrays(&mut to_eval);
+        if let Some(ref spec_st) = pre.generic_spec_state {
+            spec_st.collect_eval_arrays(&mut to_eval);
+        }
         eval_and_record_experts(&to_eval, &out.expert_indices, trace)?;
         Ok(first_tok_arr)
     })();
@@ -2743,13 +2783,22 @@ fn step_prefill_chunk(
         0.0
     };
 
+    let max_drafts = model.speculative_max_draft_tokens();
+    let mode = if max_drafts > 0
+        && let Some(state) = pre.generic_spec_state.take()
+    {
+        DecodeMode::GenericSpeculative { state, max_drafts }
+    } else {
+        DecodeMode::Standard { pending_tok: None }
+    };
+
     finalize_prefill_to_active(
         engine,
         pre,
         first_tok,
         prefill_tok_s,
         ttft_ms,
-        DecodeMode::Standard { pending_tok: None },
+        mode,
     )
 }
 
@@ -3535,10 +3584,16 @@ fn step_single_decode_request(
         (DecodeMode::Standard { .. }, None) => {
             step_generic_standard_decode(engine, model, &mut req, allow_async_prefetch)
         }
+        (DecodeMode::GenericSpeculative { .. }, None) => {
+            step_generic_speculative_round(engine, model, &mut req)
+        }
         (DecodeMode::Mtp { .. }, Some(q4)) => step_async_mtp_round(engine, q4, &mut req),
         (DecodeMode::DFlash { .. }, Some(q4)) => step_dflash_round(engine, q4, &mut req),
         (_, None) => Err(MlxError::InvalidArg(
             "Qwen4 speculative decode mode invoked on non-Qwen4 LlmModel".into(),
+        )),
+        (DecodeMode::GenericSpeculative { .. }, Some(_)) => Err(MlxError::InvalidArg(
+            "GenericSpeculative decode mode invoked on Qwen4Model".into(),
         )),
     };
 
@@ -3626,6 +3681,182 @@ fn launch_generic_gpu_decode_step(
     }
     async_eval(&async_refs)?;
     Ok((tok_arr, out.expert_indices))
+}
+
+/// Generic speculative decode round for any non-Qwen4 [`LlmModel`] implementing
+/// `propose_speculative_drafts` / `observe_speculative_taps` / `rollback_cache`
+/// (e.g., Inkling-2-Mini bidirectional DSpark, Inkling Small 8-head MTP).
+fn step_generic_speculative_round(
+    engine: &LlmEngine,
+    model: &dyn LlmModel,
+    req: &mut ActiveDecodeRequest,
+) -> Result<Option<String>, MlxError> {
+    let trace = &engine.base_state.trace;
+    let remaining_budget = req.effective_max_tokens.saturating_sub(req.generated_ids.len());
+    let max_draft_by_ctx = engine
+        .params
+        .max_context
+        .saturating_sub(req.cache.token_pos() + 1);
+    let max_drafts = match &req.mode {
+        DecodeMode::GenericSpeculative { max_drafts, .. } => *max_drafts,
+        _ => unreachable!(),
+    };
+    let draft_k = max_drafts
+        .min(remaining_budget.saturating_sub(1))
+        .min(max_draft_by_ctx);
+
+    // Tail token fallback when remaining budget or context room allows only 1 token.
+    if draft_k == 0 {
+        let anchor = req.last_tok;
+        let out = model.forward_decode_step(anchor, req.cache.as_dyn_mut(), Some(trace))?;
+        let key = req.key_gen.next_key()?;
+        let tok_arr =
+            gpu_sample_from_logits(&out.logits, &req.generated_ids, &req.sampling, Some(&key))?
+                .reshape(&[1])?
+                .astype(Dtype::UInt32)?;
+        if let DecodeMode::GenericSpeculative { state, .. } = &mut req.mode {
+            model.observe_speculative_taps(&out.hidden_taps, &[anchor], 1, state.as_mut())?;
+        }
+        eval_and_record_experts(&[&tok_arr], &out.expert_indices, trace)?;
+        let tok = tok_arr.item_u32()?;
+        req.last_tok = tok;
+        req.decode_round += 1;
+        engine.maybe_periodic_cache_sweep(1);
+        return Ok(req.emit_tokens_coalesced(&[tok], &engine.tokenizer));
+    }
+
+    // 1. Propose `draft_k` tokens on GPU from the model's speculative drafter.
+    let hist_gpu = if req.sampling.has_penalties() {
+        history_slice_to_gpu(&req.generated_ids, req.sampling.repetition_context_size)?
+    } else {
+        None
+    };
+    let gpu_cfg = req.sampling.to_gpu_config();
+    let mut rng_keys = Vec::new();
+    if !req.sampling.is_greedy() {
+        rng_keys.reserve(draft_k);
+        for _ in 0..draft_k {
+            rng_keys.push(req.key_gen.next_key()?);
+        }
+    }
+    let proposal = match &mut req.mode {
+        DecodeMode::GenericSpeculative { state, .. } => model.propose_speculative_drafts(
+            req.last_tok,
+            draft_k,
+            hist_gpu.as_ref(),
+            &gpu_cfg,
+            &rng_keys,
+            state.as_mut(),
+        )?,
+        _ => unreachable!(),
+    };
+
+    let actual_k = proposal.tokens.len();
+    if actual_k == 0 {
+        let anchor = req.last_tok;
+        let out = model.forward_decode_step(anchor, req.cache.as_dyn_mut(), Some(trace))?;
+        let key = req.key_gen.next_key()?;
+        let tok_arr =
+            gpu_sample_from_logits(&out.logits, &req.generated_ids, &req.sampling, Some(&key))?
+                .reshape(&[1])?
+                .astype(Dtype::UInt32)?;
+        if let DecodeMode::GenericSpeculative { state, .. } = &mut req.mode {
+            model.observe_speculative_taps(&out.hidden_taps, &[anchor], 1, state.as_mut())?;
+        }
+        eval_and_record_experts(&[&tok_arr], &out.expert_indices, trace)?;
+        let tok = tok_arr.item_u32()?;
+        req.last_tok = tok;
+        req.decode_round += 1;
+        engine.maybe_periodic_cache_sweep(1);
+        return Ok(req.emit_tokens_coalesced(&[tok], &engine.tokenizer));
+    }
+
+    let d_refs: Vec<&MlxArray> = proposal.tokens.iter().collect();
+    let draft_toks_cat = if d_refs.len() == 1 {
+        d_refs[0].reshape(&[1])?.astype(Dtype::Int32)?
+    } else {
+        ops::concatenate(&d_refs, 0)?
+            .reshape(&[actual_k as i32])?
+            .astype(Dtype::Int32)?
+    };
+    eval_with_retry(&[&draft_toks_cat], 2)?;
+    let draft_tokens: Vec<u32> = draft_toks_cat
+        .to_vec_i32()?
+        .into_iter()
+        .map(|x| x as u32)
+        .collect();
+
+    // 2. Verify `[last_tok, d_0 .. d_{k-1}]` in ONE target forward pass!
+    let mut verify_seq = Vec::with_capacity(actual_k + 1);
+    verify_seq.push(req.last_tok);
+    verify_seq.extend_from_slice(&draft_tokens);
+    let verify_out = with_qmm_dispatch_mode(engine.verify_dispatch_mode(), || {
+        model.forward_tokens_mode(
+            &verify_seq,
+            req.cache.as_dyn_mut(),
+            true,
+            LogitsMode::AllTokens,
+            Some(trace),
+        )
+    })?;
+
+    let draft_densities: Vec<DraftDensityGpu> = proposal
+        .densities
+        .into_iter()
+        .map(|d| match d {
+            GenericDraftDensity::Greedy => DraftDensityGpu::Greedy,
+            GenericDraftDensity::TopK { ids, log_density } => {
+                DraftDensityGpu::TopK { ids, log_density }
+            }
+            GenericDraftDensity::Full { log_density } => DraftDensityGpu::Full { log_density },
+        })
+        .collect();
+
+    let summary_arr = gpu_verify_speculative_round(
+        &verify_out.logits,
+        &proposal.tokens,
+        &draft_densities,
+        &req.generated_ids,
+        &req.sampling,
+        &mut req.key_gen,
+    )?;
+
+    let mut to_eval: Vec<&MlxArray> = vec![&summary_arr];
+    for tap in &verify_out.hidden_taps {
+        to_eval.push(&tap.tensor);
+    }
+    eval_and_record_experts(&to_eval, &verify_out.expert_indices, trace)?;
+    let summary = summary_arr.to_vec_i32()?;
+    let accepted = (summary[0].max(0) as usize).min(actual_k);
+    let final_tok = summary[1] as u32;
+
+    // 3. Roll back rejected target KV/conv states and feed ONLY committed taps (`accepted + 1`)
+    //    into the drafter state.
+    model.rollback_cache(req.cache.as_dyn_mut(), accepted, actual_k)?;
+    if let DecodeMode::GenericSpeculative { state, .. } = &mut req.mode {
+        model.observe_speculative_taps(
+            &verify_out.hidden_taps,
+            &verify_seq,
+            accepted + 1,
+            state.as_mut(),
+        )?;
+        let mut st_evals: Vec<&MlxArray> = Vec::new();
+        state.collect_eval_arrays(&mut st_evals);
+        if !st_evals.is_empty() {
+            let _ = async_eval(&st_evals);
+        }
+    }
+
+    let mut emitted_round = Vec::with_capacity(accepted + 1);
+    emitted_round.extend_from_slice(&draft_tokens[..accepted]);
+    emitted_round.push(final_tok);
+    req.mtp_drafted += actual_k as u64;
+    req.mtp_accepted += accepted as u64;
+    req.last_tok = final_tok;
+    req.decode_round += 1;
+
+    engine.maybe_periodic_cache_sweep((accepted + 1) as u64);
+    Ok(req.emit_tokens_coalesced(&emitted_round, &engine.tokenizer))
 }
 
 /// Standard single-token GPU-sampled decode step with `async_eval` pipelining (P0-14).

@@ -766,6 +766,106 @@ int rumlx_prim_trellis_moe_combine(
     int out_dtype,
     const mlx_stream s);
 
+/**
+ * Metal 3.2 Inkling-2 causal short convolution (`sconv(K<=8)`) with weight-dtype
+ * rounding before residual add, optional FP32 external residual, and FP32 padded
+ * window `out_xp` `[B, L+K-1, C]` for O(1) speculative verify rollback.
+ */
+int rumlx_prim_inkling2_short_conv(
+    mlx_array* out,
+    mlx_array* out_xp,
+    const mlx_array x,
+    const mlx_array w,
+    const mlx_array state,
+    const mlx_array residual,
+    float scale,
+    bool has_residual,
+    bool out_f32,
+    const mlx_stream s);
+
+/**
+ * Metal 3.2 Inkling-2 full-attention K/V dynamic causal short convolution
+ * (`static_w[lag] + dyn[head, lag]`, lag 0 = current) + FP32 rollback window.
+ */
+int rumlx_prim_inkling2_dynamic_conv(
+    mlx_array* out,
+    mlx_array* out_xp,
+    const mlx_array x,
+    const mlx_array dyn,
+    const mlx_array static_w,
+    const mlx_array state,
+    int heads,
+    float scale,
+    bool out_f32,
+    const mlx_stream s);
+
+/**
+ * Metal 3.2 Inkling-2 fused Q/R scale + L2 clip, K L2 clip, V weightless unit-RMS,
+ * and optional long-context log-tau scaling.
+ */
+int rumlx_prim_inkling2_qkv_post(
+    mlx_array* out_q,
+    mlx_array* out_k,
+    mlx_array* out_v,
+    mlx_array* out_r,
+    const mlx_array q,
+    const mlx_array k,
+    const mlx_array v,
+    const mlx_array r,
+    const mlx_array q_scale,
+    const mlx_array r_scale,
+    const mlx_array tau,
+    int n_heads,
+    int n_kv_heads,
+    float qk_clip,
+    float r_clip,
+    bool has_tau,
+    const mlx_stream s);
+
+/**
+ * Metal 3.2 Inkling-2 No-RoPE GQA banded relative-bias + per-query zero-value
+ * sink logit attention (row-exact across decode and verify).
+ */
+int rumlx_prim_inkling2_banded_sink_attn(
+    mlx_array* out,
+    const mlx_array q,
+    const mlx_array k,
+    const mlx_array v,
+    const mlx_array rel,
+    const mlx_array sink,
+    float scale,
+    int window,
+    const mlx_stream s);
+
+/**
+ * Metal 3.2 Inkling-2 FP32 unbiased sigmoid MoE router (`sigmoid(logits) + bias`
+ * selects Top-K; weights use unbiased `sigmoid(logits)[inds]` normalized * `route_scale`).
+ */
+int rumlx_prim_inkling2_route_topk(
+    mlx_array* out_inds,
+    mlx_array* out_weights,
+    const mlx_array logits,
+    const mlx_array bias,
+    int top_k,
+    float route_scale,
+    const mlx_stream s);
+
+/**
+ * Metal 3.2 Inkling-2 interleaved (Safetensors `w13`) or split-half (GGUF
+ * `ffn_gate_up_exps`) `SiTU(gcap, ucap)` activation with optional NVFP4
+ * `global_scale / 2688.0` applied strictly BEFORE softcapping.
+ */
+int rumlx_prim_inkling2_situ_interleaved(
+    mlx_array* out,
+    const mlx_array w13_out,
+    const mlx_array global_scale,
+    const mlx_array expert_inds,
+    float gcap,
+    float ucap,
+    bool has_global_scale,
+    bool is_interleaved,
+    const mlx_stream s);
+
 #ifdef __cplusplus
 }
 #endif
