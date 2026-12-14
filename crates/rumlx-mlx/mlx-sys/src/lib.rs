@@ -763,4 +763,34 @@ unsafe extern "C" {
         is_interleaved: bool,
         s: mlx_stream,
     ) -> c_int;
+
+    pub fn rumlx_prim_gemma4_moe_router_topk(
+        out_inds: *mut mlx_array,
+        out_weights: *mut mlx_array,
+        scores: mlx_array,
+        expert_scale: mlx_array,
+        top_k: c_int,
+        s: mlx_stream,
+    ) -> c_int;
+
+    pub fn rumlx_prim_gemma4_moe_combine(
+        out: *mut mlx_array,
+        routed: mlx_array,
+        weights: mlx_array,
+        s: mlx_stream,
+    ) -> c_int;
+
+    pub fn rumlx_prim_gemma4_logit_softcap(
+        out: *mut mlx_array,
+        x: mlx_array,
+        softcap: f32,
+        s: mlx_stream,
+    ) -> c_int;
+
+    pub fn rumlx_prim_gemma4_geglu(
+        out: *mut mlx_array,
+        gate: mlx_array,
+        up: mlx_array,
+        s: mlx_stream,
+    ) -> c_int;
 }

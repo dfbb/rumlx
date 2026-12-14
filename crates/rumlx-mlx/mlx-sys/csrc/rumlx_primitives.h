@@ -866,6 +866,46 @@ int rumlx_prim_inkling2_situ_interleaved(
     bool is_interleaved,
     const mlx_stream s);
 
+/**
+ * Metal 3.2 Gemma 4 fused MoE router Top-K + softmax over kept logits +
+ * `per_expert_scale` product (bit-identical to `gemma4_moe_decode.py`).
+ */
+int rumlx_prim_gemma4_moe_router_topk(
+    mlx_array* out_inds,
+    mlx_array* out_weights,
+    const mlx_array scores,
+    const mlx_array expert_scale,
+    int top_k,
+    const mlx_stream s);
+
+/**
+ * Metal 3.2 Gemma 4 fused MoE weighted expert combine
+ * `(weights[..., None] * routed).sum(-2)` (bit-identical to `gemma4_moe_decode.py`).
+ */
+int rumlx_prim_gemma4_moe_combine(
+    mlx_array* out,
+    const mlx_array routed,
+    const mlx_array weights,
+    const mlx_stream s);
+
+/**
+ * Metal 3.2 Gemma 4 fused logit softcap `tanh(x / softcap) * softcap`.
+ */
+int rumlx_prim_gemma4_logit_softcap(
+    mlx_array* out,
+    const mlx_array x,
+    float softcap,
+    const mlx_stream s);
+
+/**
+ * Metal 3.2 Gemma 4 fused GeGLU `gelu_approx(gate) * up`.
+ */
+int rumlx_prim_gemma4_geglu(
+    mlx_array* out,
+    const mlx_array gate,
+    const mlx_array up,
+    const mlx_stream s);
+
 #ifdef __cplusplus
 }
 #endif

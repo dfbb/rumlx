@@ -94,8 +94,9 @@ pub use nn::{
 };
 pub use primitives::{
     dflash_block_attention_dispatch_count, dflash_block_attention_prim,
-    dflash_select_fused_dispatch_count, dflash2_select_prim, gguf_embed_gather_prim,
-    gguf_linear_prim, gguf_repack_prim, moe_gguf_prim, nvfp4_kv_attend_prim, nvfp4_kv_commit_prim,
+    dflash_select_fused_dispatch_count, dflash2_select_prim, gemma4_geglu, gemma4_logit_softcap,
+    gemma4_moe_combine, gemma4_moe_router_topk, gguf_embed_gather_prim, gguf_linear_prim,
+    gguf_repack_prim, moe_gguf_prim, nvfp4_kv_attend_prim, nvfp4_kv_commit_prim,
     nvfp4_kv_dequant_prim, nvfp4_kv_write_prim, reset_dflash_block_attention_dispatch_count,
     reset_dflash_select_fused_dispatch_count, reset_topk_indices_dispatch_count,
     topk_indices_dispatch_count, topk_indices_prim,

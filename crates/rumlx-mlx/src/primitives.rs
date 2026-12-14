@@ -2393,3 +2393,110 @@ pub fn inkling2_situ_interleaved(
     }
     Ok(unsafe { MlxArray::from_raw(out) })
 }
+
+/// Metal 3.2 Gemma 4 fused MoE router Top-K + softmax over kept logits +
+/// `per_expert_scale` product (`metal/base/gemma4_qwen35.metal`, bit-identical
+/// to `3rd/omlx/omlx/patches/gemma4_moe_decode.py`).
+pub fn gemma4_moe_router_topk(
+    scores: &MlxArray,
+    expert_scale: &MlxArray,
+    top_k: usize,
+) -> Result<(MlxArray, MlxArray), MlxError> {
+    let _ = ensure_all_metallibs_loaded()?;
+    let scale_cast;
+    let scale_ref = if expert_scale.dtype() == scores.dtype() {
+        expert_scale
+    } else {
+        scale_cast = expert_scale.astype(scores.dtype())?;
+        &scale_cast
+    };
+
+    let mut out_inds = MlxArray::new_empty_raw();
+    let mut out_weights = MlxArray::new_empty_raw();
+    clear_last_error();
+    let rc = unsafe {
+        mlx_sys::rumlx_prim_gemma4_moe_router_topk(
+            &mut out_inds,
+            &mut out_weights,
+            scores.raw(),
+            scale_ref.raw(),
+            top_k as c_int,
+            default_gpu_stream(),
+        )
+    };
+    if let Err(e) = check_status(rc, "rumlx_prim_gemma4_moe_router_topk") {
+        unsafe {
+            mlx_sys::mlx_array_free(out_inds);
+            mlx_sys::mlx_array_free(out_weights);
+        }
+        return Err(e);
+    }
+    Ok(unsafe { (MlxArray::from_raw(out_inds), MlxArray::from_raw(out_weights)) })
+}
+
+/// Metal 3.2 Gemma 4 fused MoE weighted expert combine
+/// `(weights[..., None] * routed).sum(-2)` (bit-identical to `gemma4_moe_decode.py`).
+pub fn gemma4_moe_combine(routed: &MlxArray, weights: &MlxArray) -> Result<MlxArray, MlxError> {
+    let _ = ensure_all_metallibs_loaded()?;
+    let w_cast;
+    let w_ref = if weights.dtype() == routed.dtype() {
+        weights
+    } else {
+        w_cast = weights.astype(routed.dtype())?;
+        &w_cast
+    };
+
+    let mut out = MlxArray::new_empty_raw();
+    clear_last_error();
+    let rc = unsafe {
+        mlx_sys::rumlx_prim_gemma4_moe_combine(
+            &mut out,
+            routed.raw(),
+            w_ref.raw(),
+            default_gpu_stream(),
+        )
+    };
+    if let Err(e) = check_status(rc, "rumlx_prim_gemma4_moe_combine") {
+        unsafe { mlx_sys::mlx_array_free(out) };
+        return Err(e);
+    }
+    Ok(unsafe { MlxArray::from_raw(out) })
+}
+
+/// Metal 3.2 Gemma 4 fused logit softcap `tanh(x / softcap) * softcap`.
+pub fn gemma4_logit_softcap(x: &MlxArray, softcap: f32) -> Result<MlxArray, MlxError> {
+    let _ = ensure_all_metallibs_loaded()?;
+    let mut out = MlxArray::new_empty_raw();
+    clear_last_error();
+    let rc = unsafe {
+        mlx_sys::rumlx_prim_gemma4_logit_softcap(&mut out, x.raw(), softcap, default_gpu_stream())
+    };
+    if let Err(e) = check_status(rc, "rumlx_prim_gemma4_logit_softcap") {
+        unsafe { mlx_sys::mlx_array_free(out) };
+        return Err(e);
+    }
+    Ok(unsafe { MlxArray::from_raw(out) })
+}
+
+/// Metal 3.2 Gemma 4 fused GeGLU `gelu_approx(gate) * up`.
+pub fn gemma4_geglu(gate: &MlxArray, up: &MlxArray) -> Result<MlxArray, MlxError> {
+    let _ = ensure_all_metallibs_loaded()?;
+    let up_cast;
+    let up_ref = if up.dtype() == gate.dtype() {
+        up
+    } else {
+        up_cast = up.astype(gate.dtype())?;
+        &up_cast
+    };
+
+    let mut out = MlxArray::new_empty_raw();
+    clear_last_error();
+    let rc = unsafe {
+        mlx_sys::rumlx_prim_gemma4_geglu(&mut out, gate.raw(), up_ref.raw(), default_gpu_stream())
+    };
+    if let Err(e) = check_status(rc, "rumlx_prim_gemma4_geglu") {
+        unsafe { mlx_sys::mlx_array_free(out) };
+        return Err(e);
+    }
+    Ok(unsafe { MlxArray::from_raw(out) })
+}

@@ -15,11 +15,16 @@ pub mod coarse_head;
 pub mod context_copy;
 pub mod dflash_turbo;
 pub mod dspark;
+pub mod gemma4_assistant;
 pub mod lightning_mtp;
 
 pub use dspark::{
     DSPARK_WEIGHTS_FILENAME, DSparkSession, Inkling2DSparkConfig, Inkling2DSparkDrafter,
     mix_rmsnorm,
+};
+pub use gemma4_assistant::{
+    Gemma4AssistantConfig, Gemma4AssistantDrafter, Gemma4AssistantLayer, Gemma4AssistantState,
+    Gemma4Rope, Gemma4SharedKvBank, Gemma4SharedKvSlice, compute_proportional_rope_freqs,
 };
 
 pub use batch_policy::{

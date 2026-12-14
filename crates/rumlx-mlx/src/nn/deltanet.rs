@@ -657,6 +657,151 @@ impl GatedDeltaNetLayer {
         &self.dt_bias_f32
     }
 
+    /// Runs Gated DeltaNet forward for arbitrary sequence length `L >= 1` from pre-projected
+    /// `(qkv, z, a, b)` tensors (used e.g. by `Qwen3-Next` when `in_proj_qkvz`/`in_proj_ba`
+    /// cannot be row-split at load time, such as `oQh`/`Trellis` carriers).
+    #[allow(non_snake_case)]
+    pub fn forward_from_projected(
+        &self,
+        qkv: &MlxArray,
+        z: &MlxArray,
+        a: &MlxArray,
+        b: &MlxArray,
+        input_dtype: Dtype,
+        cache: &mut DeltaNetCache,
+    ) -> Result<MlxArray, MlxError> {
+        let shape = qkv.shape();
+        if shape.len() != 3 {
+            return Err(MlxError::ShapeMismatch(format!(
+                "GatedDeltaNetLayer::forward_from_projected expects 3D [B, L, conv_dim], got {shape:?}"
+            )));
+        }
+        let B = shape[0];
+        let L = shape[1];
+        if self.can_use_fused_step(L, input_dtype) {
+            cache.speculative_snapshot = None;
+            cache.deferred_verify = None;
+            let conv_state_in = self.resolve_conv_state_in(cache, B, input_dtype)?;
+            let pending_opt = cache.pending_replay.take();
+            let init_state = match &pending_opt {
+                Some(p) => {
+                    let _ = cache.state.take();
+                    if p.base_state.dtype() == Dtype::Float32 {
+                        p.base_state.clone()
+                    } else {
+                        p.base_state.astype(Dtype::Float32)?
+                    }
+                }
+                None => match cache.state.take() {
+                    Some(s) if s.dtype() == Dtype::Float32 => s,
+                    Some(s) => s.astype(Dtype::Float32)?,
+                    None => MlxArray::zeros(
+                        &[
+                            B,
+                            self.config.num_v_heads,
+                            self.config.value_head_dim,
+                            self.config.key_head_dim,
+                        ],
+                        Dtype::Float32,
+                    )?,
+                },
+            };
+            let opts = self.step_options();
+            let pending_tuple = pending_opt
+                .as_ref()
+                .map(|p| (&p.k, &p.v, &p.decay, &p.beta, p.keep_steps));
+            let fused = fused_gdn_step_single_launch(
+                qkv,
+                z,
+                a,
+                b,
+                &self.conv1d_weight_f32,
+                &conv_state_in,
+                &self.neg_exp_a_log_f32,
+                &self.dt_bias_f32,
+                &self.norm_weight_f32,
+                &init_state,
+                self.config.num_k_heads,
+                self.config.num_v_heads,
+                self.config.key_head_dim,
+                self.config.value_head_dim,
+                self.config.rms_norm_eps,
+                opts.output_gate_sigmoid,
+                opts.tiled_v_heads,
+                false,
+                None,
+                pending_tuple,
+            )?;
+            cache.state = Some(fused.state_out);
+            cache.conv_state = Some(fused.conv_state_out);
+            cache.step += L;
+            return self.out_proj.forward(&fused.gated_out);
+        }
+
+        cache.speculative_snapshot = None;
+        cache.deferred_verify = None;
+        cache.pending_replay = None;
+        let key_dim = self.config.key_dim();
+        let Hk = self.config.num_k_heads;
+        let Hv = self.config.num_v_heads;
+        let Dk = self.config.key_head_dim;
+        let Dv = self.config.value_head_dim;
+
+        let (qkv_conv, _) = self.causal_conv1d_nlc(qkv, cache, B, L)?;
+        let q = l2_norm_fast(
+            &qkv_conv.slice_axis(2, 0, key_dim)?.reshape(&[B, L, Hk, Dk])?,
+            1e-6,
+            1.0 / (Dk as f32).sqrt(),
+        )?;
+        let k = l2_norm_fast(
+            &qkv_conv
+                .slice_axis(2, key_dim, key_dim * 2)?
+                .reshape(&[B, L, Hk, Dk])?,
+            1e-6,
+            1.0,
+        )?;
+        let v = qkv_conv
+            .slice_axis(2, key_dim * 2, self.config.conv_dim())?
+            .reshape(&[B, L, Hv, Dv])?;
+        let z_4d = z.reshape(&[B, L, Hv, Dv])?;
+
+        let init_state = match cache.state.take() {
+            Some(s) if s.dtype() == Dtype::Float32 => s,
+            Some(s) => s.astype(Dtype::Float32)?,
+            None => MlxArray::zeros(&[B, Hv, Dv, Dk], Dtype::Float32)?,
+        };
+        let (out, final_state) = if L == 1 {
+            fused_gdn_decode(
+                &q,
+                &k,
+                &v,
+                a,
+                b,
+                &self.neg_exp_a_log_f32,
+                &self.dt_bias_f32,
+                &init_state,
+            )?
+        } else {
+            let beta = ops::sigmoid(&b.astype(Dtype::Float32)?)?;
+            let decay = self.compute_decay(a)?.exp()?;
+            if L >= 16 {
+                fused_gdn_prefill_pipelined(&q, &k, &v, &decay, &beta, &init_state)?
+            } else {
+                fused_gated_delta_step(&q, &k, &v, &decay, &beta, &init_state)?
+            }
+        };
+        cache.state = Some(final_state);
+        cache.step += L;
+        let out_t = if out.dtype() == input_dtype {
+            out
+        } else {
+            out.astype(input_dtype)?
+        };
+        let gated = self.norm.forward(&out_t, &z_4d)?;
+        let flat = self.apply_tiled_v_heads_ops(&gated, B, L, self.tiled_v_heads)?;
+        self.out_proj.forward(&flat)
+    }
+
     /// Runs Gated DeltaNet forward for arbitrary sequence length `L >= 1`.
     pub fn forward(
         &self,

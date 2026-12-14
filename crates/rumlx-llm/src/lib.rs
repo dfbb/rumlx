@@ -39,6 +39,11 @@ pub use config::{
     per_token_kv_indexer_bytes, per_token_kv_indexer_bytes_for_config, plan_runtime_memory_caps,
     plan_runtime_memory_caps_for_config, should_quantize_kv_layer,
 };
+pub use models::gemma4::{
+    Gemma4AudioConfig, Gemma4AudioEncoder, Gemma4Cache, Gemma4Config, Gemma4GraphNodeIds,
+    Gemma4LayerCache, Gemma4Model, Gemma4SlidingRingCache, Gemma4VisionConfig, Gemma4VisionEncoder,
+    build_gemma4_graph_spec, gemma4_audio_encoder_rows, gemma4_compact_audio_rows,
+};
 pub use models::glm4_moe::{
     Glm4MoeCheckpointAuditReport, Glm4MoeConfig, Glm4MoeGraphNodeIds, Glm4MoeModel,
     build_glm4_moe_graph_spec, noaux_tc_route_f32, resolve_glm4_moe_dir,
@@ -55,6 +60,13 @@ pub use models::inkling_small::{
     InklingSmallVisionTower, build_inkling_small_graph_spec,
 };
 pub use models::load_llm_model;
+pub use models::qwen35::{
+    Qwen35Attention, Qwen35Cache, Qwen35Config, Qwen35DeltaNet, Qwen35GraphNodeIds,
+    Qwen35LayerCache, Qwen35Linear, Qwen35Model, Qwen35MtpHiddenVariant, Qwen35MtpModule,
+    Qwen35MtpState, Qwen35Rope, Qwen35VisionConfig, Qwen35VisionTower, Qwen35YarnParams,
+    build_qwen35_graph_spec, compute_yarn_rope_freqs, dequantize_qwen38_block_fp8,
+    split_qwen3_next_qkvz_ba, try_split_qwen3_next_projections_at_load,
+};
 pub use qwen4::dflash::{
     CandidateSelector, DFlash2DraftModel, DFlashConfidenceSizer, DFlashSelectedPosition,
     GroupedDynamicCausalConv,
@@ -86,18 +98,22 @@ pub use speculative::{
     BatchPolicy, CoarseDraftHead, CoarseRescoreOutput, CoarseStochasticSample,
     DEFAULT_CAUSAL_DFLASH2_BLOCK, DFlashPredraft, DFlashRingCache, DFlashRingUpdate,
     DFlashTurboDraft, DFlashTurboSession, DSPARK_WEIGHTS_FILENAME, DSparkSession,
-    DraftVocabSelection, DraftVocabulary, Inkling2DSparkConfig, Inkling2DSparkDrafter,
-    LightningMtpCoordinator, LightningMtpVerifyOutput, LightningMtpVerifyRequest, MAX_COPY,
-    NARROW_COPY, ParkMemory, coarse_rescore_quantized_dispatch_count, commit_accepted_path,
+    DraftVocabSelection, DraftVocabulary, Gemma4AssistantConfig, Gemma4AssistantDrafter,
+    Gemma4AssistantLayer, Gemma4AssistantState, Gemma4Rope, Gemma4SharedKvBank,
+    Gemma4SharedKvSlice, Inkling2DSparkConfig, Inkling2DSparkDrafter, LightningMtpCoordinator,
+    LightningMtpVerifyOutput, LightningMtpVerifyRequest, MAX_COPY, NARROW_COPY, ParkMemory,
+    coarse_rescore_quantized_dispatch_count, commit_accepted_path, compute_proportional_rope_freqs,
     max_speculative_batch_size, reset_coarse_rescore_quantized_dispatch_count,
 };
 pub use tokenizer::{
-    ChatMessage, ChatOptions, ChatPart, ChatRole, ChatToolCall, HY_V3_BOS_ID, HY_V3_EOS_ID,
-    HyV3ChatAdapter, HyV3ResponseParser, HyV3TemplateVariant, INKLING2_EOS_ID,
+    ChatMessage, ChatOptions, ChatPart, ChatRole, ChatToolCall, GEMMA4_DEFAULT_EOS_ID,
+    GEMMA4_DEFAULT_TURN_END_ID, Gemma4ChatAdapter, Gemma4ResponseParser, HY_V3_BOS_ID,
+    HY_V3_EOS_ID, HyV3ChatAdapter, HyV3ResponseParser, HyV3TemplateVariant, INKLING2_EOS_ID,
     INKLING2_IMAGE_PAD_ID, INKLING2_PAD_ID, IncrementalTokenDecoder, Inkling2ChatAdapter,
-    Inkling2ResponseParser, ParsedToolCall, Qwen4ChatEncoder, Qwen4Tokenizer, ReasoningEffort,
+    Inkling2ResponseParser, ParsedToolCall, QWEN35_DEFAULT_ENDOFTEXT_ID, QWEN35_DEFAULT_IM_END_ID,
+    Qwen4ChatEncoder, Qwen4Tokenizer, Qwen35ChatAdapter, Qwen35ResponseParser, ReasoningEffort,
     StreamingDelta, StreamingResponseParser, TiktokenBpe, ToolDefinition, detect_hy_v3_variant,
-    detect_hy_v3_variant_from_metadata,
+    detect_hy_v3_variant_from_metadata, strip_gemma4_prior_assistant_markup,
 };
 pub use traits::{
     ChatResponseParser, GenericDraftDensity, GenericDraftOutput, HiddenTap, HiddenTapKind,

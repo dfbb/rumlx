@@ -9569,6 +9569,258 @@ class RumlxInkling2SituInterleavedPrimitive final : public RumlxMetalPrimitive {
   bool is_interleaved_;
 };
 
+struct Gemma4MoeRouterParamsHost {
+  int32_t rows;
+  int32_t E;
+  int32_t K;
+  int32_t _pad0;
+};
+
+struct Gemma4MoeCombineParamsHost {
+  int32_t rows;
+  int32_t K;
+  int32_t D;
+  int32_t _pad0;
+};
+
+struct Gemma4SoftcapParamsHost {
+  uint64_t n;
+  float softcap;
+  float inv_softcap;
+};
+
+struct Gemma4GegluParamsHost {
+  uint64_t n;
+};
+
+class RumlxGemma4MoeRouterTopkPrimitive final : public RumlxMetalPrimitive {
+ public:
+  RumlxGemma4MoeRouterTopkPrimitive(mlx::core::Stream stream, int top_k)
+      : RumlxMetalPrimitive(stream), top_k_(top_k) {}
+
+  const char* name() const override {
+    return "RumlxGemma4MoeRouterTopk";
+  }
+
+  std::vector<mlx::core::Shape> output_shapes(
+      const std::vector<mlx::core::array>& inputs) override {
+    auto sh = inputs[0].shape();
+    sh.back() = top_k_;
+    return {sh, sh};
+  }
+
+  bool is_equivalent(const mlx::core::Primitive& other) const override {
+    const auto* o = dynamic_cast<const RumlxGemma4MoeRouterTopkPrimitive*>(&other);
+    return o != nullptr && top_k_ == o->top_k_;
+  }
+
+  void eval_gpu(
+      const std::vector<mlx::core::array>& inputs,
+      std::vector<mlx::core::array>& outputs) override {
+    auto& enc = command_encoder();
+    mlx::core::array scores = ensure_row_contiguous(inputs[0], enc);
+    mlx::core::array expert_scale = ensure_row_contiguous(inputs[1], enc);
+
+    allocate_output(outputs[0]);
+    allocate_output(outputs[1]);
+
+    const int E = scores.shape(-1);
+    const int rows = (E > 0) ? static_cast<int>(scores.size() / static_cast<size_t>(E)) : 0;
+    if (rows == 0 || E == 0) {
+      return;
+    }
+
+    const char* dt_tag = metal_float_dtype_tag(scores.dtype());
+    const std::string kname = std::string("rumlx_gemma4_moe_router_topk_") + dt_tag;
+    auto* kernel = get_kernel("rumlx_mlx_base", kname);
+
+    Gemma4MoeRouterParamsHost p{};
+    p.rows = rows;
+    p.E = E;
+    p.K = top_k_;
+    p._pad0 = 0;
+
+    enc.set_compute_pipeline_state(kernel);
+    enc.set_input_array(scores, 0);
+    enc.set_input_array(expert_scale, 1);
+    enc.set_output_array(outputs[0], 2);
+    enc.set_output_array(outputs[1], 3);
+    enc.set_bytes(p, 4);
+
+    enc.dispatch_threadgroups(
+        MTL::Size(1, static_cast<NS::UInteger>(rows), 1),
+        MTL::Size(128, 1, 1));
+  }
+
+ private:
+  int top_k_;
+};
+
+class RumlxGemma4MoeCombinePrimitive final : public RumlxMetalPrimitive {
+ public:
+  explicit RumlxGemma4MoeCombinePrimitive(mlx::core::Stream stream)
+      : RumlxMetalPrimitive(stream) {}
+
+  const char* name() const override {
+    return "RumlxGemma4MoeCombine";
+  }
+
+  std::vector<mlx::core::Shape> output_shapes(
+      const std::vector<mlx::core::array>& inputs) override {
+    auto sh = inputs[1].shape();
+    sh.back() = inputs[0].shape(-1);
+    return {sh};
+  }
+
+  bool is_equivalent(const mlx::core::Primitive& other) const override {
+    return dynamic_cast<const RumlxGemma4MoeCombinePrimitive*>(&other) != nullptr;
+  }
+
+  void eval_gpu(
+      const std::vector<mlx::core::array>& inputs,
+      std::vector<mlx::core::array>& outputs) override {
+    auto& enc = command_encoder();
+    mlx::core::array routed = ensure_row_contiguous(inputs[0], enc);
+    mlx::core::array weights = ensure_row_contiguous(inputs[1], enc);
+
+    allocate_output(outputs[0]);
+
+    const int K = weights.shape(-1);
+    const int D = routed.shape(-1);
+    const int rows = (K > 0) ? static_cast<int>(weights.size() / static_cast<size_t>(K)) : 0;
+    if (rows == 0 || K == 0 || D == 0) {
+      return;
+    }
+
+    const char* dt_tag = metal_float_dtype_tag(routed.dtype());
+    const std::string kname = std::string("rumlx_gemma4_moe_combine_") + dt_tag;
+    auto* kernel = get_kernel("rumlx_mlx_base", kname);
+
+    Gemma4MoeCombineParamsHost p{};
+    p.rows = rows;
+    p.K = K;
+    p.D = D;
+    p._pad0 = 0;
+
+    enc.set_compute_pipeline_state(kernel);
+    enc.set_input_array(routed, 0);
+    enc.set_input_array(weights, 1);
+    enc.set_output_array(outputs[0], 2);
+    enc.set_bytes(p, 3);
+
+    const NS::UInteger tg_x = std::min<NS::UInteger>(256u, static_cast<NS::UInteger>(D));
+    enc.dispatch_threads(
+        MTL::Size(static_cast<NS::UInteger>(D), static_cast<NS::UInteger>(rows), 1),
+        MTL::Size(tg_x, 1, 1));
+  }
+};
+
+class RumlxGemma4LogitSoftcapPrimitive final : public RumlxMetalPrimitive {
+ public:
+  RumlxGemma4LogitSoftcapPrimitive(mlx::core::Stream stream, float softcap)
+      : RumlxMetalPrimitive(stream), softcap_(softcap) {}
+
+  const char* name() const override {
+    return "RumlxGemma4LogitSoftcap";
+  }
+
+  std::vector<mlx::core::Shape> output_shapes(
+      const std::vector<mlx::core::array>& inputs) override {
+    return {inputs[0].shape()};
+  }
+
+  bool is_equivalent(const mlx::core::Primitive& other) const override {
+    const auto* o = dynamic_cast<const RumlxGemma4LogitSoftcapPrimitive*>(&other);
+    return o != nullptr && softcap_ == o->softcap_;
+  }
+
+  void eval_gpu(
+      const std::vector<mlx::core::array>& inputs,
+      std::vector<mlx::core::array>& outputs) override {
+    auto& enc = command_encoder();
+    mlx::core::array x = ensure_row_contiguous(inputs[0], enc);
+
+    allocate_output(outputs[0]);
+    const uint64_t n = static_cast<uint64_t>(x.size());
+    if (n == 0) {
+      return;
+    }
+
+    const char* dt_tag = metal_float_dtype_tag(x.dtype());
+    const std::string kname = std::string("rumlx_gemma4_logit_softcap_") + dt_tag;
+    auto* kernel = get_kernel("rumlx_mlx_base", kname);
+
+    Gemma4SoftcapParamsHost p{};
+    p.n = n;
+    p.softcap = softcap_;
+    p.inv_softcap = 1.0f / softcap_;
+
+    enc.set_compute_pipeline_state(kernel);
+    enc.set_input_array(x, 0);
+    enc.set_output_array(outputs[0], 1);
+    enc.set_bytes(p, 2);
+
+    const NS::UInteger tg_x = std::min<NS::UInteger>(256u, static_cast<NS::UInteger>(n));
+    enc.dispatch_threads(
+        MTL::Size(static_cast<NS::UInteger>(n), 1, 1),
+        MTL::Size(tg_x, 1, 1));
+  }
+
+ private:
+  float softcap_;
+};
+
+class RumlxGemma4GegluPrimitive final : public RumlxMetalPrimitive {
+ public:
+  explicit RumlxGemma4GegluPrimitive(mlx::core::Stream stream)
+      : RumlxMetalPrimitive(stream) {}
+
+  const char* name() const override {
+    return "RumlxGemma4Geglu";
+  }
+
+  std::vector<mlx::core::Shape> output_shapes(
+      const std::vector<mlx::core::array>& inputs) override {
+    return {inputs[0].shape()};
+  }
+
+  bool is_equivalent(const mlx::core::Primitive& other) const override {
+    return dynamic_cast<const RumlxGemma4GegluPrimitive*>(&other) != nullptr;
+  }
+
+  void eval_gpu(
+      const std::vector<mlx::core::array>& inputs,
+      std::vector<mlx::core::array>& outputs) override {
+    auto& enc = command_encoder();
+    mlx::core::array gate = ensure_row_contiguous(inputs[0], enc);
+    mlx::core::array up = ensure_row_contiguous(inputs[1], enc);
+
+    allocate_output(outputs[0]);
+    const uint64_t n = static_cast<uint64_t>(gate.size());
+    if (n == 0) {
+      return;
+    }
+
+    const char* dt_tag = metal_float_dtype_tag(gate.dtype());
+    const std::string kname = std::string("rumlx_gemma4_geglu_") + dt_tag;
+    auto* kernel = get_kernel("rumlx_mlx_base", kname);
+
+    Gemma4GegluParamsHost p{};
+    p.n = n;
+
+    enc.set_compute_pipeline_state(kernel);
+    enc.set_input_array(gate, 0);
+    enc.set_input_array(up, 1);
+    enc.set_output_array(outputs[0], 2);
+    enc.set_bytes(p, 3);
+
+    const NS::UInteger tg_x = std::min<NS::UInteger>(256u, static_cast<NS::UInteger>(n));
+    enc.dispatch_threads(
+        MTL::Size(static_cast<NS::UInteger>(n), 1, 1),
+        MTL::Size(tg_x, 1, 1));
+  }
+};
+
 } // namespace
 } // namespace rumlx
 
@@ -9914,6 +10166,152 @@ extern "C" int rumlx_prim_inkling2_situ_interleaved(
     return 1;
   } catch (...) {
     mlx_error("rumlx_prim_inkling2_situ_interleaved: unknown C++ exception");
+    return 1;
+  }
+}
+
+extern "C" int rumlx_prim_gemma4_moe_router_topk(
+    mlx_array* out_inds,
+    mlx_array* out_weights,
+    const mlx_array scores,
+    const mlx_array expert_scale,
+    int top_k,
+    const mlx_stream s) {
+  try {
+    if (!out_inds || !out_weights) {
+      throw std::invalid_argument("[rumlx_prim_gemma4_moe_router_topk] null output handle");
+    }
+    const auto& ascores = mlx_array_get_(scores);
+    const auto& ascale = mlx_array_get_(expert_scale);
+    (void)rumlx::metal_float_dtype_tag(ascores.dtype());
+    if (ascores.ndim() < 1 || ascale.ndim() != 1 || ascale.dtype() != ascores.dtype()) {
+      throw std::invalid_argument(
+          "[rumlx_prim_gemma4_moe_router_topk] scores (ndim>=1) and expert_scale (1D) dtype/rank mismatch");
+    }
+    const int E = ascores.shape(-1);
+    if (E <= 0 || E > 1024 || ascale.shape(0) != E || top_k <= 0 || top_k > 8 || top_k > E) {
+      throw std::invalid_argument(
+          "[rumlx_prim_gemma4_moe_router_topk] invalid E (1..=1024) or top_k (1..=8, <=E) bounds");
+    }
+    auto out_sh = ascores.shape();
+    out_sh.back() = top_k;
+    auto stream = mlx_stream_get_(s);
+    auto prim = std::make_shared<rumlx::RumlxGemma4MoeRouterTopkPrimitive>(stream, top_k);
+    auto outputs = mlx::core::array::make_arrays(
+        {out_sh, out_sh},
+        {mlx::core::uint32, ascores.dtype()},
+        prim,
+        {ascores, ascale});
+    mlx_array_set_(*out_inds, std::move(outputs[0]));
+    mlx_array_set_(*out_weights, std::move(outputs[1]));
+    return 0;
+  } catch (const std::exception& e) {
+    mlx_error(e.what());
+    return 1;
+  } catch (...) {
+    mlx_error("rumlx_prim_gemma4_moe_router_topk: unknown C++ exception");
+    return 1;
+  }
+}
+
+extern "C" int rumlx_prim_gemma4_moe_combine(
+    mlx_array* out,
+    const mlx_array routed,
+    const mlx_array weights,
+    const mlx_stream s) {
+  try {
+    if (!out) {
+      throw std::invalid_argument("[rumlx_prim_gemma4_moe_combine] null output handle");
+    }
+    const auto& arouted = mlx_array_get_(routed);
+    const auto& aweights = mlx_array_get_(weights);
+    (void)rumlx::metal_float_dtype_tag(arouted.dtype());
+    if (arouted.ndim() < 2 || aweights.ndim() != arouted.ndim() - 1 ||
+        aweights.dtype() != arouted.dtype()) {
+      throw std::invalid_argument(
+          "[rumlx_prim_gemma4_moe_combine] routed (...,K,D) and weights (...,K) rank/dtype mismatch");
+    }
+    for (int i = 0; i < aweights.ndim(); ++i) {
+      if (arouted.shape(i) != aweights.shape(i)) {
+        throw std::invalid_argument(
+            "[rumlx_prim_gemma4_moe_combine] leading shape mismatch between routed and weights");
+      }
+    }
+    const int K = aweights.shape(-1);
+    const int D = arouted.shape(-1);
+    if (K <= 0 || D <= 0) {
+      throw std::invalid_argument("[rumlx_prim_gemma4_moe_combine] invalid K or D");
+    }
+    auto out_sh = aweights.shape();
+    out_sh.back() = D;
+    auto stream = mlx_stream_get_(s);
+    auto prim = std::make_shared<rumlx::RumlxGemma4MoeCombinePrimitive>(stream);
+    auto outputs = mlx::core::array::make_arrays(
+        {out_sh}, {arouted.dtype()}, prim, {arouted, aweights});
+    mlx_array_set_(*out, std::move(outputs[0]));
+    return 0;
+  } catch (const std::exception& e) {
+    mlx_error(e.what());
+    return 1;
+  } catch (...) {
+    mlx_error("rumlx_prim_gemma4_moe_combine: unknown C++ exception");
+    return 1;
+  }
+}
+
+extern "C" int rumlx_prim_gemma4_logit_softcap(
+    mlx_array* out,
+    const mlx_array x,
+    float softcap,
+    const mlx_stream s) {
+  try {
+    if (!out) {
+      throw std::invalid_argument("[rumlx_prim_gemma4_logit_softcap] null output handle");
+    }
+    if (!std::isfinite(softcap) || softcap <= 0.0f) {
+      throw std::invalid_argument("[rumlx_prim_gemma4_logit_softcap] softcap must be finite and > 0");
+    }
+    const auto& ax = mlx_array_get_(x);
+    (void)rumlx::metal_float_dtype_tag(ax.dtype());
+    auto stream = mlx_stream_get_(s);
+    auto prim = std::make_shared<rumlx::RumlxGemma4LogitSoftcapPrimitive>(stream, softcap);
+    auto outputs = mlx::core::array::make_arrays({ax.shape()}, {ax.dtype()}, prim, {ax});
+    mlx_array_set_(*out, std::move(outputs[0]));
+    return 0;
+  } catch (const std::exception& e) {
+    mlx_error(e.what());
+    return 1;
+  } catch (...) {
+    mlx_error("rumlx_prim_gemma4_logit_softcap: unknown C++ exception");
+    return 1;
+  }
+}
+
+extern "C" int rumlx_prim_gemma4_geglu(
+    mlx_array* out,
+    const mlx_array gate,
+    const mlx_array up,
+    const mlx_stream s) {
+  try {
+    if (!out) {
+      throw std::invalid_argument("[rumlx_prim_gemma4_geglu] null output handle");
+    }
+    const auto& agate = mlx_array_get_(gate);
+    const auto& aup = mlx_array_get_(up);
+    (void)rumlx::metal_float_dtype_tag(agate.dtype());
+    if (agate.dtype() != aup.dtype() || agate.shape() != aup.shape()) {
+      throw std::invalid_argument("[rumlx_prim_gemma4_geglu] gate and up shape/dtype mismatch");
+    }
+    auto stream = mlx_stream_get_(s);
+    auto prim = std::make_shared<rumlx::RumlxGemma4GegluPrimitive>(stream);
+    auto outputs = mlx::core::array::make_arrays({agate.shape()}, {agate.dtype()}, prim, {agate, aup});
+    mlx_array_set_(*out, std::move(outputs[0]));
+    return 0;
+  } catch (const std::exception& e) {
+    mlx_error(e.what());
+    return 1;
+  } catch (...) {
+    mlx_error("rumlx_prim_gemma4_geglu: unknown C++ exception");
     return 1;
   }
 }
