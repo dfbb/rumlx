@@ -10954,31 +10954,10 @@ async fn test_llm_model_trait_adapter_removes_hardcoded_qwen4_stops_and_thinking
             .unwrap_or_else(|e| panic!("LlmFactory::estimate_budget must succeed for {arch:?}: {e}"));
         assert!(factory_budget.resident_weights_bytes > 0);
 
-        // Implemented architectures (Qwen4Moe, Qwen35, Inkling2Loop, InklingSmall, Glm4MoeHyV3,
-        // Gemma4) route to their concrete loaders; remaining unimplemented modern architectures
-        // must fail cleanly via load_llm_model with an explicit UnsupportedCapability error.
-        if !matches!(
-            arch,
-            ArchitectureId::Qwen4Moe
-                | ArchitectureId::Qwen35
-                | ArchitectureId::Inkling2Loop
-                | ArchitectureId::InklingSmall
-                | ArchitectureId::Glm4MoeHyV3
-                | ArchitectureId::Gemma4
-        ) {
-            let err = match load_llm_model(
-                &entry,
-                &LlmEffectiveParams::default(),
-                ResolvedPleMode::Off,
-            ) {
-                Ok(_) => panic!("unimplemented architecture {arch:?} must return Unsupported error"),
-                Err(e) => e,
-            };
-            assert!(
-                matches!(err, MlxError::Core(CoreError::UnsupportedCapability(_))),
-                "expected CoreError::UnsupportedCapability for {arch:?}, got {err:?}"
-            );
-        } else if arch != ArchitectureId::Qwen4Moe {
+        // All 7 modern LLM architectures (Qwen4Moe, Qwen35, Inkling2Loop, InklingSmall,
+        // Glm4MoeHyV3, Gemma4, DeepSeekV41Flash) now route to their concrete loaders;
+        // nonexistent paths must return an IO/config error rather than UnsupportedCapability.
+        if arch != ArchitectureId::Qwen4Moe {
             let err = match load_llm_model(
                 &entry,
                 &LlmEffectiveParams::default(),

@@ -4,6 +4,7 @@
 //! Preserves 100% of Phase 1 & Phase 2 Qwen4 hot paths while routing modern families
 //! (`inkling2_loop`, `inkling_small`, ...) to their native pure-Rust MLX implementations.
 
+pub mod deepseek_v41;
 pub mod gemma4;
 pub mod glm4_moe;
 pub mod inkling2;
@@ -14,6 +15,7 @@ use rumlx_core::{ArchitectureId, CoreError, ModelEntry};
 use rumlx_mlx::MlxError;
 
 use crate::config::{LlmEffectiveParams, ResolvedPleMode};
+use crate::models::deepseek_v41::DeepSeekV41FlashModel;
 use crate::models::gemma4::Gemma4Model;
 use crate::models::glm4_moe::Glm4MoeModel;
 use crate::models::inkling2::Inkling2Model;
@@ -87,9 +89,18 @@ pub fn load_llm_model(
             )?;
             Ok(Box::new(model))
         }
-        ArchitectureId::DeepSeekV41Flash => Err(MlxError::Core(CoreError::UnsupportedCapability(
-            "architecture `deepseek_v41_flash` (DeepSeek-V4.1 Flash) is recognized by Discovery v2 but its runtime loader is not yet implemented (scheduled for Task 13)".into(),
-        ))),
+        ArchitectureId::DeepSeekV41Flash => {
+            crate::config::validate_deepseek_v41_flash_path(&entry.path, entry.disk_bytes)
+                .map_err(MlxError::Core)?;
+            let enable_dspark = params.mtp_enabled || params.dflash_enabled;
+            let model = DeepSeekV41FlashModel::load_from_dir(
+                &entry.id,
+                &entry.path,
+                resolved_ple_mode,
+                enable_dspark,
+            )?;
+            Ok(Box::new(model))
+        }
         other => Err(MlxError::Core(CoreError::UnsupportedCapability(format!(
             "unsupported LLM architecture `{other}`"
         )))),

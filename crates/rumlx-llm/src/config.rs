@@ -29,6 +29,188 @@ pub const QWEN4_OQ6E_PLE_SMALL_BYTES: u64 = 22_397_210; // 0.021 GiB
 pub const QWEN4_OQ6E_MTP_BYTES: u64 = 711_388_800; // 0.663 GiB
 pub const QWEN4_OQ6E_VISION_BYTES: u64 = 893_142_496; // 0.832 GiB
 
+// ============================================================================
+// Single-Machine Quantized DeepSeek-V4.1 Flash Hard Size Gate
+// ============================================================================
+
+/// Maximum single-machine layer ceiling for `deepseek_v41` Flash checkpoints
+/// (aligned verbatim with `rumlx-core/src/discovery.rs`).
+pub const DEEPSEEK_V41_FLASH_MAX_LAYERS: u64 = 40;
+/// Maximum single-machine hidden dimension ceiling for `deepseek_v41` Flash checkpoints.
+pub const DEEPSEEK_V41_FLASH_MAX_HIDDEN_SIZE: u64 = 5120;
+/// Maximum single-machine on-disk weight ceiling for `deepseek_v41` Flash checkpoints (180 GiB).
+pub const DEEPSEEK_V41_FLASH_MAX_DISK_BYTES: u64 = 180 * GIB;
+/// Maximum estimated MoE parameter count for single-machine `deepseek_v41` Flash (~220B).
+pub const DEEPSEEK_V41_FLASH_MAX_MOE_PARAMS: u128 = 220_000_000_000;
+
+fn read_json_u64_any(primary: &Value, fallback: &Value, keys: &[&str]) -> Option<u64> {
+    for &k in keys {
+        if let Some(v) = primary
+            .get(k)
+            .or_else(|| fallback.get(k))
+            .and_then(Value::as_u64)
+        {
+            return Some(v);
+        }
+    }
+    None
+}
+
+fn deepseek_v41_has_quantization(root: &Value, text: &Value) -> bool {
+    let has_quant_obj = |v: &Value| {
+        v.get("quantization").is_some_and(Value::is_object)
+            || v.get("quantization_config").is_some_and(Value::is_object)
+            || v.get("omlx_oqh").is_some_and(Value::is_object)
+            || v.get("omlx_deepseek_v41")
+                .and_then(|o| o.get("quantized_modules"))
+                .and_then(Value::as_object)
+                .is_some_and(|m| !m.is_empty())
+    };
+    if has_quant_obj(root) || has_quant_obj(text) {
+        return true;
+    }
+    if let Some(dt) = text
+        .get("dtype")
+        .or_else(|| root.get("dtype"))
+        .and_then(Value::as_str)
+        && (dt.eq_ignore_ascii_case("fp8") || dt.eq_ignore_ascii_case("fp4"))
+    {
+        return true;
+    }
+    if let Some(edt) = text
+        .get("expert_dtype")
+        .or_else(|| root.get("expert_dtype"))
+        .and_then(Value::as_str)
+        && (edt.eq_ignore_ascii_case("fp4") || edt.eq_ignore_ascii_case("fp8"))
+    {
+        return true;
+    }
+    false
+}
+
+/// Hard single-machine admission gate enforcing that only quantized single-machine
+/// `DeepSeek-V4.1 Flash` checkpoints are admitted (rejecting non-Flash flagship/full
+/// multi-node checkpoints by flag, variant, layer count, hidden size, estimated MoE
+/// parameter count, unquantized giant weight footprint, or on-disk size).
+pub fn validate_deepseek_v41_flash_config_json(
+    cfg: &Value,
+    disk_bytes: u64,
+) -> Result<(), CoreError> {
+    let text = cfg
+        .get("text_config")
+        .filter(|v| v.is_object())
+        .unwrap_or(cfg);
+
+    if cfg.get("is_flash") == Some(&Value::Bool(false))
+        || text.get("is_flash") == Some(&Value::Bool(false))
+    {
+        return Err(CoreError::UnsupportedCapability(
+            "DeepSeek-V4.1 config sets `is_flash=false`; only single-machine quantized DeepSeek-V4.1 Flash is supported".into(),
+        ));
+    }
+
+    if let Some(variant) = cfg
+        .get("variant")
+        .or_else(|| text.get("variant"))
+        .and_then(Value::as_str)
+    {
+        let vl = variant.to_ascii_lowercase();
+        if matches!(vl.as_str(), "full" | "base" | "multi_node" | "flagship") {
+            return Err(CoreError::UnsupportedCapability(format!(
+                "DeepSeek-V4.1 variant `{variant}` is non-Flash; only single-machine quantized Flash is supported"
+            )));
+        }
+    }
+
+    let num_layers = read_json_u64_any(text, cfg, &["num_hidden_layers", "n_layers"]);
+    if let Some(layers) = num_layers
+        && layers > DEEPSEEK_V41_FLASH_MAX_LAYERS
+    {
+        return Err(CoreError::UnsupportedCapability(format!(
+            "DeepSeek-V4.1 has num_hidden_layers={layers} (> {DEEPSEEK_V41_FLASH_MAX_LAYERS}); non-Flash multi-node checkpoints are rejected"
+        )));
+    }
+
+    let hidden_size = read_json_u64_any(text, cfg, &["hidden_size", "dim"]);
+    if let Some(dim) = hidden_size
+        && dim > DEEPSEEK_V41_FLASH_MAX_HIDDEN_SIZE
+    {
+        return Err(CoreError::UnsupportedCapability(format!(
+            "DeepSeek-V4.1 hidden_size={dim} (> {DEEPSEEK_V41_FLASH_MAX_HIDDEN_SIZE}) exceeds single-machine Flash limit"
+        )));
+    }
+
+    if let (Some(layers), Some(dim), Some(experts), Some(moe_inter)) = (
+        num_layers,
+        hidden_size,
+        read_json_u64_any(text, cfg, &["n_routed_experts", "num_experts"]),
+        read_json_u64_any(text, cfg, &["moe_intermediate_size", "moe_inter_dim"]),
+    ) {
+        let est_moe_params = (layers as u128)
+            .saturating_mul(experts as u128)
+            .saturating_mul(3)
+            .saturating_mul(dim as u128)
+            .saturating_mul(moe_inter as u128);
+        if est_moe_params > DEEPSEEK_V41_FLASH_MAX_MOE_PARAMS {
+            return Err(CoreError::UnsupportedCapability(format!(
+                "DeepSeek-V4.1 estimated MoE parameter count ({:.1}B) exceeds single-machine Flash ceiling ({}B)",
+                est_moe_params as f64 / 1e9,
+                DEEPSEEK_V41_FLASH_MAX_MOE_PARAMS / 1_000_000_000
+            )));
+        }
+        // Reject unquantized giant checkpoints whose BF16/FP16 footprint alone exceeds
+        // the single-machine Flash ceiling (e.g. unquantized >90B BF16 > 180 GiB).
+        if !deepseek_v41_has_quantization(cfg, text) {
+            let est_unquant_bytes = est_moe_params.saturating_mul(2);
+            if est_unquant_bytes > DEEPSEEK_V41_FLASH_MAX_DISK_BYTES as u128 {
+                return Err(CoreError::UnsupportedCapability(format!(
+                    "unquantized DeepSeek-V4.1 estimated BF16 footprint ({:.1} GiB) exceeds single-machine quantized Flash ceiling ({} GiB)",
+                    est_unquant_bytes as f64 / GIB as f64,
+                    DEEPSEEK_V41_FLASH_MAX_DISK_BYTES / GIB
+                )));
+            }
+        }
+    }
+
+    if disk_bytes > DEEPSEEK_V41_FLASH_MAX_DISK_BYTES {
+        return Err(CoreError::UnsupportedCapability(format!(
+            "DeepSeek-V4.1 on-disk footprint ({:.1} GiB) exceeds single-machine Flash ceiling ({} GiB)",
+            disk_bytes as f64 / GIB as f64,
+            DEEPSEEK_V41_FLASH_MAX_DISK_BYTES / GIB
+        )));
+    }
+
+    Ok(())
+}
+
+/// Validates a `DeepSeek-V4.1 Flash` model directory or GGUF path against the hard
+/// single-machine size gate before budget admission or weight loading.
+pub fn validate_deepseek_v41_flash_path(path: &Path, disk_bytes: u64) -> Result<(), CoreError> {
+    if disk_bytes > DEEPSEEK_V41_FLASH_MAX_DISK_BYTES {
+        return Err(CoreError::UnsupportedCapability(format!(
+            "DeepSeek-V4.1 on-disk footprint ({:.1} GiB) exceeds single-machine Flash ceiling ({} GiB)",
+            disk_bytes as f64 / GIB as f64,
+            DEEPSEEK_V41_FLASH_MAX_DISK_BYTES / GIB
+        )));
+    }
+    let cfg_path = path.join("config.json");
+    if cfg_path.is_file() {
+        let raw = fs::read_to_string(&cfg_path).map_err(|e| {
+            CoreError::InvalidConfig(format!("failed to read {}: {e}", cfg_path.display()))
+        })?;
+        let val: Value = serde_json::from_str(&raw)?;
+        let actual_disk = if disk_bytes > 0 {
+            disk_bytes
+        } else {
+            inspect_safetensors_breakdown(path, false)
+                .map(|b| b.total_bytes())
+                .unwrap_or(0)
+        };
+        validate_deepseek_v41_flash_config_json(&val, actual_disk)?;
+    }
+    Ok(())
+}
+
 /// Exact model architecture geometry extracted from `config.json` or GGUF metadata,
 /// carried on [`LlmWeightBreakdown`] so [`estimate_kv_and_runtime_workspace_bytes_for_breakdown`]
 /// computes true per-model KV, QSA indexer, and DeltaNet state budgets instead of 35B defaults.
@@ -585,6 +767,12 @@ fn inspect_safetensors_breakdown(
                 } else {
                     out.ple_small_bytes = out.ple_small_bytes.saturating_add(nb);
                 }
+            } else if key.contains(".engram.") {
+                if key.contains(".engram.embed.") {
+                    out.ple_shards_bytes = out.ple_shards_bytes.saturating_add(nb);
+                } else {
+                    out.ple_small_bytes = out.ple_small_bytes.saturating_add(nb);
+                }
             } else {
                 out.backbone_bytes = out.backbone_bytes.saturating_add(nb);
                 if key.contains(".switch_mlp.") || key.contains(".experts.") {
@@ -958,6 +1146,9 @@ impl LlmFactory {
         params: &Value,
         hw: &HardwareProfile,
     ) -> Result<(ResolvedPleMode, MemoryBudget), CoreError> {
+        if entry.arch == ArchitectureId::DeepSeekV41Flash {
+            validate_deepseek_v41_flash_path(&entry.path, entry.disk_bytes)?;
+        }
         let eff = LlmEffectiveParams::from_value(params)?;
         let breakdown = LlmWeightBreakdown::inspect_entry(entry);
         self.resolve_with_breakdown(&breakdown, &eff, hw)

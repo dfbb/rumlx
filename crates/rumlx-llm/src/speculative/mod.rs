@@ -19,8 +19,10 @@ pub mod gemma4_assistant;
 pub mod lightning_mtp;
 
 pub use dspark::{
-    DSPARK_WEIGHTS_FILENAME, DSparkSession, Inkling2DSparkConfig, Inkling2DSparkDrafter,
-    mix_rmsnorm,
+    DSPARK_WEIGHTS_FILENAME, DSparkContextRing, DSparkSession, DeepSeekV41DSparkAttention,
+    DeepSeekV41DSparkConfidenceHead, DeepSeekV41DSparkConfig, DeepSeekV41DSparkDrafter,
+    DeepSeekV41DSparkMarkovHead, DeepSeekV41DSparkStage, DeepSeekV41DSparkState,
+    Inkling2DSparkConfig, Inkling2DSparkDrafter, mix_rmsnorm,
 };
 pub use gemma4_assistant::{
     Gemma4AssistantConfig, Gemma4AssistantDrafter, Gemma4AssistantLayer, Gemma4AssistantState,
