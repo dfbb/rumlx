@@ -34,8 +34,8 @@ use crate::array::{Dtype, MlxArray};
 use crate::error::MlxError;
 use crate::kernels::trellis::{TrellisActivation, TrellisCode, trellis_rot_in_for};
 use crate::nn::{
-    Embedding, Linear, MaybeQuantizedEmbedding, MaybeQuantizedLinear, QuantizedEmbedding,
-    QuantizedLinear, SwitchLinear,
+    Embedding, Linear, MaybeQuantizedEmbedding, MaybeQuantizedLinear, OffloadExpertSource,
+    OffloadSwitchLinear, QuantizedEmbedding, QuantizedLinear, SwitchLinear,
 };
 use crate::oqh::{
     OqhLinear, OqhSwitchLinear, TrellisExpertStack, TrellisExperts, TrellisLinear, TrellisMoE,
@@ -311,6 +311,11 @@ impl SafetensorsLoader {
         self.tensors.keys().map(String::as_str)
     }
 
+    /// Iterates over all tensor metadata entries in the checkpoint.
+    pub fn iter_tensor_metas(&self) -> impl Iterator<Item = &TensorMeta> {
+        self.tensors.values().map(|loc| &loc.meta)
+    }
+
     /// Returns metadata for `key` without touching GPU memory.
     pub fn tensor_meta(&self, key: &str) -> Option<&TensorMeta> {
         self.tensors.get(key).map(|loc| &loc.meta)
@@ -413,14 +418,33 @@ impl SafetensorsLoader {
             }
             let out_features = w_meta.shape[ndim - 2];
             let cols = w_meta.shape[ndim - 1];
-            let i_elems: usize = i_meta.shape.iter().map(|&d| d.max(0) as usize).product();
-            let in_features = if ndim == 3 && i_meta.shape.len() >= 2 && i_meta.shape[0] == w_meta.shape[0] {
-                ((i_elems / (w_meta.shape[0] as usize)) * 32) as i32
+            let i_ndim = i_meta.shape.len();
+            if i_ndim == 0 {
+                return Err(MlxError::Safetensors(format!(
+                    "Trellis '{prefix}.tq_isign' has empty shape"
+                )));
+            }
+            let (in_features, rot_in) = if i_ndim >= 2 {
+                let n_blocks = i_meta.shape[i_ndim - 2];
+                let block_words = i_meta.shape[i_ndim - 1];
+                let rot_in = block_words.checked_mul(32).ok_or_else(|| {
+                    MlxError::Safetensors(format!("Trellis '{prefix}.tq_isign' rot_in overflow"))
+                })?;
+                let in_features = n_blocks.checked_mul(rot_in).ok_or_else(|| {
+                    MlxError::Safetensors(format!(
+                        "Trellis '{prefix}.tq_isign' in_features overflow"
+                    ))
+                })?;
+                (in_features, rot_in)
             } else {
-                (i_elems * 32) as i32
+                let in_features = i_meta.shape[0].checked_mul(32).ok_or_else(|| {
+                    MlxError::Safetensors(format!(
+                        "Trellis '{prefix}.tq_isign' in_features overflow"
+                    ))
+                })?;
+                (in_features, trellis_rot_in_for(in_features))
             };
             let code = TrellisCode::from_repacked_cols(in_features, cols)?;
-            let rot_in = trellis_rot_in_for(in_features);
             return Ok(LinearWeightKind::Trellis {
                 code,
                 out_features,
@@ -716,6 +740,174 @@ impl SafetensorsLoader {
                 };
                 Ok(SwitchLinear::Oqh(sw))
             }
+            LinearWeightKind::Trellis { .. } => Err(MlxError::InvalidArg(format!(
+                "Trellis expert bank '{prefix}' must be loaded via load_trellis_experts / load_trellis_moe"
+            ))),
+        }
+    }
+
+    /// Loads a stacked 3D MoE expert projection (`[E, out, in]`) as an SSD/streaming
+    /// [`SwitchLinear::Offload`] bounded to `slot_capacity` resident physical GPU slots.
+    ///
+    /// Falls back to resident [`Self::load_switch_linear`] if `slot_capacity >= num_experts`
+    /// or if the carrier (`oQh v1`) does not use disk slab streaming.
+    pub fn load_offload_switch_linear(
+        &self,
+        prefix: &str,
+        slot_capacity: usize,
+    ) -> Result<SwitchLinear, MlxError> {
+        match self.inspect_linear(prefix)? {
+            LinearWeightKind::Dense { .. } => {
+                let w_key = format!("{prefix}.weight");
+                let w_loc = self.tensors.get(&w_key).ok_or_else(|| {
+                    MlxError::Safetensors(format!("missing weight tensor '{w_key}'"))
+                })?;
+                if w_loc.meta.shape.len() != 3 {
+                    return self.load_switch_linear(prefix);
+                }
+                let num_experts = w_loc.meta.shape[0] as usize;
+                if slot_capacity >= num_experts || num_experts == 0 {
+                    return self.load_switch_linear(prefix);
+                }
+                let out_dims = w_loc.meta.shape[1] as usize;
+                let in_dims = w_loc.meta.shape[2] as usize;
+                if !w_loc.meta.nbytes.is_multiple_of(num_experts) {
+                    return self.load_switch_linear(prefix);
+                }
+                let weight_file = File::open(&self.shards[w_loc.meta.shard_idx].path)?;
+                set_fd_nocache(&weight_file);
+                let offload = OffloadSwitchLinear::new(
+                    OffloadExpertSource::Safetensors {
+                        weight_file: Arc::new(weight_file),
+                        weight_offset: w_loc.byte_start as u64,
+                        weight_expert_bytes: w_loc.meta.nbytes / num_experts,
+                        weight_dtype: w_loc.meta.dtype,
+                        weight_expert_shape: w_loc.meta.shape[1..].to_vec(),
+                        scales_file: None,
+                        scales_offset: 0,
+                        scales_expert_bytes: 0,
+                        scales_dtype: Dtype::BFloat16,
+                        scales_expert_shape: Vec::new(),
+                        biases_file: None,
+                        biases_offset: 0,
+                        biases_expert_bytes: 0,
+                        biases_dtype: Dtype::BFloat16,
+                        biases_expert_shape: Vec::new(),
+                        num_experts,
+                        in_dims,
+                        out_dims,
+                        group_size: 64,
+                        bits: 16,
+                        mode: QuantMode::Affine,
+                    },
+                    slot_capacity,
+                )?;
+                Ok(SwitchLinear::Offload(offload))
+            }
+            LinearWeightKind::Quantized {
+                bits,
+                group_size,
+                mode,
+                has_biases,
+                has_global_scale,
+                ..
+            } => {
+                let w_key = format!("{prefix}.weight");
+                let s_key = format!("{prefix}.scales");
+                let w_loc = self.tensors.get(&w_key).ok_or_else(|| {
+                    MlxError::Safetensors(format!("missing weight tensor '{w_key}'"))
+                })?;
+                let s_loc = self.tensors.get(&s_key).ok_or_else(|| {
+                    MlxError::Safetensors(format!("missing scales tensor '{s_key}'"))
+                })?;
+                if w_loc.meta.shape.len() != 3 || s_loc.meta.shape.len() != 3 {
+                    return self.load_switch_linear(prefix);
+                }
+                let num_experts = w_loc.meta.shape[0] as usize;
+                if slot_capacity >= num_experts || num_experts == 0 {
+                    return self.load_switch_linear(prefix);
+                }
+                if mode == QuantMode::Nvfp4 && has_global_scale {
+                    let weight = self.load_tensor(&w_key)?;
+                    let scales = self.load_tensor(&s_key)?;
+                    let biases = if has_biases {
+                        Some(self.load_tensor(&format!("{prefix}.biases"))?)
+                    } else {
+                        None
+                    };
+                    let global_scale = Some(self.load_tensor(&format!("{prefix}.global_scale"))?);
+                    let offload = OffloadSwitchLinear::new(
+                        OffloadExpertSource::InMemoryQuantized {
+                            weight,
+                            scales,
+                            biases,
+                            global_scale,
+                            group_size,
+                            bits,
+                            mode,
+                        },
+                        slot_capacity,
+                    )?;
+                    return Ok(SwitchLinear::Offload(offload));
+                }
+                if !w_loc.meta.nbytes.is_multiple_of(num_experts)
+                    || !s_loc.meta.nbytes.is_multiple_of(num_experts)
+                {
+                    return self.load_switch_linear(prefix);
+                }
+                let out_dims = w_loc.meta.shape[1] as usize;
+                let in_dims = (s_loc.meta.shape[2] * group_size) as usize;
+                let weight_file = File::open(&self.shards[w_loc.meta.shard_idx].path)?;
+                set_fd_nocache(&weight_file);
+                let scales_file = File::open(&self.shards[s_loc.meta.shard_idx].path)?;
+                set_fd_nocache(&scales_file);
+                let (biases_file, biases_offset, biases_expert_bytes, biases_dtype, biases_expert_shape) =
+                    if has_biases {
+                        let b_key = format!("{prefix}.biases");
+                        let b_loc = self.tensors.get(&b_key).ok_or_else(|| {
+                            MlxError::Safetensors(format!("missing biases tensor '{b_key}'"))
+                        })?;
+                        let bf = File::open(&self.shards[b_loc.meta.shard_idx].path)?;
+                        set_fd_nocache(&bf);
+                        (
+                            Some(Arc::new(bf)),
+                            b_loc.byte_start as u64,
+                            b_loc.meta.nbytes / num_experts,
+                            b_loc.meta.dtype,
+                            b_loc.meta.shape[1..].to_vec(),
+                        )
+                    } else {
+                        (None, 0, 0, Dtype::BFloat16, Vec::new())
+                    };
+                let offload = OffloadSwitchLinear::new(
+                    OffloadExpertSource::Safetensors {
+                        weight_file: Arc::new(weight_file),
+                        weight_offset: w_loc.byte_start as u64,
+                        weight_expert_bytes: w_loc.meta.nbytes / num_experts,
+                        weight_dtype: w_loc.meta.dtype,
+                        weight_expert_shape: w_loc.meta.shape[1..].to_vec(),
+                        scales_file: Some(Arc::new(scales_file)),
+                        scales_offset: s_loc.byte_start as u64,
+                        scales_expert_bytes: s_loc.meta.nbytes / num_experts,
+                        scales_dtype: s_loc.meta.dtype,
+                        scales_expert_shape: s_loc.meta.shape[1..].to_vec(),
+                        biases_file,
+                        biases_offset,
+                        biases_expert_bytes,
+                        biases_dtype,
+                        biases_expert_shape,
+                        num_experts,
+                        in_dims,
+                        out_dims,
+                        group_size,
+                        bits,
+                        mode,
+                    },
+                    slot_capacity,
+                )?;
+                Ok(SwitchLinear::Offload(offload))
+            }
+            LinearWeightKind::OqhV1 { .. } => self.load_switch_linear(prefix),
             LinearWeightKind::Trellis { .. } => Err(MlxError::InvalidArg(format!(
                 "Trellis expert bank '{prefix}' must be loaded via load_trellis_experts / load_trellis_moe"
             ))),

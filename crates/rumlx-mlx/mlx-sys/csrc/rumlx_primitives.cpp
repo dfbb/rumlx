@@ -4505,8 +4505,7 @@ class RumlxMoeGgufPrimitive final : public RumlxMetalPrimitive {
     auto row_map = use_row_map_ ? ensure_row_contiguous(inputs[5], enc) : sorted_indices;
 
     const uint32_t tile_m = 16u;
-    const uint32_t max_tiles = (m_sorted + tile_m - 1u) / tile_m +
-                               std::min(num_experts_, m_sorted);
+    const uint32_t max_tiles = m_sorted;
 
     // Allocate temporary GPU tile descriptor and tile_count buffers.
     mlx::core::array tiles(
@@ -4943,15 +4942,23 @@ static void validate_nvfp4_attend_inputs(
     const mlx::core::array& ks,
     const mlx::core::array& vc,
     const mlx::core::array& vs,
+    const mlx::core::array& tidx,
+    const mlx::core::array& tcnt,
+    const mlx::core::array& anc,
     int visible,
     int gqa_ratio,
+    bool is_sparse,
+    bool has_counts,
+    bool has_ancestors,
     const char* ctx) {
   (void)nvfp4_gqa_tag(gqa_ratio, ctx);
+  (void)metal_float_dtype_tag(q.dtype());
   if (q.ndim() != 4 || kc.ndim() != 4 || ks.ndim() != 4 || vc.ndim() != 4 || vs.ndim() != 4) {
     throw std::invalid_argument(std::string(ctx) + " expects 4D q and NVFP4 KV tensors");
   }
   const int B = q.shape(0);
   const int Hq = q.shape(1);
+  const int S = q.shape(2);
   const int D = q.shape(3);
   const int Hkv = kc.shape(1);
   const int k_cap = kc.shape(2);
@@ -4959,9 +4966,9 @@ static void validate_nvfp4_attend_inputs(
     throw std::invalid_argument(
         std::string(ctx) + " Hq/Hkv mismatch for NVFP4 gqa_ratio=" + std::to_string(gqa_ratio));
   }
-  if (D < 64 || D > 256 || (D % 32) != 0) {
+  if (D != 64 && D != 128 && D != 256) {
     throw std::invalid_argument(
-        std::string(ctx) + " requires D in [64, 256] divisible by 32");
+        std::string(ctx) + " requires head_dim D in {64, 128, 256}");
   }
   if (kc.dtype() != mlx::core::uint8 || ks.dtype() != mlx::core::uint8 ||
       vc.dtype() != mlx::core::uint8 || vs.dtype() != mlx::core::uint8) {
@@ -4974,6 +4981,90 @@ static void validate_nvfp4_attend_inputs(
   }
   if (visible < 0 || visible > k_cap) {
     throw std::invalid_argument(std::string(ctx) + " visible out of [0, k_cap]");
+  }
+  if (is_sparse) {
+    if (tidx.dtype() != mlx::core::int32) {
+      throw std::invalid_argument(std::string(ctx) + " sparse token_indices must be int32");
+    }
+    int q_idx_len = 1;
+    if (tidx.ndim() == 3) {
+      if (tidx.shape(0) != B) {
+        throw std::invalid_argument(std::string(ctx) + " 3D token_indices batch dim mismatch");
+      }
+      q_idx_len = tidx.shape(1);
+    } else if (tidx.ndim() == 2) {
+      if (B == 0) {
+        if (tidx.shape(0) != 0) {
+          throw std::invalid_argument(std::string(ctx) + " 2D token_indices mismatch for B=0");
+        }
+        q_idx_len = 0;
+      } else {
+        if (tidx.shape(0) % B != 0) {
+          throw std::invalid_argument(
+              std::string(ctx) + " 2D token_indices shape(0) must be divisible by B");
+        }
+        q_idx_len = tidx.shape(0) / B;
+      }
+    } else {
+      throw std::invalid_argument(
+          std::string(ctx) + " sparse token_indices must be 2D [B*S, k_sel] or 3D [B, S, k_sel]");
+    }
+    if (S > 0 && q_idx_len != 1 && q_idx_len != S) {
+      throw std::invalid_argument(
+          std::string(ctx) + " sparse token_indices query len must be 1 or S");
+    }
+    if (has_counts) {
+      if (tcnt.dtype() != mlx::core::int32) {
+        throw std::invalid_argument(std::string(ctx) + " sparse token_counts must be int32");
+      }
+      const size_t min_cnt = static_cast<size_t>(B) * static_cast<size_t>(q_idx_len);
+      if (tcnt.size() < min_cnt) {
+        throw std::invalid_argument(
+            std::string(ctx) + " sparse token_counts has fewer elements than B * q_idx_len");
+      }
+    }
+  }
+  if (has_ancestors) {
+    if (anc.dtype() != mlx::core::uint32) {
+      throw std::invalid_argument(std::string(ctx) + " ancestors_mask must be uint32");
+    }
+    if (anc.size() < static_cast<size_t>(S)) {
+      throw std::invalid_argument(std::string(ctx) + " ancestors_mask size < S");
+    }
+  }
+}
+
+static void validate_nvfp4_commit_inputs(
+    const mlx::core::array& kc,
+    const mlx::core::array& ks,
+    const mlx::core::array& vc,
+    const mlx::core::array& vs,
+    const mlx::core::array& acc,
+    int base_offset,
+    int gqa_ratio,
+    const char* ctx) {
+  (void)nvfp4_gqa_tag(gqa_ratio, ctx);
+  if (kc.ndim() != 4 || ks.ndim() != 4 || vc.ndim() != 4 || vs.ndim() != 4) {
+    throw std::invalid_argument(std::string(ctx) + " expects 4D NVFP4 KV tensors");
+  }
+  if (kc.dtype() != mlx::core::uint8 || ks.dtype() != mlx::core::uint8 ||
+      vc.dtype() != mlx::core::uint8 || vs.dtype() != mlx::core::uint8) {
+    throw std::invalid_argument(std::string(ctx) + " NVFP4 codes and scales must be uint8");
+  }
+  if (vc.shape() != kc.shape() || vs.shape() != ks.shape() ||
+      ks.shape(0) != kc.shape(0) || ks.shape(1) != kc.shape(1) || ks.shape(2) != kc.shape(2) ||
+      kc.shape(3) != ks.shape(3) * 8) {
+    throw std::invalid_argument(std::string(ctx) + " NVFP4 KV shape mismatch");
+  }
+  if (acc.dtype() != mlx::core::int32) {
+    throw std::invalid_argument(std::string(ctx) + " accepted_rows must be int32");
+  }
+  const int t_cap = kc.shape(2);
+  const int64_t n_acc = static_cast<int64_t>(acc.size());
+  if (base_offset < 0 || base_offset > t_cap ||
+      static_cast<int64_t>(base_offset) + n_acc > static_cast<int64_t>(t_cap)) {
+    throw std::invalid_argument(
+        std::string(ctx) + " base_offset + n_accepted exceeds T_cap");
   }
 }
 
@@ -5018,7 +5109,9 @@ class RumlxNvfp4KvAttendPrimitive final : public RumlxMetalPrimitive {
       std::vector<mlx::core::array>& outputs) override {
     validate_nvfp4_attend_inputs(
         inputs[0], inputs[1], inputs[2], inputs[3], inputs[4],
-        visible_, gqa_ratio_, "[RumlxNvfp4KvAttend]");
+        inputs[5], inputs[6], inputs[7],
+        visible_, gqa_ratio_, is_sparse_, has_counts_, has_ancestors_,
+        "[RumlxNvfp4KvAttend]");
     auto& enc = command_encoder();
     mlx::core::array q = ensure_row_contiguous(inputs[0], enc);
     mlx::core::array kc = ensure_row_contiguous(inputs[1], enc);
@@ -5042,7 +5135,9 @@ class RumlxNvfp4KvAttendPrimitive final : public RumlxMetalPrimitive {
     }
 
     const int k_sel = is_sparse_ ? tidx.shape(tidx.ndim() - 1) : 0;
-    const int q_idx_len = (is_sparse_ && tidx.ndim() >= 3) ? tidx.shape(1) : 1;
+    const int q_idx_len = !is_sparse_
+        ? 1
+        : ((tidx.ndim() >= 3) ? tidx.shape(1) : (tidx.shape(0) / B));
     const int work_len = is_sparse_ ? k_sel : visible_;
     const int blocks = (work_len <= 128) ? 1 : std::min(32, (work_len + 63) / 64);
 
@@ -5162,6 +5257,9 @@ class RumlxNvfp4KvCommitPrimitive final : public RumlxMetalPrimitive {
   void eval_gpu(
       const std::vector<mlx::core::array>& inputs,
       std::vector<mlx::core::array>& outputs) override {
+    validate_nvfp4_commit_inputs(
+        inputs[0], inputs[1], inputs[2], inputs[3], inputs[4],
+        base_offset_, gqa_ratio_, "[RumlxNvfp4KvCommit]");
     const char* gqa_tag = nvfp4_gqa_tag(gqa_ratio_, "[RumlxNvfp4KvCommit]");
     auto& enc = command_encoder();
     mlx::core::array kc = ensure_row_contiguous(inputs[0], enc);
@@ -5995,7 +6093,9 @@ extern "C" int rumlx_prim_nvfp4_kv_attend(
     const auto& atcnt = mlx_array_get_(token_counts);
     const auto& aanc = mlx_array_get_(ancestors_mask);
     rumlx::validate_nvfp4_attend_inputs(
-        aq, akc, aks, avc, avs, visible, gqa_ratio, "[rumlx_prim_nvfp4_kv_attend]");
+        aq, akc, aks, avc, avs, atidx, atcnt, aanc,
+        visible, gqa_ratio, is_sparse, has_counts, has_ancestors,
+        "[rumlx_prim_nvfp4_kv_attend]");
     auto stream = mlx_stream_get_(s);
     auto prim = std::make_shared<rumlx::RumlxNvfp4KvAttendPrimitive>(
         stream, visible, gqa_ratio, scale, causal, is_sparse, has_counts, has_ancestors);
@@ -6037,13 +6137,8 @@ extern "C" int rumlx_prim_nvfp4_kv_commit(
     const auto& avc = mlx_array_get_(v_codes);
     const auto& avs = mlx_array_get_(v_scales);
     const auto& aacc = mlx_array_get_(accepted_rows);
-    (void)rumlx::nvfp4_gqa_tag(gqa_ratio, "[rumlx_prim_nvfp4_kv_commit]");
-    if (akc.ndim() != 4 || aks.ndim() != 4 || avc.ndim() != 4 || avs.ndim() != 4) {
-      throw std::invalid_argument("[rumlx_prim_nvfp4_kv_commit] expects 4D NVFP4 KV tensors");
-    }
-    if (base_offset < 0 || base_offset > akc.shape(2)) {
-      throw std::invalid_argument("[rumlx_prim_nvfp4_kv_commit] base_offset out of bounds");
-    }
+    rumlx::validate_nvfp4_commit_inputs(
+        akc, aks, avc, avs, aacc, base_offset, gqa_ratio, "[rumlx_prim_nvfp4_kv_commit]");
     auto stream = mlx_stream_get_(s);
     auto prim = std::make_shared<rumlx::RumlxNvfp4KvCommitPrimitive>(
         stream, base_offset, gqa_ratio);
@@ -6256,6 +6351,24 @@ inline float trellis_centre_host(int code_id) {
 inline int trellis_rot_in_host(int k) {
   const int lsb = k & -k;
   return std::min(lsb, 4096);
+}
+
+inline int trellis_words_per_tile_host(int code_id) {
+  switch (code_id) {
+    case 0: return 16;
+    case 1: return 20;
+    case 2: return 24;
+    case 3: return 28;
+    case 4: return 32;
+    case 5: return 40;
+    case 6: return 48;
+    default:
+      throw std::invalid_argument("[RumlxTrellis] invalid FITQ code_id");
+  }
+}
+
+inline bool trellis_valid_rot_in_host(int rot, int k) {
+  return rot >= 128 && rot <= 4096 && (rot & (rot - 1)) == 0 && k > 0 && (k % rot) == 0;
 }
 
 inline int trellis_dense_gemm_splits(int k, int tiles) {
@@ -7875,6 +7988,14 @@ extern "C" int rumlx_prim_oqh_qmv(
     }
     const int k = rumlx::oqh_in_width(aw, bits);
     const int n = aw.shape(0);
+    if (k <= 0 || (k % 16) != 0 || n <= 0) {
+      throw std::invalid_argument(
+          "[rumlx_prim_oqh_qmv] requires k > 0 (divisible by 16) and n > 0");
+    }
+    if (has_pair && (n % 4) != 0) {
+      throw std::invalid_argument(
+          "[rumlx_prim_oqh_qmv] paired mode requires n divisible by 4");
+    }
     if (ax.ndim() < 1 || ax.shape(-1) != k || ar.shape(0) != n) {
       throw std::invalid_argument("[rumlx_prim_oqh_qmv] dimension mismatch");
     }
@@ -7935,6 +8056,14 @@ extern "C" int rumlx_prim_oqh_gather_qmv(
     }
     const int k = rumlx::oqh_in_width(aw, bits);
     const int n = aw.shape(1);
+    if (k <= 0 || (k % 16) != 0 || n <= 0) {
+      throw std::invalid_argument(
+          "[rumlx_prim_oqh_gather_qmv] requires k > 0 (divisible by 16) and n > 0");
+    }
+    if (has_pair && (n % 4) != 0) {
+      throw std::invalid_argument(
+          "[rumlx_prim_oqh_gather_qmv] paired mode requires n divisible by 4");
+    }
     if (ax.ndim() < 1 || ax.shape(-1) != k) {
       throw std::invalid_argument("[rumlx_prim_oqh_gather_qmv] x dimension mismatch");
     }
@@ -8343,6 +8472,20 @@ extern "C" int rumlx_prim_trellis_moe_decode_gu(
     if (!rumlx::trellis_valid_code(code_id) || !rumlx::trellis_valid_code(shared_code_id)) {
       throw std::invalid_argument("[rumlx_prim_trellis_moe_decode_gu] invalid code_id");
     }
+    if (hidden <= 0 || (hidden % 128) != 0 || inter <= 0 || (inter % 128) != 0) {
+      throw std::invalid_argument(
+          "[rumlx_prim_trellis_moe_decode_gu] hidden and inter must be > 0 and divisible by 128");
+    }
+    if (num_experts <= 0 || num_experts >= 1024 || top_k <= 0) {
+      throw std::invalid_argument(
+          "[rumlx_prim_trellis_moe_decode_gu] requires 0 < num_experts < 1024 and top_k > 0");
+    }
+    const int rot_gu = rumlx::trellis_rot_in_host(hidden);
+    const int kr = (hidden % 512 != 0) ? hidden : std::min(1024, rot_gu);
+    if (kr <= 0 || kr > 4096 || (hidden % kr) != 0) {
+      throw std::invalid_argument(
+          "[rumlx_prim_trellis_moe_decode_gu] invalid hidden kr (must be <= 4096 and divide hidden)");
+    }
     const auto& aw = mlx_array_get_(w_view1);
     const auto& ars = mlx_array_get_(rs);
     const auto& aos = mlx_array_get_(os);
@@ -8351,9 +8494,34 @@ extern "C" int rumlx_prim_trellis_moe_decode_gu(
     const auto& ax = mlx_array_get_(x);
     const auto& ainds = mlx_array_get_(inds);
     const auto& agw = mlx_array_get_(gw);
+    if (aw.dtype() != mlx::core::uint32 || ars.dtype() != mlx::core::float32 ||
+        aos.dtype() != mlx::core::uint32 || aisg.dtype() != mlx::core::uint32 ||
+        ax.dtype() != mlx::core::bfloat16 || ainds.dtype() != mlx::core::uint32 ||
+        agw.dtype() != mlx::core::bfloat16 ||
+        (has_shared && awsh.dtype() != mlx::core::uint32)) {
+      throw std::invalid_argument("[rumlx_prim_trellis_moe_decode_gu] input dtype mismatch");
+    }
+    if (ax.size() % static_cast<size_t>(hidden) != 0u) {
+      throw std::invalid_argument("[rumlx_prim_trellis_moe_decode_gu] x size not divisible by hidden");
+    }
     const int m = static_cast<int>(ax.size() / static_cast<size_t>(hidden));
-    const int rot_gu = rumlx::trellis_rot_in_host(hidden);
-    const int kr = (hidden % 512 != 0) ? hidden : std::min(1024, rot_gu);
+    const size_t ne_total = static_cast<size_t>(num_experts + (has_shared ? 1 : 0));
+    const size_t w_one_elems = static_cast<size_t>(2 * inter) *
+        (static_cast<size_t>(hidden) * static_cast<size_t>(rumlx::trellis_words_per_tile_host(code_id)) / 256u);
+    if (aw.size() < w_one_elems ||
+        ars.size() < ne_total * static_cast<size_t>(2 * inter) ||
+        aos.size() < ne_total * static_cast<size_t>(2 * inter / 32) ||
+        aisg.size() < static_cast<size_t>(hidden / 32) ||
+        ainds.size() < static_cast<size_t>(m) * static_cast<size_t>(top_k)) {
+      throw std::invalid_argument("[rumlx_prim_trellis_moe_decode_gu] input buffer too small");
+    }
+    if (has_shared) {
+      const size_t wsh_elems = static_cast<size_t>(2 * inter) *
+          (static_cast<size_t>(hidden) * static_cast<size_t>(rumlx::trellis_words_per_tile_host(shared_code_id)) / 256u);
+      if (awsh.size() < wsh_elems || agw.size() < static_cast<size_t>(hidden)) {
+        throw std::invalid_argument("[rumlx_prim_trellis_moe_decode_gu] shared buffer too small");
+      }
+    }
     const int nsplit = hidden / kr;
     const int nsel = top_k + (has_shared ? 1 : 0);
     const int total = m * nsel * nsplit * (2 * inter) + (has_shared ? m : 0);
@@ -8408,6 +8576,23 @@ extern "C" int rumlx_prim_trellis_moe_decode_dn(
     if (!rumlx::trellis_valid_code(code_id) || !rumlx::trellis_valid_code(shared_code_id)) {
       throw std::invalid_argument("[rumlx_prim_trellis_moe_decode_dn] invalid code_id");
     }
+    if (hidden <= 0 || (hidden % 128) != 0 || inter <= 0 || (inter % 128) != 0) {
+      throw std::invalid_argument(
+          "[rumlx_prim_trellis_moe_decode_dn] hidden and inter must be > 0 and divisible by 128");
+    }
+    if (num_experts <= 0 || num_experts >= 1024 || top_k <= 0) {
+      throw std::invalid_argument(
+          "[rumlx_prim_trellis_moe_decode_dn] requires 0 < num_experts < 1024 and top_k > 0");
+    }
+    const int rot_gu = rumlx::trellis_rot_in_host(hidden);
+    const int kr_gu = (hidden % 512 != 0) ? hidden : std::min(1024, rot_gu);
+    const int rot_dn = rumlx::trellis_rot_in_host(inter);
+    const int kr_dn = (inter % 512 != 0) ? inter : std::min(2048, rot_dn);
+    if (kr_gu <= 0 || kr_gu > 4096 || (hidden % kr_gu) != 0 ||
+        kr_dn <= 0 || kr_dn > 4096 || (inter % kr_dn) != 0) {
+      throw std::invalid_argument(
+          "[rumlx_prim_trellis_moe_decode_dn] invalid kr_gu/kr_dn (must be <= 4096)");
+    }
     const auto& aw = mlx_array_get_(w_view1);
     const auto& ars = mlx_array_get_(rs);
     const auto& aos = mlx_array_get_(os);
@@ -8418,9 +8603,18 @@ extern "C" int rumlx_prim_trellis_moe_decode_dn(
     const auto& ascores = mlx_array_get_(scores);
     const auto& ares = mlx_array_get_(residual);
 
+    if (aw.dtype() != mlx::core::uint32 || ars.dtype() != mlx::core::float32 ||
+        aos.dtype() != mlx::core::uint32 || aisx.dtype() != mlx::core::uint32 ||
+        aparts.dtype() != mlx::core::float32 || ainds.dtype() != mlx::core::uint32 ||
+        ascores.dtype() != mlx::core::bfloat16 ||
+        (has_shared && awsh.dtype() != mlx::core::uint32)) {
+      throw std::invalid_argument("[rumlx_prim_trellis_moe_decode_dn] input dtype mismatch");
+    }
+    if (ainds.size() % static_cast<size_t>(top_k) != 0u) {
+      throw std::invalid_argument("[rumlx_prim_trellis_moe_decode_dn] inds size not divisible by top_k");
+    }
     const int m = static_cast<int>(ainds.size() / static_cast<size_t>(top_k));
-    const int rot_dn = rumlx::trellis_rot_in_host(inter);
-    const int kr_dn = (inter % 512 != 0) ? inter : std::min(2048, rot_dn);
+    const int nspg = hidden / kr_gu;
     const int nsplit = inter / kr_dn;
     const int nsel = top_k + (has_shared ? 1 : 0);
 
@@ -8432,6 +8626,33 @@ extern "C" int rumlx_prim_trellis_moe_decode_dn(
     } else {
       out_shape = mlx::core::Shape{m, nsel * nsplit, hidden};
       dt = (nsplit == 1) ? mlx::core::bfloat16 : mlx::core::float32;
+    }
+
+    const size_t ne_total = static_cast<size_t>(num_experts + (has_shared ? 1 : 0));
+    const size_t w_one_elems = static_cast<size_t>(hidden) *
+        (static_cast<size_t>(inter) * static_cast<size_t>(rumlx::trellis_words_per_tile_host(code_id)) / 256u);
+    const size_t min_parts = static_cast<size_t>(m) * static_cast<size_t>(nsel) *
+        static_cast<size_t>(nspg) * static_cast<size_t>(2 * inter) +
+        (has_shared ? static_cast<size_t>(m) : 0u);
+    if (aw.size() < w_one_elems ||
+        ars.size() < ne_total * static_cast<size_t>(hidden) ||
+        aos.size() < ne_total * static_cast<size_t>(hidden / 32) ||
+        aisx.size() < ne_total * static_cast<size_t>(inter / 32) ||
+        aparts.size() < min_parts ||
+        ascores.size() < static_cast<size_t>(m) * static_cast<size_t>(top_k)) {
+      throw std::invalid_argument("[rumlx_prim_trellis_moe_decode_dn] input buffer too small");
+    }
+    if (has_shared) {
+      const size_t wsh_elems = static_cast<size_t>(hidden) *
+          (static_cast<size_t>(inter) * static_cast<size_t>(rumlx::trellis_words_per_tile_host(shared_code_id)) / 256u);
+      if (awsh.size() < wsh_elems) {
+        throw std::invalid_argument("[rumlx_prim_trellis_moe_decode_dn] shared wsh buffer too small");
+      }
+    }
+    if (has_residual) {
+      if (ares.dtype() != dt || ares.size() < static_cast<size_t>(m) * static_cast<size_t>(hidden)) {
+        throw std::invalid_argument("[rumlx_prim_trellis_moe_decode_dn] residual dtype/size mismatch");
+      }
     }
 
     auto stream = mlx_stream_get_(s);
@@ -8468,10 +8689,22 @@ extern "C" int rumlx_prim_trellis_moe_plan(
     if (!out_tiles || !out_inv) {
       throw std::invalid_argument("[rumlx_prim_trellis_moe_plan] null output handle");
     }
+    if (num_experts <= 0 || num_experts >= 1024) {
+      throw std::invalid_argument("[rumlx_prim_trellis_moe_plan] requires 0 < num_experts < 1024");
+    }
+    if (bm != 16 && bm != 32) {
+      throw std::invalid_argument("[rumlx_prim_trellis_moe_plan] bm must be 16 or 32");
+    }
+    if (p_rows < 0 || tmax < 0 || (p_rows > 0 && tmax <= 0)) {
+      throw std::invalid_argument("[rumlx_prim_trellis_moe_plan] invalid p_rows or tmax");
+    }
     const auto& aord = mlx_array_get_(order);
     const auto& aflat = mlx_array_get_(flat);
     if (aord.dtype() != mlx::core::uint32 || aflat.dtype() != mlx::core::uint32) {
       throw std::invalid_argument("[rumlx_prim_trellis_moe_plan] expects UInt32 order and flat");
+    }
+    if (aord.size() < static_cast<size_t>(p_rows) || aflat.size() < static_cast<size_t>(p_rows)) {
+      throw std::invalid_argument("[rumlx_prim_trellis_moe_plan] order/flat buffer too small");
     }
     auto stream = mlx_stream_get_(s);
     auto prim = std::make_shared<rumlx::RumlxTrellisMoePlanPrimitive>(
@@ -8513,10 +8746,32 @@ extern "C" int rumlx_prim_trellis_moe_act_rotate(
     if (!out_hr || !out_hs) {
       throw std::invalid_argument("[rumlx_prim_trellis_moe_act_rotate] null output handle");
     }
+    if (p_rows < 0 || inter <= 0 || (inter % 128) != 0) {
+      throw std::invalid_argument(
+          "[rumlx_prim_trellis_moe_act_rotate] invalid p_rows or inter (must be > 0, % 128 == 0)");
+    }
+    if (!rumlx::trellis_valid_rot_in_host(rot_dn, inter)) {
+      throw std::invalid_argument("[rumlx_prim_trellis_moe_act_rotate] invalid rot_dn");
+    }
+    if (num_experts <= 0 || num_experts >= 1024) {
+      throw std::invalid_argument(
+          "[rumlx_prim_trellis_moe_act_rotate] requires 0 < num_experts < 1024");
+    }
     const auto& agu = mlx_array_get_(gu);
     const auto& aord = mlx_array_get_(order);
     const auto& aflat = mlx_array_get_(flat);
     const auto& aisx = mlx_array_get_(isx);
+    if (agu.dtype() != mlx::core::bfloat16 || aord.dtype() != mlx::core::uint32 ||
+        aflat.dtype() != mlx::core::uint32 || aisx.dtype() != mlx::core::uint32) {
+      throw std::invalid_argument("[rumlx_prim_trellis_moe_act_rotate] input dtype mismatch");
+    }
+    const size_t ne_total = static_cast<size_t>(num_experts + (has_shared ? 1 : 0));
+    if (agu.size() < static_cast<size_t>(p_rows) * static_cast<size_t>(2 * inter) ||
+        aord.size() < static_cast<size_t>(p_rows) ||
+        aflat.size() < static_cast<size_t>(p_rows) ||
+        aisx.size() < ne_total * static_cast<size_t>(inter / 32)) {
+      throw std::invalid_argument("[rumlx_prim_trellis_moe_act_rotate] input buffer too small");
+    }
     const int xg = std::min(rot_dn, 512);
     auto stream = mlx_stream_get_(s);
     auto prim = std::make_shared<rumlx::RumlxTrellisMoeActRotatePrimitive>(
@@ -8572,6 +8827,76 @@ extern "C" int rumlx_prim_trellis_moe_gemm(
     if (!rumlx::trellis_valid_code(code_id) || !rumlx::trellis_valid_code(shared_code_id)) {
       throw std::invalid_argument("[rumlx_prim_trellis_moe_gemm] invalid code_id");
     }
+    if (n_out <= 0 || (n_out % 128) != 0 || k_in <= 0 || (k_in % 128) != 0) {
+      throw std::invalid_argument(
+          "[rumlx_prim_trellis_moe_gemm] n_out and k_in must be > 0 and divisible by 128");
+    }
+    if (!rumlx::trellis_valid_rot_in_host(rot_in, k_in)) {
+      throw std::invalid_argument("[rumlx_prim_trellis_moe_gemm] invalid rot_in");
+    }
+    if (num_experts <= 0 || num_experts >= 1024 || topk1 <= 0 || p_rows < 0) {
+      throw std::invalid_argument(
+          "[rumlx_prim_trellis_moe_gemm] requires 0 < num_experts < 1024, topk1 > 0, p_rows >= 0");
+    }
+    if (bm != 16 && !(use_nax && bm == 32)) {
+      throw std::invalid_argument(
+          "[rumlx_prim_trellis_moe_gemm] bm must be 16 (or 32 for NAX)");
+    }
+    if ((p_rows % topk1) != 0) {
+      throw std::invalid_argument(
+          "[rumlx_prim_trellis_moe_gemm] p_rows must be divisible by topk1");
+    }
+    const auto& aw = mlx_array_get_(w_view1);
+    const auto& awsh = mlx_array_get_(wsh);
+    const auto& ax = mlx_array_get_(x);
+    const auto& axsum = mlx_array_get_(xsum);
+    const auto& ars = mlx_array_get_(rs);
+    const auto& arssh = mlx_array_get_(rssh);
+    const auto& aos = mlx_array_get_(os);
+    const auto& aossh = mlx_array_get_(ossh);
+    const auto& atiles = mlx_array_get_(tiles);
+    const auto& aord = mlx_array_get_(order);
+    const auto& ascores = mlx_array_get_(scores);
+    const auto& asgl = mlx_array_get_(sgl);
+    if (aw.dtype() != mlx::core::uint32 || ax.dtype() != mlx::core::float16 ||
+        axsum.dtype() != mlx::core::float32 || ars.dtype() != mlx::core::float32 ||
+        aos.dtype() != mlx::core::uint32 || atiles.dtype() != mlx::core::uint32 ||
+        aord.dtype() != mlx::core::uint32 || ascores.dtype() != mlx::core::bfloat16 ||
+        asgl.dtype() != mlx::core::float32 ||
+        (has_shared && (awsh.dtype() != mlx::core::uint32 ||
+                        arssh.dtype() != mlx::core::float32 ||
+                        aossh.dtype() != mlx::core::uint32))) {
+      throw std::invalid_argument("[rumlx_prim_trellis_moe_gemm] input dtype mismatch");
+    }
+    const size_t w_one_elems = static_cast<size_t>(n_out) *
+        (static_cast<size_t>(k_in) * static_cast<size_t>(rumlx::trellis_words_per_tile_host(code_id)) / 256u);
+    const int m_rows = p_rows / topk1;
+    const size_t x_rows = static_cast<size_t>(is_down ? p_rows : m_rows);
+    const int xg = std::min(rot_in, 512);
+    if (aw.size() < w_one_elems ||
+        ars.size() < static_cast<size_t>(num_experts) * static_cast<size_t>(n_out) ||
+        aos.size() < static_cast<size_t>(num_experts) * static_cast<size_t>(n_out / 32) ||
+        ax.size() < x_rows * static_cast<size_t>(k_in) ||
+        axsum.size() < x_rows * static_cast<size_t>(k_in / xg) ||
+        (atiles.size() % 4u) != 0u ||
+        aord.size() < static_cast<size_t>(p_rows)) {
+      throw std::invalid_argument("[rumlx_prim_trellis_moe_gemm] input buffer too small");
+    }
+    if (has_shared) {
+      const size_t wsh_elems = static_cast<size_t>(n_out) *
+          (static_cast<size_t>(k_in) * static_cast<size_t>(rumlx::trellis_words_per_tile_host(shared_code_id)) / 256u);
+      if (awsh.size() < wsh_elems || arssh.size() < static_cast<size_t>(n_out) ||
+          aossh.size() < static_cast<size_t>(n_out / 32) ||
+          (is_down && asgl.size() < static_cast<size_t>(m_rows))) {
+        throw std::invalid_argument("[rumlx_prim_trellis_moe_gemm] shared buffer too small");
+      }
+    }
+    if (is_down) {
+      const int top_k = topk1 - (has_shared ? 1 : 0);
+      if (top_k < 0 || ascores.size() < static_cast<size_t>(m_rows) * static_cast<size_t>(top_k)) {
+        throw std::invalid_argument("[rumlx_prim_trellis_moe_gemm] scores buffer too small");
+      }
+    }
     auto stream = mlx_stream_get_(s);
     auto prim = std::make_shared<rumlx::RumlxTrellisMoeGemmPrimitive>(
         stream, code_id, shared_code_id, n_out, k_in, rot_in, num_experts,
@@ -8580,20 +8905,7 @@ extern "C" int rumlx_prim_trellis_moe_gemm(
         {mlx::core::Shape{p_rows, n_out}},
         {mlx::core::bfloat16},
         prim,
-        {
-            mlx_array_get_(w_view1),
-            mlx_array_get_(wsh),
-            mlx_array_get_(x),
-            mlx_array_get_(xsum),
-            mlx_array_get_(rs),
-            mlx_array_get_(rssh),
-            mlx_array_get_(os),
-            mlx_array_get_(ossh),
-            mlx_array_get_(tiles),
-            mlx_array_get_(order),
-            mlx_array_get_(scores),
-            mlx_array_get_(sgl),
-        });
+        {aw, awsh, ax, axsum, ars, arssh, aos, aossh, atiles, aord, ascores, asgl});
     mlx_array_set_(*res, std::move(outputs[0]));
     return 0;
   } catch (const std::exception& e) {
@@ -8620,7 +8932,25 @@ extern "C" int rumlx_prim_trellis_moe_combine(
     if (!res) {
       throw std::invalid_argument("[rumlx_prim_trellis_moe_combine] null output handle");
     }
+    if (m_rows < 0 || hidden <= 0 || (hidden % 128) != 0 || topk1 <= 0) {
+      throw std::invalid_argument(
+          "[rumlx_prim_trellis_moe_combine] invalid m_rows, hidden (% 128 == 0), or topk1");
+    }
     auto dt = rumlx::gguf_embed_out_dtype(out_dtype, "[rumlx_prim_trellis_moe_combine]");
+    const auto& ares = mlx_array_get_(residual);
+    const auto& acontrib = mlx_array_get_(contrib);
+    const auto& ainv = mlx_array_get_(inv);
+    if (acontrib.dtype() != mlx::core::bfloat16 || ainv.dtype() != mlx::core::uint32) {
+      throw std::invalid_argument("[rumlx_prim_trellis_moe_combine] contrib/inv dtype mismatch");
+    }
+    if (acontrib.size() < static_cast<size_t>(m_rows) * static_cast<size_t>(topk1) * static_cast<size_t>(hidden) ||
+        ainv.size() < static_cast<size_t>(m_rows) * static_cast<size_t>(topk1)) {
+      throw std::invalid_argument("[rumlx_prim_trellis_moe_combine] contrib/inv buffer too small");
+    }
+    if (has_residual &&
+        (ares.dtype() != dt || ares.size() < static_cast<size_t>(m_rows) * static_cast<size_t>(hidden))) {
+      throw std::invalid_argument("[rumlx_prim_trellis_moe_combine] residual dtype/size mismatch");
+    }
     auto stream = mlx_stream_get_(s);
     auto prim = std::make_shared<rumlx::RumlxTrellisMoeCombinePrimitive>(
         stream, m_rows, hidden, topk1, has_residual, out_dtype);
@@ -8628,7 +8958,7 @@ extern "C" int rumlx_prim_trellis_moe_combine(
         {mlx::core::Shape{m_rows, hidden}},
         {dt},
         prim,
-        {mlx_array_get_(residual), mlx_array_get_(contrib), mlx_array_get_(inv)});
+        {ares, acontrib, ainv});
     mlx_array_set_(*res, std::move(outputs[0]));
     return 0;
   } catch (const std::exception& e) {

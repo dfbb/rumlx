@@ -540,6 +540,9 @@ pub struct GgufExperts {
     pub in_features: usize,
     pub out_features: usize,
     pub one_expert_views: GgufOneExpertViews,
+    /// Optional per-expert `F32` `[num_experts]` scale from companion `<stem>.scale`
+    /// for non-`NVFP4` 3D MoE tensors (`NVFP4` folds `<stem>.scale` directly into `meta`).
+    pub expert_scales: Option<MlxArray>,
 }
 
 impl GgufExperts {
@@ -872,6 +875,60 @@ impl GgufArchive {
         })
     }
 
+    /// Reads an optional companion `<stem>.scale` (`F32`) tensor for `<stem>.weight`.
+    /// Validates `expected_count` (`1` for 2D projections, `E` for 3D `[K, N, E]` MoE stacks).
+    /// Returns `Ok(None)` if `<stem>.scale` is absent.
+    pub fn read_companion_scales(
+        &self,
+        weight_name: &str,
+        expected_count: usize,
+    ) -> Result<Option<Vec<f32>>, MlxError> {
+        let Some(stem) = weight_name.strip_suffix(".weight") else {
+            return Ok(None);
+        };
+        let scale_name = format!("{stem}.scale");
+        let Some(scale_info) = self.index.tensor(&scale_name) else {
+            return Ok(None);
+        };
+        if scale_info.ggml_type != GgmlType::F32 {
+            return Err(MlxError::InvalidArg(format!(
+                "GGUF companion scale `{scale_name}` must be F32, got {}",
+                scale_info.ggml_type.name()
+            )));
+        }
+        let elems: u64 = scale_info
+            .dims
+            .iter()
+            .try_fold(1u64, |acc, &d| acc.checked_mul(d))
+            .ok_or_else(|| {
+                MlxError::InvalidArg(format!("companion scale `{scale_name}` dims overflow"))
+            })?;
+        if elems != expected_count as u64 {
+            return Err(MlxError::ShapeMismatch(format!(
+                "GGUF companion scale `{scale_name}` has {elems} elements, expected {expected_count} for `{weight_name}`"
+            )));
+        }
+        let byte_len = expected_count
+            .checked_mul(4)
+            .ok_or_else(|| MlxError::InvalidArg("companion scale byte_len overflow".into()))?;
+        if scale_info.byte_len != byte_len as u64 {
+            return Err(MlxError::ShapeMismatch(format!(
+                "GGUF companion scale `{scale_name}` byte_len {} != expected {byte_len}",
+                scale_info.byte_len
+            )));
+        }
+        let mut buf = vec![0u8; byte_len];
+        let file = &self.shard_files[scale_info.shard_index];
+        file.read_exact_at(&mut buf, scale_info.file_offset)?;
+        let scales = buf
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_le_bytes(*c))
+            .collect();
+        Ok(Some(scales))
+    }
+
     /// Constructs a `tokenizers::Tokenizer` entirely in memory from the GGUF
     /// `tokenizer.ggml.*` KV arrays, supporting `qwen35`, `qwen4`, `inkling2`,
     /// and `flint` BPE profiles (matching `3rd/omlx/omlx/gguf.py`).
@@ -941,6 +998,12 @@ impl GgufArchive {
             )));
         }
         let fmt = GgufQuantFormat::from_ggml_type(info.ggml_type, k)?;
+        let companion_scales = self.read_companion_scales(name, 1)?;
+        let nvfp4_scales = if info.ggml_type == GgmlType::NVFP4 {
+            companion_scales.as_deref().map(|s| (s, n))
+        } else {
+            None
+        };
         let file = &self.shard_files[info.shard_index];
         let (p0, p1, meta, stats) = repack_file_rows_to_mdgg(
             file,
@@ -950,6 +1013,7 @@ impl GgufArchive {
             k,
             n,
             self.max_staging_bytes,
+            nvfp4_scales,
         )?;
         Ok((
             GgufLinear {
@@ -989,6 +1053,12 @@ impl GgufArchive {
         }
         order.validate(n)?;
         let fmt = GgufQuantFormat::from_ggml_type(info.ggml_type, k)?;
+        let companion_scales = self.read_companion_scales(name, 1)?;
+        let nvfp4_scales = if info.ggml_type == GgmlType::NVFP4 {
+            companion_scales.as_deref().map(|s| (s, n))
+        } else {
+            None
+        };
         let file = &self.shard_files[info.shard_index];
         let (p0, p1, meta, _stats) = repack_file_rows_to_mdgg_permuted(
             file,
@@ -999,6 +1069,7 @@ impl GgufArchive {
             n,
             self.max_staging_bytes,
             order,
+            nvfp4_scales,
         )?;
         Ok(GgufLinear {
             plane0: p0,
@@ -1055,6 +1126,13 @@ impl GgufArchive {
             GgufQuantFormat::from_ggml_type(info.ggml_type, k)?
         };
 
+        let companion_scales = self.read_companion_scales(name, e)?;
+        let nvfp4_scales = if info.ggml_type == GgmlType::NVFP4 {
+            companion_scales.as_deref().map(|s| (s, n))
+        } else {
+            None
+        };
+
         let (p0_flat, p1_flat, meta_flat, stats) = repack_file_rows_to_mdgg(
             file,
             info.file_offset,
@@ -1063,6 +1141,7 @@ impl GgufArchive {
             k,
             total_rows,
             self.max_staging_bytes,
+            nvfp4_scales,
         )?;
 
         let tiles = (n / QUANT_TILE_ROWS) as i32;
@@ -1109,6 +1188,18 @@ impl GgufArchive {
         let expert_stride_p1 = (n as u64) * (groups as u64) * (fmt.plane1_bytes() as u64);
         let expert_stride_meta = (n as u64) * (meta_units as u64) * (fmt.meta_bytes() as u64);
 
+        let expert_scales = if info.ggml_type != GgmlType::NVFP4 {
+            if let Some(ref sc) = companion_scales {
+                let arr = MlxArray::from_slice_f32(sc, &[e as i32])?;
+                eval(&[&arr])?;
+                Some(arr)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
         Ok((
             GgufExperts {
                 plane0,
@@ -1126,6 +1217,7 @@ impl GgufArchive {
                     expert_stride_p1,
                     expert_stride_meta,
                 },
+                expert_scales,
             },
             stats,
         ))
@@ -1140,8 +1232,21 @@ impl GgufArchive {
         out_dtype: Dtype,
     ) -> Result<MlxArray, MlxError> {
         let info = self.require_tensor(name)?;
+        let (expected_scales, rows_per_scale) = if info.dims.len() == 3 {
+            (info.dims[2] as usize, (info.dims[1] as usize).max(1))
+        } else {
+            (1usize, (info.num_rows as usize).max(1))
+        };
+        let companion_scales = self.read_companion_scales(name, expected_scales)?;
         let file = &self.shard_files[info.shard_index];
-        load_dequantized_tensor(file, info, out_dtype, self.max_staging_bytes)
+        load_dequantized_tensor(
+            file,
+            info,
+            out_dtype,
+            self.max_staging_bytes,
+            companion_scales.as_deref(),
+            rows_per_scale,
+        )
     }
 
     /// Loads a `NativeFloat` (`F32`/`BF16`/`F16`/int) tensor directly into an [`MlxArray`]
@@ -1407,6 +1512,25 @@ pub fn repack_raw_rows_to_mdgg(
     out_features: usize,
     max_staging_bytes: usize,
 ) -> Result<(GgufLinear, GgufStagingStats), MlxError> {
+    repack_raw_rows_to_mdgg_with_scale(
+        raw_rows,
+        ggml_type,
+        in_features,
+        out_features,
+        max_staging_bytes,
+        None,
+    )
+}
+
+/// Same as [`repack_raw_rows_to_mdgg`], with an optional scalar `NVFP4` global scale `g`.
+pub fn repack_raw_rows_to_mdgg_with_scale(
+    raw_rows: &[u8],
+    ggml_type: GgmlType,
+    in_features: usize,
+    out_features: usize,
+    max_staging_bytes: usize,
+    nvfp4_scale: Option<f32>,
+) -> Result<(GgufLinear, GgufStagingStats), MlxError> {
     if out_features == 0 || !out_features.is_multiple_of(QUANT_TILE_ROWS) {
         return Err(MlxError::InvalidArg(format!(
             "repack_raw_rows_to_mdgg requires out_features multiple of 64, got {out_features}"
@@ -1423,12 +1547,15 @@ pub fn repack_raw_rows_to_mdgg(
             raw_rows.len()
         )));
     }
+    let scale_arr = nvfp4_scale.map(|g| [g]);
+    let nvfp4_scales = scale_arr.as_ref().map(|s| (&s[..], out_features));
     let (p0, p1, meta, stats) = repack_chunks_to_mdgg(
         ggml_type,
         fmt,
         in_features,
         out_features,
         max_staging_bytes,
+        nvfp4_scales,
         |row_start, chunk_rows, dst| {
             let off = row_start * src_row_bytes;
             let len = chunk_rows * src_row_bytes;
@@ -1450,6 +1577,7 @@ pub fn repack_raw_rows_to_mdgg(
     ))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn repack_file_rows_to_mdgg(
     file: &File,
     file_offset: u64,
@@ -1458,6 +1586,7 @@ fn repack_file_rows_to_mdgg(
     in_features: usize,
     total_rows: usize,
     max_staging_bytes: usize,
+    nvfp4_scales: Option<(&[f32], usize)>,
 ) -> Result<(MlxArray, Option<MlxArray>, MlxArray, GgufStagingStats), MlxError> {
     let src_row_bytes = ggml_type.row_bytes(in_features as u64)? as usize;
     repack_chunks_to_mdgg(
@@ -1466,6 +1595,7 @@ fn repack_file_rows_to_mdgg(
         in_features,
         total_rows,
         max_staging_bytes,
+        nvfp4_scales,
         |row_start, chunk_rows, dst| {
             let off = file_offset
                 .checked_add((row_start as u64) * (src_row_bytes as u64))
@@ -1487,6 +1617,7 @@ fn repack_file_rows_to_mdgg_permuted(
     total_rows: usize,
     max_staging_bytes: usize,
     order: GgufTiledVHeadRowOrder,
+    nvfp4_scales: Option<(&[f32], usize)>,
 ) -> Result<(MlxArray, Option<MlxArray>, MlxArray, GgufStagingStats), MlxError> {
     let src_row_bytes = ggml_type.row_bytes(in_features as u64)? as usize;
     repack_chunks_to_mdgg(
@@ -1495,6 +1626,7 @@ fn repack_file_rows_to_mdgg_permuted(
         in_features,
         total_rows,
         max_staging_bytes,
+        nvfp4_scales,
         |row_start, chunk_rows, dst| {
             let mut i = 0usize;
             while i < chunk_rows {
@@ -1525,6 +1657,7 @@ fn repack_chunks_to_mdgg<F>(
     in_features: usize,
     total_rows: usize,
     max_staging_bytes: usize,
+    nvfp4_scales: Option<(&[f32], usize)>,
     mut read_src_rows: F,
 ) -> Result<(MlxArray, Option<MlxArray>, MlxArray, GgufStagingStats), MlxError>
 where
@@ -1579,6 +1712,8 @@ where
                     chunk_rows,
                     in_features,
                     fmt,
+                    row_start,
+                    nvfp4_scales,
                     &mut host_native[..native_len],
                 )?;
             } else if fmt == GgufQuantFormat::Mxfp8 {
@@ -1773,6 +1908,8 @@ fn load_dequantized_tensor(
     info: &GgufTensorInfo,
     out_dtype: Dtype,
     max_staging_bytes: usize,
+    companion_scales: Option<&[f32]>,
+    rows_per_scale: usize,
 ) -> Result<MlxArray, MlxError> {
     if !matches!(out_dtype, Dtype::Float32 | Dtype::BFloat16 | Dtype::Float16) {
         return Err(MlxError::InvalidArg(format!(
@@ -1808,14 +1945,32 @@ fn load_dequantized_tensor(
         let off = info.file_offset + (row_start as u64) * (row_bytes as u64);
         file.read_exact_at(&mut raw_buf[..raw_len], off)?;
 
+        let row_scale = |r: usize| -> Result<f32, MlxError> {
+            match companion_scales {
+                Some(scales) => {
+                    let idx = (row_start + r) / rows_per_scale.max(1);
+                    scales.get(idx).copied().ok_or_else(|| {
+                        MlxError::ShapeMismatch(format!(
+                            "companion scale index {idx} out of bounds for `{}` ({} scales)",
+                            info.name,
+                            scales.len()
+                        ))
+                    })
+                }
+                None => Ok(1.0f32),
+            }
+        };
+
         let chunk = match out_dtype {
             Dtype::Float32 => {
                 let mut vals = vec![0.0f32; count * cols];
                 for r in 0..count {
-                    dequantize_ggml_row_f32(
+                    let sc = row_scale(r)?;
+                    dequantize_ggml_row_f32_scaled(
                         info.ggml_type,
                         &raw_buf[r * row_bytes..(r + 1) * row_bytes],
                         cols,
+                        sc,
                         &mut vals[r * cols..(r + 1) * cols],
                     )?;
                 }
@@ -1824,10 +1979,12 @@ fn load_dequantized_tensor(
             Dtype::BFloat16 => {
                 let mut vals = Vec::with_capacity(count * cols);
                 for r in 0..count {
-                    dequantize_ggml_row_f32(
+                    let sc = row_scale(r)?;
+                    dequantize_ggml_row_f32_scaled(
                         info.ggml_type,
                         &raw_buf[r * row_bytes..(r + 1) * row_bytes],
                         cols,
+                        sc,
                         &mut f32_row,
                     )?;
                     vals.extend(f32_row.iter().map(|&v| bf16::from_f32(v)));
@@ -1837,10 +1994,12 @@ fn load_dequantized_tensor(
             Dtype::Float16 => {
                 let mut vals = Vec::with_capacity(count * cols);
                 for r in 0..count {
-                    dequantize_ggml_row_f32(
+                    let sc = row_scale(r)?;
+                    dequantize_ggml_row_f32_scaled(
                         info.ggml_type,
                         &raw_buf[r * row_bytes..(r + 1) * row_bytes],
                         cols,
+                        sc,
                         &mut f32_row,
                     )?;
                     vals.extend(f32_row.iter().map(|&v| f16::from_f32(v)));
@@ -1873,11 +2032,16 @@ fn load_dequantized_tensor(
 /// Transcodes llama.cpp GGUF `block_nvfp4` (64 elems, 36 B: `d[4]` UE4M3 scales + `qs[32]`
 /// split-half nibbles) into Splash's loader native block (`NVFP4`: 256 elems / 148 B, or
 /// `NVFP4_64`: 64 elems / 40 B) expected by `rumlx_gguf_repack`.
+///
+/// When `nvfp4_scales` is `Some((scales, rows_per_scale))`, writes `scales[(row_start + r) / rows_per_scale]`
+/// into each block's trailing 4-byte `float g` field; otherwise defaults to `1.0f32`.
 fn transcode_gguf_nvfp4_rows(
     src: &[u8],
     rows: usize,
     in_features: usize,
     fmt: GgufQuantFormat,
+    row_start: usize,
+    nvfp4_scales: Option<(&[f32], usize)>,
     dst: &mut [u8],
 ) -> Result<(), MlxError> {
     let per_native = match fmt {
@@ -1892,27 +2056,48 @@ fn transcode_gguf_nvfp4_rows(
     let native_blocks_per_row = in_features / fmt.block_elements();
     let codes_at = fmt.meta_bytes();
     let g_at = codes_at - 4;
-    let g_bytes = 1.0f32.to_le_bytes();
-    let total_native = rows * native_blocks_per_row;
     const LLAMA_NVFP4_BYTES: usize = 36;
 
-    for b in 0..total_native {
-        let out = &mut dst[b * fmt.block_bytes()..(b + 1) * fmt.block_bytes()];
-        for q in 0..per_native {
-            let in_off = (b * per_native + q) * LLAMA_NVFP4_BYTES;
-            let inp = &src[in_off..in_off + LLAMA_NVFP4_BYTES];
-            for s in 0..4 {
-                let sc = inp[s];
-                out[4 * q + s] = if sc == 0x7F { 0 } else { sc & 0x7F };
-                let codes = &inp[4 + 8 * s..4 + 8 * s + 8];
-                let pairs = &mut out[codes_at + 32 * q + 8 * s..codes_at + 32 * q + 8 * s + 8];
-                for i in 0..4 {
-                    pairs[i] = (codes[2 * i] & 0x0F) | ((codes[2 * i + 1] & 0x0F) << 4);
-                    pairs[4 + i] = (codes[2 * i] >> 4) | (codes[2 * i + 1] & 0xF0);
+    for r in 0..rows {
+        let g = match nvfp4_scales {
+            Some((scales, rows_per_scale)) => {
+                if rows_per_scale == 0 {
+                    return Err(MlxError::InvalidArg(
+                        "transcode_gguf_nvfp4_rows rows_per_scale must be > 0".into(),
+                    ));
+                }
+                let scale_idx = (row_start + r) / rows_per_scale;
+                *scales.get(scale_idx).ok_or_else(|| {
+                    MlxError::ShapeMismatch(format!(
+                        "NVFP4 scale index {scale_idx} out of bounds for {} scales (row={})",
+                        scales.len(),
+                        row_start + r
+                    ))
+                })?
+            }
+            None => 1.0f32,
+        };
+        let g_bytes = g.to_le_bytes();
+        for nb in 0..native_blocks_per_row {
+            let b = r * native_blocks_per_row + nb;
+            let out = &mut dst[b * fmt.block_bytes()..(b + 1) * fmt.block_bytes()];
+            for q in 0..per_native {
+                let in_off = (b * per_native + q) * LLAMA_NVFP4_BYTES;
+                let inp = &src[in_off..in_off + LLAMA_NVFP4_BYTES];
+                for s in 0..4 {
+                    let sc = inp[s];
+                    out[4 * q + s] = if sc == 0x7F { 0 } else { sc & 0x7F };
+                    let codes = &inp[4 + 8 * s..4 + 8 * s + 8];
+                    let pairs =
+                        &mut out[codes_at + 32 * q + 8 * s..codes_at + 32 * q + 8 * s + 8];
+                    for i in 0..4 {
+                        pairs[i] = (codes[2 * i] & 0x0F) | ((codes[2 * i + 1] & 0x0F) << 4);
+                        pairs[4 + i] = (codes[2 * i] >> 4) | (codes[2 * i + 1] & 0xF0);
+                    }
                 }
             }
+            out[g_at..g_at + 4].copy_from_slice(&g_bytes);
         }
-        out[g_at..g_at + 4].copy_from_slice(&g_bytes);
     }
     Ok(())
 }
@@ -2130,6 +2315,19 @@ pub fn dequantize_ggml_row_f32(
     ggml_type: GgmlType,
     raw_row: &[u8],
     cols: usize,
+    out: &mut [f32],
+) -> Result<(), MlxError> {
+    dequantize_ggml_row_f32_scaled(ggml_type, raw_row, cols, 1.0f32, out)
+}
+
+/// Same as [`dequantize_ggml_row_f32`], multiplying each decoded element by `global_scale`
+/// (from companion `<stem>.scale` for `NVFP4` or scaled MoE tensors).
+#[allow(clippy::needless_range_loop)]
+pub fn dequantize_ggml_row_f32_scaled(
+    ggml_type: GgmlType,
+    raw_row: &[u8],
+    cols: usize,
+    global_scale: f32,
     out: &mut [f32],
 ) -> Result<(), MlxError> {
     if out.len() != cols {
@@ -2574,6 +2772,12 @@ pub fn dequantize_ggml_row_f32(
                 "dequantize_ggml_row_f32 does not support {}",
                 other.name()
             )));
+        }
+    }
+
+    if global_scale != 1.0f32 {
+        for v in out.iter_mut() {
+            *v *= global_scale;
         }
     }
 

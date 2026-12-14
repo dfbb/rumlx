@@ -8526,6 +8526,7 @@ fn test_flash_next_gguf_memory_budget_exact_gib_ssd_ple_default_and_qwen4exp_nor
         mtp_bytes: 0,
         vision_bytes: flash_mmproj_bytes,
         is_gguf_ssd_ple: true,
+        geometry: None,
     };
 
     let eff_32k = LlmEffectiveParams {
@@ -9796,4 +9797,1048 @@ fn test_qwen4_synthetic_trellis_safetensors_full_forward_and_coarse_head_oqh_pol
     }
 
     let _ = fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn test_p2_carbon_trellis_moe_ungated_fused_shared_and_incompatible_fallback() {
+    use rumlx_llm::{Qwen4Model, ResolvedPleMode};
+    use rumlx_mlx::{
+        Dtype, TrellisCode, eval, init_embedded_mlx_runtime, ops, trellis_rot_in_for,
+    };
+    use std::collections::HashMap;
+    use std::fs;
+
+    let _guard = mlx_lock();
+    init_embedded_mlx_runtime(None, None).unwrap();
+
+    struct Rng(u64);
+    impl Rng {
+        fn next_u64(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        }
+        fn next_u32(&mut self) -> u32 {
+            (self.next_u64() >> 32) as u32
+        }
+        fn next_f32(&mut self) -> f32 {
+            (((self.next_u64() >> 40) as f32) / ((1u32 << 24) as f32)) * 2.0 - 1.0
+        }
+    }
+
+    let mut rng = Rng(0xC4B0_4444);
+    let tmp = tempfile::tempdir().unwrap();
+    let tmp_dir = tmp.path();
+
+    let hidden = 256usize;
+    let inter = 128usize;
+    let inter_mismatch = 256usize; // != inter to trigger graceful fallback on Layer 1
+    let vocab = 128usize;
+    let hc_count = 4usize;
+    let num_experts = 4usize;
+    let top_k = 2usize;
+
+    let cfg_json = json!({
+        "model_type": "qwen4_moe",
+        "tie_word_embeddings": false,
+        "text_config": {
+            "hidden_size": hidden,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "head_dim": 64,
+            "vocab_size": vocab,
+            "rms_norm_eps": 1e-6,
+            "hc_count": hc_count,
+            "hc_lowrank": 64,
+            "full_attention_interval": 2,
+            "layer_types": ["linear_attention", "full_attention"],
+            "linear_conv_kernel_dim": 4,
+            "linear_num_key_heads": 4,
+            "linear_num_value_heads": 8,
+            "linear_key_head_dim": 32,
+            "linear_value_head_dim": 32,
+            "indexer_n_heads": 2,
+            "indexer_kv_heads": 1,
+            "indexer_head_dim": 32,
+            "indexer_budget": 16,
+            "indexer_compress_ratio": 4,
+            "partial_rotary_factor": 0.5,
+            "num_experts": num_experts,
+            "num_experts_per_tok": top_k,
+            "moe_intermediate_size": inter,
+            "shared_expert_intermediate_size": inter,
+            "norm_topk_prob": true,
+            "ple_layer_ids": []
+        }
+    });
+    fs::write(tmp_dir.join("config.json"), serde_json::to_string_pretty(&cfg_json).unwrap())
+        .unwrap();
+
+    let mut tensors: HashMap<String, (safetensors::Dtype, Vec<usize>, Vec<u8>)> = HashMap::new();
+    let add_bf16 = |map: &mut HashMap<String, (safetensors::Dtype, Vec<usize>, Vec<u8>)>,
+                    name: String,
+                    shape: Vec<usize>,
+                    vals: &[f32]| {
+        let mut bytes = Vec::with_capacity(vals.len() * 2);
+        for &v in vals {
+            bytes.extend_from_slice(&half::bf16::from_f32(v).to_bits().to_le_bytes());
+        }
+        map.insert(name, (safetensors::Dtype::BF16, shape, bytes));
+    };
+    let add_f32 = |map: &mut HashMap<String, (safetensors::Dtype, Vec<usize>, Vec<u8>)>,
+                   name: String,
+                   shape: Vec<usize>,
+                   vals: &[f32]| {
+        let mut bytes = Vec::with_capacity(vals.len() * 4);
+        for &v in vals {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        map.insert(name, (safetensors::Dtype::F32, shape, bytes));
+    };
+    let add_u32 = |map: &mut HashMap<String, (safetensors::Dtype, Vec<usize>, Vec<u8>)>,
+                   name: String,
+                   shape: Vec<usize>,
+                   vals: &[u32]| {
+        let mut bytes = Vec::with_capacity(vals.len() * 4);
+        for &v in vals {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        map.insert(name, (safetensors::Dtype::U32, shape, bytes));
+    };
+
+    let make_trellis_raw = |rng: &mut Rng,
+                            code: TrellisCode,
+                            n: usize,
+                            k: usize,
+                            fixed_isign: Option<&[u32]>|
+     -> (Vec<u32>, Vec<f32>, Vec<u32>, Vec<u32>) {
+        let wpt = code.words_per_tile() as usize;
+        let tile_words: Vec<u32> = (0..((n / 16) * (k / 16) * wpt))
+            .map(|_| rng.next_u32())
+            .collect();
+        let repacked = code.repack_words(&tile_words, n, k);
+        let rscale: Vec<f32> = (0..n)
+            .map(|_| (0.8 + 0.4 * rng.next_f32().abs()) * 1e-3)
+            .collect();
+        let isign: Vec<u32> = match fixed_isign {
+            Some(s) => s.to_vec(),
+            None => (0..(k / 32)).map(|_| rng.next_u32()).collect(),
+        };
+        let osign: Vec<u32> = (0..(n / 32)).map(|_| rng.next_u32()).collect();
+        (repacked, rscale, isign, osign)
+    };
+
+    let add_trellis_linear = |map: &mut HashMap<String, (safetensors::Dtype, Vec<usize>, Vec<u8>)>,
+                              rng: &mut Rng,
+                              prefix: &str,
+                              code: TrellisCode,
+                              n: usize,
+                              k: usize,
+                              fixed_isign: Option<&[u32]>| {
+        let (rep, rs, is, os) = make_trellis_raw(rng, code, n, k, fixed_isign);
+        let rot_in = trellis_rot_in_for(k as i32) as usize;
+        let wpt = code.words_per_tile() as usize;
+        add_u32(map, format!("{prefix}.tq_words"), vec![n, k * wpt / 256], &rep);
+        add_f32(map, format!("{prefix}.tq_rscale"), vec![n], &rs);
+        add_u32(map, format!("{prefix}.tq_isign"), vec![k / rot_in, rot_in / 32], &is);
+        add_u32(map, format!("{prefix}.tq_osign"), vec![n / 128, 4], &os);
+    };
+
+    let rand_vec = |rng: &mut Rng, n: usize, scale: f32| -> Vec<f32> {
+        (0..n).map(|_| rng.next_f32() * scale).collect()
+    };
+
+    add_bf16(&mut tensors, "model.embed_tokens.weight".into(), vec![vocab, hidden], &rand_vec(&mut rng, vocab * hidden, 0.2));
+    add_trellis_linear(&mut tensors, &mut rng, "lm_head", TrellisCode::T4, vocab, hidden, None);
+
+    let add_hc = |map: &mut HashMap<String, (safetensors::Dtype, Vec<usize>, Vec<u8>)>,
+                  rng: &mut Rng,
+                  prefix: &str,
+                  has_inject: bool| {
+        let hc_dim = hc_count * hidden;
+        add_bf16(map, format!("{prefix}.hc_norm.weight"), vec![hc_dim], &vec![1.0f32; hc_dim]);
+        add_bf16(map, format!("{prefix}.input_mix_weight_down.weight"), vec![64, hc_dim], &rand_vec(rng, 64 * hc_dim, 0.05));
+        add_bf16(map, format!("{prefix}.input_mix_weight_up.weight"), vec![hc_dim, 64], &rand_vec(rng, hc_dim * 64, 0.05));
+        if has_inject {
+            add_bf16(map, format!("{prefix}.block_inject_weight.weight"), vec![hc_count, hc_dim], &rand_vec(rng, hc_count * hc_dim, 0.05));
+        }
+    };
+    add_hc(&mut tensors, &mut rng, "model.hyper_connection_mixer", false);
+
+    // Layer 0: GDN attention
+    let p0 = "model.layers.0.linear_attn";
+    let conv_dim = 4 * 32 * 2 + 8 * 32;
+    add_bf16(&mut tensors, format!("{p0}.in_proj_qkv.weight"), vec![conv_dim, hidden], &rand_vec(&mut rng, conv_dim * hidden, 0.1));
+    add_bf16(&mut tensors, format!("{p0}.in_proj_z.weight"), vec![8 * 32, hidden], &rand_vec(&mut rng, 8 * 32 * hidden, 0.1));
+    add_bf16(&mut tensors, format!("{p0}.in_proj_a.weight"), vec![8, hidden], &rand_vec(&mut rng, 8 * hidden, 0.1));
+    add_bf16(&mut tensors, format!("{p0}.in_proj_b.weight"), vec![8, hidden], &rand_vec(&mut rng, 8 * hidden, 0.1));
+    add_bf16(&mut tensors, format!("{p0}.conv1d.weight"), vec![conv_dim, 1, 4], &rand_vec(&mut rng, conv_dim * 4, 0.1));
+    add_f32(&mut tensors, format!("{p0}.A_log"), vec![8], &[-2.0f32; 8]);
+    add_f32(&mut tensors, format!("{p0}.dt_bias"), vec![8], &[0.1f32; 8]);
+    add_f32(&mut tensors, format!("{p0}.norm.weight"), vec![32], &[1.0f32; 32]);
+    add_bf16(&mut tensors, format!("{p0}.out_proj.weight"), vec![hidden, 8 * 32], &rand_vec(&mut rng, hidden * 8 * 32, 0.1));
+
+    // Layer 1: QSA attention
+    let p1 = "model.layers.1.self_attn";
+    add_bf16(&mut tensors, format!("{p1}.q_proj.weight"), vec![4 * 64 * 2, hidden], &rand_vec(&mut rng, 4 * 64 * 2 * hidden, 0.1));
+    add_bf16(&mut tensors, format!("{p1}.k_proj.weight"), vec![2 * 64, hidden], &rand_vec(&mut rng, 2 * 64 * hidden, 0.1));
+    add_bf16(&mut tensors, format!("{p1}.v_proj.weight"), vec![2 * 64, hidden], &rand_vec(&mut rng, 2 * 64 * hidden, 0.1));
+    add_bf16(&mut tensors, format!("{p1}.o_proj.weight"), vec![hidden, 4 * 64], &rand_vec(&mut rng, hidden * 4 * 64, 0.1));
+    add_f32(&mut tensors, format!("{p1}.q_norm.weight"), vec![64], &[0.0f32; 64]);
+    add_f32(&mut tensors, format!("{p1}.k_norm.weight"), vec![64], &[0.0f32; 64]);
+    add_bf16(&mut tensors, format!("{p1}.indexer.q_proj.weight"), vec![2 * 32, hidden], &rand_vec(&mut rng, 2 * 32 * hidden, 0.1));
+    add_bf16(&mut tensors, format!("{p1}.indexer.k_proj.weight"), vec![32, hidden], &rand_vec(&mut rng, 32 * hidden, 0.1));
+    add_bf16(&mut tensors, format!("{p1}.indexer.head_weight.weight"), vec![2, hidden], &rand_vec(&mut rng, 2 * hidden, 0.1));
+    add_f32(&mut tensors, format!("{p1}.indexer.q_layernorm.weight"), vec![32], &[0.0f32; 32]);
+    add_f32(&mut tensors, format!("{p1}.indexer.k_layernorm.weight"), vec![32], &[0.0f32; 32]);
+
+    for layer_idx in 0..2 {
+        add_hc(&mut tensors, &mut rng, &format!("model.layers.{layer_idx}.attn_hyper_connection"), true);
+        add_hc(&mut tensors, &mut rng, &format!("model.layers.{layer_idx}.mlp_hyper_connection"), true);
+
+        let mp = format!("model.layers.{layer_idx}.mlp");
+        add_bf16(&mut tensors, format!("{mp}.gate.weight"), vec![num_experts, hidden], &rand_vec(&mut rng, num_experts * hidden, 0.1));
+
+        let shared_isign: Vec<u32> = (0..(hidden / 32)).map(|_| rng.next_u32()).collect();
+        let rot_gu = trellis_rot_in_for(hidden as i32) as usize;
+        let rot_dn = trellis_rot_in_for(inter as i32) as usize;
+        let mut gu_w = Vec::new();
+        let mut gu_r = Vec::new();
+        let mut gu_o = Vec::new();
+        let mut dn_w = Vec::new();
+        let mut dn_r = Vec::new();
+        let mut dn_i = Vec::new();
+        let mut dn_o = Vec::new();
+        for _ in 0..num_experts {
+            let (rep, rs, _, os) =
+                make_trellis_raw(&mut rng, TrellisCode::T3, 2 * inter, hidden, Some(&shared_isign));
+            gu_w.extend_from_slice(&rep);
+            gu_r.extend_from_slice(&rs);
+            gu_o.extend_from_slice(&os);
+
+            let (rep, rs, is, os) = make_trellis_raw(&mut rng, TrellisCode::T3, hidden, inter, None);
+            dn_w.extend_from_slice(&rep);
+            dn_r.extend_from_slice(&rs);
+            dn_i.extend_from_slice(&is);
+            dn_o.extend_from_slice(&os);
+        }
+        let w_t3 = TrellisCode::T3.words_per_tile() as usize;
+        add_u32(&mut tensors, format!("{mp}.switch_mlp.gate_up_proj.tq_words"), vec![num_experts, 2 * inter, hidden * w_t3 / 256], &gu_w);
+        add_f32(&mut tensors, format!("{mp}.switch_mlp.gate_up_proj.tq_rscale"), vec![num_experts, 2 * inter], &gu_r);
+        add_u32(&mut tensors, format!("{mp}.switch_mlp.gate_up_proj.tq_isign"), vec![hidden / rot_gu, rot_gu / 32], &shared_isign);
+        add_u32(&mut tensors, format!("{mp}.switch_mlp.gate_up_proj.tq_osign"), vec![num_experts, (2 * inter) / 128, 4], &gu_o);
+        add_u32(&mut tensors, format!("{mp}.switch_mlp.down_proj.tq_words"), vec![num_experts, hidden, inter * w_t3 / 256], &dn_w);
+        add_f32(&mut tensors, format!("{mp}.switch_mlp.down_proj.tq_rscale"), vec![num_experts, hidden], &dn_r);
+        add_u32(&mut tensors, format!("{mp}.switch_mlp.down_proj.tq_isign"), vec![num_experts, inter / rot_dn, rot_dn / 32], &dn_i);
+        add_u32(&mut tensors, format!("{mp}.switch_mlp.down_proj.tq_osign"), vec![num_experts, hidden / 128, 4], &dn_o);
+
+        if layer_idx == 0 {
+            // Layer 0: UNGATED fused shared_expert (NO shared_expert_gate!)
+            add_trellis_linear(&mut tensors, &mut rng, &format!("{mp}.shared_expert.gate_up_proj"), TrellisCode::T4, 2 * inter, hidden, Some(&shared_isign));
+            add_trellis_linear(&mut tensors, &mut rng, &format!("{mp}.shared_expert.down_proj"), TrellisCode::T4, hidden, inter, None);
+        } else {
+            // Layer 1: GATED fused shared_expert with I_shared (256) != I_routed (128) -> must fall back cleanly!
+            add_bf16(&mut tensors, format!("{mp}.shared_expert_gate.weight"), vec![1, hidden], &rand_vec(&mut rng, hidden, 0.2));
+            add_trellis_linear(&mut tensors, &mut rng, &format!("{mp}.shared_expert.gate_up_proj"), TrellisCode::T4, 2 * inter_mismatch, hidden, Some(&shared_isign));
+            add_trellis_linear(&mut tensors, &mut rng, &format!("{mp}.shared_expert.down_proj"), TrellisCode::T4, hidden, inter_mismatch, None);
+        }
+    }
+
+    let views: Vec<(String, safetensors::tensor::TensorView<'_>)> = tensors
+        .iter()
+        .map(|(k, (dt, sh, bytes))| {
+            (k.clone(), safetensors::tensor::TensorView::new(*dt, sh.clone(), bytes).unwrap())
+        })
+        .collect();
+    fs::write(tmp_dir.join("model.safetensors"), safetensors::serialize(views, None).unwrap())
+        .unwrap();
+
+    let model = Qwen4Model::load_from_dir(
+        "p2-carbon-trellis-shared-fallback",
+        tmp_dir,
+        ResolvedPleMode::Off,
+        true,
+        false,
+        false,
+    )
+    .expect("load_from_dir must handle both ungated fused Trellis shared_expert and incompatible gated fallback");
+
+    // Layer 0: ungated fused shared_expert MUST NOT be silently dropped!
+    assert!(model.layers[0].mlp.trellis_moe.is_none());
+    let sh0 = model.layers[0]
+        .mlp
+        .shared_expert
+        .as_ref()
+        .expect("ungated fused shared_expert.gate_up_proj must NOT be dropped to None");
+    assert!(sh0.gate_up_proj.is_some());
+    assert!(model.layers[0].mlp.shared_expert_gate.is_none());
+
+    // Verify Layer 0 forward actually includes the shared_expert contribution!
+    let x = ops::random_normal(&[1, 2, hidden as i32], Dtype::BFloat16, 0.0, 0.8, None).unwrap();
+    let y_with_shared = model.layers[0].mlp.forward(&x).unwrap().astype(Dtype::Float32).unwrap();
+    let sh_only = sh0.forward(&x).unwrap().astype(Dtype::Float32).unwrap();
+    let mut mlp0_no_shared = model.layers[0].mlp.clone();
+    mlp0_no_shared.shared_expert = None;
+    let y_routed_only = mlp0_no_shared.forward(&x).unwrap().astype(Dtype::Float32).unwrap();
+    let y_expected = y_routed_only.add(&sh_only).unwrap();
+    eval(&[&y_with_shared, &y_expected, &sh_only]).unwrap();
+    let sh_norm: f32 = sh_only.to_vec_f32().unwrap().iter().map(|v| v.abs()).sum();
+    assert!(sh_norm > 1e-3, "ungated shared_expert output must be non-trivial");
+    let diff: f32 = y_with_shared
+        .to_vec_f32()
+        .unwrap()
+        .iter()
+        .zip(y_expected.to_vec_f32().unwrap().iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(diff < 2e-2, "Layer 0 ungated fused shared_expert sum mismatch: diff={diff}");
+
+    // Layer 1: incompatible gated shared_expert (I_shared=256 != I_routed=128) must gracefully fall back!
+    assert!(model.layers[1].mlp.trellis_moe.is_none());
+    assert!(
+        model.layers[1]
+            .mlp
+            .shared_expert
+            .as_ref()
+            .is_some_and(|s| s.gate_up_proj.is_some())
+    );
+    assert!(model.layers[1].mlp.shared_expert_gate.is_some());
+
+    let mut cache = model.make_cache(None);
+    let out = model.forward_tokens(&[1, 3, 7], &mut cache, false, None).unwrap();
+    eval(&[&out.logits]).unwrap();
+    let vals = out.logits.astype(Dtype::Float32).unwrap().to_vec_f32().unwrap();
+    assert!(vals.iter().all(|v| v.is_finite()));
+}
+
+#[test]
+fn test_p2_carbon_ssd_ple_flat_arena_exact_cap_and_idle_release() {
+    use rumlx_llm::{PLE_ROW_CACHE_MAX_BYTES, SsdPleRowCache};
+    use rumlx_mlx::{GgufArchive, eval, init_embedded_mlx_runtime};
+    use std::io::Write;
+
+    let _guard = mlx_lock();
+    init_embedded_mlx_runtime(None, None).unwrap();
+
+    let tmp = tempfile::tempdir().unwrap();
+    let gguf_path = tmp.path().join("ple_arena_test.gguf");
+
+    // 1024 rows of IQ4_NL (160 dims = 5 blocks * 18 B = 90 B/row)
+    let num_rows = 1024usize;
+    let row_bytes = 90usize;
+    let mut ple_raw = vec![0u8; num_rows * row_bytes];
+    for r in 0..num_rows {
+        for b in 0..5 {
+            let off = r * row_bytes + b * 18;
+            let d = half::f16::from_f32(0.01 * ((r % 17) as f32 + 1.0));
+            ple_raw[off..off + 2].copy_from_slice(&d.to_bits().to_le_bytes());
+            for j in 2..18 {
+                ple_raw[off + j] = ((r + b + j) & 0xFF) as u8;
+            }
+        }
+    }
+
+    // Minimal valid GGUF v3 file with `per_layer_token_embd.weight`
+    let mut buf = Vec::new();
+    buf.extend_from_slice(b"GGUF");
+    buf.extend_from_slice(&3u32.to_le_bytes());
+    buf.extend_from_slice(&1u64.to_le_bytes()); // 1 tensor
+    buf.extend_from_slice(&0u64.to_le_bytes()); // 0 kvs
+    let tname = "per_layer_token_embd.weight";
+    buf.extend_from_slice(&(tname.len() as u64).to_le_bytes());
+    buf.extend_from_slice(tname.as_bytes());
+    buf.extend_from_slice(&2u32.to_le_bytes()); // 2D
+    buf.extend_from_slice(&160u64.to_le_bytes());
+    buf.extend_from_slice(&(num_rows as u64).to_le_bytes());
+    buf.extend_from_slice(&20u32.to_le_bytes()); // GgmlType::IQ4NL = 20
+    buf.extend_from_slice(&0u64.to_le_bytes());
+    let data_off = (buf.len() as u64).div_ceil(32) * 32;
+    buf.resize(data_off as usize, 0);
+    buf.extend_from_slice(&ple_raw);
+    std::fs::File::create(&gguf_path).unwrap().write_all(&buf).unwrap();
+
+    let archive = GgufArchive::open(&gguf_path).unwrap();
+    let handle = archive.open_ssd_streaming_rows("per_layer_token_embd.weight").unwrap();
+    assert_eq!(handle.row_bytes, 90);
+
+    // 1. Tight 64 KiB budget: total allocated (arena + meta + index) MUST stay <= 64 KiB
+    let cap = 64 * 1024usize;
+    let cache = SsdPleRowCache::from_gguf(handle.clone(), cap);
+    assert_eq!(cache.allocated_bytes(), 0);
+    assert_eq!(cache.current_bytes(), 0);
+    assert!(cache.is_empty());
+    let max_slots = cache.max_slots();
+    assert!(max_slots > 0 && max_slots < num_rows);
+
+    let all_ids: Vec<i64> = (0..num_rows as i64).collect();
+    let out1 = cache.lookup_flat(&all_ids).unwrap();
+    eval(&[&out1]).unwrap();
+    assert_eq!(out1.shape(), vec![num_rows as i32, 160]);
+    assert_eq!(cache.len(), max_slots);
+    assert!(
+        cache.allocated_bytes() <= cap,
+        "Flat Arena total heap bytes ({}) exceeded hard cap ({cap})",
+        cache.allocated_bytes()
+    );
+
+    // Re-query the most recent `max_slots` rows -> 100% cache hit!
+    let misses_before = cache.miss_count();
+    let hits_before = cache.hit_count();
+    let hot_ids: Vec<i64> = ((num_rows - max_slots)..num_rows).map(|i| i as i64).collect();
+    let out_hot = cache.lookup_flat(&hot_ids).unwrap();
+    eval(&[&out_hot]).unwrap();
+    assert_eq!(cache.miss_count(), misses_before, "MRU tail must be 100% cache hit");
+    assert_eq!(cache.hit_count() - hits_before, max_slots as u64);
+
+    // Verify clear() drops all backing containers completely (0 bytes retained!)
+    cache.clear();
+    assert_eq!(cache.allocated_bytes(), 0, "clear() must release all heap memory (capacity == 0)");
+    assert_eq!(cache.current_bytes(), 0);
+    assert_eq!(cache.len(), 0);
+
+    // 2. Full 237 MiB ceiling check: lazy 0-byte start + guaranteed <= 237 MiB total footprint
+    let full_cache = SsdPleRowCache::from_gguf(handle, PLE_ROW_CACHE_MAX_BYTES * 4);
+    assert_eq!(full_cache.max_bytes(), PLE_ROW_CACHE_MAX_BYTES);
+    assert_eq!(full_cache.allocated_bytes(), 0);
+    // 90 B data + 16 B PleArenaSlot = 106 B/slot; max_slots * 106 + table <= 237 MiB
+    assert!(full_cache.max_slots() * (90 + 16) < PLE_ROW_CACHE_MAX_BYTES);
+}
+
+#[test]
+fn test_p2_carbon_flash_next_256k_int8_58gib_budget_and_auto_moe_offload() {
+    use rumlx_core::{GIB, HardwareProfile, MIB};
+    use rumlx_llm::{
+        LlmEffectiveParams, LlmFactory, LlmModelGeometry, LlmWeightBreakdown, PleMode, Qwen4Model,
+        Qwen4TextConfig, ResolvedPleMode, plan_runtime_memory_caps_for_config,
+    };
+    use rumlx_mlx::{Dtype, SwitchLinear, eval, init_embedded_mlx_runtime};
+    use std::io::Write;
+
+    let _guard = mlx_lock();
+    init_embedded_mlx_runtime(None, None).unwrap();
+
+    // ------------------------------------------------------------------------
+    // Part A: Flash-Next 256K INT8 `--language-only` strict `<= 58 GiB` budget
+    // ------------------------------------------------------------------------
+    let hw_m5_128 = HardwareProfile {
+        chip_name: "Apple M5 Max".into(),
+        total_ram_bytes: 128 * GIB,
+        metal_wired_limit_bytes: 108 * GIB,
+        has_metal4_nax: true,
+    };
+    let mut fn_text_cfg: Qwen4TextConfig = serde_json::from_value(json!({})).unwrap();
+    fn_text_cfg.num_hidden_layers = 48;
+    fn_text_cfg.full_attention_interval = 4;
+    fn_text_cfg.layer_types.clear();
+    fn_text_cfg.num_attention_heads = 24;
+    fn_text_cfg.num_key_value_heads = 2;
+    fn_text_cfg.head_dim = 256;
+    fn_text_cfg.linear_num_key_heads = 16;
+    fn_text_cfg.linear_num_value_heads = 48;
+    fn_text_cfg.linear_key_head_dim = 128;
+    fn_text_cfg.linear_value_head_dim = 128;
+    fn_text_cfg.num_experts = 512;
+    fn_text_cfg.num_experts_per_tok = 10;
+    fn_text_cfg.mtp = None;
+    fn_text_cfg.mtp_num_hidden_layers = None;
+
+    let flash_ple_bytes = 28_800_138_240u64; // 26.822 GiB
+    let flash_main_bytes = 85_202_845_696u64; // 79.351 GiB
+    let flash_mmproj_bytes = 907_543_008u64; // 0.845 GiB
+    let flash_ple_small_bytes = 24 * MIB;
+    let flash_breakdown = LlmWeightBreakdown {
+        backbone_bytes: flash_main_bytes - flash_ple_bytes - flash_ple_small_bytes,
+        ple_shards_bytes: flash_ple_bytes,
+        ple_small_bytes: flash_ple_small_bytes,
+        mtp_bytes: 0,
+        vision_bytes: flash_mmproj_bytes,
+        is_gguf_ssd_ple: true,
+        geometry: Some(LlmModelGeometry::from_text_config(
+            &fn_text_cfg,
+            false,
+            45 * GIB,
+        )),
+    };
+
+    let mut eff_256k_int8 = LlmEffectiveParams {
+        ple_mode: PleMode::Auto,
+        language_only: true,
+        max_context: 262_144,
+        kv_bits: Some(8),
+        mtp_enabled: false,
+        ..Default::default()
+    };
+    let factory = LlmFactory::new();
+    let (mode_256k, budget_256k) = factory
+        .resolve_with_breakdown(&flash_breakdown, &eff_256k_int8, &hw_m5_128)
+        .expect("Flash-Next 256K INT8 --language-only must admit on 128 GB M5 Max");
+    assert_eq!(mode_256k, ResolvedPleMode::Ssd);
+    let cap_gib = budget_256k.hard_ram_cap_bytes as f64 / (GIB as f64);
+    assert!(
+        budget_256k.hard_ram_cap_bytes <= 58 * GIB,
+        "Flash-Next 256K INT8 --language-only budget MUST be <= 58 GiB, got {cap_gib:.3} GiB"
+    );
+
+    // Worker runtime cap planner must keep full 262,144 context AND stay <= 58 GiB!
+    let plan_256k = plan_runtime_memory_caps_for_config(
+        &mut eff_256k_int8,
+        &fn_text_cfg,
+        budget_256k.resident_weights_bytes,
+        budget_256k.hard_ram_cap_bytes,
+        Some(&hw_m5_128),
+    );
+    assert_eq!(
+        plan_256k.effective_max_context, 262_144,
+        "Flash-Next 256K INT8 must not clamp max_context below 262,144"
+    );
+    assert!(
+        plan_256k.active_reserve_bytes + plan_256k.prefix_cache_max_bytes <= 58 * GIB,
+        "worker runtime reserve + prefix cache must stay <= 58 GiB"
+    );
+
+    // If real Flash-Next GGUF directory is mounted, also assert directly via inspect_dir!
+    let real_fn_dir =
+        std::path::Path::new("/Volumes/DFBBDISK/ai/local/models/Qwen3.8-Flash-Next-Uncensored-GGUF");
+    if real_fn_dir.is_dir() {
+        let real_wb = LlmWeightBreakdown::inspect_dir(real_fn_dir);
+        assert!(real_wb.geometry.is_some());
+        let (_m, real_b) = factory
+            .resolve_with_breakdown(&real_wb, &eff_256k_int8, &hw_m5_128)
+            .unwrap();
+        assert!(
+            real_b.hard_ram_cap_bytes <= 58 * GIB,
+            "real Flash-Next 256K INT8 --language-only budget must be <= 58 GiB, got {:.3} GiB",
+            real_b.hard_ram_cap_bytes as f64 / (GIB as f64)
+        );
+    }
+
+    // ------------------------------------------------------------------------
+    // Part B: Low memory budget automatically enables `SwitchLinear::Offload`
+    //         in BOTH `load_from_gguf_with_memory_budget` and `load_from_dir_with_memory_budget`
+    // ------------------------------------------------------------------------
+    // B1: Synthetic GGUF with Q4K 3D MoE experts (E=8, top_k=2, hidden=256, inter=64)
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let gguf_path = tmp.path().join("offload_test.gguf");
+        let hidden = 256usize;
+        let inter = 64usize;
+        let vocab = 64usize;
+        let num_experts = 8usize;
+        let top_k = 2usize;
+        let hc_count = 4usize;
+
+        let mut kv_buf = Vec::new();
+        let mut kv_count = 0u64;
+        fn push_kv_str(kv_buf: &mut Vec<u8>, kv_count: &mut u64, k: &str, v: &str) {
+            kv_buf.extend_from_slice(&(k.len() as u64).to_le_bytes());
+            kv_buf.extend_from_slice(k.as_bytes());
+            kv_buf.extend_from_slice(&8u32.to_le_bytes());
+            kv_buf.extend_from_slice(&(v.len() as u64).to_le_bytes());
+            kv_buf.extend_from_slice(v.as_bytes());
+            *kv_count += 1;
+        }
+        fn push_kv_u32(kv_buf: &mut Vec<u8>, kv_count: &mut u64, k: &str, v: u32) {
+            kv_buf.extend_from_slice(&(k.len() as u64).to_le_bytes());
+            kv_buf.extend_from_slice(k.as_bytes());
+            kv_buf.extend_from_slice(&4u32.to_le_bytes());
+            kv_buf.extend_from_slice(&v.to_le_bytes());
+            *kv_count += 1;
+        }
+        fn push_kv_f32(kv_buf: &mut Vec<u8>, kv_count: &mut u64, k: &str, v: f32) {
+            kv_buf.extend_from_slice(&(k.len() as u64).to_le_bytes());
+            kv_buf.extend_from_slice(k.as_bytes());
+            kv_buf.extend_from_slice(&6u32.to_le_bytes());
+            kv_buf.extend_from_slice(&v.to_le_bytes());
+            *kv_count += 1;
+        }
+        push_kv_str(&mut kv_buf, &mut kv_count, "general.architecture", "qwen4exp");
+        push_kv_u32(&mut kv_buf, &mut kv_count, "qwen4exp.block_count", 1);
+        push_kv_u32(&mut kv_buf, &mut kv_count, "qwen4exp.embedding_length", hidden as u32);
+        push_kv_u32(&mut kv_buf, &mut kv_count, "qwen4exp.attention.head_count", 4);
+        push_kv_u32(&mut kv_buf, &mut kv_count, "qwen4exp.attention.head_count_kv", 2);
+        push_kv_u32(&mut kv_buf, &mut kv_count, "qwen4exp.attention.key_length", 64);
+        push_kv_u32(&mut kv_buf, &mut kv_count, "qwen4exp.attention.value_length", 64);
+        push_kv_u32(&mut kv_buf, &mut kv_count, "qwen4exp.full_attention_interval", 1);
+        push_kv_u32(&mut kv_buf, &mut kv_count, "qwen4exp.expert_count", num_experts as u32);
+        push_kv_u32(&mut kv_buf, &mut kv_count, "qwen4exp.expert_used_count", top_k as u32);
+        push_kv_u32(&mut kv_buf, &mut kv_count, "qwen4exp.expert_feed_forward_length", inter as u32);
+        push_kv_u32(&mut kv_buf, &mut kv_count, "qwen4exp.expert_shared_feed_forward_length", inter as u32);
+        push_kv_u32(&mut kv_buf, &mut kv_count, "qwen4exp.hyper_connection.count", hc_count as u32);
+        push_kv_u32(&mut kv_buf, &mut kv_count, "qwen4exp.hyper_connection.low_rank", 64);
+        push_kv_u32(&mut kv_buf, &mut kv_count, "qwen4exp.attention.indexer.head_count", 2);
+        push_kv_u32(&mut kv_buf, &mut kv_count, "qwen4exp.attention.indexer.key_length", 32);
+        push_kv_u32(&mut kv_buf, &mut kv_count, "qwen4exp.attention.indexer.top_k", 16);
+        push_kv_f32(&mut kv_buf, &mut kv_count, "qwen4exp.attention.layer_norm_rms_epsilon", 1e-6);
+
+        let mut st_tensors: Vec<(String, Vec<u64>, u32, Vec<u8>)> = Vec::new();
+        let mut seed = 0x5555_1234u64;
+        fn next_f_seed(seed: &mut u64) -> f32 {
+            *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (((*seed >> 40) as f32) / ((1u32 << 24) as f32) - 0.5) * 0.2
+        }
+        fn add_f32_t(
+            st_tensors: &mut Vec<(String, Vec<u64>, u32, Vec<u8>)>,
+            seed: &mut u64,
+            name: &str,
+            dims: Vec<u64>,
+            fill: Option<f32>,
+        ) {
+            let n: usize = dims.iter().map(|&d| d as usize).product();
+            let mut b = Vec::with_capacity(n * 4);
+            for _ in 0..n {
+                let v = fill.unwrap_or_else(|| next_f_seed(seed));
+                b.extend_from_slice(&v.to_le_bytes());
+            }
+            st_tensors.push((name.to_string(), dims, 0, b)); // F32 = 0
+        }
+        fn add_q4k_3d(
+            st_tensors: &mut Vec<(String, Vec<u64>, u32, Vec<u8>)>,
+            seed: &mut u64,
+            name: &str,
+            k_dim: usize,
+            n_dim: usize,
+            e_dim: usize,
+        ) {
+            // Q4_K (type 12): 256 elems / 144 B per block
+            let blocks_per_row = k_dim / 256;
+            let total_blocks = e_dim * n_dim * blocks_per_row;
+            let mut b = vec![0u8; total_blocks * 144];
+            for blk in 0..total_blocks {
+                let off = blk * 144;
+                let d = half::f16::from_f32(0.015);
+                let dmin = half::f16::from_f32(0.005);
+                b[off..off + 2].copy_from_slice(&d.to_bits().to_le_bytes());
+                b[off + 2..off + 4].copy_from_slice(&dmin.to_bits().to_le_bytes());
+                for j in 4..144 {
+                    *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    b[off + j] = (*seed >> 56) as u8;
+                }
+            }
+            st_tensors.push((name.to_string(), vec![k_dim as u64, n_dim as u64, e_dim as u64], 12, b));
+        }
+
+        let hc_dim = (hc_count * hidden) as u64;
+        add_f32_t(&mut st_tensors, &mut seed, "token_embd.weight", vec![hidden as u64, vocab as u64], None);
+        add_f32_t(&mut st_tensors, &mut seed, "output.weight", vec![hidden as u64, vocab as u64], None);
+        add_f32_t(&mut st_tensors, &mut seed, "output_hc_norm.weight", vec![hc_dim], Some(1.0));
+        add_f32_t(&mut st_tensors, &mut seed, "output_hc_down.weight", vec![hc_dim, 64], None);
+        add_f32_t(&mut st_tensors, &mut seed, "output_hc_up.weight", vec![64, hc_dim], None);
+
+        // Layer 0 QSA + HC + MoE (Q4K 3D gate/up/down -> triggers real disk-backed OffloadSwitchLinear!)
+        add_f32_t(&mut st_tensors, &mut seed, "blk.0.attn_q.weight", vec![hidden as u64, 512], None);
+        add_f32_t(&mut st_tensors, &mut seed, "blk.0.attn_k.weight", vec![hidden as u64, 128], None);
+        add_f32_t(&mut st_tensors, &mut seed, "blk.0.attn_v.weight", vec![hidden as u64, 128], None);
+        add_f32_t(&mut st_tensors, &mut seed, "blk.0.attn_output.weight", vec![256, hidden as u64], None);
+        add_f32_t(&mut st_tensors, &mut seed, "blk.0.attn_q_norm.weight", vec![64], Some(1.0));
+        add_f32_t(&mut st_tensors, &mut seed, "blk.0.attn_k_norm.weight", vec![64], Some(1.0));
+        add_f32_t(&mut st_tensors, &mut seed, "blk.0.indexer.q_proj.weight", vec![hidden as u64, 64], None);
+        add_f32_t(&mut st_tensors, &mut seed, "blk.0.indexer.k_proj.weight", vec![hidden as u64, 32], None);
+        add_f32_t(&mut st_tensors, &mut seed, "blk.0.indexer.q_norm.weight", vec![32], Some(1.0));
+        add_f32_t(&mut st_tensors, &mut seed, "blk.0.indexer.k_norm.weight", vec![32], Some(1.0));
+
+        for hc_tag in ["blk.0.hc_attn", "blk.0.hc_ffn"] {
+            add_f32_t(&mut st_tensors, &mut seed, &format!("{hc_tag}_norm.weight"), vec![hc_dim], Some(1.0));
+            add_f32_t(&mut st_tensors, &mut seed, &format!("{hc_tag}_down.weight"), vec![hc_dim, 64], None);
+            add_f32_t(&mut st_tensors, &mut seed, &format!("{hc_tag}_up.weight"), vec![64, hc_dim], None);
+            add_f32_t(&mut st_tensors, &mut seed, &format!("{hc_tag}_inject.weight"), vec![hc_dim, hc_count as u64], None);
+        }
+
+        add_f32_t(&mut st_tensors, &mut seed, "blk.0.ffn_gate_inp.weight", vec![hidden as u64, num_experts as u64], None);
+        add_q4k_3d(&mut st_tensors, &mut seed, "blk.0.ffn_gate_exps.weight", hidden, inter, num_experts);
+        add_q4k_3d(&mut st_tensors, &mut seed, "blk.0.ffn_up_exps.weight", hidden, inter, num_experts);
+        // down_proj: K=inter=64 isn't divisible by Q4K(256), use Q8_0 (type 8: 32 elems / 34 B)
+        {
+            let blocks_per_row = inter / 32;
+            let total_blocks = num_experts * hidden * blocks_per_row;
+            let mut b = vec![0u8; total_blocks * 34];
+            for blk in 0..total_blocks {
+                let off = blk * 34;
+                b[off..off + 2].copy_from_slice(&half::f16::from_f32(0.01).to_bits().to_le_bytes());
+                for j in 2..34 {
+                    seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    b[off + j] = (seed >> 56) as u8;
+                }
+            }
+            st_tensors.push((
+                "blk.0.ffn_down_exps.weight".into(),
+                vec![inter as u64, hidden as u64, num_experts as u64],
+                8,
+                b,
+            ));
+        }
+
+        let mut gbuf = Vec::new();
+        gbuf.extend_from_slice(b"GGUF");
+        gbuf.extend_from_slice(&3u32.to_le_bytes());
+        gbuf.extend_from_slice(&(st_tensors.len() as u64).to_le_bytes());
+        gbuf.extend_from_slice(&kv_count.to_le_bytes());
+        gbuf.extend_from_slice(&kv_buf);
+        let mut rel = 0u64;
+        let mut total_moe_b = 0u64;
+        let mut non_moe_b = 0u64;
+        for (name, dims, gtype, data) in &st_tensors {
+            if name.ends_with("_exps.weight") {
+                total_moe_b += data.len() as u64;
+            } else {
+                non_moe_b += data.len() as u64;
+            }
+            gbuf.extend_from_slice(&(name.len() as u64).to_le_bytes());
+            gbuf.extend_from_slice(name.as_bytes());
+            gbuf.extend_from_slice(&(dims.len() as u32).to_le_bytes());
+            for &d in dims {
+                gbuf.extend_from_slice(&d.to_le_bytes());
+            }
+            gbuf.extend_from_slice(&gtype.to_le_bytes());
+            gbuf.extend_from_slice(&rel.to_le_bytes());
+            rel = (rel + data.len() as u64).div_ceil(32) * 32;
+        }
+        let data_off = (gbuf.len() as u64).div_ceil(32) * 32;
+        gbuf.resize(data_off as usize, 0);
+        for (_, _, _, data) in &st_tensors {
+            let start = gbuf.len();
+            gbuf.extend_from_slice(data);
+            let end = (start + data.len()).div_ceil(32) * 32;
+            gbuf.resize(end, 0);
+        }
+        std::fs::File::create(&gguf_path).unwrap().write_all(&gbuf).unwrap();
+
+        // 1. High budget (128 GiB M5 Max): full resident `SwitchLinear::Gguf`
+        let model_res = Qwen4Model::load_from_gguf_with_memory_budget(
+            "gguf-resident",
+            &gguf_path,
+            ResolvedPleMode::Off,
+            true,
+            false,
+            128 * GIB,
+            108 * GIB,
+        )
+        .unwrap();
+        assert!(
+            matches!(model_res.layers[0].mlp.switch_mlp.gate_proj, SwitchLinear::Gguf(_)),
+            "128 GB M5 Max budget must keep GGUF MoE experts full resident"
+        );
+
+        // 2. Tight low budget (90% wired cap holds non_moe + half of MoE -> slot_capacity ~ 4 >= top_k=2)
+        let target_90pct = non_moe_b + (total_moe_b / 2);
+        let tight_wired = (target_90pct * 100) / 90 + 1024;
+        let model_off = Qwen4Model::load_from_gguf_with_memory_budget(
+            "gguf-offload",
+            &gguf_path,
+            ResolvedPleMode::Off,
+            true,
+            false,
+            tight_wired * 2,
+            tight_wired,
+        )
+        .unwrap();
+        assert!(
+            matches!(model_off.layers[0].mlp.switch_mlp.gate_proj, SwitchLinear::Offload(_))
+                && matches!(model_off.layers[0].mlp.switch_mlp.up_proj, SwitchLinear::Offload(_))
+                && matches!(model_off.layers[0].mlp.switch_mlp.down_proj, SwitchLinear::Offload(_)),
+            "low budget must automatically instantiate SwitchLinear::Offload on GGUF load"
+        );
+
+        // Verify exact forward parity between offloaded and full-resident GGUF models!
+        let mut c_res = model_res.make_cache(None);
+        let mut c_off = model_off.make_cache(None);
+        let out_res = model_res.forward_tokens(&[1, 5, 9], &mut c_res, false, None).unwrap();
+        let out_off = model_off.forward_tokens(&[1, 5, 9], &mut c_off, false, None).unwrap();
+        eval(&[&out_res.logits, &out_off.logits]).unwrap();
+        let vr = out_res.logits.astype(Dtype::Float32).unwrap().to_vec_f32().unwrap();
+        let vo = out_off.logits.astype(Dtype::Float32).unwrap().to_vec_f32().unwrap();
+        let max_diff = vr
+            .iter()
+            .zip(vo.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_diff < 5e-3,
+            "GGUF auto-offload forward logits diverged from resident: max_diff={max_diff}"
+        );
+    }
+
+    // B2: Synthetic Safetensors Qwen4 model with dense 3D switch_mlp experts -> auto OffloadSwitchLinear
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let hidden = 128usize;
+        let inter = 64usize;
+        let vocab = 64usize;
+        let num_experts = 8usize;
+        let top_k = 2usize;
+        let hc_count = 4usize;
+
+        let cfg_json = json!({
+            "model_type": "qwen4_moe",
+            "tie_word_embeddings": false,
+            "text_config": {
+                "hidden_size": hidden,
+                "num_hidden_layers": 1,
+                "num_attention_heads": 4,
+                "num_key_value_heads": 2,
+                "head_dim": 32,
+                "vocab_size": vocab,
+                "rms_norm_eps": 1e-6,
+                "hc_count": hc_count,
+                "hc_lowrank": 32,
+                "full_attention_interval": 1,
+                "layer_types": ["full_attention"],
+                "indexer_n_heads": 2,
+                "indexer_kv_heads": 1,
+                "indexer_head_dim": 32,
+                "indexer_budget": 16,
+                "indexer_compress_ratio": 4,
+                "partial_rotary_factor": 0.5,
+                "num_experts": num_experts,
+                "num_experts_per_tok": top_k,
+                "moe_intermediate_size": inter,
+                "shared_expert_intermediate_size": inter,
+                "norm_topk_prob": true,
+                "ple_layer_ids": []
+            }
+        });
+        std::fs::write(dir.join("config.json"), serde_json::to_string_pretty(&cfg_json).unwrap())
+            .unwrap();
+
+        let mut tensors: std::collections::HashMap<String, (safetensors::Dtype, Vec<usize>, Vec<u8>)> =
+            std::collections::HashMap::new();
+        let mut seed = 0x7777_4321u64;
+        fn add_bf16(
+            tensors: &mut std::collections::HashMap<String, (safetensors::Dtype, Vec<usize>, Vec<u8>)>,
+            seed: &mut u64,
+            name: &str,
+            shape: Vec<usize>,
+            fill: Option<f32>,
+        ) {
+            let n: usize = shape.iter().product();
+            let mut bytes = Vec::with_capacity(n * 2);
+            for _ in 0..n {
+                let v = fill.unwrap_or_else(|| {
+                    *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    (((*seed >> 40) as f32) / ((1u32 << 24) as f32) - 0.5) * 0.2
+                });
+                bytes.extend_from_slice(&half::bf16::from_f32(v).to_bits().to_le_bytes());
+            }
+            tensors.insert(name.to_string(), (safetensors::Dtype::BF16, shape, bytes));
+        }
+        fn add_f32(
+            tensors: &mut std::collections::HashMap<String, (safetensors::Dtype, Vec<usize>, Vec<u8>)>,
+            name: &str,
+            shape: Vec<usize>,
+            val: f32,
+        ) {
+            let n: usize = shape.iter().product();
+            let mut bytes = Vec::with_capacity(n * 4);
+            for _ in 0..n {
+                bytes.extend_from_slice(&val.to_le_bytes());
+            }
+            tensors.insert(name.to_string(), (safetensors::Dtype::F32, shape, bytes));
+        }
+
+        let hc_dim = hc_count * hidden;
+        add_bf16(&mut tensors, &mut seed, "model.embed_tokens.weight", vec![vocab, hidden], None);
+        add_bf16(&mut tensors, &mut seed, "lm_head.weight", vec![vocab, hidden], None);
+        add_bf16(&mut tensors, &mut seed, "model.hyper_connection_mixer.hc_norm.weight", vec![hc_dim], Some(1.0));
+        add_bf16(&mut tensors, &mut seed, "model.hyper_connection_mixer.input_mix_weight_down.weight", vec![32, hc_dim], None);
+        add_bf16(&mut tensors, &mut seed, "model.hyper_connection_mixer.input_mix_weight_up.weight", vec![hc_dim, 32], None);
+
+        add_bf16(&mut tensors, &mut seed, "model.layers.0.self_attn.q_proj.weight", vec![4 * 32 * 2, hidden], None);
+        add_bf16(&mut tensors, &mut seed, "model.layers.0.self_attn.k_proj.weight", vec![2 * 32, hidden], None);
+        add_bf16(&mut tensors, &mut seed, "model.layers.0.self_attn.v_proj.weight", vec![2 * 32, hidden], None);
+        add_bf16(&mut tensors, &mut seed, "model.layers.0.self_attn.o_proj.weight", vec![hidden, 4 * 32], None);
+        add_f32(&mut tensors, "model.layers.0.self_attn.q_norm.weight", vec![32], 0.0);
+        add_f32(&mut tensors, "model.layers.0.self_attn.k_norm.weight", vec![32], 0.0);
+        add_bf16(&mut tensors, &mut seed, "model.layers.0.self_attn.indexer.q_proj.weight", vec![2 * 32, hidden], None);
+        add_bf16(&mut tensors, &mut seed, "model.layers.0.self_attn.indexer.k_proj.weight", vec![32, hidden], None);
+        add_f32(&mut tensors, "model.layers.0.self_attn.indexer.q_layernorm.weight", vec![32], 0.0);
+        add_f32(&mut tensors, "model.layers.0.self_attn.indexer.k_layernorm.weight", vec![32], 0.0);
+
+        for hc in ["attn_hyper_connection", "mlp_hyper_connection"] {
+            let p = format!("model.layers.0.{hc}");
+            add_bf16(&mut tensors, &mut seed, &format!("{p}.hc_norm.weight"), vec![hc_dim], Some(1.0));
+            add_bf16(&mut tensors, &mut seed, &format!("{p}.input_mix_weight_down.weight"), vec![32, hc_dim], None);
+            add_bf16(&mut tensors, &mut seed, &format!("{p}.input_mix_weight_up.weight"), vec![hc_dim, 32], None);
+            add_bf16(&mut tensors, &mut seed, &format!("{p}.block_inject_weight.weight"), vec![hc_count, hc_dim], None);
+        }
+
+        add_bf16(&mut tensors, &mut seed, "model.layers.0.mlp.gate.weight", vec![num_experts, hidden], None);
+        add_bf16(&mut tensors, &mut seed, "model.layers.0.mlp.switch_mlp.gate_proj.weight", vec![num_experts, inter, hidden], None);
+        add_bf16(&mut tensors, &mut seed, "model.layers.0.mlp.switch_mlp.up_proj.weight", vec![num_experts, inter, hidden], None);
+        add_bf16(&mut tensors, &mut seed, "model.layers.0.mlp.switch_mlp.down_proj.weight", vec![num_experts, hidden, inter], None);
+
+        let mut moe_b = 0u64;
+        let mut non_moe_b = 0u64;
+        for (k, (_, _, b)) in &tensors {
+            if k.contains(".switch_mlp.") {
+                moe_b += b.len() as u64;
+            } else {
+                non_moe_b += b.len() as u64;
+            }
+        }
+        let views: Vec<(String, safetensors::tensor::TensorView<'_>)> = tensors
+            .iter()
+            .map(|(k, (dt, sh, b))| {
+                (k.clone(), safetensors::tensor::TensorView::new(*dt, sh.clone(), b).unwrap())
+            })
+            .collect();
+        std::fs::write(dir.join("model.safetensors"), safetensors::serialize(views, None).unwrap())
+            .unwrap();
+
+        let model_res = Qwen4Model::load_from_dir_with_memory_budget(
+            "st-resident",
+            dir,
+            ResolvedPleMode::Off,
+            true,
+            false,
+            false,
+            128 * GIB,
+            108 * GIB,
+        )
+        .unwrap();
+        assert!(!matches!(model_res.layers[0].mlp.switch_mlp.gate_proj, SwitchLinear::Offload(_)));
+
+        let target_90pct = non_moe_b + (moe_b / 2);
+        let tight_wired = (target_90pct * 100) / 90 + 1024;
+        let model_off = Qwen4Model::load_from_dir_with_memory_budget(
+            "st-offload",
+            dir,
+            ResolvedPleMode::Off,
+            true,
+            false,
+            false,
+            tight_wired * 2,
+            tight_wired,
+        )
+        .unwrap();
+        assert!(
+            matches!(model_off.layers[0].mlp.switch_mlp.gate_proj, SwitchLinear::Offload(_))
+                && matches!(model_off.layers[0].mlp.switch_mlp.up_proj, SwitchLinear::Offload(_))
+                && matches!(model_off.layers[0].mlp.switch_mlp.down_proj, SwitchLinear::Offload(_)),
+            "low budget must automatically instantiate SwitchLinear::Offload on safetensors load"
+        );
+
+        let mut c_res = model_res.make_cache(None);
+        let mut c_off = model_off.make_cache(None);
+        let out_res = model_res.forward_tokens(&[1, 3, 7], &mut c_res, false, None).unwrap();
+        let out_off = model_off.forward_tokens(&[1, 3, 7], &mut c_off, false, None).unwrap();
+        eval(&[&out_res.logits, &out_off.logits]).unwrap();
+        let vr = out_res.logits.astype(Dtype::Float32).unwrap().to_vec_f32().unwrap();
+        let vo = out_off.logits.astype(Dtype::Float32).unwrap().to_vec_f32().unwrap();
+        let max_diff = vr
+            .iter()
+            .zip(vo.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_diff < 5e-3,
+            "Safetensors auto-offload forward logits diverged from resident: max_diff={max_diff}"
+        );
+    }
+}
+
+#[test]
+fn test_p2_carbon_coarse_draft_head_fp16_oqh_with_bf16_and_f32_hidden() {
+    use rumlx_llm::speculative::CoarseDraftHead;
+    use rumlx_mlx::{
+        Dtype, MaybeQuantizedLinear, MlxArray, OqhLinear, eval, init_embedded_mlx_runtime, ops,
+    };
+
+    let _guard = mlx_lock();
+    init_embedded_mlx_runtime(None, None).unwrap();
+
+    let hidden = 256usize;
+    let vocab = 128usize;
+    let mut seed = 0x1212_F160u64;
+    let mut next_f = || -> f32 {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        (((seed >> 40) as f32) / ((1u32 << 24) as f32)) * 2.0 - 1.0
+    };
+
+    let signs_vec: Vec<f32> = (0..hidden)
+        .map(|_| if next_f() >= 0.0 { 1.0 } else { -1.0 })
+        .collect();
+    let sg_f16 = MlxArray::from_slice_f32(&signs_vec, &[1, hidden as i32])
+        .unwrap()
+        .astype(Dtype::Float16)
+        .unwrap();
+
+    // 1. Float16 oQh v1 GroupAffine
+    let w_f16 = MlxArray::from_slice_f32(
+        &(0..(vocab * hidden)).map(|_| next_f() * 0.15).collect::<Vec<_>>(),
+        &[vocab as i32, hidden as i32],
+    )
+    .unwrap()
+    .astype(Dtype::Float16)
+    .unwrap();
+    let (wq, qs, qb_opt) = ops::quantize(&w_f16, Some(128), Some(4), "affine").unwrap();
+    let oqh_affine_f16 = MaybeQuantizedLinear::Oqh(
+        OqhLinear::from_group_affine(wq, qs, qb_opt.unwrap(), sg_f16.clone(), None, 4, 128)
+            .unwrap(),
+    );
+
+    // 2. Float16 oQh v1 RowScale
+    let rscale_f16 = MlxArray::from_slice_f32(
+        &(0..vocab).map(|_| 0.01 + next_f().abs() * 0.02).collect::<Vec<_>>(),
+        &[vocab as i32],
+    )
+    .unwrap()
+    .astype(Dtype::Float16)
+    .unwrap();
+    let q_words: Vec<u32> = (0..(vocab * hidden * 4 / 32))
+        .map(|i| {
+            let x = (i as u64).wrapping_mul(6364136223846793005).wrapping_add(0x1212_F160);
+            (x >> 32) as u32
+        })
+        .collect();
+    let oqh_row_f16 = MaybeQuantizedLinear::Oqh(
+        OqhLinear::from_row_scale(
+            MlxArray::from_slice_u32(&q_words, &[vocab as i32, (hidden * 4 / 32) as i32]).unwrap(),
+            rscale_f16,
+            sg_f16,
+            None,
+            4,
+        )
+        .unwrap(),
+    );
+
+    let h_vals: Vec<f32> = (0..(2 * hidden)).map(|_| next_f() * 0.6).collect();
+    let h_bf16 = MlxArray::from_slice_f32(&h_vals, &[2, hidden as i32])
+        .unwrap()
+        .astype(Dtype::BFloat16)
+        .unwrap();
+    let h_f32 = MlxArray::from_slice_f32(&h_vals, &[2, hidden as i32]).unwrap();
+
+    for (label, head) in [
+        ("fp16_oqh_group_affine", &oqh_affine_f16),
+        ("fp16_oqh_row_scale", &oqh_row_f16),
+    ] {
+        let coarse = CoarseDraftHead::build(head)
+            .unwrap()
+            .unwrap_or_else(|| panic!("CoarseDraftHead::build must succeed for {label}"));
+        for (dt_name, h_in) in [("bf16", &h_bf16), ("f32", &h_f32)] {
+            let res = coarse
+                .rescore_topk(h_in, head, 16)
+                .unwrap_or_else(|e| panic!("{label} + {dt_name} hidden crashed: {e}"));
+            let full = head.forward(h_in).unwrap().astype(Dtype::Float32).unwrap();
+            let gathered = ops::take_along_axis(&full, &res.candidate_ids, -1).unwrap();
+            eval(&[&res.exact_logits, &gathered]).unwrap();
+            let got = res.exact_logits.to_vec_f32().unwrap();
+            let want = gathered.to_vec_f32().unwrap();
+            assert!(got.iter().all(|v| v.is_finite()));
+            let max_diff = got
+                .iter()
+                .zip(want.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            let max_ref = want.iter().map(|v| v.abs()).fold(1e-6f32, f32::max);
+            assert!(
+                max_diff / max_ref < 2e-2,
+                "{label} + {dt_name} hidden mismatch: rel={}",
+                max_diff / max_ref
+            );
+        }
+    }
 }

@@ -621,7 +621,12 @@ impl GgufMetadataIndex {
 
         for (shard_idx, shard_path) in bundle.shards.iter().enumerate() {
             let is_first = shard_idx == 0;
-            let parsed = parse_single_shard(shard_path, shard_idx, is_first)?;
+            let default_alignment = if is_first {
+                DEFAULT_GGUF_ALIGNMENT
+            } else {
+                root_alignment
+            };
+            let parsed = parse_single_shard(shard_path, shard_idx, is_first, default_alignment)?;
             if is_first {
                 root_version = parsed.shard.version;
                 root_alignment = parsed.shard.alignment;
@@ -667,7 +672,7 @@ impl GgufMetadataIndex {
         }
 
         let mmproj = if let Some(proj_path) = bundle.projectors.first() {
-            let parsed = parse_single_shard(proj_path, 0, true)?;
+            let parsed = parse_single_shard(proj_path, 0, true, DEFAULT_GGUF_ALIGNMENT)?;
             let mut sub_index = HashMap::with_capacity(parsed.tensors.len());
             for (i, t) in parsed.tensors.iter().enumerate() {
                 sub_index.insert(t.name.clone(), i);
@@ -1587,6 +1592,7 @@ fn parse_single_shard(
     path: &Path,
     shard_index: usize,
     keep_kv: bool,
+    default_alignment: u64,
 ) -> Result<ParsedShard, CoreError> {
     let mut reader = BufHeaderReader::open(path)?;
     let mut magic = [0u8; 4];
@@ -1616,7 +1622,7 @@ fn parse_single_shard(
     }
 
     let mut kv = BTreeMap::new();
-    let mut alignment = DEFAULT_GGUF_ALIGNMENT;
+    let mut alignment = default_alignment;
     let mut split_no: Option<u64> = None;
 
     for _ in 0..kv_count {
@@ -1631,9 +1637,9 @@ fn parse_single_shard(
                         path.display()
                     ))
                 })?;
-                if a == 0 {
+                if a < 8 || !a.is_power_of_two() {
                     return Err(CoreError::InvalidConfig(format!(
-                        "zero general.alignment in {}",
+                        "invalid general.alignment {a} (must be power of two >= 8) in {}",
                         path.display()
                     )));
                 }
@@ -1696,8 +1702,19 @@ fn parse_single_shard(
         });
     }
 
+    if alignment < 8 || !alignment.is_power_of_two() {
+        return Err(CoreError::InvalidConfig(format!(
+            "invalid GGUF alignment {alignment} (must be power of two >= 8) in {}",
+            path.display()
+        )));
+    }
+
     let header_end = reader.pos();
-    let data_offset = header_end.div_ceil(alignment) * alignment;
+    let data_offset = if tensor_count == 0 && header_end == reader.file_size {
+        header_end
+    } else {
+        header_end.div_ceil(alignment) * alignment
+    };
     if data_offset > reader.file_size {
         return Err(CoreError::InvalidConfig(format!(
             "GGUF data section offset {data_offset} exceeds file size {} in {}",
@@ -1924,5 +1941,84 @@ mod tests {
             )),
             GgufTensorClass::MdggPlanar
         );
+    }
+
+    #[test]
+    fn test_split_gguf_inherits_alignment_and_allows_unpadded_metadata_only_shard() {
+        let tmp = tempfile::tempdir().unwrap();
+        let shard1 = tmp.path().join("demo-00001-of-00002.gguf");
+        let shard2 = tmp.path().join("demo-00002-of-00002.gguf");
+
+        let push_str = |buf: &mut Vec<u8>, s: &str| {
+            buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
+            buf.extend_from_slice(s.as_bytes());
+        };
+        let push_u32_kv = |buf: &mut Vec<u8>, k: &str, v: u32| {
+            push_str(buf, k);
+            buf.extend_from_slice(&GGUF_TYPE_UINT32.to_le_bytes());
+            buf.extend_from_slice(&v.to_le_bytes());
+        };
+
+        // Shard 0: pure metadata shard (tensor_count = 0), general.alignment = 4096,
+        // ends right at header_end with NO trailing alignment padding.
+        let mut s0 = Vec::new();
+        s0.extend_from_slice(b"GGUF");
+        s0.extend_from_slice(&3u32.to_le_bytes());
+        s0.extend_from_slice(&0u64.to_le_bytes()); // tensor_count = 0
+        s0.extend_from_slice(&4u64.to_le_bytes()); // kv_count = 4
+        push_u32_kv(&mut s0, "general.alignment", 4096);
+        push_u32_kv(&mut s0, "split.no", 0);
+        push_u32_kv(&mut s0, "split.count", 2);
+        push_u32_kv(&mut s0, "split.tensors.count", 1);
+        assert_ne!(s0.len() % 4096, 0, "header_end should be unaligned to test EOF metadata shard");
+        let s0_header_end = s0.len() as u64;
+        File::create(&shard1).unwrap().write_all(&s0).unwrap();
+
+        // Shard 1: does NOT repeat general.alignment; inherits 4096 from shard 0.
+        let mut s1 = Vec::new();
+        s1.extend_from_slice(b"GGUF");
+        s1.extend_from_slice(&3u32.to_le_bytes());
+        s1.extend_from_slice(&1u64.to_le_bytes()); // tensor_count = 1
+        s1.extend_from_slice(&1u64.to_le_bytes()); // kv_count = 1
+        push_u32_kv(&mut s1, "split.no", 1);
+        // Tensor header: "blk.0.norm.weight", 1D [4], F32, relative_offset = 0
+        push_str(&mut s1, "blk.0.norm.weight");
+        s1.extend_from_slice(&1u32.to_le_bytes());
+        s1.extend_from_slice(&4u64.to_le_bytes());
+        s1.extend_from_slice(&0u32.to_le_bytes()); // F32
+        s1.extend_from_slice(&0u64.to_le_bytes()); // relative_offset
+        let s1_data_offset = (s1.len() as u64).div_ceil(4096) * 4096;
+        assert_eq!(s1_data_offset, 4096);
+        s1.resize(s1_data_offset as usize, 0);
+        for v in [1.25f32, -2.5, 3.75, 4.0] {
+            s1.extend_from_slice(&v.to_le_bytes());
+        }
+        File::create(&shard2).unwrap().write_all(&s1).unwrap();
+
+        let idx = GgufMetadataIndex::open_dir_or_file(tmp.path()).unwrap();
+        assert_eq!(idx.alignment, 4096);
+        assert_eq!(idx.shards.len(), 2);
+        assert_eq!(idx.shards[0].data_offset, s0_header_end);
+        assert_eq!(idx.shards[1].alignment, 4096);
+        assert_eq!(idx.shards[1].data_offset, 4096);
+        let t = idx.tensor("blk.0.norm.weight").unwrap();
+        assert_eq!(t.shard_index, 1);
+        assert_eq!(t.file_offset, 4096);
+
+        // Invalid general.alignment (< 8 or non-power-of-two) must be rejected.
+        for bad_align in [0u32, 4, 24, 48] {
+            let bad_path = tmp.path().join(format!("bad_align_{bad_align}.gguf"));
+            let mut b = Vec::new();
+            b.extend_from_slice(b"GGUF");
+            b.extend_from_slice(&3u32.to_le_bytes());
+            b.extend_from_slice(&0u64.to_le_bytes());
+            b.extend_from_slice(&1u64.to_le_bytes());
+            push_u32_kv(&mut b, "general.alignment", bad_align);
+            File::create(&bad_path).unwrap().write_all(&b).unwrap();
+            assert!(
+                GgufMetadataIndex::open_dir_or_file(&bad_path).is_err(),
+                "expected invalid general.alignment={bad_align} to fail"
+            );
+        }
     }
 }

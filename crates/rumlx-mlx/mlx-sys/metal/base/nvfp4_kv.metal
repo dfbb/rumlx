@@ -521,6 +521,17 @@ inline void nvfp4_kv_commit_impl(
   const int t_src = (t_dst < params.base_offset)
       ? t_dst
       : (params.base_offset + accepted_rows[t_dst - params.base_offset]);
+  if (t_src < 0 || t_src >= params.T_cap) {
+    for (size_t i = tid; i < code_bytes; i += 128) {
+      dst_kc[dst_row * code_bytes + i] = 0;
+      dst_vc[dst_row * code_bytes + i] = 0;
+    }
+    for (size_t i = tid; i < scale_bytes; i += 128) {
+      dst_ks[dst_row * scale_bytes + i] = 0;
+      dst_vs[dst_row * scale_bytes + i] = 0;
+    }
+    return;
+  }
   const size_t src_row = bh * size_t(params.T_cap) + size_t(t_src);
 
   for (size_t i = tid; i < code_bytes; i += 128) {

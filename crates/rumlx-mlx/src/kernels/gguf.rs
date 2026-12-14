@@ -266,7 +266,8 @@ pub fn moe_gguf_switch_apply(
             use_nax,
         )?;
         record_gguf_dispatch(kind);
-        return out_sorted.reshape(&target_shape);
+        let out_scaled = apply_gguf_expert_scales(out_sorted, &idx_u32, experts)?;
+        return out_scaled.reshape(&target_shape);
     }
 
     // Zero-copy route sort: build `(idx_sorted, row_map, inv_order)` without copying `x`.
@@ -299,8 +300,37 @@ pub fn moe_gguf_switch_apply(
     record_gguf_dispatch(kind);
 
     let out_sorted_2d = out_sorted.reshape(&[total_routes as i32, experts.out_features as i32])?;
-    let out_unsorted = ops::take_axis(&out_sorted_2d, &inv_order, 0)?;
+    let out_scaled_2d = apply_gguf_expert_scales(out_sorted_2d, &idx_sorted, experts)?;
+    let out_unsorted = ops::take_axis(&out_scaled_2d, &inv_order, 0)?;
     out_unsorted.reshape(&target_shape)
+}
+
+fn apply_gguf_expert_scales(
+    out_sorted: MlxArray,
+    idx_u32: &MlxArray,
+    experts: &GgufExperts,
+) -> Result<MlxArray, MlxError> {
+    let Some(ref escales) = experts.expert_scales else {
+        return Ok(out_sorted);
+    };
+    let out_dtype = out_sorted.dtype();
+    let orig_shape = out_sorted.shape();
+    let n_routes = idx_u32.size() as i32;
+    let out_2d = out_sorted.reshape(&[n_routes, experts.out_features as i32])?;
+    let max_e = MlxArray::from_slice_u32(&[experts.num_experts.saturating_sub(1) as u32], &[])?;
+    let num_e = MlxArray::from_slice_u32(&[experts.num_experts as u32], &[])?;
+    let safe_idx = ops::minimum(idx_u32, &max_e)?;
+    let valid = ops::less(idx_u32, &num_e)?;
+    let gathered = ops::take_axis(escales, &safe_idx, 0)?;
+    let zero = MlxArray::zeros(&[n_routes], Dtype::Float32)?;
+    let row_scales = ops::where_cond(&valid, &gathered, &zero)?.reshape(&[n_routes, 1])?;
+    let scaled = ops::multiply(&out_2d.astype(Dtype::Float32)?, &row_scales)?;
+    let cast = if out_dtype == Dtype::Float32 {
+        scaled
+    } else {
+        scaled.astype(out_dtype)?
+    };
+    cast.reshape(&orig_shape)
 }
 
 /// Dispatches Metal 3.2 on-the-fly native GGML row gather (`gguf_embed_gather`).

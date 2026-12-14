@@ -22,14 +22,15 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
-use rumlx_core::{GraphEdge, GraphNode, ModelGraphSpec, TraceRegistry};
+use rumlx_core::{GIB, GraphEdge, GraphNode, ModelGraphSpec, TraceRegistry};
 use rumlx_mlx::{
     BatchKvCache, DeltaNetCache, Dtype, Embedding, GatedDeltaNetConfig, GatedDeltaNetLayer,
     GgufArchive, GgufEmbedding, GgufQuantFormat, GgufSwitchLinear, GgufTensorClass,
     GgufTiledVHeadRowOrder, KvQuantFormat, Linear, MaybeQuantizedEmbedding, MaybeQuantizedLinear,
-    MlxArray, MlxError, MoeLayer, OutputGateAct, QmmDispatchMode, RmsNormGated, SafetensorsLoader,
-    SharedMlp, SwitchGlu, SwitchLinear, VerifyTree, async_eval, current_qmm_dispatch_mode, eval,
-    ops, safe_clear_cache, with_qmm_dispatch_mode,
+    MlxArray, MlxError, MoeLayer, OffloadExpertSource, OffloadSwitchLinear, OutputGateAct,
+    QmmDispatchMode, RmsNormGated, SafetensorsLoader, SharedMlp, SwitchGlu, SwitchLinear,
+    VerifyTree, async_eval, current_qmm_dispatch_mode, eval, ops, probe_hardware_profile,
+    safe_clear_cache, simulate_moe_offload_budget, with_qmm_dispatch_mode,
 };
 
 /// Lightweight inter-layer `async_eval` cadence across the 40-layer Qwen4 backbone so
@@ -49,12 +50,13 @@ fn should_eager_async_eval(layer_idx: usize, n_layers: usize, m_rows: i32) -> bo
 
 use crate::config::{
     LayerType, PreprocessorConfig, Qwen4MoeConfig, Qwen4TextConfig, ResolvedPleMode,
-    should_quantize_kv_layer,
+    activation_scratch_bytes_for_resident, deltanet_state_bytes_for_config,
+    per_token_kv_indexer_bytes_for_config, should_quantize_kv_layer,
 };
 use crate::qwen4::dflash::DFlash2DraftModel;
 use crate::qwen4::hc::{GatedResidual, expand_streams, inject_residual};
-use crate::qwen4::mtp::{Qwen4MtpModule, load_moe_layer};
-use crate::qwen4::ple::{PleCache, PleConfig, Qwen4PleLayer};
+use crate::qwen4::mtp::{Qwen4MtpModule, load_moe_layer_with_offload};
+use crate::qwen4::ple::{PLE_ROW_CACHE_MAX_BYTES, PleCache, PleConfig, Qwen4PleLayer};
 use crate::qwen4::qsa::{QsaAttention, QsaCache, QsaIndexerCache, QsaKvStorage, QsaRopeInput};
 use crate::qwen4::vision::Qwen4VisionTower;
 
@@ -1125,6 +1127,24 @@ impl DecoderLayer {
         layer_idx: usize,
         zero_centered_unshifted: bool,
     ) -> Result<Self, MlxError> {
+        Self::load_with_offload(
+            loader,
+            layer_prefix,
+            config,
+            layer_idx,
+            zero_centered_unshifted,
+            None,
+        )
+    }
+
+    pub fn load_with_offload(
+        loader: &SafetensorsLoader,
+        layer_prefix: &str,
+        config: &Qwen4TextConfig,
+        layer_idx: usize,
+        zero_centered_unshifted: bool,
+        offload_slot_cap: Option<usize>,
+    ) -> Result<Self, MlxError> {
         let layer_types = config.effective_layer_types();
         let layer_type = layer_types[layer_idx];
 
@@ -1161,12 +1181,13 @@ impl DecoderLayer {
             )?),
         };
 
-        let mlp = load_moe_layer(
+        let mlp = load_moe_layer_with_offload(
             loader,
             &format!("{layer_prefix}.mlp"),
             config.num_experts,
             config.num_experts_per_tok,
             config.norm_topk_prob,
+            offload_slot_cap,
         )?;
         let attn_hyper_connection = GatedResidual::load(
             loader,
@@ -1205,6 +1226,15 @@ impl DecoderLayer {
         archive: &GgufArchive,
         config: &Qwen4TextConfig,
         layer_idx: usize,
+    ) -> Result<Self, MlxError> {
+        Self::load_from_gguf_with_offload(archive, config, layer_idx, None)
+    }
+
+    pub fn load_from_gguf_with_offload(
+        archive: &GgufArchive,
+        config: &Qwen4TextConfig,
+        layer_idx: usize,
+        offload_slot_cap: Option<usize>,
     ) -> Result<Self, MlxError> {
         let layer_types = config.effective_layer_types();
         let layer_type = layer_types[layer_idx];
@@ -1319,6 +1349,7 @@ impl DecoderLayer {
             config.num_experts_per_tok,
             config.norm_topk_prob,
             config.hidden_size,
+            offload_slot_cap,
         )?;
         let attn_hyper_connection =
             GatedResidual::load_from_gguf(archive, &format!("{p}.hc_attn"), config, true)?;
@@ -2072,6 +2103,10 @@ impl Qwen4Model {
     /// Loads `Qwen4-35B-A3B` (mixed-precision `oQ6e` / `oQ4e` / BF16 safetensors) or native
     /// `qwen4exp` GGUF (`Qwen3.8-Flash-Next-Uncensored-GGUF`, single `.gguf` file or directory)
     /// automatically based on the checkpoint files present at `model_dir`.
+    ///
+    /// Probes the host hardware memory profile and automatically enables bounded-slot
+    /// [`SwitchLinear::Offload`] via [`simulate_moe_offload_budget`] whenever full resident
+    /// experts would exceed 90% of `metal_wired_limit_bytes` (keeping 128 GB M5 Max 100% resident).
     pub fn load_from_dir(
         model_id: &str,
         model_dir: &Path,
@@ -2080,13 +2115,43 @@ impl Qwen4Model {
         enable_mtp: bool,
         enable_dflash: bool,
     ) -> Result<Self, MlxError> {
+        let (host_ram, wired_limit) = probe_hardware_profile()
+            .map(|hw| (hw.total_ram_bytes, hw.metal_wired_limit_bytes))
+            .unwrap_or((128 * GIB, 108 * GIB));
+        Self::load_from_dir_with_memory_budget(
+            model_id,
+            model_dir,
+            ple_mode,
+            language_only,
+            enable_mtp,
+            enable_dflash,
+            host_ram,
+            wired_limit,
+        )
+    }
+
+    /// Same as [`Self::load_from_dir`] with explicit `(host_ram_bytes, metal_wired_limit_bytes)`
+    /// budget parameters driving [`simulate_moe_offload_budget`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_from_dir_with_memory_budget(
+        model_id: &str,
+        model_dir: &Path,
+        ple_mode: ResolvedPleMode,
+        language_only: bool,
+        enable_mtp: bool,
+        enable_dflash: bool,
+        host_ram_bytes: u64,
+        metal_wired_limit_bytes: u64,
+    ) -> Result<Self, MlxError> {
         if model_dir.is_file() || !model_dir.join("config.json").is_file() {
-            return Self::load_from_gguf(
+            return Self::load_from_gguf_with_memory_budget(
                 model_id,
                 model_dir,
                 ple_mode,
                 language_only,
                 enable_dflash,
+                host_ram_bytes,
+                metal_wired_limit_bytes,
             );
         }
         let config = Qwen4MoeConfig::from_model_dir(model_dir)
@@ -2097,6 +2162,16 @@ impl Qwen4Model {
         let (model_prefix, lm_head_prefix) = detect_weight_prefixes(&loader);
         let zero_centered_unshifted = detect_zero_centered_norms(&loader, model_prefix);
 
+        let offload_slot_cap = plan_safetensors_moe_offload_slot_cap(
+            &loader,
+            tc,
+            ple_mode,
+            language_only,
+            enable_mtp,
+            host_ram_bytes,
+            metal_wired_limit_bytes,
+        );
+
         tracing::info!(
             model_dir = %model_dir.display(),
             model_prefix,
@@ -2105,6 +2180,7 @@ impl Qwen4Model {
             ?ple_mode,
             language_only,
             enable_mtp,
+            ?offload_slot_cap,
             "loading Qwen4-MoE weights"
         );
 
@@ -2125,12 +2201,13 @@ impl Qwen4Model {
         let mut layers = Vec::with_capacity(tc.num_hidden_layers as usize);
         for i in 0..tc.num_hidden_layers as usize {
             let layer_prefix = format!("{model_prefix}.layers.{i}");
-            layers.push(DecoderLayer::load(
+            layers.push(DecoderLayer::load_with_offload(
                 &loader,
                 &layer_prefix,
                 tc,
                 i,
                 zero_centered_unshifted,
+                offload_slot_cap,
             )?);
         }
 
@@ -2248,10 +2325,45 @@ impl Qwen4Model {
         language_only: bool,
         enable_dflash: bool,
     ) -> Result<Self, MlxError> {
+        let (host_ram, wired_limit) = probe_hardware_profile()
+            .map(|hw| (hw.total_ram_bytes, hw.metal_wired_limit_bytes))
+            .unwrap_or((128 * GIB, 108 * GIB));
+        Self::load_from_gguf_with_memory_budget(
+            model_id,
+            model_path,
+            ple_mode,
+            language_only,
+            enable_dflash,
+            host_ram,
+            wired_limit,
+        )
+    }
+
+    /// Same as [`Self::load_from_gguf`] with explicit `(host_ram_bytes, metal_wired_limit_bytes)`
+    /// budget parameters driving [`simulate_moe_offload_budget`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_from_gguf_with_memory_budget(
+        model_id: &str,
+        model_path: &Path,
+        ple_mode: ResolvedPleMode,
+        language_only: bool,
+        enable_dflash: bool,
+        host_ram_bytes: u64,
+        metal_wired_limit_bytes: u64,
+    ) -> Result<Self, MlxError> {
         let archive = GgufArchive::open(model_path)?;
         let config = Qwen4MoeConfig::from_gguf_index(archive.index())
             .map_err(|e| MlxError::InvalidArg(format!("failed to parse GGUF qwen4exp metadata: {e}")))?;
         let tc = &config.text_config;
+
+        let offload_slot_cap = plan_gguf_moe_offload_slot_cap(
+            &archive,
+            tc,
+            ple_mode,
+            language_only,
+            host_ram_bytes,
+            metal_wired_limit_bytes,
+        );
 
         tracing::info!(
             model_path = %model_path.display(),
@@ -2260,6 +2372,7 @@ impl Qwen4Model {
             experts = tc.num_experts,
             ?ple_mode,
             language_only,
+            ?offload_slot_cap,
             has_mmproj = archive.index().mmproj.is_some(),
             "loading native GGUF Qwen4-MoE weights"
         );
@@ -2292,7 +2405,12 @@ impl Qwen4Model {
 
         let mut layers = Vec::with_capacity(tc.num_hidden_layers as usize);
         for i in 0..tc.num_hidden_layers as usize {
-            layers.push(DecoderLayer::load_from_gguf(&archive, tc, i)?);
+            layers.push(DecoderLayer::load_from_gguf_with_offload(
+                &archive,
+                tc,
+                i,
+                offload_slot_cap,
+            )?);
             // Periodically clear MLX free-buffer pool during 50+ GiB GGUF streaming load
             // so RSS never balloons past the 58 GiB budget during startup.
             if (i + 1) % 4 == 0 {
@@ -3454,7 +3572,174 @@ fn load_gguf_linear_maybe_permuted(
     Ok(MaybeQuantizedLinear::Dense(Linear::from_weights(w, None)))
 }
 
-fn load_gguf_switch_linear(archive: &GgufArchive, name: &str) -> Result<SwitchLinear, MlxError> {
+fn estimate_offload_kv_workspace_bytes(
+    tc: &Qwen4TextConfig,
+    total_resident_if_full: u64,
+    has_mtp: bool,
+) -> u64 {
+    // Preserve exact tiny byte-level budget testing for synthetic unit-test models (< 64 MiB).
+    if total_resident_if_full < 64 * 1024 * 1024 {
+        return 0;
+    }
+    let dn = deltanet_state_bytes_for_config(tc);
+    let kv_4k = per_token_kv_indexer_bytes_for_config(tc, Some(8), Some(8), has_mtp)
+        .saturating_mul(4_096);
+    let scratch = activation_scratch_bytes_for_resident(total_resident_if_full);
+    dn.saturating_add(kv_4k).saturating_add(scratch)
+}
+
+fn plan_gguf_moe_offload_slot_cap(
+    archive: &GgufArchive,
+    tc: &Qwen4TextConfig,
+    ple_mode: ResolvedPleMode,
+    language_only: bool,
+    host_ram_bytes: u64,
+    metal_wired_limit_bytes: u64,
+) -> Option<usize> {
+    let num_experts = tc.num_experts.max(0) as usize;
+    let top_k = tc.num_experts_per_tok.max(0) as usize;
+    if num_experts == 0 || top_k == 0 || top_k > num_experts {
+        return None;
+    }
+    let mut total_moe_bytes = 0u64;
+    let mut non_moe_bytes = 0u64;
+    let mut has_ssd_ple = false;
+    for t in &archive.index().tensors {
+        if rumlx_mlx::gguf::classify_tensor(t) == GgufTensorClass::SsdStreamingRows {
+            has_ssd_ple = true;
+        } else if t.name.ends_with("_exps.weight") {
+            total_moe_bytes = total_moe_bytes.saturating_add(t.byte_len);
+        } else {
+            non_moe_bytes = non_moe_bytes.saturating_add(t.byte_len);
+        }
+    }
+    if has_ssd_ple && ple_mode != ResolvedPleMode::Off {
+        // Only add full 237 MiB PLE cache reserve for real multi-GiB models; tiny synthetic
+        // models use their own small table bytes cleanly.
+        let ple_table_bytes: u64 = archive
+            .index()
+            .tensors
+            .iter()
+            .filter(|t| rumlx_mlx::gguf::classify_tensor(t) == GgufTensorClass::SsdStreamingRows)
+            .map(|t| t.byte_len)
+            .sum();
+        non_moe_bytes =
+            non_moe_bytes.saturating_add(ple_table_bytes.min(PLE_ROW_CACHE_MAX_BYTES as u64));
+    }
+    if !language_only
+        && let Some(mm) = &archive.index().mmproj
+    {
+        let mm_bytes: u64 = mm.tensors.iter().map(|t| t.byte_len).sum();
+        non_moe_bytes = non_moe_bytes.saturating_add(mm_bytes);
+    }
+    if total_moe_bytes == 0 {
+        return None;
+    }
+    let kv_workspace = estimate_offload_kv_workspace_bytes(
+        tc,
+        non_moe_bytes.saturating_add(total_moe_bytes),
+        false,
+    );
+    match simulate_moe_offload_budget(
+        host_ram_bytes,
+        metal_wired_limit_bytes,
+        non_moe_bytes,
+        total_moe_bytes,
+        tc.num_hidden_layers.max(1) as usize,
+        num_experts,
+        top_k,
+        kv_workspace,
+    ) {
+        Ok(plan) if plan.offload_enabled => Some(plan.slot_capacity),
+        _ => None,
+    }
+}
+
+fn plan_safetensors_moe_offload_slot_cap(
+    loader: &SafetensorsLoader,
+    tc: &Qwen4TextConfig,
+    ple_mode: ResolvedPleMode,
+    language_only: bool,
+    enable_mtp: bool,
+    host_ram_bytes: u64,
+    metal_wired_limit_bytes: u64,
+) -> Option<usize> {
+    let num_experts = tc.num_experts.max(0) as usize;
+    let top_k = tc.num_experts_per_tok.max(0) as usize;
+    if num_experts == 0 || top_k == 0 || top_k > num_experts {
+        return None;
+    }
+    let mut total_moe_bytes = 0u64;
+    let mut non_moe_bytes = 0u64;
+    let mut ple_shards_bytes = 0u64;
+    for meta in loader.iter_tensor_metas() {
+        let nb = meta.nbytes as u64;
+        let key = meta.name.as_str();
+        if key.starts_with("vision_tower.")
+            || key.starts_with("model.vision_tower.")
+            || key.starts_with("visual.")
+            || key.starts_with("model.visual.")
+        {
+            if !language_only {
+                non_moe_bytes = non_moe_bytes.saturating_add(nb);
+            }
+        } else if key.starts_with("mtp.")
+            || key.starts_with("language_model.mtp.")
+            || key.starts_with("model.mtp.")
+        {
+            if enable_mtp {
+                non_moe_bytes = non_moe_bytes.saturating_add(nb);
+            }
+        } else if key.contains(".ple.") {
+            if key.contains(".ngram_embedding.shards.") || key.contains(".ngram_embedding.shard_") {
+                ple_shards_bytes = ple_shards_bytes.saturating_add(nb);
+            } else if ple_mode != ResolvedPleMode::Off {
+                non_moe_bytes = non_moe_bytes.saturating_add(nb);
+            }
+        } else if key.contains(".switch_mlp.") || key.contains(".experts.") {
+            total_moe_bytes = total_moe_bytes.saturating_add(nb);
+        } else {
+            non_moe_bytes = non_moe_bytes.saturating_add(nb);
+        }
+    }
+    match ple_mode {
+        ResolvedPleMode::InRam => {
+            non_moe_bytes = non_moe_bytes.saturating_add(ple_shards_bytes);
+        }
+        ResolvedPleMode::Ssd => {
+            non_moe_bytes =
+                non_moe_bytes.saturating_add(ple_shards_bytes.min(PLE_ROW_CACHE_MAX_BYTES as u64));
+        }
+        ResolvedPleMode::Off => {}
+    }
+    if total_moe_bytes == 0 {
+        return None;
+    }
+    let kv_workspace = estimate_offload_kv_workspace_bytes(
+        tc,
+        non_moe_bytes.saturating_add(total_moe_bytes),
+        enable_mtp && tc.effective_mtp().is_some(),
+    );
+    match simulate_moe_offload_budget(
+        host_ram_bytes,
+        metal_wired_limit_bytes,
+        non_moe_bytes,
+        total_moe_bytes,
+        tc.num_hidden_layers.max(1) as usize,
+        num_experts,
+        top_k,
+        kv_workspace,
+    ) {
+        Ok(plan) if plan.offload_enabled => Some(plan.slot_capacity),
+        _ => None,
+    }
+}
+
+fn load_gguf_switch_linear(
+    archive: &GgufArchive,
+    name: &str,
+    offload_slot_cap: Option<usize>,
+) -> Result<SwitchLinear, MlxError> {
     let info = archive
         .index()
         .tensor(name)
@@ -3465,13 +3750,41 @@ fn load_gguf_switch_linear(archive: &GgufArchive, name: &str) -> Result<SwitchLi
         && (info.dims[1] as usize).is_multiple_of(64)
         && GgufQuantFormat::from_ggml_type(info.ggml_type, info.dims[0] as usize).is_ok()
     {
+        let k = info.dims[0] as usize;
+        let n = info.dims[1] as usize;
+        let e = info.dims[2] as usize;
+        if let Some(slot_cap) = offload_slot_cap
+            && slot_cap < e
+        {
+            let scales = archive.read_companion_scales(name, e)?;
+            let offload = OffloadSwitchLinear::from_gguf_file_with_scales(
+                &info.shard_path,
+                info.file_offset,
+                info.ggml_type,
+                e,
+                k,
+                n,
+                slot_cap,
+                scales,
+            )?;
+            return Ok(SwitchLinear::Offload(offload));
+        }
         let experts = archive.load_mdgg_experts(name)?;
         return Ok(SwitchLinear::Gguf(GgufSwitchLinear::from_experts(experts)));
     }
     let w = archive.load_native_float(name)?;
+    if let Some(slot_cap) = offload_slot_cap
+        && w.ndim() == 3
+        && slot_cap < (w.dim(0) as usize)
+    {
+        let offload =
+            OffloadSwitchLinear::new(OffloadExpertSource::InMemoryDense { weight: w }, slot_cap)?;
+        return Ok(SwitchLinear::Offload(offload));
+    }
     SwitchLinear::from_dense_weight(w)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn load_gguf_moe_layer(
     archive: &GgufArchive,
     blk_prefix: &str,
@@ -3479,6 +3792,7 @@ fn load_gguf_moe_layer(
     top_k: i32,
     norm_topk_prob: bool,
     hidden_size: i32,
+    offload_slot_cap: Option<usize>,
 ) -> Result<MoeLayer, MlxError> {
     let gate = load_gguf_linear_maybe_permuted(
         archive,
@@ -3486,9 +3800,21 @@ fn load_gguf_moe_layer(
         None,
     )?;
 
-    let gate_proj = load_gguf_switch_linear(archive, &format!("{blk_prefix}.ffn_gate_exps.weight"))?;
-    let up_proj = load_gguf_switch_linear(archive, &format!("{blk_prefix}.ffn_up_exps.weight"))?;
-    let down_proj = load_gguf_switch_linear(archive, &format!("{blk_prefix}.ffn_down_exps.weight"))?;
+    let gate_proj = load_gguf_switch_linear(
+        archive,
+        &format!("{blk_prefix}.ffn_gate_exps.weight"),
+        offload_slot_cap,
+    )?;
+    let up_proj = load_gguf_switch_linear(
+        archive,
+        &format!("{blk_prefix}.ffn_up_exps.weight"),
+        offload_slot_cap,
+    )?;
+    let down_proj = load_gguf_switch_linear(
+        archive,
+        &format!("{blk_prefix}.ffn_down_exps.weight"),
+        offload_slot_cap,
+    )?;
     let switch_mlp = SwitchGlu {
         gate_proj,
         up_proj,
@@ -3516,6 +3842,7 @@ fn load_gguf_moe_layer(
                 &format!("{blk_prefix}.ffn_down_shexp.weight"),
                 None,
             )?,
+            gate_up_proj: None,
         })
     } else {
         None

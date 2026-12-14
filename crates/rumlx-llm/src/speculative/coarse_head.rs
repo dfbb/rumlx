@@ -291,9 +291,12 @@ impl CoarseDraftHead {
             ));
         }
 
+        let coarse_dt = self.coarse.scales.dtype();
         let h_screen = match &self.oqh_rotation {
             Some((signs, block)) => {
-                let target_dt = if matches!(h_2d.dtype(), Dtype::BFloat16 | Dtype::Float16) {
+                let target_dt = if matches!(coarse_dt, Dtype::BFloat16 | Dtype::Float16) {
+                    coarse_dt
+                } else if matches!(h_2d.dtype(), Dtype::BFloat16 | Dtype::Float16) {
                     h_2d.dtype()
                 } else {
                     Dtype::BFloat16
@@ -303,9 +306,20 @@ impl CoarseDraftHead {
                 } else {
                     h_2d.astype(target_dt)?
                 };
-                oqh_rotate(&h_cast, signs, *block)?
+                let rot = oqh_rotate(&h_cast, signs, *block)?;
+                if rot.dtype() == coarse_dt {
+                    rot
+                } else {
+                    rot.astype(coarse_dt)?
+                }
             }
-            None => h_2d.clone(),
+            None => {
+                if h_2d.dtype() == coarse_dt {
+                    h_2d.clone()
+                } else {
+                    h_2d.astype(coarse_dt)?
+                }
+            }
         };
 
         let k = (top_k.max(1) as i32).min(self.vocab_size);
@@ -390,14 +404,19 @@ impl CoarseDraftHead {
                     out.astype(Dtype::Float32)?
                 }
                 MaybeQuantizedLinear::Oqh(oqh) => {
-                    let h_rot = if self.oqh_rotation.is_some() {
-                        h_row
+                    let act_dt = oqh.activation_dtype();
+                    let target_dt = if matches!(act_dt, Dtype::BFloat16 | Dtype::Float16) {
+                        act_dt
                     } else {
-                        let target_dt = if matches!(h_row.dtype(), Dtype::BFloat16 | Dtype::Float16) {
-                            h_row.dtype()
+                        Dtype::BFloat16
+                    };
+                    let h_rot = if self.oqh_rotation.is_some() {
+                        if h_row.dtype() == target_dt {
+                            h_row
                         } else {
-                            Dtype::BFloat16
-                        };
+                            h_row.astype(target_dt)?
+                        }
+                    } else {
                         let hc = if h_row.dtype() == target_dt {
                             h_row
                         } else {

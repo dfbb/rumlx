@@ -11,7 +11,7 @@ use crate::array::{Dtype, MlxArray, eval};
 use crate::error::MlxError;
 use crate::gguf::{
     GgufExperts, GgufOneExpertViews, GgufQuantFormat, MAX_GGUF_STAGING_BYTES, QUANT_TILE_ROWS,
-    repack_raw_rows_to_mdgg,
+    repack_raw_rows_to_mdgg_with_scale,
 };
 use crate::kernels::elementwise::fused_swiglu;
 use crate::kernels::gguf::moe_gguf_switch_apply;
@@ -39,6 +39,11 @@ pub struct SharedMlp {
     pub gate_proj: MaybeQuantizedLinear,
     pub up_proj: MaybeQuantizedLinear,
     pub down_proj: MaybeQuantizedLinear,
+    /// Optional fused `[2 * intermediate, hidden]` `gate_up_proj` (e.g. `oQh v2` Trellis
+    /// `shared_expert.gate_up_proj`). When `Some`, [`Self::forward`] projects through
+    /// `gate_up_proj`, splits `[gate, up]` along the last axis, applies SwiGLU, and projects
+    /// through `down_proj`.
+    pub gate_up_proj: Option<MaybeQuantizedLinear>,
 }
 
 impl SharedMlp {
@@ -59,10 +64,43 @@ impl SharedMlp {
                 hidden_size,
                 false,
             )?),
+            gate_up_proj: None,
+        })
+    }
+
+    /// Constructs a [`SharedMlp`] backed by a fused `[2 * intermediate, hidden]`
+    /// `gate_up_proj` and `[hidden, intermediate]` `down_proj`.
+    pub fn from_fused_gate_up(
+        gate_up_proj: MaybeQuantizedLinear,
+        down_proj: MaybeQuantizedLinear,
+    ) -> Result<Self, MlxError> {
+        let empty = MaybeQuantizedLinear::Dense(Linear::from_weights(
+            MlxArray::zeros(&[0, 0], Dtype::BFloat16)?,
+            None,
+        ));
+        Ok(Self {
+            gate_proj: empty.clone(),
+            up_proj: empty,
+            down_proj,
+            gate_up_proj: Some(gate_up_proj),
         })
     }
 
     pub fn forward(&self, x: &MlxArray) -> Result<MlxArray, MlxError> {
+        if let Some(ref gate_up) = self.gate_up_proj {
+            let gu = gate_up.forward(x)?;
+            let last = gu.dim(-1);
+            if last % 2 != 0 {
+                return Err(MlxError::ShapeMismatch(format!(
+                    "SharedMlp fused gate_up_proj output dim {last} is not even"
+                )));
+            }
+            let mid = last / 2;
+            let gate = gu.slice_axis(-1, 0, mid)?;
+            let up = gu.slice_axis(-1, mid, last)?;
+            let hidden = fused_swiglu(&gate, &up)?;
+            return self.down_proj.forward(&hidden);
+        }
         let hidden =
             MaybeQuantizedLinear::swiglu_mlp_forward(&self.gate_proj, &self.up_proj, x)?;
         self.down_proj.forward(&hidden)
@@ -259,6 +297,7 @@ pub enum OffloadExpertSource {
         in_features: usize,
         out_features: usize,
         expert_raw_bytes: u64,
+        expert_scales: Option<Vec<f32>>,
     },
 }
 
@@ -287,6 +326,7 @@ enum PhysicalSlotPool {
         fmt: GgufQuantFormat,
         in_features: usize,
         out_features: usize,
+        slot_scales: Option<Vec<f32>>,
     },
 }
 
@@ -482,10 +522,12 @@ impl OffloadSwitchLinear {
                 }
             }
             OffloadExpertSource::Gguf {
+                ggml_type,
                 fmt,
                 num_experts,
                 in_features,
                 out_features,
+                expert_scales,
                 ..
             } => {
                 if !out_features.is_multiple_of(QUANT_TILE_ROWS)
@@ -515,6 +557,11 @@ impl OffloadSwitchLinear {
                     &[cap, tiles, meta_units, QUANT_TILE_ROWS as i32, fmt.meta_bytes() as i32],
                     Dtype::UInt8,
                 )?;
+                let slot_scales = if *ggml_type != GgmlType::NVFP4 && expert_scales.is_some() {
+                    Some(vec![1.0f32; cap as usize])
+                } else {
+                    None
+                };
                 (
                     *num_experts,
                     PhysicalSlotPool::Gguf {
@@ -524,6 +571,7 @@ impl OffloadSwitchLinear {
                         fmt: *fmt,
                         in_features: *in_features,
                         out_features: *out_features,
+                        slot_scales,
                     },
                 )
             }
@@ -555,6 +603,38 @@ impl OffloadSwitchLinear {
         out_features: usize,
         slot_capacity: usize,
     ) -> Result<Self, MlxError> {
+        Self::from_gguf_file_with_scales(
+            shard_path,
+            file_offset,
+            ggml_type,
+            num_experts,
+            in_features,
+            out_features,
+            slot_capacity,
+            None,
+        )
+    }
+
+    /// Same as [`Self::from_gguf_file`], with optional per-expert `F32` companion `<stem>.scale` values.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_gguf_file_with_scales(
+        shard_path: &Path,
+        file_offset: u64,
+        ggml_type: GgmlType,
+        num_experts: usize,
+        in_features: usize,
+        out_features: usize,
+        slot_capacity: usize,
+        expert_scales: Option<Vec<f32>>,
+    ) -> Result<Self, MlxError> {
+        if let Some(ref sc) = expert_scales
+            && sc.len() != num_experts
+        {
+            return Err(MlxError::ShapeMismatch(format!(
+                "GGUF OffloadSwitchLinear expert_scales len {} != num_experts {num_experts}",
+                sc.len()
+            )));
+        }
         let file = File::open(shard_path)?;
         set_fd_nocache_moe(&file);
         let fmt = GgufQuantFormat::from_ggml_type(ggml_type, in_features)?;
@@ -574,6 +654,7 @@ impl OffloadSwitchLinear {
                 in_features,
                 out_features,
                 expert_raw_bytes,
+                expert_scales,
             },
             slot_capacity,
         )
@@ -718,24 +799,32 @@ impl OffloadSwitchLinear {
                     in_features,
                     out_features,
                     expert_raw_bytes,
+                    expert_scales,
                     ..
                 },
                 PhysicalSlotPool::Gguf {
                     plane0,
                     plane1,
                     meta,
+                    slot_scales,
                     ..
                 },
             ) => {
                 let mut raw = vec![0u8; *expert_raw_bytes as usize];
                 let off = file_offset + (expert_id as u64) * (*expert_raw_bytes);
                 file.read_exact_at(&mut raw, off)?;
-                let (lin, _) = repack_raw_rows_to_mdgg(
+                let nvfp4_scale = if *ggml_type == GgmlType::NVFP4 {
+                    expert_scales.as_ref().and_then(|sc| sc.get(expert_id).copied())
+                } else {
+                    None
+                };
+                let (lin, _) = repack_raw_rows_to_mdgg_with_scale(
                     &raw,
                     *ggml_type,
                     *in_features,
                     *out_features,
                     MAX_GGUF_STAGING_BYTES,
+                    nvfp4_scale,
                 )?;
                 let p0_e = lin.plane0.expand_dims(0)?;
                 let meta_e = lin.meta.expand_dims(0)?;
@@ -744,6 +833,9 @@ impl OffloadSwitchLinear {
                 if let (Some(src_p1), Some(dst_p1)) = (lin.plane1.as_ref(), plane1.as_mut()) {
                     let p1_e = src_p1.expand_dims(0)?;
                     *dst_p1 = ops::slice_update_axis(dst_p1, &p1_e, 0, s, s + 1)?;
+                }
+                if let (Some(src_s), Some(dst_s)) = (expert_scales.as_ref(), slot_scales.as_mut()) {
+                    dst_s[slot] = src_s[expert_id];
                 }
             }
             _ => {
@@ -905,6 +997,7 @@ impl OffloadSwitchLinear {
                 fmt,
                 in_features,
                 out_features,
+                slot_scales,
             } => {
                 let p0_c = plane0.contiguous()?;
                 let p1_c = match plane1 {
@@ -925,6 +1018,14 @@ impl OffloadSwitchLinear {
                 let meta_view = make_one_expert_view(&meta_c)?;
                 let groups = (*in_features / 32) as u64;
                 let meta_units = groups / (fmt.meta_groups() as u64);
+                let expert_scales = match slot_scales {
+                    Some(sc) => {
+                        let arr = MlxArray::from_slice_f32(sc, &[sc.len() as i32])?;
+                        eval(&[&arr])?;
+                        Some(arr)
+                    }
+                    None => None,
+                };
                 let slot_experts = GgufExperts {
                     plane0: p0_c,
                     plane1: p1_c,
@@ -943,6 +1044,7 @@ impl OffloadSwitchLinear {
                             * meta_units
                             * (fmt.meta_bytes() as u64),
                     },
+                    expert_scales,
                 };
                 let sl_arr = MlxArray::from_slice_i32(slot_ids, &[n])?;
                 let y = moe_gguf_switch_apply(&slot_experts, &chunk_x_2d, &sl_arr, false)?;
@@ -1941,6 +2043,7 @@ impl MoeLayer {
                 gate_proj: MaybeQuantizedLinear::Quantized(sg),
                 up_proj: MaybeQuantizedLinear::Quantized(su),
                 down_proj: MaybeQuantizedLinear::Quantized(sd),
+                gate_up_proj: None,
             }) => Some(MoeSharedExpertBundle {
                 gate_proj: sg,
                 up_proj: su,

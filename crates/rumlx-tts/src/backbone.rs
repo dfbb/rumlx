@@ -455,6 +455,7 @@ impl BackboneLayer {
                 gate_proj: loader.load_linear(&format!("{mlp_prefix}.shared_expert.gate_proj"))?,
                 up_proj: loader.load_linear(&format!("{mlp_prefix}.shared_expert.up_proj"))?,
                 down_proj: loader.load_linear(&format!("{mlp_prefix}.shared_expert.down_proj"))?,
+                gate_up_proj: None,
             })
         } else {
             None

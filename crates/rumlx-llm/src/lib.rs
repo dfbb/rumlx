@@ -28,11 +28,13 @@ pub use config::{
     BASE_ACTIVATION_SCRATCH_BYTES, DEFAULT_UNBOUNDED_PREFIX_CACHE_BYTES,
     DELTANET_STATE_PER_SLOT_BYTES, DFlash2Config, EosTokenId, HOST_OVERHEAD_BYTES,
     INDEXER_BYTES_PER_TOKEN, KvQuantFormat, LayerType, LlmEffectiveParams, LlmFactory,
-    LlmWeightBreakdown, MtpConfig, PleMode, PreprocessorConfig, Qwen4MoeConfig, Qwen4TextConfig,
-    Qwen4VisionConfig, ResolvedPleMode, RopeParameters, RuntimeMemoryPlan,
-    deltanet_state_bytes_for_config, indexer_bytes_per_token_for_config, kv_bytes_per_token,
-    kv_bytes_per_token_for_config, kv_bytes_per_token_for_format, per_token_kv_indexer_bytes,
-    per_token_kv_indexer_bytes_for_config, plan_runtime_memory_caps,
+    LlmModelGeometry, LlmWeightBreakdown, MtpConfig, PleMode, PreprocessorConfig, Qwen4MoeConfig,
+    Qwen4TextConfig, Qwen4VisionConfig, ResolvedPleMode, RopeParameters, RuntimeMemoryPlan,
+    activation_scratch_bytes_for_resident, deltanet_state_bytes_for_config,
+    estimate_kv_and_runtime_workspace_bytes,
+    estimate_kv_and_runtime_workspace_bytes_for_breakdown, indexer_bytes_per_token_for_config,
+    kv_bytes_per_token, kv_bytes_per_token_for_config, kv_bytes_per_token_for_format,
+    per_token_kv_indexer_bytes, per_token_kv_indexer_bytes_for_config, plan_runtime_memory_caps,
     plan_runtime_memory_caps_for_config, should_quantize_kv_layer,
 };
 pub use qwen4::dflash::{

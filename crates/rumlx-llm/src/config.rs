@@ -29,6 +29,141 @@ pub const QWEN4_OQ6E_PLE_SMALL_BYTES: u64 = 22_397_210; // 0.021 GiB
 pub const QWEN4_OQ6E_MTP_BYTES: u64 = 711_388_800; // 0.663 GiB
 pub const QWEN4_OQ6E_VISION_BYTES: u64 = 893_142_496; // 0.832 GiB
 
+/// Exact model architecture geometry extracted from `config.json` or GGUF metadata,
+/// carried on [`LlmWeightBreakdown`] so [`estimate_kv_and_runtime_workspace_bytes_for_breakdown`]
+/// computes true per-model KV, QSA indexer, and DeltaNet state budgets instead of 35B defaults.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LlmModelGeometry {
+    pub num_hidden_layers: u32,
+    pub num_full_attention_layers: u32,
+    pub num_linear_attention_layers: u32,
+    pub num_key_value_heads: u32,
+    pub head_dim: u32,
+    pub indexer_head_dim: u32,
+    pub indexer_compress_ratio: u32,
+    pub linear_num_key_heads: u32,
+    pub linear_num_value_heads: u32,
+    pub linear_key_head_dim: u32,
+    pub linear_value_head_dim: u32,
+    pub linear_conv_kernel_dim: u32,
+    pub has_mtp: bool,
+    pub num_experts: u32,
+    pub num_experts_per_tok: u32,
+    pub moe_weight_bytes: u64,
+}
+
+impl LlmModelGeometry {
+    pub const fn qwen4_35b_default() -> Self {
+        Self {
+            num_hidden_layers: 40,
+            num_full_attention_layers: 10,
+            num_linear_attention_layers: 30,
+            num_key_value_heads: 2,
+            head_dim: 256,
+            indexer_head_dim: 128,
+            indexer_compress_ratio: 4,
+            linear_num_key_heads: 16,
+            linear_num_value_heads: 32,
+            linear_key_head_dim: 128,
+            linear_value_head_dim: 128,
+            linear_conv_kernel_dim: 4,
+            has_mtp: true,
+            num_experts: 256,
+            num_experts_per_tok: 8,
+            moe_weight_bytes: 25_000_000_000,
+        }
+    }
+
+    pub fn from_text_config(cfg: &Qwen4TextConfig, has_mtp: bool, moe_weight_bytes: u64) -> Self {
+        let ltypes = cfg.effective_layer_types();
+        let num_full = ltypes
+            .iter()
+            .filter(|&&lt| lt == LayerType::FullAttention)
+            .count() as u32;
+        let num_linear = ltypes
+            .iter()
+            .filter(|&&lt| lt == LayerType::LinearAttention)
+            .count() as u32;
+        Self {
+            num_hidden_layers: cfg.num_hidden_layers.max(1) as u32,
+            num_full_attention_layers: num_full,
+            num_linear_attention_layers: num_linear,
+            num_key_value_heads: cfg.num_key_value_heads.max(1) as u32,
+            head_dim: cfg.head_dim.max(1) as u32,
+            indexer_head_dim: cfg.indexer_head_dim.max(1) as u32,
+            indexer_compress_ratio: cfg.indexer_compress_ratio.max(1) as u32,
+            linear_num_key_heads: cfg.linear_num_key_heads.max(1) as u32,
+            linear_num_value_heads: cfg.linear_num_value_heads.max(1) as u32,
+            linear_key_head_dim: cfg.linear_key_head_dim.max(1) as u32,
+            linear_value_head_dim: cfg.linear_value_head_dim.max(1) as u32,
+            linear_conv_kernel_dim: cfg.linear_conv_kernel_dim.max(1) as u32,
+            has_mtp,
+            num_experts: cfg.num_experts.max(0) as u32,
+            num_experts_per_tok: cfg.num_experts_per_tok.max(0) as u32,
+            moe_weight_bytes,
+        }
+    }
+
+    /// Exact per-token KV + QSA Lightning Indexer bytes for this model geometry.
+    pub fn per_token_kv_indexer_bytes(
+        &self,
+        is_nvfp4: bool,
+        k_bits: Option<i32>,
+        v_bits: Option<i32>,
+        mtp_enabled: bool,
+    ) -> u64 {
+        let n_kv = self.num_key_value_heads.max(1) as u64;
+        let hd = self.head_dim.max(1) as u64;
+        let num_full = self.num_full_attention_layers as usize;
+        let elems = n_kv.saturating_mul(hd);
+        let full_layer_bytes = elems.saturating_mul(4); // BF16 K + V
+        let quant_layer_bytes = if is_nvfp4 {
+            (elems.saturating_mul(9) / 16).saturating_mul(2)
+        } else {
+            one_kv_tensor_bytes_per_token(n_kv, hd, k_bits)
+                .saturating_add(one_kv_tensor_bytes_per_token(n_kv, hd, v_bits))
+        };
+        let quant_active = is_nvfp4 || k_bits.is_some() || v_bits.is_some();
+        let mut kv_total = 0u64;
+        for i in 0..num_full {
+            if quant_active && should_quantize_kv_layer(i, num_full) {
+                kv_total = kv_total.saturating_add(quant_layer_bytes);
+            } else {
+                kv_total = kv_total.saturating_add(full_layer_bytes);
+            }
+        }
+        let mtp_layers = if mtp_enabled && self.has_mtp { 1u64 } else { 0u64 };
+        if mtp_layers > 0 {
+            let per_mtp = if quant_active {
+                quant_layer_bytes
+            } else {
+                full_layer_bytes
+            };
+            kv_total = kv_total.saturating_add(mtp_layers.saturating_mul(per_mtp));
+        }
+        let ratio = self.indexer_compress_ratio.max(1) as u64;
+        let idx_per_layer = ((self.indexer_head_dim.max(1) as u64) * 2).div_ceil(ratio);
+        let idx_total = (num_full as u64)
+            .saturating_add(mtp_layers)
+            .saturating_mul(idx_per_layer);
+        kv_total.saturating_add(idx_total)
+    }
+
+    /// Exact fixed DeltaNet recurrent + conv state bytes per concurrent request slot.
+    pub fn deltanet_state_per_slot_bytes(&self) -> u64 {
+        let hv = self.linear_num_value_heads.max(1) as u64;
+        let hk = self.linear_num_key_heads.max(1) as u64;
+        let dv = self.linear_value_head_dim.max(1) as u64;
+        let dk = self.linear_key_head_dim.max(1) as u64;
+        let conv_k = self.linear_conv_kernel_dim.saturating_sub(1) as u64;
+        let conv_dim = hk * dk * 2 + hv * dv;
+        let rec_per_layer = hv * dv * dk * 4;
+        let conv_per_layer = conv_k * conv_dim * 2;
+        (self.num_linear_attention_layers as u64)
+            .saturating_mul(rec_per_layer.saturating_add(conv_per_layer))
+    }
+}
+
 /// Per-component weight byte breakdown inspected from `.safetensors` or `.gguf` headers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LlmWeightBreakdown {
@@ -42,6 +177,9 @@ pub struct LlmWeightBreakdown {
     /// even on 128 GB Apple Silicon hosts.
     #[serde(default)]
     pub is_gguf_ssd_ple: bool,
+    /// Optional real model architecture geometry for exact KV/DeltaNet/Indexer accounting.
+    #[serde(default)]
+    pub geometry: Option<LlmModelGeometry>,
 }
 
 impl LlmWeightBreakdown {
@@ -54,6 +192,7 @@ impl LlmWeightBreakdown {
             mtp_bytes: QWEN4_OQ6E_MTP_BYTES,
             vision_bytes: QWEN4_OQ6E_VISION_BYTES,
             is_gguf_ssd_ple: false,
+            geometry: Some(LlmModelGeometry::qwen4_35b_default()),
         }
     }
 
@@ -113,7 +252,9 @@ fn inspect_gguf_breakdown(model_path: &Path) -> Option<LlmWeightBreakdown> {
         mtp_bytes: 0,
         vision_bytes: 0,
         is_gguf_ssd_ple: false,
+        geometry: None,
     };
+    let mut moe_weight_bytes = 0u64;
     for t in &index.tensors {
         let nb = t.byte_len;
         if classify_tensor(t) == GgufTensorClass::SsdStreamingRows {
@@ -125,10 +266,20 @@ fn inspect_gguf_breakdown(model_path: &Path) -> Option<LlmWeightBreakdown> {
             out.ple_small_bytes = out.ple_small_bytes.saturating_add(nb);
         } else {
             out.backbone_bytes = out.backbone_bytes.saturating_add(nb);
+            if t.name.ends_with("_exps.weight") {
+                moe_weight_bytes = moe_weight_bytes.saturating_add(nb);
+            }
         }
     }
     if let Some(mm) = &index.mmproj {
         out.vision_bytes = mm.tensors.iter().map(|t| t.byte_len).sum();
+    }
+    if let Ok(cfg) = Qwen4MoeConfig::from_gguf_index(&index) {
+        out.geometry = Some(LlmModelGeometry::from_text_config(
+            &cfg.text_config,
+            out.mtp_bytes > 0,
+            moe_weight_bytes,
+        ));
     }
     Some(out)
 }
@@ -182,7 +333,9 @@ fn inspect_safetensors_breakdown(model_dir: &Path) -> Option<LlmWeightBreakdown>
         mtp_bytes: 0,
         vision_bytes: 0,
         is_gguf_ssd_ple: false,
+        geometry: None,
     };
+    let mut moe_weight_bytes = 0u64;
 
     for shard_path in shard_paths {
         let file = File::open(&shard_path).ok()?;
@@ -212,8 +365,20 @@ fn inspect_safetensors_breakdown(model_dir: &Path) -> Option<LlmWeightBreakdown>
                 }
             } else {
                 out.backbone_bytes = out.backbone_bytes.saturating_add(nb);
+                if key.contains(".switch_mlp.") || key.contains(".experts.") {
+                    moe_weight_bytes = moe_weight_bytes.saturating_add(nb);
+                }
             }
         }
+    }
+
+    if let Ok(cfg) = Qwen4MoeConfig::from_model_dir(model_dir) {
+        let has_mtp = out.mtp_bytes > 0 && cfg.text_config.effective_mtp().is_some();
+        out.geometry = Some(LlmModelGeometry::from_text_config(
+            &cfg.text_config,
+            has_mtp,
+            moe_weight_bytes,
+        ));
     }
 
     Some(out)
@@ -569,7 +734,6 @@ impl LlmFactory {
         eff: &LlmEffectiveParams,
         hw: &HardwareProfile,
     ) -> Result<(ResolvedPleMode, MemoryBudget), CoreError> {
-        let kv_reserve = estimate_kv_and_runtime_workspace_bytes(eff);
         let mtp_bytes = if eff.mtp_enabled {
             breakdown.mtp_bytes
         } else {
@@ -596,7 +760,9 @@ impl LlmFactory {
         let in_ram_resident = base_non_ple
             .saturating_add(ple_small)
             .saturating_add(ple_shards);
-        let in_ram_total = in_ram_resident.saturating_add(kv_reserve);
+        let in_ram_kv =
+            estimate_kv_and_runtime_workspace_bytes_for_breakdown(eff, breakdown, in_ram_resident);
+        let in_ram_total = in_ram_resident.saturating_add(in_ram_kv);
 
         // SSD PLE keeps only small projections + bounded 237 MiB `SsdPleRowCache` resident.
         let ssd_row_cache_bytes = if ple_shards > 0 {
@@ -607,12 +773,16 @@ impl LlmFactory {
         let ssd_resident = base_non_ple
             .saturating_add(ple_small)
             .saturating_add(ssd_row_cache_bytes);
-        let ssd_total = ssd_resident.saturating_add(kv_reserve);
+        let ssd_kv =
+            estimate_kv_and_runtime_workspace_bytes_for_breakdown(eff, breakdown, ssd_resident);
+        let ssd_total = ssd_resident.saturating_add(ssd_kv);
 
         let off_resident = base_non_ple;
-        let off_total = off_resident.saturating_add(kv_reserve);
+        let off_kv =
+            estimate_kv_and_runtime_workspace_bytes_for_breakdown(eff, breakdown, off_resident);
+        let off_total = off_resident.saturating_add(off_kv);
 
-        let (resolved_mode, resident_weights_bytes) = match eff.ple_mode {
+        let (resolved_mode, resident_weights_bytes, kv_reserve) = match eff.ple_mode {
             PleMode::Auto => {
                 if ple_shards == 0 {
                     // Model has no PLE shards; check base weights against 90% wired cap.
@@ -624,7 +794,7 @@ impl LlmFactory {
                             },
                         ));
                     }
-                    (ResolvedPleMode::Off, off_resident)
+                    (ResolvedPleMode::Off, off_resident, off_kv)
                 } else if breakdown.is_gguf_ssd_ple {
                     // GGUF `SsdStreamingRows` PLE (e.g. 26.822 GiB Flash-Next) ALWAYS defaults to
                     // `ResolvedPleMode::Ssd` (+237 MiB `SsdPleRowCache`), even on 128 GB M5 Max!
@@ -636,11 +806,11 @@ impl LlmFactory {
                             },
                         ));
                     }
-                    (ResolvedPleMode::Ssd, ssd_resident)
+                    (ResolvedPleMode::Ssd, ssd_resident, ssd_kv)
                 } else if in_ram_total <= wired_85_pct {
-                    (ResolvedPleMode::InRam, in_ram_resident)
+                    (ResolvedPleMode::InRam, in_ram_resident, in_ram_kv)
                 } else if ssd_total <= wired_90_pct {
-                    (ResolvedPleMode::Ssd, ssd_resident)
+                    (ResolvedPleMode::Ssd, ssd_resident, ssd_kv)
                 } else {
                     return Err(CoreError::Admission(
                         AdmissionError::MetalWiredLimitExceeded {
@@ -659,7 +829,7 @@ impl LlmFactory {
                         },
                     ));
                 }
-                (ResolvedPleMode::InRam, in_ram_resident)
+                (ResolvedPleMode::InRam, in_ram_resident, in_ram_kv)
             }
             PleMode::Ssd => {
                 if ssd_total > wired_90_pct {
@@ -670,7 +840,7 @@ impl LlmFactory {
                         },
                     ));
                 }
-                (ResolvedPleMode::Ssd, ssd_resident)
+                (ResolvedPleMode::Ssd, ssd_resident, ssd_kv)
             }
             PleMode::Off => {
                 if off_total > wired_90_pct {
@@ -681,7 +851,7 @@ impl LlmFactory {
                         },
                     ));
                 }
-                (ResolvedPleMode::Off, off_resident)
+                (ResolvedPleMode::Off, off_resident, off_kv)
             }
         };
 
@@ -977,6 +1147,25 @@ pub fn plan_runtime_memory_caps_for_config(
     )
 }
 
+/// High-resident weight threshold (`48 GiB`) above which default chunked-prefill
+/// activation scratch and prefix reserve are tightened so Flash-Next 256K INT8
+/// `--language-only` stays strictly `<= 58 GiB`.
+const HIGH_RESIDENT_WEIGHT_THRESHOLD_BYTES: u64 = 48 * GIB;
+/// Tightened activation scratchpad for high-resident models using chunked prefill (640 MiB).
+const HIGH_RESIDENT_ACTIVATION_SCRATCH_BYTES: u64 = 640 * MIB;
+/// Tightened default prefix reserve for high-resident models (128 MiB).
+const HIGH_RESIDENT_PREFIX_RESERVE_BYTES: u64 = 128 * MIB;
+
+/// Returns the activation / Metal scratchpad reserve for a given resident weight footprint.
+#[inline]
+pub const fn activation_scratch_bytes_for_resident(resident_weights_bytes: u64) -> u64 {
+    if resident_weights_bytes >= HIGH_RESIDENT_WEIGHT_THRESHOLD_BYTES {
+        HIGH_RESIDENT_ACTIVATION_SCRATCH_BYTES
+    } else {
+        BASE_ACTIVATION_SCRATCH_BYTES
+    }
+}
+
 fn plan_runtime_memory_caps_inner(
     eff: &mut LlmEffectiveParams,
     resident_weights_bytes: u64,
@@ -986,7 +1175,8 @@ fn plan_runtime_memory_caps_inner(
     hw: Option<&HardwareProfile>,
 ) -> RuntimeMemoryPlan {
     let concurrent = eff.max_concurrent_requests.max(1) as u64;
-    let workspace_fixed = BASE_ACTIVATION_SCRATCH_BYTES
+    let activation_scratch = activation_scratch_bytes_for_resident(resident_weights_bytes);
+    let workspace_fixed = activation_scratch
         .saturating_add(HOST_OVERHEAD_BYTES)
         .saturating_add(concurrent.saturating_mul(deltanet_per_slot_bytes));
     let fixed_base = resident_weights_bytes.saturating_add(workspace_fixed);
@@ -1060,6 +1250,56 @@ pub fn estimate_kv_and_runtime_workspace_bytes(eff: &LlmEffectiveParams) -> u64 
 
     active_kv_total
         .saturating_add(BASE_ACTIVATION_SCRATCH_BYTES)
+        .saturating_add(prefix_reserve)
+}
+
+/// Estimates KV cache + DeltaNet recurrent state + QSA indexer + prefix cache + activation
+/// working set bytes using the real model geometry carried on `breakdown` (falling back to
+/// Qwen4-35B constants if `breakdown.geometry` is absent) and tightening default scratch /
+/// prefix reserves for high-resident models (`>= 48 GiB`, e.g. Flash-Next 256K INT8
+/// `--language-only <= 58 GiB`).
+pub fn estimate_kv_and_runtime_workspace_bytes_for_breakdown(
+    eff: &LlmEffectiveParams,
+    breakdown: &LlmWeightBreakdown,
+    resident_weights_bytes: u64,
+) -> u64 {
+    let is_nvfp4 = eff.kv_nvfp4 || eff.kv_format.is_some_and(KvQuantFormat::is_nvfp4);
+    let (per_tok, dn_per_slot) = if let Some(geom) = breakdown.geometry {
+        (
+            geom.per_token_kv_indexer_bytes(
+                is_nvfp4,
+                eff.effective_kv_k_bits(),
+                eff.effective_kv_v_bits(),
+                eff.mtp_enabled,
+            ),
+            geom.deltanet_state_per_slot_bytes(),
+        )
+    } else {
+        let pt = if is_nvfp4 {
+            11 * (2 * 256 * 9 / 8) + INDEXER_BYTES_PER_TOKEN
+        } else {
+            per_token_kv_indexer_bytes(eff.kv_bits)
+        };
+        (pt, DELTANET_STATE_PER_SLOT_BYTES)
+    };
+
+    let per_slot_kv = (eff.max_context as u64)
+        .saturating_mul(per_tok)
+        .saturating_add(dn_per_slot);
+    let concurrent = eff.max_concurrent_requests.max(1) as u64;
+    let active_kv_total = per_slot_kv.saturating_mul(concurrent);
+
+    let activation_scratch = activation_scratch_bytes_for_resident(resident_weights_bytes);
+    let prefix_reserve = eff.prefix_cache_max_bytes.unwrap_or_else(|| {
+        if resident_weights_bytes >= HIGH_RESIDENT_WEIGHT_THRESHOLD_BYTES {
+            per_slot_kv.min(HIGH_RESIDENT_PREFIX_RESERVE_BYTES)
+        } else {
+            per_slot_kv.min(2 * GIB)
+        }
+    });
+
+    active_kv_total
+        .saturating_add(activation_scratch)
         .saturating_add(prefix_reserve)
 }
 

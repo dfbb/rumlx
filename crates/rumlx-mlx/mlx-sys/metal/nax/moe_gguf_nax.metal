@@ -47,12 +47,24 @@ inline void rumlx_moe_gguf_nax_impl(
   }
   const RumlxMoeGgufTileDesc desc = tiles[tg.y];
   const uint n0 = tg.x * 64u;
-  if (desc.rows == 0u || desc.expert >= p.num_experts || n0 >= p.output_size) {
-    return;
-  }
   const uint live_rows = min(desc.rows, 16u);
   const uint K = p.input_size;
   const uint N = p.output_size;
+  if (live_rows == 0u || n0 >= N) {
+    return;
+  }
+  if (desc.expert >= p.num_experts) {
+#pragma unroll
+    for (uint it = 0u; it < 8u; ++it) {
+      const uint idx = tid + it * 128u;
+      const uint r = idx >> 6;
+      const uint c = idx & 63u;
+      if (r < live_rows && (n0 + c) < N) {
+        output[ulong(desc.first_row + r) * N + (n0 + c)] = ActT(0.0f);
+      }
+    }
+    return;
+  }
   const uint groups = K / 32u;
 
   device const uchar* ew0 = p0_view + ulong(desc.expert) * p.expert_stride_p0;

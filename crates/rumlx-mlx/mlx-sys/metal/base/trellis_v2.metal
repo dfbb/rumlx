@@ -1689,10 +1689,12 @@ kernel void rumlx_trellis_moe_plan(
   const uint total = scan[1023];
   for (uint j = 0u; j < n; ++j) {
     const uint t = off + j;
-    tiles[4u * t + 0u] = uint(e);
-    tiles[4u * t + 1u] = lo + j * BM;
-    tiles[4u * t + 2u] = min(BM, cnt - j * BM);
-    tiles[4u * t + 3u] = 0u;
+    if (t < TMAX) {
+      tiles[4u * t + 0u] = uint(e);
+      tiles[4u * t + 1u] = lo + j * BM;
+      tiles[4u * t + 2u] = min(BM, cnt - j * BM);
+      tiles[4u * t + 3u] = 0u;
+    }
   }
   for (uint t = total + tid; t < TMAX; t += 1024u) {
     tiles[4u * t + 0u] = 0u;

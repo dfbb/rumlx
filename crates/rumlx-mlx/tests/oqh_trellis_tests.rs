@@ -1370,3 +1370,492 @@ fn test_oqh_v2_trellis_all_7_codes_linear_moe_and_trellis_experts_parity() {
         let _ = fs::remove_dir_all(&tmp_dir);
     }
 }
+
+#[test]
+fn test_p2_carbon_oqh_and_trellis_all_guards_and_fixes() {
+    init_embedded_mlx_runtime(None, None).unwrap();
+    use rumlx_mlx::{
+        LinearWeightKind, oqh_qmv, trellis_moe_act_rotate, trellis_moe_combine,
+        trellis_moe_decode_dn, trellis_moe_decode_gu, trellis_moe_gemm, trellis_moe_plan,
+    };
+
+    let build_expert_stack = |rng: &mut SplitMix64,
+                              code: TrellisCode,
+                              num_experts: usize,
+                              n_out: usize,
+                              k_in: usize,
+                              shared_isign: Option<&[u32]>| {
+        let mut ws = Vec::new();
+        let mut rss = Vec::new();
+        let mut oss = Vec::new();
+        let mut iss = Vec::new();
+        let mut w_refs = Vec::new();
+        for _ in 0..num_experts {
+            let (lin, w_ref, ..) = build_trellis_matrix(rng, code, n_out, k_in, shared_isign);
+            ws.push(lin.tq_words.clone());
+            rss.push(lin.tq_rscale.clone());
+            oss.push(lin.tq_osign.clone());
+            iss.push(lin.tq_isign.clone());
+            w_refs.push(w_ref);
+        }
+        let w_r: Vec<&MlxArray> = ws.iter().collect();
+        let r_r: Vec<&MlxArray> = rss.iter().collect();
+        let o_r: Vec<&MlxArray> = oss.iter().collect();
+        let i_r: Vec<&MlxArray> = iss.iter().collect();
+        let words = ops::stack(&w_r, 0).unwrap();
+        let rscale = ops::stack(&r_r, 0).unwrap();
+        let osign = ops::stack(&o_r, 0).unwrap();
+        let isign = if shared_isign.is_some() {
+            iss[0].clone()
+        } else {
+            ops::stack(&i_r, 0).unwrap()
+        };
+        eval(&[&words, &rscale, &osign, &isign]).unwrap();
+        let stack =
+            TrellisExpertStack::from_parts(words, rscale, isign, osign, shared_isign.is_some())
+                .unwrap();
+        (stack, w_refs)
+    };
+
+    let mut rng = SplitMix64::new(0xC4B0_9201);
+
+    // ------------------------------------------------------------------------
+    // Issue #4 (mlx): TrellisMoE::from_parts validates shared_gu/shared_dn shapes,
+    //                 gw_arr.size() == hidden, and shared_gu.tq_isign == routed_gu.tq_isign
+    // ------------------------------------------------------------------------
+    {
+        let num_experts = 2usize;
+        let hidden = 256usize;
+        let inter = 128usize;
+        let isign_a = make_sign_bits_u32(&mut rng, hidden);
+        let mut isign_b = isign_a.clone();
+        isign_b[0] ^= 0xFFFF_FFFF;
+
+        let (routed_gu, _) =
+            build_expert_stack(&mut rng, TrellisCode::T4, num_experts, 2 * inter, hidden, Some(&isign_a));
+        let (routed_dn, _) =
+            build_expert_stack(&mut rng, TrellisCode::T4, num_experts, hidden, inter, None);
+        let (sh_gu_ok, ..) =
+            build_trellis_matrix(&mut rng, TrellisCode::T4, 2 * inter, hidden, Some(&isign_a));
+        let (sh_dn_ok, ..) =
+            build_trellis_matrix(&mut rng, TrellisCode::T4, hidden, inter, None);
+        let (sh_gu_bad_inter, ..) =
+            build_trellis_matrix(&mut rng, TrellisCode::T4, 2 * (inter * 2), hidden, Some(&isign_a));
+        let (sh_dn_bad_inter, ..) =
+            build_trellis_matrix(&mut rng, TrellisCode::T4, hidden, inter * 2, None);
+        let (sh_gu_bad_isign, ..) =
+            build_trellis_matrix(&mut rng, TrellisCode::T4, 2 * inter, hidden, Some(&isign_b));
+
+        let gate_ok = MaybeQuantizedLinear::Dense(Linear::from_weights(
+            MlxArray::zeros(&[num_experts as i32, hidden as i32], Dtype::BFloat16).unwrap(),
+            None,
+        ));
+        let sh_gate_ok = MaybeQuantizedLinear::Dense(Linear::from_weights(
+            MlxArray::zeros(&[1, hidden as i32], Dtype::BFloat16).unwrap(),
+            None,
+        ));
+        let sh_gate_bad = MaybeQuantizedLinear::Dense(Linear::from_weights(
+            MlxArray::zeros(&[1, (hidden / 2) as i32], Dtype::BFloat16).unwrap(),
+            None,
+        ));
+
+        // Mismatched shared intermediate size -> Err
+        assert!(
+            TrellisMoE::from_parts(
+                gate_ok.clone(),
+                sh_gate_ok.clone(),
+                routed_gu.clone(),
+                routed_dn.clone(),
+                sh_gu_bad_inter,
+                sh_dn_bad_inter,
+                2,
+                true,
+            )
+            .is_err(),
+            "TrellisMoE must reject I_shared != I_routed"
+        );
+        // Mismatched shared_expert_gate size -> Err
+        assert!(
+            TrellisMoE::from_parts(
+                gate_ok.clone(),
+                sh_gate_bad,
+                routed_gu.clone(),
+                routed_dn.clone(),
+                sh_gu_ok.clone(),
+                sh_dn_ok.clone(),
+                2,
+                true,
+            )
+            .is_err(),
+            "TrellisMoE must reject gw_arr.size() != hidden"
+        );
+        // Mismatched shared_gu.tq_isign vs routed_gu.tq_isign -> Err
+        assert!(
+            TrellisMoE::from_parts(
+                gate_ok,
+                sh_gate_ok,
+                routed_gu,
+                routed_dn,
+                sh_gu_bad_isign,
+                sh_dn_ok,
+                2,
+                true,
+            )
+            .is_err(),
+            "TrellisMoE must reject shared_gu.tq_isign != routed_gu.tq_isign"
+        );
+    }
+
+    // ------------------------------------------------------------------------
+    // Issue #5: SafetensorsLoader::inspect_linear with E == K / rot_in (2D shared tq_isign)
+    // ------------------------------------------------------------------------
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut raw_tensors: HashMap<String, (safetensors::Dtype, Vec<usize>, Vec<u8>)> =
+            HashMap::new();
+        let add_u32 = |map: &mut HashMap<String, (safetensors::Dtype, Vec<usize>, Vec<u8>)>,
+                       name: &str,
+                       shape: Vec<usize>| {
+            let n: usize = shape.iter().product();
+            map.insert(name.into(), (safetensors::Dtype::U32, shape, vec![0u8; n * 4]));
+        };
+        let add_f32 = |map: &mut HashMap<String, (safetensors::Dtype, Vec<usize>, Vec<u8>)>,
+                       name: &str,
+                       shape: Vec<usize>| {
+            let n: usize = shape.iter().product();
+            map.insert(name.into(), (safetensors::Dtype::F32, shape, vec![0u8; n * 4]));
+        };
+
+        // Case 1: E=2, K=512, rot_in=256 => K/rot_in == 2 == E, code T2 (W=16 => cols=32).
+        // Old bug divided by E=2 -> K'=256 -> W'=32 -> silently misclassified as T4!
+        add_u32(&mut raw_tensors, "m.gate_up_proj.tq_words", vec![2, 256, 32]);
+        add_f32(&mut raw_tensors, "m.gate_up_proj.tq_rscale", vec![2, 256]);
+        add_u32(&mut raw_tensors, "m.gate_up_proj.tq_isign", vec![2, 8]); // 2D [K/rot_in, rot_in/32]
+        add_u32(&mut raw_tensors, "m.gate_up_proj.tq_osign", vec![2, 2, 4]);
+
+        // Case 2: 3D per-expert down_proj with E=2, K=256, rot_in=128 => 3D [2, 2, 4], code T3 (W=24 => cols=24)
+        add_u32(&mut raw_tensors, "m.down_proj.tq_words", vec![2, 512, 24]);
+        add_f32(&mut raw_tensors, "m.down_proj.tq_rscale", vec![2, 512]);
+        add_u32(&mut raw_tensors, "m.down_proj.tq_isign", vec![2, 2, 4]); // 3D [E, K/rot_in, rot_in/32]
+        add_u32(&mut raw_tensors, "m.down_proj.tq_osign", vec![2, 4, 4]);
+
+        let views: Vec<(String, safetensors::tensor::TensorView<'_>)> = raw_tensors
+            .iter()
+            .map(|(k, (dt, sh, bytes))| {
+                (
+                    k.clone(),
+                    safetensors::tensor::TensorView::new(*dt, sh.clone(), bytes).unwrap(),
+                )
+            })
+            .collect();
+        let st_bytes = safetensors::serialize(views, None).unwrap();
+        fs::write(tmp.path().join("model.safetensors"), st_bytes).unwrap();
+
+        let loader = SafetensorsLoader::open(tmp.path()).unwrap();
+        assert_eq!(
+            loader.inspect_linear("m.gate_up_proj").unwrap(),
+            LinearWeightKind::Trellis {
+                code: TrellisCode::T2,
+                out_features: 256,
+                in_features: 512,
+                rot_in: 256,
+            }
+        );
+        assert_eq!(
+            loader.inspect_linear("m.down_proj").unwrap(),
+            LinearWeightKind::Trellis {
+                code: TrellisCode::T3,
+                out_features: 512,
+                in_features: 256,
+                rot_in: 128,
+            }
+        );
+    }
+
+    // ------------------------------------------------------------------------
+    // Issue #6: TrellisLinear 2D tq_isign self-describing rot_in (< 512 on K=512)
+    //           + concat_out_features tq_isign check & 1D/2D osign concat
+    // ------------------------------------------------------------------------
+    {
+        let n = 128usize;
+        let k = 512usize;
+        let custom_rot_in = 256usize; // K % 512 == 0, but explicit rot_in = 256 < 512!
+        let code = TrellisCode::T4;
+        let wpt = code.words_per_tile() as usize;
+        let tiles_n = n / 16;
+        let tiles_k = k / 16;
+        let tile_words: Vec<u32> = (0..(tiles_n * tiles_k * wpt)).map(|_| rng.next_u32()).collect();
+        let repacked = code.repack_words(&tile_words, n, k);
+        let tile_bytes = code.decode_fitq_tile_bytes(&tile_words);
+        let centre = code.centre() as f64;
+        let rscale: Vec<f32> = (0..n).map(|_| 0.005 + rng.next_f32_sym().abs() * 0.005).collect();
+        let isign_a = make_sign_bits_u32(&mut rng, k);
+        let mut isign_b = isign_a.clone();
+        isign_b[0] ^= 1;
+        let osign_a = make_sign_bits_u32(&mut rng, n);
+        let osign_b = make_sign_bits_u32(&mut rng, n);
+
+        // Compute exact CPU reference with custom_rot_in = 256:
+        // W = diag(osign) @ H_128 @ ((rscale[:, None] * (q - centre)) @ H_256 @ diag(isign))
+        let mut w_f64 = vec![0.0f64; n * k];
+        for tn in 0..tiles_n {
+            for tk in 0..tiles_k {
+                let base = (tn * tiles_k + tk) * 256;
+                for r in 0..16 {
+                    let gr = tn * 16 + r;
+                    let rs = rscale[gr] as f64;
+                    for c in 0..16 {
+                        w_f64[gr * k + (tk * 16 + c)] =
+                            ((tile_bytes[base + r * 16 + c] as f64) - centre) * rs;
+                    }
+                }
+            }
+        }
+        let is_f64 = unpack_sign_bits_f64(&isign_a, k);
+        let os_f64 = unpack_sign_bits_f64(&osign_a, n);
+        fwht_blocks_f64(&mut w_f64, custom_rot_in);
+        for r in 0..n {
+            for c in 0..k {
+                w_f64[r * k + c] *= is_f64[c];
+            }
+        }
+        let mut col = vec![0.0f64; n];
+        for c in 0..k {
+            for r in 0..n {
+                col[r] = w_f64[r * k + c];
+            }
+            fwht_blocks_f64(&mut col, 128);
+            for r in 0..n {
+                w_f64[r * k + c] = col[r] * os_f64[r];
+            }
+        }
+
+        // 2D tq_isign shape [2, 8] -> rot_in = 256 (NOT 512!)
+        let tl_a = TrellisLinear::from_parts(
+            MlxArray::from_slice_u32(&repacked, &[n as i32, (k * wpt / 256) as i32]).unwrap(),
+            MlxArray::from_slice_f32(&rscale, &[n as i32]).unwrap(),
+            MlxArray::from_slice_u32(&isign_a, &[2, 8]).unwrap(),
+            MlxArray::from_slice_u32(&osign_a, &[(n / 128) as i32, 4]).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(tl_a.rot_in(), 256);
+
+        // Bad 2D osign (dim(1) != 4) must error
+        assert!(
+            TrellisLinear::from_parts(
+                MlxArray::from_slice_u32(&repacked, &[n as i32, (k * wpt / 256) as i32]).unwrap(),
+                MlxArray::from_slice_f32(&rscale, &[n as i32]).unwrap(),
+                MlxArray::from_slice_u32(&isign_a, &[2, 8]).unwrap(),
+                MlxArray::from_slice_u32(&osign_a, &[2, 2]).unwrap(),
+            )
+            .is_err(),
+            "2D tq_osign with dim(1) != 4 must be rejected"
+        );
+
+        // Forward at M=1 (must bypass dense GEMV since K%512==0 && rot_in<512) and M=8
+        for m in [1usize, 8] {
+            let xv: Vec<f32> = (0..(m * k))
+                .map(|_| bf16::from_f32(rng.next_f32_sym() * 2.0).to_f32())
+                .collect();
+            let x = MlxArray::from_slice_f32(&xv, &[m as i32, k as i32])
+                .unwrap()
+                .astype(Dtype::BFloat16)
+                .unwrap();
+            let y_got = tl_a.forward(&x).unwrap().astype(Dtype::Float32).unwrap();
+            eval(&[&y_got]).unwrap();
+            let y_ref = matmul_ref_f64(&xv, &w_f64, m, n, k);
+            let err = rel_max_err(&y_got.to_vec_f32().unwrap(), &y_ref);
+            assert!(
+                err < 1.5e-2,
+                "TrellisLinear custom rot_in=256 (K=512) M={m} mismatch: err={err}"
+            );
+        }
+
+        // concat_out_features: mismatched tq_isign MUST error
+        let tl_diff_isign = TrellisLinear::from_parts(
+            MlxArray::from_slice_u32(&repacked, &[n as i32, (k * wpt / 256) as i32]).unwrap(),
+            MlxArray::from_slice_f32(&rscale, &[n as i32]).unwrap(),
+            MlxArray::from_slice_u32(&isign_b, &[2, 8]).unwrap(),
+            MlxArray::from_slice_u32(&osign_b, &[(n / 128) as i32, 4]).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            TrellisLinear::concat_out_features(&[&tl_a, &tl_diff_isign]).is_err(),
+            "concat_out_features must reject mismatched tq_isign"
+        );
+
+        // concat_out_features: same tq_isign + mixed 1D/2D tq_osign MUST succeed and match
+        let tl_same_isign_1d_osign = TrellisLinear::from_parts(
+            MlxArray::from_slice_u32(&repacked, &[n as i32, (k * wpt / 256) as i32]).unwrap(),
+            MlxArray::from_slice_f32(&rscale, &[n as i32]).unwrap(),
+            MlxArray::from_slice_u32(&isign_a, &[2, 8]).unwrap(),
+            MlxArray::from_slice_u32(&osign_b, &[(n / 32) as i32]).unwrap(), // 1D osign
+        )
+        .unwrap();
+        let cat = TrellisLinear::concat_out_features(&[&tl_a, &tl_same_isign_1d_osign]).unwrap();
+        assert_eq!(cat.out_features(), (2 * n) as i32);
+        assert_eq!(cat.rot_in(), 256);
+        let x2 = MlxArray::ones(&[2, k as i32], Dtype::BFloat16).unwrap();
+        let ya = tl_a.forward(&x2).unwrap();
+        let yb = tl_same_isign_1d_osign.forward(&x2).unwrap();
+        let y_exp = ops::concatenate(&[&ya, &yb], -1).unwrap();
+        let y_cat = cat.forward(&x2).unwrap();
+        assert!(rel_err_arrays(&y_cat, &y_exp) < 1e-3);
+    }
+
+    // ------------------------------------------------------------------------
+    // Issue #7: oqh_qmv paired N%4!=0 & K%16!=0 + trellis_moe_* C++ bounds guards
+    // ------------------------------------------------------------------------
+    {
+        let k_ok = 256i32;
+        let x_ok = MlxArray::ones(&[1, k_ok], Dtype::BFloat16).unwrap();
+        let w_n6 = MlxArray::zeros(&[6, k_ok * 4 / 32], Dtype::UInt32).unwrap();
+        let rs_n6 = MlxArray::ones(&[6], Dtype::BFloat16).unwrap();
+        // Unpaired N=6 succeeds (CoarseDraftHead arbitrary top_k!)
+        let y_unpaired = oqh_qmv(&x_ok, &w_n6, &rs_n6, None, 4).unwrap();
+        eval(&[&y_unpaired]).unwrap();
+        assert_eq!(y_unpaired.shape(), vec![1, 6]);
+        // Paired N=6 (N % 4 != 0) MUST return Err
+        assert!(
+            oqh_qmv(&x_ok, &w_n6, &rs_n6, Some((&w_n6, &rs_n6)), 4).is_err(),
+            "paired oqh_qmv with N%4!=0 must be rejected"
+        );
+        // K % 16 != 0 (bits=4, cols=1 => K=8) MUST return Err
+        let x_k8 = MlxArray::ones(&[1, 8], Dtype::BFloat16).unwrap();
+        let w_k8 = MlxArray::zeros(&[4, 1], Dtype::UInt32).unwrap();
+        let rs_k8 = MlxArray::ones(&[4], Dtype::BFloat16).unwrap();
+        assert!(
+            oqh_qmv(&x_k8, &w_k8, &rs_k8, None, 4).is_err(),
+            "oqh_qmv with K%16!=0 must be rejected"
+        );
+
+        // OqhSwitchLinear::apply_pair with out_features=6 falls back cleanly (no crash)
+        let sg_256 = MlxArray::ones(&[1, k_ok], Dtype::BFloat16).unwrap();
+        let sw_a = OqhSwitchLinear::from_row_scale(
+            MlxArray::zeros(&[2, 6, k_ok * 4 / 32], Dtype::UInt32).unwrap(),
+            MlxArray::ones(&[2, 6], Dtype::BFloat16).unwrap(),
+            sg_256.clone(),
+            4,
+        )
+        .unwrap();
+        let sw_b = OqhSwitchLinear::from_row_scale(
+            MlxArray::zeros(&[2, 6, k_ok * 4 / 32], Dtype::UInt32).unwrap(),
+            MlxArray::ones(&[2, 6], Dtype::BFloat16).unwrap(),
+            sg_256,
+            4,
+        )
+        .unwrap();
+        let idx = MlxArray::from_slice_u32(&[0, 1], &[2]).unwrap();
+        let y_pair = sw_a.apply_pair(&sw_b, &x_ok, &idx, false).unwrap();
+        eval(&[&y_pair]).unwrap();
+        assert_eq!(y_pair.shape(), vec![2, 12]);
+
+        // Trellis MoE C++ guards: hidden=0, kr>4096 (4224), num_experts>=1024, bad bm, tiny buffers
+        let u32_1 = MlxArray::zeros(&[1], Dtype::UInt32).unwrap();
+        let f32_1 = MlxArray::zeros(&[1], Dtype::Float32).unwrap();
+        let bf_1 = MlxArray::zeros(&[1], Dtype::BFloat16).unwrap();
+        let f16_1 = MlxArray::zeros(&[1], Dtype::Float16).unwrap();
+        assert!(
+            trellis_moe_decode_gu(
+                &u32_1, &f32_1, &u32_1, &u32_1, &u32_1, &bf_1, &u32_1, &bf_1,
+                TrellisCode::T4, TrellisCode::T4, 0, 128, 2, 1, false,
+            )
+            .is_err()
+        );
+        assert!(
+            trellis_moe_decode_gu(
+                &u32_1, &f32_1, &u32_1, &u32_1, &u32_1, &bf_1, &u32_1, &bf_1,
+                TrellisCode::T4, TrellisCode::T4, 4224, 128, 2, 1, false,
+            )
+            .is_err()
+        );
+        assert!(
+            trellis_moe_decode_dn(
+                &u32_1, &f32_1, &u32_1, &u32_1, &u32_1, &f32_1, &u32_1, &bf_1, None,
+                TrellisCode::T4, TrellisCode::T4, 256, 4224, 2, 0, false, true,
+                TrellisActivation::SiLU, Dtype::BFloat16,
+            )
+            .is_err()
+        );
+        assert!(trellis_moe_plan(&u32_1, &u32_1, 1024, 16, 1, 1).is_err());
+        assert!(trellis_moe_plan(&u32_1, &u32_1, 4, 24, 1, 1).is_err());
+        assert!(
+            trellis_moe_act_rotate(
+                &bf_1, &u32_1, &u32_1, &u32_1, 1, 128, 128, 1024, false, TrellisActivation::SiLU,
+            )
+            .is_err()
+        );
+        assert!(
+            trellis_moe_gemm(
+                &u32_1, &u32_1, &f16_1, &f32_1, &f32_1, &f32_1, &u32_1, &u32_1,
+                &u32_1, &u32_1, &bf_1, &f32_1, TrellisCode::T4, TrellisCode::T4,
+                128, 128, 128, 1024, 1, false, false, 16, 1,
+            )
+            .is_err()
+        );
+        assert!(trellis_moe_combine(None, &bf_1, &u32_1, 1, 0, 1, Dtype::BFloat16).is_err());
+    }
+
+    // ------------------------------------------------------------------------
+    // Issue #8: OqhProducerFusion::handoff_take destroys mismatched stale slot
+    // ------------------------------------------------------------------------
+    {
+        OqhProducerFusion::clear_handoff();
+        let hid = 0xDEAD_BEEF_1234u64;
+        let signs_id = 42u64;
+        let stale = MlxArray::ones(&[1, 256], Dtype::BFloat16).unwrap();
+        OqhProducerFusion::handoff_store(hid, 256, signs_id, 256, stale);
+        // Mismatched expected_elems must return None AND destroy the slot!
+        assert!(OqhProducerFusion::handoff_take(hid, 256, signs_id, 512).is_none());
+        // Subsequent call with original matching params must ALSO return None (no stale reuse!)
+        assert!(
+            OqhProducerFusion::handoff_take(hid, 256, signs_id, 256).is_none(),
+            "handoff_take must remove & destroy mismatched stale slot immediately"
+        );
+    }
+
+    // ------------------------------------------------------------------------
+    // Issue #12 (mlx): OqhLinear::GroupAffine with Float16 scales + BFloat16 input
+    // ------------------------------------------------------------------------
+    {
+        let k = 256i32;
+        let n = 64i32;
+        let signs_f16 = MlxArray::from_slice_f32(&make_sign_vec_f32(&mut rng, k as usize), &[1, k])
+            .unwrap()
+            .astype(Dtype::Float16)
+            .unwrap();
+        let w_f16 = MlxArray::from_slice_f32(
+            &(0..(n * k) as usize).map(|_| rng.next_f32_sym() * 0.2).collect::<Vec<_>>(),
+            &[n, k],
+        )
+        .unwrap()
+        .astype(Dtype::Float16)
+        .unwrap();
+        let (wq, qs, qb_opt) = ops::quantize(&w_f16, Some(128), Some(4), "affine").unwrap();
+        let oqh_f16 =
+            OqhLinear::from_group_affine(wq, qs, qb_opt.unwrap(), signs_f16, None, 4, 128).unwrap();
+        assert_eq!(oqh_f16.activation_dtype(), Dtype::Float16);
+
+        let x_bf16 = MlxArray::from_slice_f32(
+            &(0..(2 * k) as usize).map(|_| rng.next_f32_sym() * 0.5).collect::<Vec<_>>(),
+            &[2, k],
+        )
+        .unwrap()
+        .astype(Dtype::BFloat16)
+        .unwrap();
+        let x_f16 = x_bf16.astype(Dtype::Float16).unwrap();
+
+        let y_from_bf = oqh_f16.forward(&x_bf16).unwrap();
+        let y_from_fp = oqh_f16.forward(&x_f16).unwrap();
+        assert!(
+            rel_err_arrays(&y_from_bf, &y_from_fp) < 2e-2,
+            "OqhLinear::GroupAffine FP16 with BF16 activation must succeed and match FP16 activation"
+        );
+
+        let rows = MlxArray::from_slice_i32(&[0, 5, 17, 63], &[4]).unwrap();
+        let x_rot_bf = MlxArray::ones(&[1, k], Dtype::BFloat16).unwrap();
+        let y_rescore = oqh_f16.rescore_rotated_rows(&x_rot_bf, &rows).unwrap();
+        eval(&[&y_rescore]).unwrap();
+        assert_eq!(y_rescore.shape(), vec![1, 4]);
+    }
+}

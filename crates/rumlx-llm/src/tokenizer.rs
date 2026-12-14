@@ -523,6 +523,13 @@ impl HfCompatTokenizer {
             .decode(token_ids, false)
             .map_err(|e| CoreError::Other(e.to_string()))
     }
+
+    pub fn is_special_token(&self, token_id: u32) -> bool {
+        self.inner
+            .get_added_tokens_decoder()
+            .get(&token_id)
+            .is_some_and(|tok| tok.special)
+    }
 }
 
 /// Unified Qwen4 tokenizer supporting native `tiktoken.model` (primary) and
@@ -668,10 +675,18 @@ impl IncrementalTokenDecoder {
                 };
 
                 if clean.len() == decoded.len() {
-                    // Clean UTF-8 boundary reached: flush pending tail and reset bounded window.
-                    self.hf_tokens.clear();
-                    self.hf_emitted_len = 0;
+                    // Clean UTF-8 boundary reached: flush pending tail, and compact the window
+                    // while retaining a non-special anchor prefix token so stateful decoders
+                    // (e.g. Metaspace(prepend_scheme="first") / SentencePiece Strip) never reset
+                    // back to index 0 and strip inter-word leading spaces.
                     self.hf_pending_tail.clear();
+                    if self.hf_tokens.len() > 1
+                        && let Some((anchor_tokens, anchor_len)) =
+                            Self::select_hf_anchor(t, &self.hf_tokens)
+                    {
+                        self.hf_tokens = anchor_tokens;
+                        self.hf_emitted_len = anchor_len;
+                    }
                 } else {
                     // Incomplete trailing multibyte UTF-8 sequence — hold back for next token.
                     self.hf_pending_tail = decoded[clean.len()..].to_string();
@@ -679,6 +694,42 @@ impl IncrementalTokenDecoder {
                 delta
             }
         }
+    }
+
+    /// Selects a compact non-special anchor token slice from the emitted `hf_tokens`
+    /// whose standalone decode is non-empty and free of `U+FFFD`, returning
+    /// `(anchor_tokens, anchor_decoded_byte_len)` as the baseline for subsequent diffs.
+    fn select_hf_anchor(t: &HfCompatTokenizer, tokens: &[u32]) -> Option<(Vec<u32>, usize)> {
+        // Prefer the latest single non-special token that decodes cleanly on its own.
+        for &tok in tokens.iter().rev() {
+            if t.is_special_token(tok) {
+                continue;
+            }
+            if let Ok(s) = t.decode(&[tok])
+                && !s.is_empty()
+                && !s.contains('\u{FFFD}')
+            {
+                return Some((vec![tok], s.len()));
+            }
+        }
+        // Fallback for byte-fallback-only runs (e.g. multi-token CJK): retain the shortest
+        // clean non-special trailing slice (2..=4 tokens) once the window grows.
+        if tokens.len() > 4 {
+            let max_span = tokens.len().min(4);
+            for span in 2..=max_span {
+                let tail = &tokens[tokens.len() - span..];
+                if tail.iter().any(|&tok| t.is_special_token(tok)) {
+                    continue;
+                }
+                if let Ok(s) = t.decode(tail)
+                    && !s.is_empty()
+                    && !s.contains('\u{FFFD}')
+                {
+                    return Some((tail.to_vec(), s.len()));
+                }
+            }
+        }
+        None
     }
 
     fn drain_valid_utf8(&mut self) -> String {
@@ -1574,5 +1625,107 @@ impl StreamingResponseParser {
             }
         }
         delta
+    }
+}
+
+#[cfg(test)]
+mod p2_carbon_tokenizer_tests {
+    use super::*;
+    use std::str::FromStr;
+
+    fn assert_stream_equals_batch(tok_json: &str, token_ids: &[u32], expected: &str) {
+        let inner = tokenizers::Tokenizer::from_str(tok_json).expect("parse tokenizer json");
+        let tok = Qwen4Tokenizer::from_in_memory(inner).expect("wrap HfCompatTokenizer");
+
+        let batch = tok.decode_ids(token_ids).expect("batch decode");
+        assert_eq!(batch, expected, "batch decode sanity check");
+
+        let mut dec = IncrementalTokenDecoder::new();
+        let mut streamed = String::new();
+        for &id in token_ids {
+            streamed.push_str(&dec.push_token(&tok, id));
+        }
+        streamed.push_str(&dec.finish());
+        assert_eq!(
+            streamed, batch,
+            "HfCompat streaming decode MUST match batch decode verbatim (preserving spaces)"
+        );
+    }
+
+    #[test]
+    fn test_p2_carbon_incremental_decoder_hf_compat_preserves_interword_spaces() {
+        // 1. Metaspace(prepend_scheme="first") tokenizer.json (strips leading ' ' ONLY at pos 0)
+        let metaspace_json = r#"{
+          "version": "1.0",
+          "truncation": null,
+          "padding": null,
+          "added_tokens": [
+            {"id": 0, "content": "<s>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true}
+          ],
+          "normalizer": null,
+          "pre_tokenizer": null,
+          "post_processor": null,
+          "decoder": {
+            "type": "Metaspace",
+            "replacement": "▁",
+            "prepend_scheme": "first",
+            "split": true
+          },
+          "model": {
+            "type": "BPE",
+            "vocab": {
+              "<s>": 0,
+              "▁Hello": 1,
+              "▁world": 2,
+              "▁from": 3,
+              "▁rumlx": 4,
+              "!": 5,
+              "▁": 6
+            },
+            "merges": []
+          }
+        }"#;
+        assert_stream_equals_batch(metaspace_json, &[1, 2, 3, 4, 5], "Hello world from rumlx!");
+        assert_stream_equals_batch(metaspace_json, &[1, 6, 2, 3], "Hello  world from");
+
+        // 2. SentencePiece-style Sequence([Replace("▁"," "), ByteFallback, Fuse, Strip(' ', 1, 0)])
+        //    including multi-token UTF-8 CJK byte fallback (<0xE4><0xB8><0xAD> = "中")
+        let spm_json = r#"{
+          "version": "1.0",
+          "truncation": null,
+          "padding": null,
+          "added_tokens": [
+            {"id": 0, "content": "<|bos|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true}
+          ],
+          "normalizer": null,
+          "pre_tokenizer": null,
+          "post_processor": null,
+          "decoder": {
+            "type": "Sequence",
+            "decoders": [
+              {"type": "Replace", "pattern": {"String": "▁"}, "content": " "},
+              {"type": "ByteFallback"},
+              {"type": "Fuse"},
+              {"type": "Strip", "content": " ", "start": 1, "stop": 0}
+            ]
+          },
+          "model": {
+            "type": "BPE",
+            "byte_fallback": true,
+            "vocab": {
+              "<|bos|>": 0,
+              "▁The": 1,
+              "▁quick": 2,
+              "▁fox": 3,
+              "<0xE4>": 4,
+              "<0xB8>": 5,
+              "<0xAD>": 6,
+              "▁jumps": 7
+            },
+            "merges": []
+          }
+        }"#;
+        assert_stream_equals_batch(spm_json, &[1, 2, 3, 4, 5, 6, 7], "The quick fox中 jumps");
+        assert_stream_equals_batch(spm_json, &[4, 5, 6, 7, 2], "中 jumps quick");
     }
 }

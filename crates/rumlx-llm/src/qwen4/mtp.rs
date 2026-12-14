@@ -17,8 +17,9 @@
 
 use rumlx_core::TraceRegistry;
 use rumlx_mlx::{
-    Linear, MaybeQuantizedLinear, MlxArray, MlxError, MoeLayer, RmsNorm, RmsNormConfig,
-    SafetensorsLoader, SharedMlp, SwitchGlu, SwitchLinear, ops,
+    Linear, MaybeQuantizedLinear, MlxArray, MlxError, MoeLayer, OffloadExpertSource,
+    OffloadSwitchLinear, RmsNorm, RmsNormConfig, SafetensorsLoader, SharedMlp, SwitchGlu,
+    SwitchLinear, ops,
 };
 
 use crate::config::Qwen4TextConfig;
@@ -465,12 +466,104 @@ impl Qwen4MtpModule {
 ///
 /// Automatically fuses `gate_proj` + `up_proj` along `axis=1` and prepares verified
 /// 1-expert Metal views (`weight[0:1]`) at load time (P0-1)!
+fn load_shared_mlp(
+    loader: &SafetensorsLoader,
+    sp: &str,
+) -> Result<Option<SharedMlp>, MlxError> {
+    if loader.has_linear(&format!("{sp}.gate_proj"))
+        && loader.has_linear(&format!("{sp}.up_proj"))
+        && loader.has_linear(&format!("{sp}.down_proj"))
+    {
+        Ok(Some(SharedMlp {
+            gate_proj: loader.load_linear(&format!("{sp}.gate_proj"))?,
+            up_proj: loader.load_linear(&format!("{sp}.up_proj"))?,
+            down_proj: loader.load_linear(&format!("{sp}.down_proj"))?,
+            gate_up_proj: None,
+        }))
+    } else if loader.has_linear(&format!("{sp}.gate_up_proj"))
+        && loader.has_linear(&format!("{sp}.down_proj"))
+    {
+        Ok(Some(SharedMlp::from_fused_gate_up(
+            loader.load_linear(&format!("{sp}.gate_up_proj"))?,
+            loader.load_linear(&format!("{sp}.down_proj"))?,
+        )?))
+    } else {
+        Ok(None)
+    }
+}
+
+fn wrap_switch_linear_offload(
+    sw: SwitchLinear,
+    slot_capacity: usize,
+) -> Result<SwitchLinear, MlxError> {
+    match sw {
+        SwitchLinear::Offload(o) => Ok(SwitchLinear::Offload(o)),
+        SwitchLinear::Dense { weight_t } => {
+            let weight = weight_t.swapaxes(-1, -2)?.contiguous()?;
+            let e = weight.dim(0) as usize;
+            if slot_capacity >= e {
+                return SwitchLinear::from_dense_weight(weight);
+            }
+            Ok(SwitchLinear::Offload(OffloadSwitchLinear::new(
+                OffloadExpertSource::InMemoryDense { weight },
+                slot_capacity,
+            )?))
+        }
+        SwitchLinear::Quantized {
+            weight,
+            scales,
+            biases,
+            global_scale,
+            group_size,
+            bits,
+            mode,
+        } => {
+            let e = weight.dim(0) as usize;
+            if slot_capacity >= e {
+                return Ok(SwitchLinear::from_quantized_with_global_scale(
+                    weight,
+                    scales,
+                    biases,
+                    global_scale,
+                    group_size,
+                    bits,
+                    mode,
+                ));
+            }
+            Ok(SwitchLinear::Offload(OffloadSwitchLinear::new(
+                OffloadExpertSource::InMemoryQuantized {
+                    weight,
+                    scales,
+                    biases,
+                    global_scale,
+                    group_size,
+                    bits,
+                    mode,
+                },
+                slot_capacity,
+            )?))
+        }
+        other => Ok(other),
+    }
+}
+
 pub(crate) fn load_moe_layer(
     loader: &SafetensorsLoader,
     prefix: &str,
     num_experts: i32,
     top_k: i32,
     norm_topk_prob: bool,
+) -> Result<MoeLayer, MlxError> {
+    load_moe_layer_with_offload(loader, prefix, num_experts, top_k, norm_topk_prob, None)
+}
+
+pub(crate) fn load_moe_layer_with_offload(
+    loader: &SafetensorsLoader,
+    prefix: &str,
+    num_experts: i32,
+    top_k: i32,
+    norm_topk_prob: bool,
+    offload_slot_cap: Option<usize>,
 ) -> Result<MoeLayer, MlxError> {
     let sp = format!("{prefix}.shared_expert");
     let has_shared_trellis = loader.has_trellis(&format!("{sp}.down_proj"))
@@ -488,31 +581,32 @@ pub(crate) fn load_moe_layer(
     };
 
     if let Some(exp_prefix) = trellis_experts_prefix {
-        if has_shared_trellis && loader.has_linear(&format!("{prefix}.shared_expert_gate")) {
-            let tmoe = loader.load_trellis_moe(
+        let has_shared_gate = loader.has_linear(&format!("{prefix}.shared_expert_gate"));
+        if has_shared_trellis && has_shared_gate {
+            match loader.load_trellis_moe(
                 &format!("{prefix}.gate"),
                 &format!("{prefix}.shared_expert_gate"),
                 &exp_prefix,
                 &sp,
                 top_k,
                 norm_topk_prob,
-            )?;
-            return Ok(MoeLayer::from_trellis_moe(tmoe));
+            ) {
+                Ok(tmoe) => return Ok(MoeLayer::from_trellis_moe(tmoe)),
+                Err(e) => {
+                    tracing::warn!(
+                        prefix,
+                        error = %e,
+                        "TrellisMoE fused shared_expert incompatible; falling back to standalone TrellisExperts + SharedMlp"
+                    );
+                }
+            }
         }
         let gate = loader.load_linear(&format!("{prefix}.gate"))?;
         let experts =
             loader.load_trellis_experts(&exp_prefix, rumlx_mlx::TrellisActivation::SiLU)?;
         let switch_mlp = SwitchGlu::from_trellis_experts(experts);
-        let shared_expert = if loader.has_linear(&format!("{sp}.gate_proj")) {
-            Some(SharedMlp {
-                gate_proj: loader.load_linear(&format!("{sp}.gate_proj"))?,
-                up_proj: loader.load_linear(&format!("{sp}.up_proj"))?,
-                down_proj: loader.load_linear(&format!("{sp}.down_proj"))?,
-            })
-        } else {
-            None
-        };
-        let shared_expert_gate = if loader.has_linear(&format!("{prefix}.shared_expert_gate")) {
+        let shared_expert = load_shared_mlp(loader, &sp)?;
+        let shared_expert_gate = if has_shared_gate {
             Some(loader.load_linear(&format!("{prefix}.shared_expert_gate"))?)
         } else {
             None
@@ -530,11 +624,19 @@ pub(crate) fn load_moe_layer(
 
     let gate = loader.load_linear(&format!("{prefix}.gate"))?;
 
+    let load_sw = |key: &str| -> Result<SwitchLinear, MlxError> {
+        if let Some(slot_cap) = offload_slot_cap {
+            loader.load_offload_switch_linear(key, slot_cap)
+        } else {
+            loader.load_switch_linear(key)
+        }
+    };
+
     let switch_mlp = if loader.has_linear(&format!("{prefix}.switch_mlp.gate_proj")) {
         SwitchGlu {
-            gate_proj: loader.load_switch_linear(&format!("{prefix}.switch_mlp.gate_proj"))?,
-            up_proj: loader.load_switch_linear(&format!("{prefix}.switch_mlp.up_proj"))?,
-            down_proj: loader.load_switch_linear(&format!("{prefix}.switch_mlp.down_proj"))?,
+            gate_proj: load_sw(&format!("{prefix}.switch_mlp.gate_proj"))?,
+            up_proj: load_sw(&format!("{prefix}.switch_mlp.up_proj"))?,
+            down_proj: load_sw(&format!("{prefix}.switch_mlp.down_proj"))?,
         }
     } else if loader.contains(&format!("{prefix}.experts.gate_up_proj.weight"))
         && (loader.contains(&format!("{prefix}.experts.gate_up_proj.scales"))
@@ -765,15 +867,17 @@ pub(crate) fn load_moe_layer(
         )));
     };
 
-    let shared_expert = if loader.has_linear(&format!("{sp}.gate_proj")) {
-        Some(SharedMlp {
-            gate_proj: loader.load_linear(&format!("{sp}.gate_proj"))?,
-            up_proj: loader.load_linear(&format!("{sp}.up_proj"))?,
-            down_proj: loader.load_linear(&format!("{sp}.down_proj"))?,
-        })
+    let switch_mlp = if let Some(slot_cap) = offload_slot_cap {
+        SwitchGlu {
+            gate_proj: wrap_switch_linear_offload(switch_mlp.gate_proj, slot_cap)?,
+            up_proj: wrap_switch_linear_offload(switch_mlp.up_proj, slot_cap)?,
+            down_proj: wrap_switch_linear_offload(switch_mlp.down_proj, slot_cap)?,
+        }
     } else {
-        None
+        switch_mlp
     };
+
+    let shared_expert = load_shared_mlp(loader, &sp)?;
 
     let shared_expert_gate = if loader.has_linear(&format!("{prefix}.shared_expert_gate")) {
         Some(loader.load_linear(&format!("{prefix}.shared_expert_gate"))?)
@@ -793,7 +897,7 @@ pub(crate) fn load_moe_layer(
 
     // Load-time MoE optimization (P0-1): concatenate `gate_proj` + `up_proj` and prepare
     // verified 1-expert views (`weight[0:1]`) to unlock 2-launch Decode/Verify & bypass 50MB flush!
-    if !moe.fuse_gate_up()? {
+    if offload_slot_cap.is_none() && !moe.fuse_gate_up()? {
         let _ = moe.switch_mlp.gate_proj.prepare_one_expert_views()?;
         let _ = moe.switch_mlp.up_proj.prepare_one_expert_views()?;
         let _ = moe.switch_mlp.down_proj.prepare_one_expert_views()?;

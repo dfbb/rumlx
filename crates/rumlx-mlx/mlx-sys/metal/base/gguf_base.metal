@@ -319,12 +319,18 @@ kernel void rumlx_moe_gguf_tile_scan(
   const uint M = p.m_sorted;
   const uint tile_m = max(1u, p.tile_m);
   while (pos < M) {
-    const uint expert = sorted_indices[pos];
+    const uint raw_expert = sorted_indices[pos];
+    const uint expert = (raw_expert < p.num_experts) ? raw_expert : 0xFFFFFFFFu;
     uint end = pos + 1u;
-    while (end < M && sorted_indices[end] == expert && (end - pos) < tile_m) {
+    while (end < M && (end - pos) < tile_m) {
+      const uint next_raw = sorted_indices[end];
+      const uint next_expert = (next_raw < p.num_experts) ? next_raw : 0xFFFFFFFFu;
+      if (next_expert != expert) {
+        break;
+      }
       ++end;
     }
-    if (expert < p.num_experts && count < p.max_tiles) {
+    if (count < p.max_tiles) {
       RumlxMoeGgufTileDesc d;
       d.first_row = pos;
       d.rows = end - pos;
@@ -359,12 +365,24 @@ inline void rumlx_moe_gguf_base_impl(
   }
   const RumlxMoeGgufTileDesc desc = tiles[tg.y];
   const uint n0 = tg.x * 64u;
-  if (desc.rows == 0u || desc.expert >= p.num_experts || n0 >= p.output_size) {
-    return;
-  }
   const uint live_rows = min(desc.rows, 16u);
   const uint K = p.input_size;
   const uint N = p.output_size;
+  if (live_rows == 0u || n0 >= N) {
+    return;
+  }
+  if (desc.expert >= p.num_experts) {
+#pragma unroll
+    for (uint it = 0u; it < 8u; ++it) {
+      const uint idx = tid + it * 128u;
+      const uint r = idx >> 6;
+      const uint c = idx & 63u;
+      if (r < live_rows && (n0 + c) < N) {
+        output[ulong(desc.first_row + r) * N + (n0 + c)] = ActT(0.0f);
+      }
+    }
+    return;
+  }
 
   device const uchar* ew0 = p0_view + ulong(desc.expert) * p.expert_stride_p0;
   device const uchar* ew1 = p1_view + ulong(desc.expert) * p.expert_stride_p1;

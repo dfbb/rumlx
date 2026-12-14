@@ -887,6 +887,7 @@ fn test_moe_fused_kernels_and_layer() {
                 gate_proj: make_quant_lin(&sg_raw),
                 up_proj: make_quant_lin(&su_raw),
                 down_proj: make_quant_lin(&sd_raw),
+                gate_up_proj: None,
             };
             let make_sgate = || {
                 if quant_shared_gate {
@@ -3427,6 +3428,7 @@ fn test_carbon_p1_1_oq6e_real_shapes_8bit_sg8_nax_skinny_shared_mlp_af6g64() {
             gate_proj: MaybeQuantizedLinear::Quantized(sg_ql.clone()),
             up_proj: MaybeQuantizedLinear::Quantized(su_ql.clone()),
             down_proj: MaybeQuantizedLinear::Quantized(sd_ql.clone()),
+            gate_up_proj: None,
         };
 
         for &m in &[2i32, 4, 8, 9, 12, 16] {

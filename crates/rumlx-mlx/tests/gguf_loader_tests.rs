@@ -1495,3 +1495,522 @@ fn test_gguf_realtime_kernels_match_dequant_reference_across_m_and_nax_fallback(
         "[Task 6 GGUF Kernels] PASS (has_metal4_nax={nax_enabled}): 11 GGML formats x 6 M values + AF4/5/8G64 INT8 whitelist + MoE 512E/10A (1-expert views) + 11-format RawEmbedRows gather all verified"
     );
 }
+
+#[test]
+fn test_p2_carbon_gguf_companion_scales_nvfp4_2d_3d_and_non_nvfp4_moe() {
+    init_embedded_mlx_runtime(None, None).unwrap();
+    use rumlx_mlx::gguf::dequantize_ggml_row_f32_scaled;
+    use rumlx_mlx::kernels::gguf::moe_gguf_switch_apply;
+    use rumlx_mlx::{MlxArray, OffloadSwitchLinear, eval};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let gguf_path = tmp.path().join("scaled_nvfp4_and_moe.gguf");
+
+    let k = 256usize;
+    let n = 64usize;
+    let e = 4usize;
+
+    let raw_nvfp4_2d = make_gemm_ggml_bytes(GgmlType::NVFP4, n, k, 0x1111_0001);
+    let scale_2d = 0.0025f32;
+
+    let raw_nvfp4_small = make_gemm_ggml_bytes(GgmlType::NVFP4, 4, 64, 0x1111_0002);
+    let scale_small = 0.005f32;
+
+    let raw_nvfp4_3d = make_gemm_ggml_bytes(GgmlType::NVFP4, e * n, k, 0x1111_0003);
+    let scales_nvfp4_3d = [0.002f32, 0.01f32, 0.005f32, 0.02f32];
+
+    let raw_q4k_3d = make_gemm_ggml_bytes(GgmlType::Q4K, e * n, k, 0x1111_0004);
+    let scales_q4k_3d = [0.25f32, 2.0f32, 0.5f32, 4.0f32];
+
+    // Also include a malformed scale count tensor to verify strict shape rejection.
+    let raw_bad = make_gemm_ggml_bytes(GgmlType::NVFP4, n, k, 0x1111_0005);
+
+    let f32_bytes = |vals: &[f32]| -> Vec<u8> {
+        let mut out = Vec::with_capacity(vals.len() * 4);
+        for &v in vals {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out
+    };
+
+    let tensors = vec![
+        SynthTensor {
+            name: "blk.0.attn_q.weight".into(),
+            dims: vec![k as u64, n as u64],
+            ggml_type: GgmlType::NVFP4,
+            data: raw_nvfp4_2d.clone(),
+        },
+        SynthTensor {
+            name: "blk.0.attn_q.scale".into(),
+            dims: vec![1],
+            ggml_type: GgmlType::F32,
+            data: f32_bytes(&[scale_2d]),
+        },
+        SynthTensor {
+            name: "blk.0.hc_attn_inject.weight".into(),
+            dims: vec![64, 4],
+            ggml_type: GgmlType::NVFP4,
+            data: raw_nvfp4_small.clone(),
+        },
+        SynthTensor {
+            name: "blk.0.hc_attn_inject.scale".into(),
+            dims: vec![1],
+            ggml_type: GgmlType::F32,
+            data: f32_bytes(&[scale_small]),
+        },
+        SynthTensor {
+            name: "blk.0.ffn_gate_exps.weight".into(),
+            dims: vec![k as u64, n as u64, e as u64],
+            ggml_type: GgmlType::NVFP4,
+            data: raw_nvfp4_3d.clone(),
+        },
+        SynthTensor {
+            name: "blk.0.ffn_gate_exps.scale".into(),
+            dims: vec![e as u64],
+            ggml_type: GgmlType::F32,
+            data: f32_bytes(&scales_nvfp4_3d),
+        },
+        SynthTensor {
+            name: "blk.0.ffn_up_exps.weight".into(),
+            dims: vec![k as u64, n as u64, e as u64],
+            ggml_type: GgmlType::Q4K,
+            data: raw_q4k_3d.clone(),
+        },
+        SynthTensor {
+            name: "blk.0.ffn_up_exps.scale".into(),
+            dims: vec![e as u64],
+            ggml_type: GgmlType::F32,
+            data: f32_bytes(&scales_q4k_3d),
+        },
+        SynthTensor {
+            name: "blk.0.bad_proj.weight".into(),
+            dims: vec![k as u64, n as u64],
+            ggml_type: GgmlType::NVFP4,
+            data: raw_bad,
+        },
+        SynthTensor {
+            name: "blk.0.bad_proj.scale".into(),
+            dims: vec![2],
+            ggml_type: GgmlType::F32,
+            data: f32_bytes(&[0.5, 0.5]),
+        },
+    ];
+    write_synthetic_gguf(&gguf_path, 3, 32, &[kv_str("general.architecture", "qwen4exp")], &tensors);
+
+    let archive = GgufArchive::open(&gguf_path).unwrap();
+
+    // 1. 2D NVFP4 with non-1.0 companion scale
+    let lin_2d = archive.load_mdgg_linear("blk.0.attn_q.weight").unwrap();
+    let got_w2d = dequantize_mdgg_linear_f32(&lin_2d).unwrap();
+    let rb_nv = GgmlType::NVFP4.row_bytes(k as u64).unwrap() as usize;
+    let mut ref_w2d = vec![0.0f32; n * k];
+    for r in 0..n {
+        dequantize_ggml_row_f32_scaled(
+            GgmlType::NVFP4,
+            &raw_nvfp4_2d[r * rb_nv..(r + 1) * rb_nv],
+            k,
+            scale_2d,
+            &mut ref_w2d[r * k..(r + 1) * k],
+        )
+        .unwrap();
+    }
+    let rel_2d = relative_l2_err(&got_w2d, &ref_w2d);
+    assert!(
+        rel_2d < 1e-4,
+        "2D NVFP4 companion scale mismatch: rel={rel_2d} (was scale ignored?)"
+    );
+
+    // 2. SmallQuantDequant NVFP4 with non-1.0 companion scale
+    let small_arr = archive
+        .load_small_quant_dequant("blk.0.hc_attn_inject.weight", Dtype::Float32)
+        .unwrap();
+    eval(&[&small_arr]).unwrap();
+    let got_small = small_arr.to_vec_f32().unwrap();
+    let rb_sm = GgmlType::NVFP4.row_bytes(64).unwrap() as usize;
+    let mut ref_small = vec![0.0f32; 4 * 64];
+    for r in 0..4 {
+        dequantize_ggml_row_f32_scaled(
+            GgmlType::NVFP4,
+            &raw_nvfp4_small[r * rb_sm..(r + 1) * rb_sm],
+            64,
+            scale_small,
+            &mut ref_small[r * 64..(r + 1) * 64],
+        )
+        .unwrap();
+    }
+    let rel_small = relative_l2_err(&got_small, &ref_small);
+    assert!(rel_small < 1e-5, "SmallQuantDequant NVFP4 scale mismatch: rel={rel_small}");
+
+    // 3. 3D NVFP4 MoE with distinct per-expert scales
+    let nv_exps = archive.load_mdgg_experts("blk.0.ffn_gate_exps.weight").unwrap();
+    assert!(
+        nv_exps.expert_scales.is_none(),
+        "NVFP4 3D MoE folds scale into meta and must not double-scale via expert_scales"
+    );
+    let x_vec: Vec<f32> = (0..(e * k))
+        .map(|i| bf16::from_f32(((i % 19) as f32 - 9.0) * 0.05).to_f32())
+        .collect();
+    let x_arr = MlxArray::from_slice_f32(&x_vec, &[e as i32, k as i32])
+        .unwrap()
+        .astype(Dtype::BFloat16)
+        .unwrap();
+    let idx_arr = MlxArray::from_slice_u32(&[0, 1, 2, 3], &[e as i32]).unwrap();
+    let y_nv = moe_gguf_switch_apply(&nv_exps, &x_arr, &idx_arr, true)
+        .unwrap()
+        .astype(Dtype::Float32)
+        .unwrap();
+    eval(&[&y_nv]).unwrap();
+    let got_nv = y_nv.to_vec_f32().unwrap();
+    let mut ref_nv = vec![0.0f32; e * n];
+    for exp in 0..e {
+        let mut ew = vec![0.0f32; n * k];
+        for r in 0..n {
+            let gr = exp * n + r;
+            dequantize_ggml_row_f32_scaled(
+                GgmlType::NVFP4,
+                &raw_nvfp4_3d[gr * rb_nv..(gr + 1) * rb_nv],
+                k,
+                scales_nvfp4_3d[exp],
+                &mut ew[r * k..(r + 1) * k],
+            )
+            .unwrap();
+        }
+        let out_e = ref_gemm_bf16_f32(&x_vec[exp * k..(exp + 1) * k], &ew, 1, n, k);
+        ref_nv[exp * n..(exp + 1) * n].copy_from_slice(&out_e);
+    }
+    let rel_nv3d = relative_l2_err(&got_nv, &ref_nv);
+    assert!(rel_nv3d < 1.5e-2, "3D NVFP4 MoE per-expert scale mismatch: rel={rel_nv3d}");
+
+    // 4. 3D non-NVFP4 (Q4_K) MoE with distinct per-expert companion scales
+    let q4_exps = archive.load_mdgg_experts("blk.0.ffn_up_exps.weight").unwrap();
+    assert!(
+        q4_exps.expert_scales.is_some(),
+        "non-NVFP4 3D MoE with .scale must populate GgufExperts::expert_scales"
+    );
+    let rb_q4 = GgmlType::Q4K.row_bytes(k as u64).unwrap() as usize;
+    let mut ref_q4 = vec![0.0f32; e * n];
+    for exp in 0..e {
+        let mut ew = vec![0.0f32; n * k];
+        for r in 0..n {
+            let gr = exp * n + r;
+            dequantize_ggml_row_f32_scaled(
+                GgmlType::Q4K,
+                &raw_q4k_3d[gr * rb_q4..(gr + 1) * rb_q4],
+                k,
+                scales_q4k_3d[exp],
+                &mut ew[r * k..(r + 1) * k],
+            )
+            .unwrap();
+        }
+        let out_e = ref_gemm_bf16_f32(&x_vec[exp * k..(exp + 1) * k], &ew, 1, n, k);
+        ref_q4[exp * n..(exp + 1) * n].copy_from_slice(&out_e);
+    }
+    for sorted in [true, false] {
+        let y_q4 = moe_gguf_switch_apply(&q4_exps, &x_arr, &idx_arr, sorted)
+            .unwrap()
+            .astype(Dtype::Float32)
+            .unwrap();
+        eval(&[&y_q4]).unwrap();
+        let rel = relative_l2_err(&y_q4.to_vec_f32().unwrap(), &ref_q4);
+        assert!(rel < 1.5e-2, "3D Q4_K MoE expert_scales (sorted={sorted}) mismatch: rel={rel}");
+    }
+
+    // 5. OffloadSwitchLinear GGUF with companion scales matches resident output
+    let info_q4 = archive.index().tensor("blk.0.ffn_up_exps.weight").unwrap();
+    let off_q4 = OffloadSwitchLinear::from_gguf_file_with_scales(
+        &info_q4.shard_path,
+        info_q4.file_offset,
+        info_q4.ggml_type,
+        e,
+        k,
+        n,
+        2,
+        Some(scales_q4k_3d.to_vec()),
+    )
+    .unwrap();
+    let y_off = off_q4.apply(&x_arr, &idx_arr, false).unwrap().astype(Dtype::Float32).unwrap();
+    eval(&[&y_off]).unwrap();
+    let rel_off = relative_l2_err(&y_off.to_vec_f32().unwrap(), &ref_q4);
+    assert!(rel_off < 1.5e-2, "OffloadSwitchLinear GGUF expert_scales mismatch: rel={rel_off}");
+
+    // 6. Malformed 2D scale element count (2 instead of 1) must error
+    assert!(
+        archive.load_mdgg_linear("blk.0.bad_proj.weight").is_err(),
+        "2D weight with 2-element .scale must be rejected"
+    );
+}
+
+#[test]
+fn test_p2_carbon_moe_gguf_sentinel_expert_ids_and_fragmented_indices() {
+    init_embedded_mlx_runtime(None, None).unwrap();
+    use rumlx_mlx::kernels::gguf::moe_gguf_switch_apply;
+    use rumlx_mlx::{MlxArray, eval};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let gguf_path = tmp.path().join("sentinel_frag_moe.gguf");
+    let k = 256usize;
+    let n = 64usize;
+    let e = 2usize;
+
+    let raw = make_gemm_ggml_bytes(GgmlType::Q4K, e * n, k, 0x3333_0001);
+    let scales_3d = [1.5f32, 0.75f32];
+    let mut scale_bytes = Vec::new();
+    for v in scales_3d {
+        scale_bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    write_synthetic_gguf(
+        &gguf_path,
+        3,
+        32,
+        &[kv_str("general.architecture", "qwen4exp")],
+        &[
+            SynthTensor {
+                name: "blk.0.ffn_gate_exps.weight".into(),
+                dims: vec![k as u64, n as u64, e as u64],
+                ggml_type: GgmlType::Q4K,
+                data: raw.clone(),
+            },
+            SynthTensor {
+                name: "blk.0.ffn_gate_exps.scale".into(),
+                dims: vec![e as u64],
+                ggml_type: GgmlType::F32,
+                data: scale_bytes,
+            },
+        ],
+    );
+
+    let archive = GgufArchive::open(&gguf_path).unwrap();
+    let experts = archive.load_mdgg_experts("blk.0.ffn_gate_exps.weight").unwrap();
+
+    // Poison MLX buffer pool with NaNs of matching sizes so uninitialized reuse exposes bugs.
+    {
+        let poison6 = MlxArray::from_slice_f32(&vec![f32::NAN; 6 * n], &[6, 1, n as i32])
+            .unwrap()
+            .astype(Dtype::BFloat16)
+            .unwrap();
+        let poison64 = MlxArray::from_slice_f32(&vec![f32::NAN; 64 * n], &[64, 1, n as i32])
+            .unwrap()
+            .astype(Dtype::BFloat16)
+            .unwrap();
+        eval(&[&poison6, &poison64]).unwrap();
+        drop(poison6);
+        drop(poison64);
+    }
+
+    // Reference expert weights
+    let rb = GgmlType::Q4K.row_bytes(k as u64).unwrap() as usize;
+    let mut ew_ref = vec![vec![0.0f32; n * k]; e];
+    for exp in 0..e {
+        for r in 0..n {
+            let gr = exp * n + r;
+            rumlx_mlx::gguf::dequantize_ggml_row_f32_scaled(
+                GgmlType::Q4K,
+                &raw[gr * rb..(gr + 1) * rb],
+                k,
+                scales_3d[exp],
+                &mut ew_ref[exp][r * k..(r + 1) * k],
+            )
+            .unwrap();
+        }
+    }
+
+    // Case A: Sentinel expert IDs (`>= num_experts`, including `u32::MAX`) with `sorted_indices = true`
+    let m_sent = 6usize;
+    let x_sent_v: Vec<f32> = (0..(m_sent * k))
+        .map(|i| bf16::from_f32(((i % 13) as f32 - 6.0) * 0.08).to_f32())
+        .collect();
+    let x_sent = MlxArray::from_slice_f32(&x_sent_v, &[m_sent as i32, k as i32])
+        .unwrap()
+        .astype(Dtype::BFloat16)
+        .unwrap();
+    let sent_ids: [u32; 6] = [0, u32::MAX, 1, e as u32, 0, u32::MAX];
+    let idx_sent = MlxArray::from_slice_u32(&sent_ids, &[m_sent as i32]).unwrap();
+    let y_sent = moe_gguf_switch_apply(&experts, &x_sent, &idx_sent, true)
+        .unwrap()
+        .astype(Dtype::Float32)
+        .unwrap();
+    eval(&[&y_sent]).unwrap();
+    let got_sent = y_sent.to_vec_f32().unwrap();
+    assert!(got_sent.iter().all(|v| v.is_finite()), "sentinel MoE output must have no NaN/Inf");
+    for (row, &eid) in sent_ids.iter().enumerate() {
+        let row_slice = &got_sent[row * n..(row + 1) * n];
+        if (eid as usize) >= e {
+            assert!(
+                row_slice.iter().all(|&v| v == 0.0),
+                "sentinel row {row} (expert={eid}) must be exact 0.0, got {:?}",
+                &row_slice[..4]
+            );
+        } else {
+            let expected =
+                ref_gemm_bf16_f32(&x_sent_v[row * k..(row + 1) * k], &ew_ref[eid as usize], 1, n, k);
+            let rel = relative_l2_err(row_slice, &expected);
+            assert!(rel < 1.5e-2, "valid row {row} beside sentinel mismatch: rel={rel}");
+        }
+    }
+
+    // Case B: Fragmented alternating `sorted_indices = true` (M=64, E=2 -> 64 segments >> old max_tiles=6)
+    let m_frag = 64usize;
+    let x_frag_v: Vec<f32> = (0..(m_frag * k))
+        .map(|i| bf16::from_f32(((i % 17) as f32 - 8.0) * 0.05).to_f32())
+        .collect();
+    let x_frag = MlxArray::from_slice_f32(&x_frag_v, &[m_frag as i32, k as i32])
+        .unwrap()
+        .astype(Dtype::BFloat16)
+        .unwrap();
+    let frag_ids: Vec<u32> = (0..m_frag).map(|i| (i % e) as u32).collect();
+    let idx_frag = MlxArray::from_slice_u32(&frag_ids, &[m_frag as i32]).unwrap();
+    let y_frag = moe_gguf_switch_apply(&experts, &x_frag, &idx_frag, true)
+        .unwrap()
+        .astype(Dtype::Float32)
+        .unwrap();
+    eval(&[&y_frag]).unwrap();
+    let got_frag = y_frag.to_vec_f32().unwrap();
+    assert!(got_frag.iter().all(|v| v.is_finite()), "fragmented MoE output must be all finite");
+    let mut ref_frag = vec![0.0f32; m_frag * n];
+    for r in 0..m_frag {
+        let eid = frag_ids[r] as usize;
+        let out_r = ref_gemm_bf16_f32(&x_frag_v[r * k..(r + 1) * k], &ew_ref[eid], 1, n, k);
+        ref_frag[r * n..(r + 1) * n].copy_from_slice(&out_r);
+    }
+    let rel_frag = relative_l2_err(&got_frag, &ref_frag);
+    assert!(rel_frag < 1.5e-2, "fragmented 64-segment sorted_indices mismatch: rel={rel_frag}");
+}
+
+#[test]
+fn test_p2_carbon_nvfp4_kv_head_dim_sparse_2d_and_commit_guards() {
+    init_embedded_mlx_runtime(None, None).unwrap();
+    use rumlx_mlx::{
+        MlxArray, eval, nvfp4_kv_attend_prim, nvfp4_kv_commit_prim, nvfp4_kv_sdpa,
+        nvfp4_kv_sparse_sdpa, nvfp4_kv_write,
+    };
+
+    // 1. Unsupported head_dim in {96, 160, 192, 224} MUST be rejected cleanly by C++ guard
+    for bad_d in [96i32, 160, 192, 224] {
+        let q = MlxArray::zeros(&[1, 8, 1, bad_d], Dtype::BFloat16).unwrap();
+        let k = MlxArray::zeros(&[1, 1, 4, bad_d], Dtype::BFloat16).unwrap();
+        let v = MlxArray::zeros(&[1, 1, 4, bad_d], Dtype::BFloat16).unwrap();
+        let (kb, vb) = nvfp4_kv_write(&k, &v, 8).unwrap();
+        eval(&[&kb.codes, &kb.scales, &vb.codes, &vb.scales]).unwrap();
+        let res = nvfp4_kv_sdpa(&q, &kb, &vb, 4, 8, 1.0 / (bad_d as f32).sqrt(), false, None);
+        assert!(
+            res.is_err(),
+            "NVFP4 KV SDPA must reject unsupported head_dim={bad_d}"
+        );
+    }
+
+    // 2. Sparse 2D `[B*S, k_sel]` token_indices (S=3) must NOT collapse all query rows to row 0
+    for valid_d in [64i32, 128, 256] {
+        let b = 2i32;
+        let hkv = 1i32;
+        let hq = 8i32;
+        let s = 3i32;
+        let t_cap = 12i32;
+        let scale = 1.0 / (valid_d as f32).sqrt();
+
+        let q_v: Vec<f32> = (0..(b * hq * s * valid_d) as usize)
+            .map(|i| ((i % 23) as f32 - 11.0) * 0.08)
+            .collect();
+        let k_v: Vec<f32> = (0..(b * hkv * t_cap * valid_d) as usize)
+            .map(|i| ((i % 29) as f32 - 14.0) * 0.07)
+            .collect();
+        let v_v: Vec<f32> = (0..(b * hkv * t_cap * valid_d) as usize)
+            .map(|i| (((i * 7) % 31) as f32 - 15.0) * 0.06)
+            .collect();
+
+        let q = MlxArray::from_slice_f32(&q_v, &[b, hq, s, valid_d])
+            .unwrap()
+            .astype(Dtype::BFloat16)
+            .unwrap();
+        let k = MlxArray::from_slice_f32(&k_v, &[b, hkv, t_cap, valid_d])
+            .unwrap()
+            .astype(Dtype::BFloat16)
+            .unwrap();
+        let v = MlxArray::from_slice_f32(&v_v, &[b, hkv, t_cap, valid_d])
+            .unwrap()
+            .astype(Dtype::BFloat16)
+            .unwrap();
+        let (kb, vb) = nvfp4_kv_write(&k, &v, 8).unwrap();
+        eval(&[&q, &kb.codes, &kb.scales, &vb.codes, &vb.scales]).unwrap();
+
+        // Distinct token selections per (batch, query row)
+        let sel_flat: Vec<i32> = vec![
+            0, 1, 2, // b=0, r=0
+            3, 4, 5, // b=0, r=1
+            6, 7, 8, // b=0, r=2
+            1, 3, 5, // b=1, r=0
+            2, 4, 6, // b=1, r=1
+            9, 10, 11, // b=1, r=2
+        ];
+        let tidx_2d = MlxArray::from_slice_i32(&sel_flat, &[b * s, 3]).unwrap();
+        let tidx_3d = MlxArray::from_slice_i32(&sel_flat, &[b, s, 3]).unwrap();
+
+        let out_2d = nvfp4_kv_sparse_sdpa(&q, &kb, &vb, t_cap, &tidx_2d, None, 8, scale)
+            .unwrap()
+            .astype(Dtype::Float32)
+            .unwrap();
+        let out_3d = nvfp4_kv_sparse_sdpa(&q, &kb, &vb, t_cap, &tidx_3d, None, 8, scale)
+            .unwrap()
+            .astype(Dtype::Float32)
+            .unwrap();
+        eval(&[&out_2d, &out_3d]).unwrap();
+        let v2 = out_2d.to_vec_f32().unwrap();
+        let v3 = out_3d.to_vec_f32().unwrap();
+        let rel = relative_l2_err(&v2, &v3);
+        assert!(
+            rel < 1e-6,
+            "NVFP4 sparse 2D [B*S, k_sel] must match 3D [B, S, k_sel] for D={valid_d}, rel={rel}"
+        );
+
+        // Verify wrong dtypes / undersized ancestors_mask are rejected cleanly
+        let bad_tidx = MlxArray::zeros(&[b, s, 3], Dtype::Float32).unwrap();
+        assert!(
+            nvfp4_kv_attend_prim(
+                &q, &kb.codes, &kb.scales, &vb.codes, &vb.scales,
+                Some(&bad_tidx), None, None, t_cap, 8, scale, false,
+            )
+            .is_err(),
+            "non-int32 token_indices must be rejected"
+        );
+        let bad_anc = MlxArray::zeros(&[1], Dtype::UInt32).unwrap(); // size 1 < S=3
+        assert!(
+            nvfp4_kv_attend_prim(
+                &q, &kb.codes, &kb.scales, &vb.codes, &vb.scales,
+                None, None, Some(&bad_anc), t_cap, 8, scale, true,
+            )
+            .is_err(),
+            "undersized ancestors_mask (< S) must be rejected"
+        );
+    }
+
+    // 3. nvfp4_kv_commit dtype, base_offset + n_accepted <= T_cap, and GPU OOB row guards
+    let k = MlxArray::ones(&[1, 1, 8, 128], Dtype::BFloat16).unwrap();
+    let v = MlxArray::ones(&[1, 1, 8, 128], Dtype::BFloat16).unwrap();
+    let (kb, vb) = nvfp4_kv_write(&k, &v, 8).unwrap();
+    eval(&[&kb.codes, &kb.scales, &vb.codes, &vb.scales]).unwrap();
+
+    // Non-int32 accepted_rows -> Err
+    let bad_acc_dt = MlxArray::zeros(&[2], Dtype::Float32).unwrap();
+    assert!(
+        nvfp4_kv_commit_prim(&kb.codes, &kb.scales, &vb.codes, &vb.scales, &bad_acc_dt, 2, 8)
+            .is_err(),
+        "non-int32 accepted_rows must be rejected"
+    );
+
+    // base_offset + n_accepted > T_cap -> Err (6 + 4 = 10 > 8)
+    let overflow_acc = MlxArray::from_slice_i32(&[0, 1, 2, 3], &[4]).unwrap();
+    assert!(
+        nvfp4_kv_commit_prim(&kb.codes, &kb.scales, &vb.codes, &vb.scales, &overflow_acc, 6, 8)
+            .is_err(),
+        "base_offset + n_accepted > T_cap must be rejected"
+    );
+
+    // Valid length, but GPU-side out-of-range indices (negative and >= T_cap) safely zero-fill
+    let oob_acc = MlxArray::from_slice_i32(&[-10, 999], &[2]).unwrap();
+    let (okc, oks, ovc, ovs) =
+        nvfp4_kv_commit_prim(&kb.codes, &kb.scales, &vb.codes, &vb.scales, &oob_acc, 4, 8).unwrap();
+    eval(&[&okc, &oks, &ovc, &ovs]).unwrap();
+    let kc_bytes = okc.to_vec_u8().unwrap();
+    let row_b = 64usize; // D/2 = 64
+    // Rows 4 and 5 had OOB source indices -> safely zero-filled
+    assert!(kc_bytes[4 * row_b..6 * row_b].iter().all(|&b| b == 0));
+}

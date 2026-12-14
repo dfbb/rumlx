@@ -1771,6 +1771,7 @@ fn test_fused_qkv_swiglu_moe_preshifted_norm_and_gpu_sampling_accuracy() {
             gate_proj: make_q8_bf16(h_moe, ni_moe),
             up_proj: make_q8_bf16(h_moe, ni_moe),
             down_proj: make_q8_bf16(ni_moe, h_moe),
+            gate_up_proj: None,
         }),
         Some(MaybeQuantizedLinear::Dense(Linear::from_weights(
             sh_gate_w, None,

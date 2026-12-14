@@ -191,7 +191,7 @@ impl OqhProducerFusion {
     }
 
     /// Consumes a one-shot handoff tensor if `(handoff_id, block, signs_id, expected_elems)`
-    /// all match. Never returns the same entry twice.
+    /// all match. Always removes `handoff_id` on access so mismatched stale slots never linger.
     pub fn handoff_take(
         handoff_id: u64,
         block: i32,
@@ -199,15 +199,13 @@ impl OqhProducerFusion {
         expected_elems: usize,
     ) -> Option<MlxArray> {
         OQH_HANDOFF.with(|h| {
-            let mut map = h.borrow_mut();
-            let matches = map.get(&handoff_id).is_some_and(|slot| {
-                slot.block == block
-                    && slot.signs_id == signs_id
-                    && slot.expected_elems == expected_elems
-            });
-            if matches {
+            let slot = h.borrow_mut().remove(&handoff_id)?;
+            if slot.block == block
+                && slot.signs_id == signs_id
+                && slot.expected_elems == expected_elems
+            {
                 OQH_HANDOFF_HITS.with(|c| c.set(c.get() + 1));
-                map.remove(&handoff_id).map(|s| s.rotated)
+                Some(slot.rotated)
             } else {
                 None
             }
@@ -638,16 +636,25 @@ impl OqhLinear {
                 oqh_scales,
                 oqh_biases,
                 group_size,
-            } => ops::quantized_matmul(
-                x_rot,
-                &self.weight,
-                oqh_scales,
-                Some(oqh_biases),
-                true,
-                Some(*group_size),
-                Some(self.bits),
-                "affine",
-            )?,
+            } => {
+                let x_cast;
+                let x_ref = if x_rot.dtype() == oqh_scales.dtype() {
+                    x_rot
+                } else {
+                    x_cast = x_rot.astype(oqh_scales.dtype())?;
+                    &x_cast
+                };
+                ops::quantized_matmul(
+                    x_ref,
+                    &self.weight,
+                    oqh_scales,
+                    Some(oqh_biases),
+                    true,
+                    Some(*group_size),
+                    Some(self.bits),
+                    "affine",
+                )?
+            }
         };
         match &self.bias {
             Some(b) => {
@@ -769,10 +776,17 @@ impl OqhLinear {
                 oqh_biases,
                 group_size,
             } => {
+                let x_cast;
+                let x_ref = if x_rot.dtype() == oqh_scales.dtype() {
+                    x_rot
+                } else {
+                    x_cast = x_rot.astype(oqh_scales.dtype())?;
+                    &x_cast
+                };
                 let s_sub = ops::take_axis(oqh_scales, row_indices, 0)?;
                 let b_sub = ops::take_axis(oqh_biases, row_indices, 0)?;
                 ops::quantized_matmul(
-                    x_rot,
+                    x_ref,
                     &w_sub,
                     &s_sub,
                     Some(&b_sub),
@@ -964,19 +978,28 @@ impl OqhSwitchLinear {
                 oqh_scales,
                 oqh_biases,
                 group_size,
-            } => ops::gather_qmm(
-                &x_rot,
-                &self.weight,
-                oqh_scales,
-                Some(oqh_biases),
-                None,
-                Some(indices),
-                true,
-                Some(*group_size),
-                Some(self.bits),
-                "affine",
-                sorted_indices,
-            )?,
+            } => {
+                let x_cast;
+                let x_ref = if x_rot.dtype() == oqh_scales.dtype() {
+                    &x_rot
+                } else {
+                    x_cast = x_rot.astype(oqh_scales.dtype())?;
+                    &x_cast
+                };
+                ops::gather_qmm(
+                    x_ref,
+                    &self.weight,
+                    oqh_scales,
+                    Some(oqh_biases),
+                    None,
+                    Some(indices),
+                    true,
+                    Some(*group_size),
+                    Some(self.bits),
+                    "affine",
+                    sorted_indices,
+                )?
+            }
         };
         if out.dtype() == orig_dtype {
             Ok(out)
@@ -1013,6 +1036,7 @@ impl OqhSwitchLinear {
         if self.bits == other.bits
             && self.signs_id == other.signs_id
             && self.out_features == other.out_features
+            && self.out_features % 4 == 0
             && (x_rows == 1 || x_rows == n_idx)
             && n_idx <= 64
             && let (
@@ -1143,8 +1167,41 @@ impl TrellisLinear {
                 "TrellisLinear rscale/osign size mismatch for N={out_features}"
             )));
         }
+        if tq_osign.ndim() == 2 && tq_osign.dim(1) != 4 {
+            return Err(MlxError::ShapeMismatch(format!(
+                "TrellisLinear 2D tq_osign must have dim(1) == 4, got {:?}",
+                tq_osign.shape()
+            )));
+        }
+        if tq_osign.ndim() != 1 && tq_osign.ndim() != 2 {
+            return Err(MlxError::ShapeMismatch(format!(
+                "TrellisLinear tq_osign must be 1D or 2D, got {:?}",
+                tq_osign.shape()
+            )));
+        }
+        let rot_in = match tq_isign.ndim() {
+            2 => {
+                let r = tq_isign.dim(1) * 32;
+                if !(128..=4096).contains(&r)
+                    || !(r as u32).is_power_of_two()
+                    || in_features % r != 0
+                {
+                    return Err(MlxError::ShapeMismatch(format!(
+                        "TrellisLinear invalid 2D tq_isign rot_in={r} for K={in_features} (shape {:?})",
+                        tq_isign.shape()
+                    )));
+                }
+                r
+            }
+            1 => trellis_rot_in_for(in_features),
+            other => {
+                return Err(MlxError::ShapeMismatch(format!(
+                    "TrellisLinear tq_isign must be 1D or 2D, got {other}D {:?}",
+                    tq_isign.shape()
+                )));
+            }
+        };
         let code = TrellisCode::from_repacked_cols(in_features, cols)?;
-        let rot_in = trellis_rot_in_for(in_features);
         let rs_f32 = tq_rscale.reshape(&[out_features])?.astype(Dtype::Float32)?;
         let inv_sqrt_out = 1.0f32 / (TRELLIS_ROT_OUT as f32).sqrt();
         let inv_sqrt_in = 1.0f32 / (rot_in as f32).sqrt();
@@ -1227,19 +1284,32 @@ impl TrellisLinear {
             ));
         }
         let first = layers[0];
+        let mut isign_refs: Vec<&MlxArray> = Vec::with_capacity(layers.len());
         for (i, l) in layers.iter().enumerate() {
-            if l.code != first.code || l.in_features != first.in_features {
+            if l.code != first.code || l.in_features != first.in_features || l.rot_in != first.rot_in
+            {
                 return Err(MlxError::InvalidArg(format!(
-                    "TrellisLinear::concat_out_features incompatible layer {i}"
+                    "TrellisLinear::concat_out_features incompatible layer {i} (code/K/rot_in mismatch)"
+                )));
+            }
+            isign_refs.push(&l.rt.isign_flat);
+        }
+        eval(&isign_refs)?;
+        let first_isign = first.rt.isign_flat.to_vec_u32()?;
+        for (i, l) in layers.iter().enumerate().skip(1) {
+            if l.rt.isign_flat.to_vec_u32()? != first_isign {
+                return Err(MlxError::InvalidArg(format!(
+                    "TrellisLinear::concat_out_features layer {i} has different tq_isign"
                 )));
             }
         }
         let ws: Vec<&MlxArray> = layers.iter().map(|l| &l.tq_words).collect();
         let rs: Vec<&MlxArray> = layers.iter().map(|l| &l.tq_rscale).collect();
-        let os: Vec<&MlxArray> = layers.iter().map(|l| &l.tq_osign).collect();
+        let os_flat: Vec<&MlxArray> = layers.iter().map(|l| &l.rt.osign_flat).collect();
+        let total_out: i32 = layers.iter().map(|l| l.out_features).sum();
         let tq_words = ops::concatenate(&ws, 0)?;
         let tq_rscale = ops::concatenate(&rs, 0)?;
-        let tq_osign = ops::concatenate(&os, 0)?;
+        let tq_osign = ops::concatenate(&os_flat, 0)?.reshape(&[total_out / 128, 4])?;
         Self::from_parts(tq_words, tq_rscale, first.tq_isign.clone(), tq_osign)
     }
 
@@ -1281,6 +1351,7 @@ impl TrellisLinear {
 
         let y_bf = if m <= TRELLIS_DECODE_MAX_M
             && (self.in_features % 512 == 0 || self.in_features <= 2560)
+            && !(self.in_features % 512 == 0 && self.rot_in < 512)
         {
             trellis_dense_gemv(
                 &self.tq_words,
@@ -1360,14 +1431,24 @@ impl TrellisExpertStack {
         let out_features = w_shape[1];
         let cols = w_shape[2];
 
-        let in_features = if shared_isign {
-            if tq_isign.ndim() != 2 && tq_isign.ndim() != 1 {
-                return Err(MlxError::ShapeMismatch(format!(
-                    "shared gate_up tq_isign must be 2D [K/rot, rot/32], got {:?}",
-                    tq_isign.shape()
-                )));
+        let (in_features, rot_in) = if shared_isign {
+            match tq_isign.ndim() {
+                2 => {
+                    let r = tq_isign.dim(1) * 32;
+                    let k = (tq_isign.size() * 32) as i32;
+                    (k, r)
+                }
+                1 => {
+                    let k = (tq_isign.size() * 32) as i32;
+                    (k, trellis_rot_in_for(k))
+                }
+                _ => {
+                    return Err(MlxError::ShapeMismatch(format!(
+                        "shared gate_up tq_isign must be 2D [K/rot, rot/32], got {:?}",
+                        tq_isign.shape()
+                    )));
+                }
             }
-            (tq_isign.size() * 32) as i32
         } else {
             let ish = tq_isign.shape();
             if (ish.len() != 3 && ish.len() != 2) || ish[0] != num_experts {
@@ -1375,7 +1456,13 @@ impl TrellisExpertStack {
                     "per-expert down tq_isign must have leading expert axis {num_experts}, got {ish:?}"
                 )));
             }
-            ((tq_isign.size() / (num_experts as usize)) * 32) as i32
+            let k = ((tq_isign.size() / (num_experts as usize)) * 32) as i32;
+            let r = if ish.len() == 3 {
+                ish[2] * 32
+            } else {
+                trellis_rot_in_for(k)
+            };
+            (k, r)
         };
 
         if num_experts <= 0
@@ -1384,14 +1471,16 @@ impl TrellisExpertStack {
             || out_features % 128 != 0
             || in_features <= 0
             || in_features % 128 != 0
+            || !(128..=4096).contains(&rot_in)
+            || !(rot_in as u32).is_power_of_two()
+            || in_features % rot_in != 0
         {
             return Err(MlxError::ShapeMismatch(format!(
-                "TrellisExpertStack invalid shape E={num_experts} N={out_features} K={in_features}"
+                "TrellisExpertStack invalid shape E={num_experts} N={out_features} K={in_features} rot_in={rot_in}"
             )));
         }
 
         let code = TrellisCode::from_repacked_cols(in_features, cols)?;
-        let rot_in = trellis_rot_in_for(in_features);
         let tq_words = tq_words.contiguous()?;
         let tq_rscale = tq_rscale
             .reshape(&[num_experts, out_features])?
@@ -1427,6 +1516,7 @@ impl TrellisExpertStack {
 pub(crate) struct TrellisSharedBundle {
     pub gate_up_words: MlxArray,
     pub gate_up_rscale: MlxArray,
+    pub gate_up_isign: MlxArray,
     pub gate_up_osign: MlxArray,
     pub down_words: MlxArray,
     pub down_rscale: MlxArray,
@@ -1563,6 +1653,61 @@ impl TrellisMoeBlock {
 
         let (has_shared, shared_code, wsh_gu, wsh_dn, ossh_gu_flat, ossh_dn_flat, gw, prssh_gu, prssh_dn) =
             if let Some(sh) = shared {
+                let sh_gu_cols = hidden * sh.shared_code.words_per_tile() / 256;
+                let sh_dn_cols = inter * sh.shared_code.words_per_tile() / 256;
+                if sh.gate_up_words.shape() != [2 * inter, sh_gu_cols]
+                    || sh.down_words.shape() != [hidden, sh_dn_cols]
+                {
+                    return Err(MlxError::ShapeMismatch(format!(
+                        "TrellisMoeBlock shared expert shape mismatch: gu={:?} (expected [{}, {}]), dn={:?} (expected [{}, {}])",
+                        sh.gate_up_words.shape(),
+                        2 * inter,
+                        sh_gu_cols,
+                        sh.down_words.shape(),
+                        hidden,
+                        sh_dn_cols
+                    )));
+                }
+                if sh.gate_up_rscale.size() != (2 * inter) as usize
+                    || sh.gate_up_osign.size() * 32 != (2 * inter) as usize
+                    || sh.down_rscale.size() != hidden as usize
+                    || sh.down_osign.size() * 32 != hidden as usize
+                    || sh.down_isign.size() * 32 != inter as usize
+                    || sh.gate_weight.size() != hidden as usize
+                {
+                    return Err(MlxError::ShapeMismatch(format!(
+                        "TrellisMoeBlock shared expert auxiliary tensor size mismatch (hidden={hidden}, inter={inter}, gw={})",
+                        sh.gate_weight.size()
+                    )));
+                }
+                let sh_isg_flat = sh.gate_up_isign.reshape(&[-1])?.contiguous()?;
+                if sh_isg_flat.size() != isg_flat.size() {
+                    return Err(MlxError::ShapeMismatch(format!(
+                        "TrellisMoeBlock shared gate_up tq_isign size {} != routed {}",
+                        sh_isg_flat.size(),
+                        isg_flat.size()
+                    )));
+                }
+                if sh.gate_up_isign.ndim() == 2 && sh.gate_up_isign.dim(1) * 32 != rot_gu {
+                    return Err(MlxError::ShapeMismatch(format!(
+                        "TrellisMoeBlock shared gate_up rot_in {} != routed rot_gu {rot_gu}",
+                        sh.gate_up_isign.dim(1) * 32
+                    )));
+                }
+                if sh.down_isign.ndim() == 2 && sh.down_isign.dim(1) * 32 != rot_dn {
+                    return Err(MlxError::ShapeMismatch(format!(
+                        "TrellisMoeBlock shared down rot_in {} != routed rot_dn {rot_dn}",
+                        sh.down_isign.dim(1) * 32
+                    )));
+                }
+                eval(&[&sh_isg_flat, &isg_flat])?;
+                if sh_isg_flat.to_vec_u32()? != isg_flat.to_vec_u32()? {
+                    return Err(MlxError::InvalidArg(
+                        "TrellisMoeBlock shared_gu.tq_isign does not match routed_gu.tq_isign"
+                            .into(),
+                    ));
+                }
+
                 let wsh_gu = sh.gate_up_words.contiguous()?;
                 let wsh_dn = sh.down_words.contiguous()?;
                 let ossh_gu = sh.gate_up_osign.reshape(&[-1])?.contiguous()?;
@@ -2039,6 +2184,31 @@ impl TrellisMoE {
                 )));
             }
         };
+        let hidden = routed_gu.in_features;
+        let inter = routed_dn.in_features;
+        if shared_gu.out_features() != 2 * inter
+            || shared_gu.in_features() != hidden
+            || shared_dn.out_features() != hidden
+            || shared_dn.in_features() != inter
+        {
+            return Err(MlxError::ShapeMismatch(format!(
+                "TrellisMoE shared expert dimensions mismatch: shared_gu=[{}, {}], shared_dn=[{}, {}], expected gu=[{}, {}], dn=[{}, {}]",
+                shared_gu.out_features(),
+                shared_gu.in_features(),
+                shared_dn.out_features(),
+                shared_dn.in_features(),
+                2 * inter,
+                hidden,
+                hidden,
+                inter
+            )));
+        }
+        if gw_arr.size() != hidden as usize {
+            return Err(MlxError::ShapeMismatch(format!(
+                "TrellisMoE shared_expert_gate size {} != hidden {hidden}",
+                gw_arr.size()
+            )));
+        }
         if shared_gu.code() != shared_dn.code() {
             return Err(MlxError::InvalidArg(format!(
                 "TrellisMoE requires matching shared gate_up ({:?}) and down ({:?}) codes",
@@ -2046,9 +2216,26 @@ impl TrellisMoE {
                 shared_dn.code()
             )));
         }
+        if shared_gu.rot_in() != routed_gu.rot_in || shared_dn.rot_in() != routed_dn.rot_in {
+            return Err(MlxError::InvalidArg(format!(
+                "TrellisMoE shared rot_in mismatch: shared=({}, {}), routed=({}, {})",
+                shared_gu.rot_in(),
+                shared_dn.rot_in(),
+                routed_gu.rot_in,
+                routed_dn.rot_in
+            )));
+        }
+        let routed_isg_flat = routed_gu.tq_isign.reshape(&[-1])?;
+        eval(&[&shared_gu.rt.isign_flat, &routed_isg_flat])?;
+        if shared_gu.rt.isign_flat.to_vec_u32()? != routed_isg_flat.to_vec_u32()? {
+            return Err(MlxError::InvalidArg(
+                "TrellisMoE shared_gu.tq_isign must match routed_gu.tq_isign word-for-word".into(),
+            ));
+        }
         let shared = TrellisSharedBundle {
             gate_up_words: shared_gu.tq_words.clone(),
             gate_up_rscale: shared_gu.tq_rscale.clone(),
+            gate_up_isign: shared_gu.tq_isign.clone(),
             gate_up_osign: shared_gu.tq_osign.clone(),
             down_words: shared_dn.tq_words.clone(),
             down_rscale: shared_dn.tq_rscale.clone(),
@@ -2317,7 +2504,61 @@ impl TrellisExperts {
         let shared = TrellisSharedBundle {
             gate_up_words: sh_gu.tq_words,
             gate_up_rscale: sh_gu.tq_rscale,
+            gate_up_isign: sh_gu.tq_isign,
             gate_up_osign: sh_gu.tq_osign,
+            down_words: shared_down.tq_words.clone(),
+            down_rscale: doubled_rscale,
+            down_osign: shared_down.tq_osign.clone(),
+            down_isign: shared_down.tq_isign.clone(),
+            gate_weight,
+            shared_code: shared_down.code(),
+        };
+        let block = TrellisMoeBlock::new(
+            &self.gate_up,
+            &self.down,
+            Some(shared),
+            top_k,
+            self.activation,
+        )?;
+        Ok(Some(TrellisFoldedMoE { block }))
+    }
+
+    /// Same as [`Self::fold_ungated_shared`] when the ungated shared expert is already
+    /// stored as a fused `gate_up_proj` + `down_proj` pair (as written by `OqhWriter`).
+    pub fn fold_ungated_shared_fused(
+        &self,
+        shared_gate_up: &TrellisLinear,
+        shared_down: &TrellisLinear,
+        top_k: i32,
+    ) -> Result<Option<TrellisFoldedMoE>, MlxError> {
+        let hidden = self.hidden_size();
+        let inter = self.intermediate_size();
+        if shared_gate_up.in_features() != hidden
+            || shared_gate_up.out_features() != 2 * inter
+            || shared_down.in_features() != inter
+            || shared_down.out_features() != hidden
+            || shared_gate_up.code() != shared_down.code()
+            || shared_gate_up.rot_in() != self.gate_up.rot_in
+            || shared_down.rot_in() != self.down.rot_in
+        {
+            return Ok(None);
+        }
+        let sg_sh = shared_gate_up.tq_isign.reshape(&[-1])?;
+        let sg_r = self.gate_up.tq_isign.reshape(&[-1])?;
+        eval(&[&sg_sh, &sg_r])?;
+        if sg_sh.to_vec_u32()? != sg_r.to_vec_u32()? {
+            return Ok(None);
+        }
+        let gate_weight = MlxArray::zeros(&[1, hidden], Dtype::BFloat16)?;
+        let doubled_rscale = shared_down
+            .tq_rscale
+            .mul(&MlxArray::from_f32(2.0))?
+            .contiguous()?;
+        let shared = TrellisSharedBundle {
+            gate_up_words: shared_gate_up.tq_words.clone(),
+            gate_up_rscale: shared_gate_up.tq_rscale.clone(),
+            gate_up_isign: shared_gate_up.tq_isign.clone(),
+            gate_up_osign: shared_gate_up.tq_osign.clone(),
             down_words: shared_down.tq_words.clone(),
             down_rscale: doubled_rscale,
             down_osign: shared_down.tq_osign.clone(),

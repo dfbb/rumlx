@@ -23,7 +23,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread::JoinHandle;
 
-use lru::LruCache;
 use memmap2::Mmap;
 use parking_lot::Mutex;
 use rumlx_mlx::{
@@ -1594,9 +1593,278 @@ enum SsdPleRowSource {
     Safetensors(SsdShardedEmbedding),
 }
 
+const PLE_SLOT_NONE: u32 = u32::MAX;
+
+#[derive(Clone, Copy, Debug)]
+struct PleArenaSlot {
+    key: u64,
+    prev: u32,
+    next: u32,
+}
+
+#[inline]
+fn ple_hash_key(mut x: u64) -> usize {
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x ^= x >> 27;
+    x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^= x >> 31;
+    x as usize
+}
+
+/// Computes `(max_slots, max_table_buckets)` for a contiguous flat arena + intrusive LRU
+/// metadata + open-addressing index table such that:
+/// `max_slots * (row_bytes + sizeof(PleArenaSlot)) + max_table_buckets * sizeof(u32) <= max_bytes`.
+fn compute_ple_arena_layout(max_bytes: usize, row_bytes: usize) -> (usize, usize) {
+    let slot_meta = std::mem::size_of::<PleArenaSlot>();
+    let Some(slot_bytes) = row_bytes.checked_add(slot_meta) else {
+        return (0, 0);
+    };
+    if row_bytes == 0 || max_bytes < slot_bytes + 8 {
+        return (0, 0);
+    }
+    let mut best_slots = 0usize;
+    let mut best_buckets = 0usize;
+    let mut buckets = 2usize;
+    while let Some(table_bytes) = buckets.checked_mul(std::mem::size_of::<u32>()) {
+        if table_bytes >= max_bytes {
+            break;
+        }
+        let rem = max_bytes - table_bytes;
+        let by_bytes = rem / slot_bytes;
+        let by_load = (buckets * 3 / 4).min(buckets - 1);
+        let cand = by_bytes.min(by_load);
+        if cand > best_slots {
+            best_slots = cand;
+            best_buckets = buckets;
+        }
+        match buckets.checked_mul(2) {
+            Some(next) => buckets = next,
+            None => break,
+        }
+    }
+    (best_slots, best_buckets)
+}
+
+/// Fixed-budget Flat Arena LRU (3 contiguous `Vec`s, zero per-row `Vec`/`Box` heap allocations).
+///
+/// Guarantees `arena_bytes + meta_bytes + index_bytes <= max_bytes` at all times, and `clear()`
+/// immediately drops all backing containers (`capacity == 0`, 0 bytes retained).
 struct SsdPleLruState {
-    cache: LruCache<u64, Vec<u8>>,
-    current_bytes: usize,
+    row_bytes: usize,
+    max_bytes: usize,
+    max_slots: usize,
+    max_buckets: usize,
+    arena: Vec<u8>,
+    slots: Vec<PleArenaSlot>,
+    table: Vec<u32>,
+    head: u32,
+    tail: u32,
+}
+
+impl SsdPleLruState {
+    fn new(row_bytes: usize, max_bytes: usize) -> Self {
+        let (max_slots, max_buckets) = compute_ple_arena_layout(max_bytes, row_bytes);
+        Self {
+            row_bytes,
+            max_bytes,
+            max_slots,
+            max_buckets,
+            arena: Vec::new(),
+            slots: Vec::new(),
+            table: Vec::new(),
+            head: PLE_SLOT_NONE,
+            tail: PLE_SLOT_NONE,
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.slots.len()
+    }
+
+    /// Exact total heap bytes allocated across `arena + slots + index table`.
+    #[inline]
+    fn allocated_bytes(&self) -> usize {
+        self.arena.capacity()
+            + self.slots.capacity() * std::mem::size_of::<PleArenaSlot>()
+            + self.table.capacity() * std::mem::size_of::<u32>()
+    }
+
+    fn clear(&mut self) {
+        self.arena = Vec::new();
+        self.slots = Vec::new();
+        self.table = Vec::new();
+        self.head = PLE_SLOT_NONE;
+        self.tail = PLE_SLOT_NONE;
+    }
+
+    #[inline]
+    fn table_find(&self, key: u64) -> Option<(usize, u32)> {
+        if self.table.is_empty() {
+            return None;
+        }
+        let mask = self.table.len() - 1;
+        let mut b = ple_hash_key(key) & mask;
+        loop {
+            let slot = self.table[b];
+            if slot == PLE_SLOT_NONE {
+                return None;
+            }
+            if self.slots[slot as usize].key == key {
+                return Some((b, slot));
+            }
+            b = (b + 1) & mask;
+        }
+    }
+
+    #[inline]
+    fn table_insert(&mut self, key: u64, slot_idx: u32) {
+        let mask = self.table.len() - 1;
+        let mut b = ple_hash_key(key) & mask;
+        while self.table[b] != PLE_SLOT_NONE {
+            b = (b + 1) & mask;
+        }
+        self.table[b] = slot_idx;
+    }
+
+    /// Backward-shift deletion (Knuth Algorithm R) — zero tombstones, constant probe length.
+    fn table_remove(&mut self, key: u64) -> Option<u32> {
+        let (mut hole, removed) = self.table_find(key)?;
+        let mask = self.table.len() - 1;
+        let mut cur = (hole + 1) & mask;
+        loop {
+            let slot = self.table[cur];
+            if slot == PLE_SLOT_NONE {
+                break;
+            }
+            let home = ple_hash_key(self.slots[slot as usize].key) & mask;
+            if (hole.wrapping_sub(home) & mask) < (cur.wrapping_sub(home) & mask) {
+                self.table[hole] = slot;
+                hole = cur;
+            }
+            cur = (cur + 1) & mask;
+        }
+        self.table[hole] = PLE_SLOT_NONE;
+        Some(removed)
+    }
+
+    #[inline]
+    fn detach(&mut self, idx: u32) {
+        let s = self.slots[idx as usize];
+        if s.prev != PLE_SLOT_NONE {
+            self.slots[s.prev as usize].next = s.next;
+        } else {
+            self.head = s.next;
+        }
+        if s.next != PLE_SLOT_NONE {
+            self.slots[s.next as usize].prev = s.prev;
+        } else {
+            self.tail = s.prev;
+        }
+        self.slots[idx as usize].prev = PLE_SLOT_NONE;
+        self.slots[idx as usize].next = PLE_SLOT_NONE;
+    }
+
+    #[inline]
+    fn push_front(&mut self, idx: u32) {
+        self.slots[idx as usize].prev = PLE_SLOT_NONE;
+        self.slots[idx as usize].next = self.head;
+        if self.head != PLE_SLOT_NONE {
+            self.slots[self.head as usize].prev = idx;
+        } else {
+            self.tail = idx;
+        }
+        self.head = idx;
+    }
+
+    #[inline]
+    fn touch(&mut self, idx: u32) {
+        if self.head != idx {
+            self.detach(idx);
+            self.push_front(idx);
+        }
+    }
+
+    fn get(&mut self, key: u64) -> Option<&[u8]> {
+        let (_, slot) = self.table_find(key)?;
+        self.touch(slot);
+        let off = (slot as usize) * self.row_bytes;
+        Some(&self.arena[off..off + self.row_bytes])
+    }
+
+    fn grow_for_one_more(&mut self) {
+        let cur_cap = self.slots.capacity();
+        let target_slots = if cur_cap == 0 {
+            64usize.min(self.max_slots)
+        } else {
+            cur_cap.saturating_mul(2).min(self.max_slots)
+        };
+        let target_buckets = if target_slots == self.max_slots {
+            self.max_buckets
+        } else {
+            let mut b = 2usize;
+            while b < self.max_buckets && (b * 3 / 4).min(b - 1) < target_slots {
+                b *= 2;
+            }
+            b.min(self.max_buckets)
+        };
+        let mut new_arena = Vec::with_capacity(target_slots * self.row_bytes);
+        new_arena.extend_from_slice(&self.arena);
+        self.arena = new_arena;
+
+        let mut new_slots = Vec::with_capacity(target_slots);
+        new_slots.extend_from_slice(&self.slots);
+        self.slots = new_slots;
+
+        self.table = Vec::new();
+        let mut new_table = Vec::with_capacity(target_buckets);
+        new_table.resize(target_buckets, PLE_SLOT_NONE);
+        self.table = new_table;
+        for idx in 0..self.slots.len() {
+            let k = self.slots[idx].key;
+            self.table_insert(k, idx as u32);
+        }
+        debug_assert!(self.allocated_bytes() <= self.max_bytes);
+    }
+
+    fn put(&mut self, key: u64, data: &[u8]) {
+        if self.max_slots == 0 || data.len() != self.row_bytes {
+            return;
+        }
+        if let Some((_, slot)) = self.table_find(key) {
+            let off = (slot as usize) * self.row_bytes;
+            self.arena[off..off + self.row_bytes].copy_from_slice(data);
+            self.touch(slot);
+            return;
+        }
+        if self.slots.len() < self.max_slots {
+            if self.slots.len() == self.slots.capacity() {
+                self.grow_for_one_more();
+            }
+            let idx = self.slots.len() as u32;
+            self.arena.extend_from_slice(data);
+            self.slots.push(PleArenaSlot {
+                key,
+                prev: PLE_SLOT_NONE,
+                next: PLE_SLOT_NONE,
+            });
+            self.push_front(idx);
+            self.table_insert(key, idx);
+        } else {
+            let victim = self.tail;
+            debug_assert_ne!(victim, PLE_SLOT_NONE);
+            let old_key = self.slots[victim as usize].key;
+            self.detach(victim);
+            let removed = self.table_remove(old_key);
+            debug_assert_eq!(removed, Some(victim));
+            self.slots[victim as usize].key = key;
+            let off = (victim as usize) * self.row_bytes;
+            self.arena[off..off + self.row_bytes].copy_from_slice(data);
+            self.push_front(victim);
+            self.table_insert(key, victim);
+        }
+    }
 }
 
 /// Byte-bounded LRU row cache (hard ceiling [`PLE_ROW_CACHE_MAX_BYTES`] = 237 MiB)
@@ -1636,34 +1904,32 @@ impl std::fmt::Debug for SsdPleRowCache {
 
 impl SsdPleRowCache {
     /// Creates a row cache over a GGUF `SsdStreamingRows` table (e.g., `per_layer_token_embd.weight`),
-    /// enforcing `max_bytes <= PLE_ROW_CACHE_MAX_BYTES` (237 MiB).
+    /// enforcing `arena_bytes + meta_bytes + index_bytes <= max_bytes <= PLE_ROW_CACHE_MAX_BYTES` (237 MiB).
     pub fn from_gguf(handle: GgufSsdTableHandle, max_bytes: usize) -> Self {
         let head_dim = handle.row_dim as usize;
+        let row_bytes = handle.row_bytes as usize;
+        let cap = max_bytes.min(PLE_ROW_CACHE_MAX_BYTES);
         Self {
             source: SsdPleRowSource::Gguf(handle),
             head_dim,
-            max_bytes: max_bytes.min(PLE_ROW_CACHE_MAX_BYTES),
-            state: Mutex::new(SsdPleLruState {
-                cache: LruCache::unbounded(),
-                current_bytes: 0,
-            }),
+            max_bytes: cap,
+            state: Mutex::new(SsdPleLruState::new(row_bytes, cap)),
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
         }
     }
 
     /// Creates a row cache over a safetensors [`SsdShardedEmbedding`],
-    /// enforcing `max_bytes <= PLE_ROW_CACHE_MAX_BYTES` (237 MiB).
+    /// enforcing `arena_bytes + meta_bytes + index_bytes <= max_bytes <= PLE_ROW_CACHE_MAX_BYTES` (237 MiB).
     pub fn from_safetensors(ssd: SsdShardedEmbedding, max_bytes: usize) -> Self {
         let head_dim = ssd.head_dim;
+        let row_bytes = head_dim * std::mem::size_of::<f32>();
+        let cap = max_bytes.min(PLE_ROW_CACHE_MAX_BYTES);
         Self {
             source: SsdPleRowSource::Safetensors(ssd),
             head_dim,
-            max_bytes: max_bytes.min(PLE_ROW_CACHE_MAX_BYTES),
-            state: Mutex::new(SsdPleLruState {
-                cache: LruCache::unbounded(),
-                current_bytes: 0,
-            }),
+            max_bytes: cap,
+            state: Mutex::new(SsdPleLruState::new(row_bytes, cap)),
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
         }
@@ -1674,9 +1940,32 @@ impl SsdPleRowCache {
         self.max_bytes
     }
 
+    /// Returns exact total heap bytes currently allocated by the flat arena, slot metadata,
+    /// and index table (`<= max_bytes`, `0` when empty or after [`Self::clear`]).
     #[inline]
     pub fn current_bytes(&self) -> usize {
-        self.state.lock().current_bytes
+        self.state.lock().allocated_bytes()
+    }
+
+    /// Alias for [`Self::current_bytes`]: exact heap capacity across all 3 arena buffers.
+    #[inline]
+    pub fn allocated_bytes(&self) -> usize {
+        self.state.lock().allocated_bytes()
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.state.lock().len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.state.lock().len() == 0
+    }
+
+    #[inline]
+    pub fn max_slots(&self) -> usize {
+        self.state.lock().max_slots
     }
 
     #[inline]
@@ -1694,11 +1983,9 @@ impl SsdPleRowCache {
         self.head_dim
     }
 
-    /// Releases all cached rows immediately (used by `idle_release_secs` / memory pressure hooks).
+    /// Releases all cached rows and drops all backing heap containers (`capacity == 0`).
     pub fn clear(&self) {
-        let mut st = self.state.lock();
-        st.cache.clear();
-        st.current_bytes = 0;
+        self.state.lock().clear();
     }
 
     pub fn prefetch_async(&self, indices: Vec<i64>) {
@@ -1720,27 +2007,7 @@ impl SsdPleRowCache {
         }
         let mut st = self.state.lock();
         for (row_idx, bytes) in entries {
-            let entry_len = bytes.len();
-            if entry_len == 0 || entry_len > self.max_bytes {
-                continue;
-            }
-            if st.cache.contains(&row_idx) {
-                let _ = st.cache.get(&row_idx);
-                continue;
-            }
-            while st.current_bytes + entry_len > self.max_bytes {
-                if let Some((_, evicted)) = st.cache.pop_lru() {
-                    st.current_bytes = st.current_bytes.saturating_sub(evicted.len());
-                } else {
-                    break;
-                }
-            }
-            if st.current_bytes + entry_len <= self.max_bytes {
-                if let Some(prev) = st.cache.put(row_idx, bytes) {
-                    st.current_bytes = st.current_bytes.saturating_sub(prev.len());
-                }
-                st.current_bytes += entry_len;
-            }
+            st.put(row_idx, &bytes);
         }
     }
 
@@ -1815,8 +2082,8 @@ impl SsdPleRowCache {
             let mut local_hits = 0u64;
             let mut local_misses = 0u64;
             for (pos, &row_idx) in unique_rows.iter().enumerate() {
-                if let Some(cached) = st.cache.get(&row_idx) {
-                    raw_slots[pos] = cached.clone();
+                if let Some(cached) = st.get(row_idx) {
+                    raw_slots[pos] = cached.to_vec();
                     local_hits += 1;
                 } else {
                     misses.push((pos, row_idx));
@@ -1974,12 +2241,13 @@ impl SsdPleRowCache {
             let mut local_hits = 0u64;
             let mut local_misses = 0u64;
             for (pos, &row_idx) in unique_rows.iter().enumerate() {
-                if let Some(cached) = st.cache.get(&row_idx)
+                if let Some(cached) = st.get(row_idx)
                     && cached.len() == row_bytes
                 {
                     let dst = &mut unique_f32[pos * head_dim..(pos + 1) * head_dim];
-                    let f32_slice: &[f32] = bytemuck::cast_slice(cached);
-                    dst.copy_from_slice(f32_slice);
+                    for (d, chunk) in dst.iter_mut().zip(cached.as_chunks::<4>().0.iter()) {
+                        *d = f32::from_le_bytes(*chunk);
+                    }
                     local_hits += 1;
                 } else {
                     miss_positions.push(pos);
