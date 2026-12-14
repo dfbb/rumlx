@@ -2899,7 +2899,9 @@ impl LlmModel for InklingSmallModel {
             hidden_size: tc.hidden_size,
             num_hidden_layers: tc.num_hidden_layers,
             max_position_embeddings: tc.max_position_embeddings,
-            has_vision: self.vision_tower.is_some(),
+            // Raw-image byte preprocessing + multimodal prefill are not yet wired on Inkling Small;
+            // report `false` honestly so HTTP rejects vision requests with 400 rather than 500.
+            has_vision: false,
             has_speculative_drafter: self.mtp.is_some(),
             has_rotating_window_cache: true,
             has_independent_ring_pointers: false,

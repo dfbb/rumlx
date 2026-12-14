@@ -169,6 +169,24 @@ fn compute_tensors_sha256(tensors: &BTreeMap<String, SerializedTensor>, json_met
 
 const PERSISTENT_CACHE_VERSION: &str = "2";
 
+/// Builds a collision-resistant model compatibility identity binding BOTH `model_id`
+/// and a SHA-256 digest of the canonicalized checkpoint path, preventing distinct
+/// 2-level weight directories with identical leaf names (e.g. `A/weights` vs `B/weights`)
+/// from ever colliding on persisted prefix or vision caches.
+pub fn model_cache_identity(model_id: &str, model_path: &Path) -> String {
+    let canonical = fs::canonicalize(model_path).unwrap_or_else(|_| model_path.to_path_buf());
+    let path_str = canonical.to_string_lossy();
+    let mut h = Sha256::new();
+    h.update(path_str.as_bytes());
+    let digest = h.finalize();
+    let mut hex = String::with_capacity(16);
+    for b in &digest[..8] {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    format!("{model_id}@p{hex}")
+}
+
 fn serialize_safetensors_checked(
     tensors: &BTreeMap<String, SerializedTensor>,
     compat_sig: &str,
@@ -3732,6 +3750,11 @@ impl VisionFeatureCache {
             ssd_hits: 0,
             ssd_corrupt_fallbacks: 0,
         }
+    }
+
+    /// Returns the compatibility signature isolating this cache on disk.
+    pub fn compat_sig(&self) -> &str {
+        &self.compat_sig
     }
 
     fn scan_ssd_dir(

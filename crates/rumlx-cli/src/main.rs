@@ -140,6 +140,10 @@ struct WorkerArgs {
     #[arg(long)]
     model_dir: PathBuf,
 
+    /// Explicit canonical model ID passed by `rumlx-ctl` (preserves 2-level container IDs)
+    #[arg(long)]
+    model_id: Option<String>,
+
     /// Host address to bind the worker HTTP server
     #[arg(long, default_value = "0.0.0.0")]
     host: String,
@@ -359,7 +363,12 @@ async fn cmd_worker(args: WorkerArgs) -> anyhow::Result<()> {
     }
     let data_dir = resolve_data_dir(args.data_dir);
 
-    let entry = load_or_synthesize_entry(args.kind, &args.model_dir, args.mock)?;
+    let entry = resolve_worker_entry(
+        args.kind,
+        &args.model_dir,
+        args.model_id.as_deref(),
+        args.mock,
+    )?;
 
     if args.mock {
         tracing::info!(
@@ -460,6 +469,19 @@ async fn cmd_worker(args: WorkerArgs) -> anyhow::Result<()> {
             .await
         }
     }
+}
+
+fn resolve_worker_entry(
+    kind: ModelKind,
+    model_dir: &Path,
+    explicit_model_id: Option<&str>,
+    allow_synthetic: bool,
+) -> anyhow::Result<ModelEntry> {
+    let mut entry = load_or_synthesize_entry(kind, model_dir, allow_synthetic)?;
+    if let Some(id) = explicit_model_id.map(str::trim).filter(|s| !s.is_empty()) {
+        entry.id = id.to_string();
+    }
+    Ok(entry)
 }
 
 fn load_or_synthesize_entry(
@@ -841,5 +863,47 @@ mod tests {
             !fired.load(Ordering::SeqCst),
             "force-exit callback must NOT fire unless parent death actually signalled true"
         );
+    }
+
+    #[test]
+    fn test_worker_args_model_id_preserves_two_level_container_id() {
+        let cli = Cli::try_parse_from([
+            "rumlx",
+            "worker",
+            "--kind",
+            "llm",
+            "--model-dir",
+            "/tmp/ModelA/weights",
+            "--model-id",
+            "modela-2level",
+            "--port",
+            "9001",
+            "--memory-cap-bytes",
+            "1000000000",
+            "--metal-wired-cap-bytes",
+            "1000000000",
+        ])
+        .expect("worker CLI must accept --model-id");
+        match cli.command {
+            Commands::Worker(args) => {
+                assert_eq!(args.model_id.as_deref(), Some("modela-2level"));
+            }
+            other => panic!("expected Worker command, got {other:?}"),
+        }
+
+        // Two distinct 2-level dirs sharing identical leaf name `weights` keep distinct IDs.
+        let tmp = tempfile::tempdir().unwrap();
+        let dir_a = tmp.path().join("ModelA").join("weights");
+        let dir_b = tmp.path().join("ModelB").join("weights");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+        for d in [&dir_a, &dir_b] {
+            std::fs::write(d.join("config.json"), r#"{"model_type":"glm4_moe"}"#).unwrap();
+        }
+        let ea = resolve_worker_entry(ModelKind::Llm, &dir_a, Some("modela"), false).unwrap();
+        let eb = resolve_worker_entry(ModelKind::Llm, &dir_b, Some("modelb"), false).unwrap();
+        assert_eq!(ea.id, "modela");
+        assert_eq!(eb.id, "modelb");
+        assert_ne!(ea.path, eb.path);
     }
 }

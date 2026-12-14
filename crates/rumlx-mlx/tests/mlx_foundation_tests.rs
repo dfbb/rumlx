@@ -1247,3 +1247,158 @@ fn test_mlx_nax_enabled_on_m5_with_macos15_deployment_target_and_disable_overrid
         );
     }
 }
+
+#[test]
+fn test_inkling2_situ_interleaved_unsigned_expert_bounds_guard() {
+    use rumlx_mlx::primitives;
+
+    let _guard = init_test_mlx();
+    // 3 routes, I = 4 (interleaved width = 8), num_experts = 2
+    let w13 = MlxArray::from_slice_f32(
+        &[
+            1.5, 2.0, -0.5, 1.0, 0.7, 0.8, 1.2, -0.4, // route 0: valid expert 1
+            1.5, 2.0, -0.5, 1.0, 0.7, 0.8, 1.2, -0.4, // route 1: -1i32 -> 0xFFFFFFFFu32 (OOB!)
+            1.5, 2.0, -0.5, 1.0, 0.7, 0.8, 1.2, -0.4, // route 2: 2u32 == num_experts (OOB!)
+        ],
+        &[3, 8],
+    )
+    .unwrap();
+    let global_scale = MlxArray::from_slice_f32(&[2688.0, 2688.0], &[2]).unwrap();
+    let inds_i32 = MlxArray::from_slice_i32(&[1, -1, 2], &[3]).unwrap();
+
+    let out_i32 = primitives::inkling2_situ_interleaved(
+        &w13,
+        Some(&global_scale),
+        Some(&inds_i32),
+        4.0,
+        25.0,
+        true,
+    )
+    .unwrap();
+    eval(&[&out_i32]).unwrap();
+    let vals = out_i32.to_vec_f32().unwrap();
+    assert_eq!(vals.len(), 12);
+    // Route 0 (expert 1, scale = 1.0) must be non-zero finite SiTU output.
+    assert!(vals[0].is_finite() && vals[0].abs() > 0.1, "route 0 expected non-zero, got {:?}", &vals[0..4]);
+    // Routes 1 (-1 -> 0xFFFFFFFF) and 2 (== num_experts) MUST clamp gs = 0.0 -> SiTU(0, 0) == 0.0.
+    for (idx, &v) in vals[4..12].iter().enumerate() {
+        assert_eq!(
+            v, 0.0,
+            "OOB expert route element {idx} must be exact 0.0 (no signed int OOB read), got {v}"
+        );
+    }
+
+    // Also test explicit UInt32 `0xFFFFFFFF` directly.
+    let inds_u32 = MlxArray::from_slice_u32(&[0, u32::MAX, 999], &[3]).unwrap();
+    let out_u32 = primitives::inkling2_situ_interleaved(
+        &w13,
+        Some(&global_scale),
+        Some(&inds_u32),
+        4.0,
+        25.0,
+        false,
+    )
+    .unwrap();
+    eval(&[&out_u32]).unwrap();
+    let vals_u = out_u32.to_vec_f32().unwrap();
+    assert!(vals_u[0].is_finite() && vals_u[0].abs() > 0.1);
+    for (idx, &v) in vals_u[4..12].iter().enumerate() {
+        assert_eq!(v, 0.0, "U32 u32::MAX/999 route element {idx} must be 0.0, got {v}");
+    }
+}
+
+#[test]
+fn test_safetensors_native_fp8_e4m3_and_e8m0_loading_and_metadata() {
+    use safetensors::tensor::{Dtype as StDtype, TensorView};
+    use tempfile::TempDir;
+
+    let _guard = init_test_mlx();
+
+    // Direct Dtype::from_safetensors support
+    assert_eq!(Dtype::from_safetensors(StDtype::F8_E4M3).unwrap(), Dtype::UInt8);
+    assert_eq!(Dtype::from_safetensors(StDtype::F8_E8M0).unwrap(), Dtype::UInt8);
+
+    // Roundtrip through SafetensorsLoader preserving exact bit patterns & raw_dtype metadata
+    let tmp = TempDir::new().unwrap();
+    let shard_path = tmp.path().join("model.safetensors");
+    let e4m3_bytes: Vec<u8> = vec![0x38, 0x3C, 0x40, 0xBC, 0x00, 0x7E, 0xFE, 0x20];
+    let e8m0_bytes: Vec<u8> = vec![127, 128, 126, 120];
+    let views = vec![
+        (
+            "layer.weight",
+            TensorView::new(StDtype::F8_E4M3, vec![2, 4], &e4m3_bytes).unwrap(),
+        ),
+        (
+            "layer.scales",
+            TensorView::new(StDtype::F8_E8M0, vec![2, 2], &e8m0_bytes).unwrap(),
+        ),
+    ];
+    let raw = safetensors::serialize(views, None).unwrap();
+    std::fs::write(&shard_path, raw).unwrap();
+
+    let loader = SafetensorsLoader::open(&shard_path).unwrap();
+    let w_meta = loader.tensor_meta("layer.weight").unwrap();
+    assert_eq!(w_meta.dtype, Dtype::UInt8);
+    assert_eq!(w_meta.raw_dtype, StDtype::F8_E4M3);
+    assert!(w_meta.is_fp8_e4m3());
+    assert!(!w_meta.is_fp8_e8m0());
+
+    let s_meta = loader.tensor_meta("layer.scales").unwrap();
+    assert_eq!(s_meta.dtype, Dtype::UInt8);
+    assert_eq!(s_meta.raw_dtype, StDtype::F8_E8M0);
+    assert!(s_meta.is_fp8_e8m0());
+    assert!(!s_meta.is_fp8_e4m3());
+
+    let w_arr = loader.load_tensor("layer.weight").unwrap();
+    let s_arr = loader.load_tensor("layer.scales").unwrap();
+    eval(&[&w_arr, &s_arr]).unwrap();
+    assert_eq!(w_arr.dtype(), Dtype::UInt8);
+    assert_eq!(w_arr.shape(), vec![2, 4]);
+    assert_eq!(w_arr.to_vec_u8().unwrap(), e4m3_bytes);
+    assert_eq!(s_arr.dtype(), Dtype::UInt8);
+    assert_eq!(s_arr.shape(), vec![2, 2]);
+    assert_eq!(s_arr.to_vec_u8().unwrap(), e8m0_bytes);
+}
+
+#[test]
+fn test_gpu_sample_with_density_fallback_returns_exact_full_log_density() {
+    use rumlx_mlx::{GpuSamplingConfig, gpu_sample_with_density};
+
+    let _guard = init_test_mlx();
+    // Use top_k = 0 to force the general fallback path (lines 904-923) with penalties + top_p + temp.
+    let logits = MlxArray::from_slice_f32(&[2.5, 1.2, 0.4, -0.8, -2.0, 0.9, -1.5, 1.8], &[1, 8])
+        .unwrap();
+    let hist = MlxArray::from_slice_i32(&[0, 7, 0], &[3]).unwrap();
+    let cfg = GpuSamplingConfig {
+        temperature: 0.7,
+        top_k: 0,
+        top_p: 0.85,
+        min_p: 0.05,
+        min_tokens_to_keep: 1,
+        repetition_penalty: 1.2,
+        presence_penalty: 0.1,
+        frequency_penalty: 0.05,
+    };
+    let key = ops::random_key(42).unwrap();
+    let res = gpu_sample_with_density(&logits, Some(&hist), &cfg, Some(&key)).unwrap();
+    assert!(res.topk_ids.is_none());
+    assert!(res.topk_log_density.is_none());
+    let full_ld = res
+        .full_log_density
+        .expect("fallback stochastic sampling must return exact full_log_density");
+    eval(&[&res.tokens, &full_ld]).unwrap();
+    assert_eq!(full_ld.shape(), vec![1, 8]);
+    let probs = ops::exp(&full_ld).unwrap();
+    eval(&[&probs]).unwrap();
+    let p_vec = probs.to_vec_f32().unwrap();
+    let sum: f32 = p_vec.iter().sum();
+    assert!(
+        (sum - 1.0).abs() < 1e-5,
+        "full_log_density exp must normalize to 1.0, got {sum} ({p_vec:?})"
+    );
+    let tok = res.tokens.item_u32().unwrap() as usize;
+    assert!(
+        p_vec[tok] > 0.0,
+        "sampled token {tok} must have positive probability under returned full_log_density ({p_vec:?})"
+    );
+}

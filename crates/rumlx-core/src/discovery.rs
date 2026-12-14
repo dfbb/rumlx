@@ -14,10 +14,13 @@ use crate::model_kind::{ArchitectureId, CoreError, ModelCapabilities, ModelKind}
 const DEEPSEEK_V41_FLASH_MAX_LAYERS: u64 = 40;
 /// Maximum single-machine hidden size ceiling for `deepseek_v41` Flash checkpoints.
 const DEEPSEEK_V41_FLASH_MAX_HIDDEN_SIZE: u64 = 5120;
-/// Maximum single-machine on-disk weight ceiling for `deepseek_v41` Flash checkpoints (180 GiB).
-const DEEPSEEK_V41_FLASH_MAX_DISK_BYTES: u64 = 180 * GIB;
-/// Maximum estimated MoE parameter count for single-machine `deepseek_v41` Flash (~220B).
-const DEEPSEEK_V41_FLASH_MAX_MOE_PARAMS: u128 = 220_000_000_000;
+/// Maximum non-Engram quantized resident on-disk weight ceiling for `deepseek_v41` Flash (320 GiB).
+const DEEPSEEK_V41_FLASH_MAX_DISK_BYTES: u64 = 320 * GIB;
+/// Maximum unquantized BF16 footprint ceiling for single-machine `deepseek_v41` Flash (180 GiB).
+const DEEPSEEK_V41_FLASH_MAX_UNQUANTIZED_BYTES: u64 = 180 * GIB;
+/// Maximum estimated MoE parameter count for single-machine `deepseek_v41` Flash (`560B`,
+/// admitting real 40L×5120×384E×2304 = 543.6B Flash while rejecting >560B flagship).
+const DEEPSEEK_V41_FLASH_MAX_MOE_PARAMS: u128 = 560_000_000_000;
 
 /// Discovered local model directory metadata.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -616,14 +619,23 @@ fn entry_from_gguf_index(path: &Path, index: &GgufMetadataIndex) -> ModelInspect
             ArchitectureId::Qwen35
         }
         "inkling2" | "inkling2_loop" => ArchitectureId::Inkling2Loop,
-        "inkling" | "inkling_small" => ArchitectureId::InklingSmall,
-        "glm4moe" | "glm4_moe" | "hy_v3" | "hyv3" => ArchitectureId::Glm4MoeHyV3,
-        "gemma4" | "gemma4_unified" => ArchitectureId::Gemma4,
+        "inkling" | "inkling_small" | "glm4moe" | "glm4_moe" | "hy_v3" | "hyv3" | "gemma4"
+        | "gemma4_unified" => {
+            return ModelInspection::Rejected(DiscoveryRejection::Unrecognized {
+                reason: format!(
+                    "GGUF carrier is not supported for architecture `{arch_raw}`; use MLX/Safetensors weights (supported GGUF architectures: qwen4, qwen35, inkling2)"
+                ),
+            });
+        }
         "deepseek_v41" | "deepseekv41" | "deepseek_v41_flash" => {
             if let Some(rej) = check_deepseek_v41_gguf_single_machine(index, disk_bytes) {
                 return ModelInspection::Rejected(rej);
             }
-            ArchitectureId::DeepSeekV41Flash
+            return ModelInspection::Rejected(DiscoveryRejection::Unrecognized {
+                reason: format!(
+                    "GGUF carrier is not supported for architecture `{arch_raw}`; use MLX/Safetensors weights (supported GGUF architectures: qwen4, qwen35, inkling2)"
+                ),
+            });
         }
         "muse_spark" => {
             return ModelInspection::Rejected(DiscoveryRejection::OversizedNonSingleMachine {
@@ -643,7 +655,8 @@ fn entry_from_gguf_index(path: &Path, index: &GgufMetadataIndex) -> ModelInspect
         .iter()
         .any(|t| classify_tensor(t) == GgufTensorClass::SsdStreamingRows);
     let has_mtp = index.tensors.iter().any(|t| t.name.starts_with("mtp."));
-    let vision_input = index.mmproj.is_some();
+    // Only Qwen4 GGUF loader currently consumes `mmproj`; report `vision_input` honestly.
+    let vision_input = arch == ArchitectureId::Qwen4Moe && index.mmproj.is_some();
 
     let mut tensor_types: BTreeSet<&'static str> = BTreeSet::new();
     for t in &index.tensors {
@@ -720,12 +733,22 @@ fn check_deepseek_v41_gguf_single_machine(
             ),
         });
     }
-    if disk_bytes > DEEPSEEK_V41_FLASH_MAX_DISK_BYTES {
+    let ssd_offload_bytes: u64 = index
+        .tensors
+        .iter()
+        .filter(|t| {
+            classify_tensor(t) == GgufTensorClass::SsdStreamingRows
+                || t.name.contains(".engram.embed.")
+        })
+        .map(|t| t.byte_len)
+        .sum();
+    let non_engram_disk = disk_bytes.saturating_sub(ssd_offload_bytes);
+    if non_engram_disk > DEEPSEEK_V41_FLASH_MAX_DISK_BYTES {
         return Some(DiscoveryRejection::OversizedNonSingleMachine {
             model_type: "deepseek_v41".into(),
             reason: format!(
-                "GGUF DeepSeek-V4.1 size {:.1} GiB exceeds single-machine Flash ceiling ({} GiB)",
-                disk_bytes as f64 / GIB as f64,
+                "GGUF DeepSeek-V4.1 non-Engram size {:.1} GiB exceeds single-machine Flash ceiling ({} GiB)",
+                non_engram_disk as f64 / GIB as f64,
                 DEEPSEEK_V41_FLASH_MAX_DISK_BYTES / GIB
             ),
         });
@@ -1013,7 +1036,7 @@ fn classify_config_json(
             ArchitectureId::Qwen35,
             ModelCapabilities {
                 chat: true,
-                vision_input,
+                vision_input: false,
                 ..Default::default()
             },
             Value::Object(params),
@@ -1066,7 +1089,7 @@ fn classify_config_json(
             ArchitectureId::InklingSmall,
             ModelCapabilities {
                 chat: true,
-                vision_input,
+                vision_input: false,
                 ..Default::default()
             },
             Value::Object(params),
@@ -1094,7 +1117,7 @@ fn classify_config_json(
             ArchitectureId::Glm4MoeHyV3,
             ModelCapabilities {
                 chat: true,
-                vision_input,
+                vision_input: false,
                 ..Default::default()
             },
             Value::Object(params),
@@ -1118,7 +1141,7 @@ fn classify_config_json(
             ArchitectureId::Gemma4,
             ModelCapabilities {
                 chat: true,
-                vision_input,
+                vision_input: false,
                 ..Default::default()
             },
             Value::Object(params),
@@ -1131,7 +1154,7 @@ fn classify_config_json(
         || has_arch("DeepseekV41ForConditionalGeneration")
         || has_arch("DeepSeekV41ForCausalLM")
     {
-        if let Some(rej) = check_deepseek_v41_config_single_machine(cfg, disk_bytes) {
+        if let Some(rej) = check_deepseek_v41_config_single_machine(dir, cfg, disk_bytes) {
             return Err(rej);
         }
         let has_dspark = cfg
@@ -1151,7 +1174,7 @@ fn classify_config_json(
             ArchitectureId::DeepSeekV41Flash,
             ModelCapabilities {
                 chat: true,
-                vision_input,
+                vision_input: false,
                 ..Default::default()
             },
             Value::Object(params),
@@ -1313,7 +1336,109 @@ fn read_u64_any(primary: &Value, fallback: &Value, keys: &[&str]) -> Option<u64>
     None
 }
 
+fn deepseek_v41_has_quantization(root: &Value, text: &Value) -> bool {
+    let has_quant_obj = |v: &Value| {
+        v.get("quantization").is_some_and(Value::is_object)
+            || v.get("quantization_config").is_some_and(Value::is_object)
+            || v.get("omlx_oqh").is_some_and(Value::is_object)
+            || v.get("omlx_deepseek_v41")
+                .and_then(|o| o.get("quantized_modules"))
+                .and_then(Value::as_object)
+                .is_some_and(|m| !m.is_empty())
+    };
+    if has_quant_obj(root) || has_quant_obj(text) {
+        return true;
+    }
+    if let Some(dt) = text
+        .get("dtype")
+        .or_else(|| root.get("dtype"))
+        .and_then(Value::as_str)
+        && (dt.eq_ignore_ascii_case("fp8") || dt.eq_ignore_ascii_case("fp4"))
+    {
+        return true;
+    }
+    if let Some(edt) = text
+        .get("expert_dtype")
+        .or_else(|| root.get("expert_dtype"))
+        .and_then(Value::as_str)
+        && (edt.eq_ignore_ascii_case("fp4") || edt.eq_ignore_ascii_case("fp8"))
+    {
+        return true;
+    }
+    false
+}
+
+/// Scans `.safetensors` headers inside `dir` (without mapping or reading payloads) and sums
+/// byte sizes of SSD-streamable `.engram.embed.` tensors so the DeepSeek-V4.1 Flash disk gate
+/// evaluates only non-Engram resident weight bytes.
+fn compute_safetensors_engram_embed_bytes(dir: &Path) -> u64 {
+    use std::io::Read;
+
+    let mut shard_paths: Vec<PathBuf> = Vec::new();
+    let index_path = dir.join("model.safetensors.index.json");
+    if index_path.is_file()
+        && let Some(val) = read_json_optional(&index_path)
+        && let Some(wmap) = val.get("weight_map").and_then(Value::as_object)
+    {
+        let mut names: BTreeSet<String> = BTreeSet::new();
+        for (k, v) in wmap {
+            if k.contains(".engram.embed.")
+                && let Some(fname) = v.as_str()
+            {
+                names.insert(fname.to_string());
+            }
+        }
+        for name in names {
+            let p = dir.join(name);
+            if p.is_file() {
+                shard_paths.push(p);
+            }
+        }
+    } else if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_file() && p.extension().is_some_and(|e| e == "safetensors") {
+                shard_paths.push(p);
+            }
+        }
+    }
+
+    const MAX_HEADER_BYTES: u64 = 128 * 1024 * 1024;
+    let mut engram_bytes = 0u64;
+    for shard in shard_paths {
+        let Ok(mut file) = fs::File::open(&shard) else {
+            continue;
+        };
+        let mut len_buf = [0u8; 8];
+        if file.read_exact(&mut len_buf).is_err() {
+            continue;
+        }
+        let header_len = u64::from_le_bytes(len_buf);
+        if header_len == 0 || header_len > MAX_HEADER_BYTES {
+            continue;
+        }
+        let mut hdr_buf = vec![0u8; header_len as usize];
+        if file.read_exact(&mut hdr_buf).is_err() {
+            continue;
+        }
+        let Ok(Value::Object(map)) = serde_json::from_slice::<Value>(&hdr_buf) else {
+            continue;
+        };
+        for (k, v) in map {
+            if k.contains(".engram.embed.")
+                && let Some(offs) = v.get("data_offsets").and_then(Value::as_array)
+                && offs.len() == 2
+                && let (Some(start), Some(end)) = (offs[0].as_u64(), offs[1].as_u64())
+            {
+                engram_bytes = engram_bytes.saturating_add(end.saturating_sub(start));
+            }
+        }
+    }
+    engram_bytes
+}
+
 fn check_deepseek_v41_config_single_machine(
+    dir: &Path,
     cfg: &Value,
     disk_bytes: u64,
 ) -> Option<DiscoveryRejection> {
@@ -1386,19 +1511,35 @@ fn check_deepseek_v41_config_single_machine(
             return Some(DiscoveryRejection::OversizedNonSingleMachine {
                 model_type: "deepseek_v41".into(),
                 reason: format!(
-                    "DeepSeek-V4.1 estimated MoE parameter count ({:.1}B) exceeds single-machine Flash ceiling",
-                    est_moe_params as f64 / 1e9
+                    "DeepSeek-V4.1 estimated MoE parameter count ({:.1}B) exceeds single-machine Flash ceiling ({}B)",
+                    est_moe_params as f64 / 1e9,
+                    DEEPSEEK_V41_FLASH_MAX_MOE_PARAMS / 1_000_000_000
                 ),
             });
         }
+        if !deepseek_v41_has_quantization(cfg, text) {
+            let est_unquant_bytes = est_moe_params.saturating_mul(2);
+            if est_unquant_bytes > DEEPSEEK_V41_FLASH_MAX_UNQUANTIZED_BYTES as u128 {
+                return Some(DiscoveryRejection::OversizedNonSingleMachine {
+                    model_type: "deepseek_v41".into(),
+                    reason: format!(
+                        "unquantized DeepSeek-V4.1 estimated BF16 footprint ({:.1} GiB) exceeds single-machine quantized Flash ceiling ({} GiB)",
+                        est_unquant_bytes as f64 / GIB as f64,
+                        DEEPSEEK_V41_FLASH_MAX_UNQUANTIZED_BYTES / GIB
+                    ),
+                });
+            }
+        }
     }
 
-    if disk_bytes > DEEPSEEK_V41_FLASH_MAX_DISK_BYTES {
+    let engram_embed_bytes = compute_safetensors_engram_embed_bytes(dir);
+    let non_engram_disk = disk_bytes.saturating_sub(engram_embed_bytes);
+    if non_engram_disk > DEEPSEEK_V41_FLASH_MAX_DISK_BYTES {
         return Some(DiscoveryRejection::OversizedNonSingleMachine {
             model_type: "deepseek_v41".into(),
             reason: format!(
-                "DeepSeek-V4.1 on-disk footprint ({:.1} GiB) exceeds single-machine Flash ceiling ({} GiB)",
-                disk_bytes as f64 / GIB as f64,
+                "DeepSeek-V4.1 non-Engram on-disk footprint ({:.1} GiB) exceeds single-machine Flash ceiling ({} GiB)",
+                non_engram_disk as f64 / GIB as f64,
                 DEEPSEEK_V41_FLASH_MAX_DISK_BYTES / GIB
             ),
         });

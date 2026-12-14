@@ -67,7 +67,12 @@ impl Dtype {
     pub fn from_safetensors(dt: safetensors::Dtype) -> Result<Self, MlxError> {
         match dt {
             safetensors::Dtype::BOOL => Ok(Self::Bool),
-            safetensors::Dtype::U8 => Ok(Self::UInt8),
+            // Native 1-byte FP8 encodings (`F8_E4M3` weights/NVFP4 scales, `F8_E8M0` MXFP8
+            // microscaling exponents) are preserved verbatim as single-byte `UInt8` payloads
+            // so downstream FP8 / NVFP4 / MXFP8 decoders consume raw bit patterns losslessly.
+            safetensors::Dtype::U8
+            | safetensors::Dtype::F8_E4M3
+            | safetensors::Dtype::F8_E8M0 => Ok(Self::UInt8),
             safetensors::Dtype::U16 => Ok(Self::UInt16),
             safetensors::Dtype::U32 => Ok(Self::UInt32),
             safetensors::Dtype::U64 => Ok(Self::UInt64),

@@ -8526,6 +8526,8 @@ fn test_flash_next_gguf_memory_budget_exact_gib_ssd_ple_default_and_qwen4exp_nor
         mtp_bytes: 0,
         vision_bytes: flash_mmproj_bytes,
         is_gguf_ssd_ple: true,
+        has_required_engram: false,
+        engram_layer_count: 0,
         geometry: None,
     };
 
@@ -10279,6 +10281,8 @@ fn test_p2_carbon_flash_next_256k_int8_58gib_budget_and_auto_moe_offload() {
         mtp_bytes: 0,
         vision_bytes: flash_mmproj_bytes,
         is_gguf_ssd_ple: true,
+        has_required_engram: false,
+        engram_layer_count: 0,
         geometry: Some(LlmModelGeometry::from_text_config(
             &fn_text_cfg,
             false,

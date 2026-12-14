@@ -2886,7 +2886,9 @@ impl LlmModel for Qwen35Model {
             hidden_size: self.config.hidden_size,
             num_hidden_layers: self.config.num_hidden_layers,
             max_position_embeddings: self.config.max_position_embeddings,
-            has_vision: self.vision.is_some(),
+            // Raw-image byte preprocessing + multimodal prefill are not yet wired on Qwen3.5;
+            // report `false` honestly so HTTP rejects vision requests with 400 rather than 500.
+            has_vision: false,
             has_speculative_drafter: self.mtp.is_some(),
             has_rotating_window_cache: false,
             has_independent_ring_pointers: false,

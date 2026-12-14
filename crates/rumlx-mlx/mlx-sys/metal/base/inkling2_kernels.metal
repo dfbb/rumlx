@@ -616,7 +616,8 @@ kernel void rumlx_inkling2_situ_interleaved_impl(
 
   if (p.has_global_scale != 0) {
     const uint32_t e = expert_inds[r];
-    const float gs = (int(e) < p.num_experts) ? global_scale[e] : 0.0f;
+    const float gs =
+        (p.num_experts > 0 && e < uint(p.num_experts)) ? global_scale[e] : 0.0f;
     const float s = gs * p.inv_denom;
     g *= s;
     u *= s;

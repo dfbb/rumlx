@@ -1378,7 +1378,11 @@ fn test_qwen35_dense_moe_and_qwen3_next_qkvz_ba_split_parity() {
     let dense_model = Qwen35Model::load_from_path("qwen35-dense-syn", &dense_dir, false, true, false)
         .expect("load synthetic qwen3_5 dense");
     assert_eq!(dense_model.info().arch, ArchitectureId::Qwen35);
-    assert!(dense_model.has_vision(), "Qwen3.6 nested visual must be detected");
+    assert!(dense_model.vision.is_some(), "Qwen3.6 nested visual weights must be detected");
+    assert!(
+        !dense_model.has_vision(),
+        "Qwen3.5 must honestly report has_vision()==false until raw-byte preprocessing is wired"
+    );
     assert_eq!(dense_model.speculative_capability(), SpeculativeCapability::Mtp);
     assert!(dense_model.supported_hidden_taps().contains(&HiddenTapKind::PreFinalNorm));
 

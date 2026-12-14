@@ -1594,6 +1594,40 @@ fn test_deepseek_v41_engram_pcg64_hash_csa2_rem_rollback_mhc_sinkhorn_and_flash_
     };
     let factory = LlmFactory::new();
 
+    // Real single-machine quantized DeepSeek-V4.1-Flash (40L × 5120 × 384E × 2304 = 543.6B)
+    // MUST be admitted by BOTH Discovery v2 and `validate_deepseek_v41_flash_config_json` /
+    // `validate_deepseek_v41_flash_path` (including when total disk > 320 GiB only because of
+    // SSD-offloadable `.engram.embed.` tables!).
+    {
+        let real_flash_cfg = json!({
+            "model_type": "deepseek_v41",
+            "num_hidden_layers": 40,
+            "hidden_size": 5120,
+            "n_routed_experts": 384,
+            "moe_intermediate_size": 2304,
+            "quantization": {"bits": 4, "group_size": 64, "mode": "affine"}
+        });
+        let tmp_ok = TempDir::new().unwrap();
+        let dir_ok = tmp_ok.path().join("DeepSeek-V41-Flash-543B-Q4");
+        fs::create_dir_all(&dir_ok).unwrap();
+        fs::write(
+            dir_ok.join("config.json"),
+            serde_json::to_string_pretty(&real_flash_cfg).unwrap(),
+        )
+        .unwrap();
+        fs::write(dir_ok.join("model.safetensors"), b"{}").unwrap();
+
+        let insp_ok = inspect_model_dir_with_reason(&dir_ok).unwrap();
+        assert!(
+            matches!(insp_ok, ModelInspection::Recognized(ref e) if e.arch == ArchitectureId::DeepSeekV41Flash),
+            "Real 543.6B quantized Flash must pass Discovery v2, got {insp_ok:?}"
+        );
+        rumlx_llm::validate_deepseek_v41_flash_config_json(&real_flash_cfg, 280 * GIB)
+            .expect("Real 543.6B quantized Flash (280 GiB non-Engram) must pass config gate");
+        rumlx_llm::validate_deepseek_v41_flash_path(&dir_ok, 280 * GIB)
+            .expect("Real 543.6B quantized Flash must pass path gate");
+    }
+
     let oversized_cases: Vec<(&str, Value, u64)> = vec![
         (
             "is_flash_false",
@@ -1616,13 +1650,13 @@ fn test_deepseek_v41_engram_pcg64_hash_csa2_rem_rollback_mhc_sinkhorn_and_flash_
             40 * GIB,
         ),
         (
-            "giant_moe_params_over_220b",
+            "giant_moe_params_over_560b",
             json!({
                 "model_type": "deepseek_v41",
                 "num_hidden_layers": 40,
                 "hidden_size": 5120,
-                "n_routed_experts": 256,
-                "moe_intermediate_size": 2048,
+                "n_routed_experts": 400,
+                "moe_intermediate_size": 2400,
                 "quantization": {"bits": 4, "group_size": 64, "mode": "affine"}
             }),
             80 * GIB,
@@ -1633,20 +1667,20 @@ fn test_deepseek_v41_engram_pcg64_hash_csa2_rem_rollback_mhc_sinkhorn_and_flash_
                 "model_type": "deepseek_v41",
                 "num_hidden_layers": 40,
                 "hidden_size": 5120,
-                "n_routed_experts": 128,
-                "moe_intermediate_size": 2048
+                "n_routed_experts": 384,
+                "moe_intermediate_size": 2304
             }),
             40 * GIB,
         ),
         (
-            "disk_bytes_over_180gib",
+            "disk_bytes_over_320gib",
             json!({
                 "model_type": "deepseek_v41",
                 "num_hidden_layers": 32,
                 "hidden_size": 4096,
                 "quantization": {"bits": 4, "group_size": 64, "mode": "affine"}
             }),
-            200 * GIB,
+            350 * GIB,
         ),
     ];
 
@@ -1662,8 +1696,8 @@ fn test_deepseek_v41_engram_pcg64_hash_csa2_rem_rollback_mhc_sinkhorn_and_flash_
         // Dummy tiny safetensors so discovery sees weights present
         fs::write(dir.join("model.safetensors"), b"{}").unwrap();
 
-        // Layer A: Discovery v2 rejects non-disk-only oversized configs
-        if label != "disk_bytes_over_180gib" && label != "unquantized_giant_bf16" {
+        // Layer A: Discovery v2 rejects non-disk-only oversized configs (including unquantized giant BF16!)
+        if label != "disk_bytes_over_320gib" {
             let insp = inspect_model_dir_with_reason(&dir).unwrap();
             assert!(
                 matches!(

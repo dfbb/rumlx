@@ -98,9 +98,22 @@ impl Default for QuantConfig {
 pub struct TensorMeta {
     pub name: String,
     pub dtype: Dtype,
+    /// Original safetensors dtype preserved verbatim (distinguishes native `F8_E4M3` /
+    /// `F8_E8M0` from plain `U8` even when loaded into 1-byte `Dtype::UInt8`).
+    pub raw_dtype: safetensors::Dtype,
     pub shape: Vec<i32>,
     pub shard_idx: usize,
     pub nbytes: usize,
+}
+
+impl TensorMeta {
+    pub const fn is_fp8_e4m3(&self) -> bool {
+        matches!(self.raw_dtype, safetensors::Dtype::F8_E4M3)
+    }
+
+    pub const fn is_fp8_e8m0(&self) -> bool {
+        matches!(self.raw_dtype, safetensors::Dtype::F8_E8M0)
+    }
 }
 
 /// Detected runtime representation of a weight module (`<prefix>.weight`, optional
@@ -245,6 +258,7 @@ impl SafetensorsLoader {
                         meta: TensorMeta {
                             name: name.clone(),
                             dtype,
+                            raw_dtype: info.dtype,
                             shape,
                             shard_idx,
                             nbytes,

@@ -148,16 +148,10 @@ pub fn hardware_default_params(entry: &ModelEntry, hw: &HardwareProfile) -> Valu
             } else {
                 16384
             };
-            let kv_bits: Value = if hw.total_ram_bytes >= 64 * GIB {
-                Value::Null
-            } else if hw.total_ram_bytes >= 32 * GIB {
-                json!(8)
-            } else {
-                json!(4)
-            };
             obj.entry("max_context".to_string())
                 .or_insert_with(|| json!(max_ctx));
-            obj.insert("kv_cache_bits".into(), kv_bits);
+            // Qwen3.5 uses full-precision BF16/FP16 KvCache (never advertise fake KV quantization).
+            obj.insert("kv_cache_bits".into(), Value::Null);
         }
         ArchitectureId::Inkling2Loop => {
             let max_ctx: u64 = if hw.total_ram_bytes >= 36 * GIB {
@@ -165,14 +159,9 @@ pub fn hardware_default_params(entry: &ModelEntry, hw: &HardwareProfile) -> Valu
             } else {
                 16384
             };
-            let kv_bits: Value = if hw.total_ram_bytes >= 36 * GIB {
-                Value::Null
-            } else {
-                json!(8)
-            };
             obj.entry("max_context".to_string())
                 .or_insert_with(|| json!(max_ctx));
-            obj.insert("kv_cache_bits".into(), kv_bits);
+            obj.insert("kv_cache_bits".into(), Value::Null);
         }
         ArchitectureId::InklingSmall => {
             let max_ctx: u64 = if hw.total_ram_bytes >= 24 * GIB {
@@ -182,8 +171,7 @@ pub fn hardware_default_params(entry: &ModelEntry, hw: &HardwareProfile) -> Valu
             };
             obj.entry("max_context".to_string())
                 .or_insert_with(|| json!(max_ctx));
-            obj.entry("kv_cache_bits".to_string())
-                .or_insert(Value::Null);
+            obj.insert("kv_cache_bits".into(), Value::Null);
         }
         ArchitectureId::Glm4MoeHyV3 => {
             let max_ctx: u64 = if hw.total_ram_bytes >= 48 * GIB {
@@ -191,14 +179,9 @@ pub fn hardware_default_params(entry: &ModelEntry, hw: &HardwareProfile) -> Valu
             } else {
                 16384
             };
-            let kv_bits: Value = if hw.total_ram_bytes >= 48 * GIB {
-                Value::Null
-            } else {
-                json!(8)
-            };
             obj.entry("max_context".to_string())
                 .or_insert_with(|| json!(max_ctx));
-            obj.insert("kv_cache_bits".into(), kv_bits);
+            obj.insert("kv_cache_bits".into(), Value::Null);
         }
         ArchitectureId::Gemma4 => {
             let max_ctx: u64 = if hw.total_ram_bytes >= 36 * GIB {
@@ -206,25 +189,15 @@ pub fn hardware_default_params(entry: &ModelEntry, hw: &HardwareProfile) -> Valu
             } else {
                 16384
             };
-            let kv_bits: Value = if hw.total_ram_bytes >= 36 * GIB {
-                Value::Null
-            } else {
-                json!(8)
-            };
             obj.entry("max_context".to_string())
                 .or_insert_with(|| json!(max_ctx));
-            obj.insert("kv_cache_bits".into(), kv_bits);
+            obj.insert("kv_cache_bits".into(), Value::Null);
         }
         ArchitectureId::DeepSeekV41Flash => {
             let max_ctx: u64 = if hw.total_ram_bytes >= 64 * GIB {
                 32768
             } else {
                 16384
-            };
-            let kv_bits: Value = if hw.total_ram_bytes >= 96 * GIB {
-                Value::Null
-            } else {
-                json!(8)
             };
             let engram_mode = if hw.metal_wired_limit_bytes >= 96 * GIB {
                 "auto"
@@ -233,7 +206,7 @@ pub fn hardware_default_params(entry: &ModelEntry, hw: &HardwareProfile) -> Valu
             };
             obj.entry("max_context".to_string())
                 .or_insert_with(|| json!(max_ctx));
-            obj.insert("kv_cache_bits".into(), kv_bits);
+            obj.insert("kv_cache_bits".into(), Value::Null);
             obj.insert("engram_mode".into(), json!(engram_mode));
         }
         ArchitectureId::QwenImage21 => {

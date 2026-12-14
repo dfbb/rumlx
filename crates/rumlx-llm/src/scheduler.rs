@@ -320,10 +320,75 @@ fn gpu_sample_1tok_for_mtp(
                 log_density: ld,
             },
         ))
+    } else if let Some(full_ld) = res.full_log_density {
+        Ok((tok, DraftDensityGpu::Full { log_density: full_ld }))
     } else {
         let full_ld = gpu_normalized_sampling_log_density(&logits_1v, history_gpu, &cfg)?;
         Ok((tok, DraftDensityGpu::Full { log_density: full_ld }))
     }
+}
+
+/// Normalizes a per-step draft density tensor with redundant leading `1` dimensions
+/// (e.g. `[K]`, `[1, K]`, `[1, 1, K]`) into canonical `[1, K]` while strictly validating
+/// element count and leading dimensions.
+fn normalize_draft_row_2d(
+    arr: &MlxArray,
+    expected_cols: Option<i32>,
+    label: &str,
+) -> Result<MlxArray, MlxError> {
+    let shape = arr.shape();
+    if shape.is_empty() {
+        return Err(MlxError::ShapeMismatch(format!(
+            "{label}: empty draft density tensor"
+        )));
+    }
+    let cols = *shape.last().unwrap();
+    if cols <= 0 {
+        return Err(MlxError::ShapeMismatch(format!(
+            "{label}: invalid trailing dim {cols} in shape {shape:?}"
+        )));
+    }
+    let lead_prod: usize = shape[..shape.len() - 1]
+        .iter()
+        .try_fold(1usize, |acc, &d| {
+            if d <= 0 {
+                None
+            } else {
+                acc.checked_mul(d as usize)
+            }
+        })
+        .ok_or_else(|| {
+            MlxError::ShapeMismatch(format!("{label}: invalid leading dims in shape {shape:?}"))
+        })?;
+    if lead_prod != 1 || arr.size() != cols as usize {
+        return Err(MlxError::ShapeMismatch(format!(
+            "{label}: expected single-step row with leading product 1 and {cols} elements, got shape {shape:?} (size={})",
+            arr.size()
+        )));
+    }
+    if let Some(exp) = expected_cols
+        && cols != exp
+    {
+        return Err(MlxError::ShapeMismatch(format!(
+            "{label}: expected trailing dim {exp}, got {cols} (shape {shape:?})"
+        )));
+    }
+    if shape.len() == 2 && shape[0] == 1 {
+        Ok(arr.clone())
+    } else {
+        arr.reshape(&[1, cols])
+    }
+}
+
+fn normalize_topk_density_step(
+    ids: &MlxArray,
+    log_density: &MlxArray,
+) -> Result<(MlxArray, MlxArray), MlxError> {
+    let ids_2d = normalize_draft_row_2d(ids, None, "draft topk_ids")?;
+    let k = ids_2d.dim(1);
+    let ld_2d = normalize_draft_row_2d(log_density, Some(k), "draft topk_log_density")?
+        .astype(Dtype::Float32)?;
+    Ok((ids_2d, ld_2d))
 }
 
 /// Pure-GPU speculative verification (BOTH greedy and lossless stochastic rejection +
@@ -399,6 +464,13 @@ fn gpu_verify_speculative_round(
     // ------------------------------------------------------------------
     // Path B: Pure-GPU Lossless Stochastic Verify (Rejection + Residual + Bonus)
     // ------------------------------------------------------------------
+    if draft_densities.len() != draft_k {
+        return Err(MlxError::ShapeMismatch(format!(
+            "gpu_verify_speculative_round: draft_densities.len() ({}) != draft_k ({draft_k})",
+            draft_densities.len()
+        )));
+    }
+
     let all_topk = !draft_densities.is_empty()
         && draft_densities
             .iter()
@@ -431,26 +503,54 @@ fn gpu_verify_speculative_round(
     let u = ops::random_uniform(&zero, &one, &[draft_k_i32], Dtype::Float32, Some(&u_key))?;
     let d_col = draft_toks_i32.reshape(&[draft_k_i32, 1])?;
 
-    let target_uses_topk = cfg.top_k > 0 && cfg.top_k <= 64;
-    let (p_d, q_d, corr_toks) = if all_topk && target_uses_topk {
-        // Compact [draft_k, top_k] Metal path (top_k <= 64): zero 248k dense allocations!
-        let mut q_ids_list = Vec::with_capacity(draft_k);
-        let mut q_ld_list = Vec::with_capacity(draft_k);
+    let target_uses_topk = cfg.top_k > 0
+        && cfg.top_k <= 64
+        && cfg.top_k < vocab
+        && cfg.min_tokens_to_keep <= 1
+        && rumlx_mlx::metal_is_available();
+
+    // Normalize compact TopK rows to `[1, K]` and verify homogeneous K across steps before
+    // entering the compact `[D, K]` Metal path (fall back to full-vocab if K varies per step).
+    let normalized_topk_pair = if all_topk && target_uses_topk {
+        let mut norm_ids: Vec<MlxArray> = Vec::with_capacity(draft_k);
+        let mut norm_lds: Vec<MlxArray> = Vec::with_capacity(draft_k);
+        let mut common_k: Option<i32> = None;
+        let mut homogeneous = true;
         for d in draft_densities {
             if let DraftDensityGpu::TopK { ids, log_density } = d {
-                q_ids_list.push(ids);
-                q_ld_list.push(log_density);
+                let (ids_2d, ld_2d) = normalize_topk_density_step(ids, log_density)?;
+                let k_step = ids_2d.dim(1);
+                match common_k {
+                    None => common_k = Some(k_step),
+                    Some(prev) if prev != k_step => homogeneous = false,
+                    _ => {}
+                }
+                norm_ids.push(ids_2d);
+                norm_lds.push(ld_2d);
             }
         }
-        let q_ids = if draft_k == 1 {
-            q_ids_list[0].clone()
+        if homogeneous && !norm_ids.is_empty() {
+            Some((norm_ids, norm_lds))
         } else {
-            ops::concatenate(&q_ids_list, 0)?
+            None
+        }
+    } else {
+        None
+    };
+
+    let (p_d, q_d, corr_toks) = if let Some((norm_ids, norm_lds)) = normalized_topk_pair {
+        // Compact [draft_k, top_k] Metal path (top_k <= 64): zero 248k dense allocations!
+        let q_ids_refs: Vec<&MlxArray> = norm_ids.iter().collect();
+        let q_ld_refs: Vec<&MlxArray> = norm_lds.iter().collect();
+        let q_ids = if draft_k == 1 {
+            q_ids_refs[0].clone()
+        } else {
+            ops::concatenate(&q_ids_refs, 0)?
         };
         let q_ld = if draft_k == 1 {
-            q_ld_list[0].clone()
+            q_ld_refs[0].clone()
         } else {
-            ops::concatenate(&q_ld_list, 0)?
+            ops::concatenate(&q_ld_refs, 0)?
         };
         let q_top = q_ids.dim(1);
 
@@ -529,16 +629,31 @@ fn gpu_verify_speculative_round(
     } else {
         // Full-vocab pure-GPU fallback (top_k == 0 or top_k > 64)
         let mut q_ld_list = Vec::with_capacity(draft_k);
-        for d in draft_densities {
+        for (step_idx, d) in draft_densities.iter().enumerate() {
             match d {
-                DraftDensityGpu::Full { log_density } => q_ld_list.push(log_density.clone()),
+                DraftDensityGpu::Full { log_density } => {
+                    let full_2d =
+                        normalize_draft_row_2d(log_density, Some(vocab), "draft full_log_density")?
+                            .astype(Dtype::Float32)?;
+                    q_ld_list.push(full_2d);
+                }
                 DraftDensityGpu::TopK { ids, log_density } => {
-                    let full_neg_inf = MlxArray::full(&[1, vocab], f32::NEG_INFINITY, Dtype::Float32)?;
-                    q_ld_list.push(ops::put_along_axis(&full_neg_inf, ids, log_density, -1)?);
+                    let (ids_2d, ld_2d) = normalize_topk_density_step(ids, log_density)?;
+                    let full_neg_inf =
+                        MlxArray::full(&[1, vocab], f32::NEG_INFINITY, Dtype::Float32)?;
+                    q_ld_list.push(ops::put_along_axis(&full_neg_inf, &ids_2d, &ld_2d, -1)?);
                 }
                 DraftDensityGpu::Greedy => {
-                    let full_neg_inf = MlxArray::full(&[1, vocab], f32::NEG_INFINITY, Dtype::Float32)?;
-                    q_ld_list.push(full_neg_inf);
+                    // Dirac proposal distribution `q(d) = 1.0` (`log q(d) = 0.0`, `-inf` elsewhere):
+                    // exact acceptance rate `min(1, p(d)/1) = p(d)` and residual zeroes out `d`,
+                    // preserving lossless target sampling distribution `p`!
+                    let full_neg_inf =
+                        MlxArray::full(&[1, vocab], f32::NEG_INFINITY, Dtype::Float32)?;
+                    let tok_idx = draft_tok_arrs[step_idx]
+                        .reshape(&[1, 1])?
+                        .astype(Dtype::Int32)?;
+                    let zero_val = MlxArray::full(&[1, 1], 0.0f32, Dtype::Float32)?;
+                    q_ld_list.push(ops::put_along_axis(&full_neg_inf, &tok_idx, &zero_val, -1)?);
                 }
             }
         }
@@ -908,7 +1023,7 @@ struct SubmittedJob {
 
 struct MultimodalPrefillContext {
     visual_embeds: MlxArray,
-    mrope: MRopePrefillData,
+    mrope: Option<MRopePrefillData>,
     vis_cursor: usize,
 }
 
@@ -1130,7 +1245,7 @@ impl ActiveDecodeRequest {
                     };
                     merge_streaming_delta(&mut combined, d);
                 }
-                if hit_stop {
+                if hit_stop || self.resp_parser.is_stopped() {
                     finish_reason = Some("stop".to_string());
                     break;
                 }
@@ -1375,6 +1490,16 @@ impl LlmEngine {
         data_dir: Option<PathBuf>,
     ) -> Self {
         let model_name = model.graph_spec().model_id.clone();
+        let entry_id = if !base_state.entry.id.is_empty() {
+            base_state.entry.id.as_str()
+        } else {
+            model_name.as_str()
+        };
+        let cache_model_key = if !base_state.entry.path.as_os_str().is_empty() {
+            crate::cache::model_cache_identity(entry_id, &base_state.entry.path)
+        } else {
+            entry_id.to_string()
+        };
         let chat_adapter = model.chat_adapter();
         let has_vision_loaded = model.has_vision();
         let ssd_prefix_dir = data_dir.as_ref().map(|d| d.join("prefix_cache"));
@@ -1395,7 +1520,7 @@ impl LlmEngine {
             };
             let kv_format = params.effective_kv_format(Some(&q4.config.text_config));
             Arc::new(Mutex::new(BlockPagedPrefixCache::new_with_kv_format(
-                &model_name,
+                &cache_model_key,
                 &q4.config.text_config,
                 prefix_cache_max_bytes,
                 kv_format,
@@ -1410,7 +1535,7 @@ impl LlmEngine {
         });
 
         let vision_cache = VisionFeatureCache::new(
-            &model_name,
+            &cache_model_key,
             DEFAULT_VISION_CACHE_RAM_BYTES.min(vision_ssd_cap.max(64 * 1024 * 1024)),
             DEFAULT_VISION_CACHE_MAX_ENTRIES,
             ssd_vision_dir,
@@ -1572,6 +1697,10 @@ impl LlmEngine {
 
     pub fn vision_cache_stats(&self) -> VisionCacheStats {
         self.vision_cache.lock().stats()
+    }
+
+    pub fn vision_cache_compat_sig(&self) -> String {
+        self.vision_cache.lock().compat_sig().to_string()
     }
 
     /// Number of multi-request (`B >= 2`) continuous-batching decode steps executed.
@@ -2138,50 +2267,79 @@ fn prepare_prefilling_request(
     let mut img_hashes: Vec<[u8; 32]> = Vec::new();
 
     if !job.req.raw_images.is_empty() {
-        let Some(q4) = model.as_qwen4() else {
-            return Err((
-                job.request_id,
-                job.tx,
-                MlxError::InvalidArg("vision encoding is not yet implemented for this model family".into()),
-            ));
-        };
-        let Some(vt) = q4.vision_tower.as_ref() else {
-            return Err((
-                job.request_id,
-                job.tx,
-                MlxError::InvalidArg("vision_tower not loaded".into()),
-            ));
-        };
-        for raw_bytes in &job.req.raw_images {
-            let img_hash = VisionFeatureCache::image_sha256(raw_bytes);
-            img_hashes.push(img_hash);
+        if let Some(q4) = model.as_qwen4() {
+            let Some(vt) = q4.vision_tower.as_ref() else {
+                return Err((
+                    job.request_id,
+                    job.tx,
+                    MlxError::InvalidArg("vision_tower not loaded".into()),
+                ));
+            };
+            for raw_bytes in &job.req.raw_images {
+                let img_hash = VisionFeatureCache::image_sha256(raw_bytes);
+                img_hashes.push(img_hash);
 
-            let hit = engine.vision_cache.lock().get_by_hash(&img_hash);
-            if let Some(feat) = hit {
-                cached_vis_embeds.push(feat.visual_embeds);
-                grids.push(feat.grid_thw);
-                img_token_counts.push(feat.num_vision_tokens);
-            } else {
-                let pi = match preprocess_image_bytes(raw_bytes, &vt.preprocessor) {
-                    Ok(v) => v,
-                    Err(e) => return Err((job.request_id, job.tx, e)),
-                };
-                if let Some(vid) = q4.graph_ids.vision {
-                    trace.inc_node(vid);
+                let hit = engine.vision_cache.lock().get_by_hash(&img_hash);
+                if let Some(feat) = hit {
+                    cached_vis_embeds.push(feat.visual_embeds);
+                    grids.push(feat.grid_thw);
+                    img_token_counts.push(feat.num_vision_tokens);
+                } else {
+                    let pi = match preprocess_image_bytes(raw_bytes, &vt.preprocessor) {
+                        Ok(v) => v,
+                        Err(e) => return Err((job.request_id, job.tx, e)),
+                    };
+                    if let Some(vid) = q4.graph_ids.vision {
+                        trace.inc_node(vid);
+                    }
+                    let vis_emb = match vt.forward(&pi.pixel_values, &[pi.grid_thw]) {
+                        Ok(v) => v,
+                        Err(e) => return Err((job.request_id, job.tx, e)),
+                    };
+                    let _ = engine.vision_cache.lock().insert_by_hash(
+                        img_hash,
+                        &vis_emb,
+                        pi.grid_thw,
+                        pi.num_vision_tokens,
+                    );
+                    cached_vis_embeds.push(vis_emb);
+                    grids.push(pi.grid_thw);
+                    img_token_counts.push(pi.num_vision_tokens);
                 }
-                let vis_emb = match vt.forward(&pi.pixel_values, &[pi.grid_thw]) {
-                    Ok(v) => v,
-                    Err(e) => return Err((job.request_id, job.tx, e)),
-                };
-                let _ = engine.vision_cache.lock().insert_by_hash(
-                    img_hash,
-                    &vis_emb,
-                    pi.grid_thw,
-                    pi.num_vision_tokens,
-                );
-                cached_vis_embeds.push(vis_emb);
-                grids.push(pi.grid_thw);
-                img_token_counts.push(pi.num_vision_tokens);
+            }
+        } else {
+            if !model.has_vision() {
+                return Err((
+                    job.request_id,
+                    job.tx,
+                    MlxError::Core(rumlx_core::CoreError::UnsupportedCapability(format!(
+                        "model `{}` does not support vision image inputs",
+                        model.info().model_id
+                    ))),
+                ));
+            }
+            for raw_bytes in &job.req.raw_images {
+                let img_hash = VisionFeatureCache::image_sha256(raw_bytes);
+                img_hashes.push(img_hash);
+
+                let hit = engine.vision_cache.lock().get_by_hash(&img_hash);
+                if let Some(feat) = hit {
+                    cached_vis_embeds.push(feat.visual_embeds);
+                    img_token_counts.push(feat.num_vision_tokens);
+                } else {
+                    let (vis_emb, n_vis) = match model.encode_vision_image(raw_bytes) {
+                        Ok(v) => v,
+                        Err(e) => return Err((job.request_id, job.tx, e)),
+                    };
+                    let _ = engine.vision_cache.lock().insert_by_hash(
+                        img_hash,
+                        &vis_emb,
+                        [1, 1, n_vis as i32],
+                        n_vis,
+                    );
+                    cached_vis_embeds.push(vis_emb);
+                    img_token_counts.push(n_vis);
+                }
             }
         }
 
@@ -2366,7 +2524,7 @@ fn prepare_prefilling_request(
                 .count();
             Some(MultimodalPrefillContext {
                 visual_embeds,
-                mrope,
+                mrope: Some(mrope),
                 vis_cursor,
             })
         } else {
@@ -2388,12 +2546,48 @@ fn prepare_prefilling_request(
         } else {
             None
         };
+        let multimodal = if !cached_vis_embeds.is_empty() {
+            let Some(pad_id) = image_pad_token_id else {
+                return Err((
+                    job.request_id,
+                    job.tx,
+                    MlxError::InvalidArg("model chat adapter has no image_pad_token_id".into()),
+                ));
+            };
+            let visual_embeds = if cached_vis_embeds.len() == 1 {
+                cached_vis_embeds.into_iter().next().unwrap()
+            } else {
+                let refs: Vec<&MlxArray> = cached_vis_embeds.iter().collect();
+                match ops::concatenate(&refs, 0) {
+                    Ok(v) => v,
+                    Err(e) => return Err((job.request_id, job.tx, e)),
+                }
+            };
+            let total_pad_count = prompt_ids.iter().filter(|&&id| id == pad_id).count();
+            let total_vis_rows = visual_embeds.dim(0) as usize;
+            if total_pad_count != total_vis_rows {
+                return Err((
+                    job.request_id,
+                    job.tx,
+                    MlxError::ShapeMismatch(format!(
+                        "image_pad token count ({total_pad_count}) != visual_embeds rows ({total_vis_rows})"
+                    )),
+                ));
+            }
+            Some(MultimodalPrefillContext {
+                visual_embeds,
+                mrope: None,
+                vis_cursor: 0,
+            })
+        } else {
+            None
+        };
         (
             RequestCache::Generic(generic_cache),
             None,
             None,
             spec_state,
-            None,
+            multimodal,
         )
     };
 
@@ -2519,12 +2713,13 @@ fn step_prefill_chunk(
                 } else {
                     chunk_text_embeds
                 };
-                let chunk_cos = mm
-                    .mrope
+                let mrope = mm.mrope.as_ref().ok_or_else(|| {
+                    MlxError::InvalidArg("Qwen4 multimodal prefill missing M-RoPE table".into())
+                })?;
+                let chunk_cos = mrope
                     .cos
                     .slice_axis(1, pre.cursor as i32, (pre.cursor + take) as i32)?;
-                let chunk_sin = mm
-                    .mrope
+                let chunk_sin = mrope
                     .sin
                     .slice_axis(1, pre.cursor as i32, (pre.cursor + take) as i32)?;
                 let out = q4.forward_embeddings_with_logits_mode(
@@ -2716,13 +2911,43 @@ fn step_prefill_chunk(
 
     // Generic `LlmModel` prefill chunk path (all non-Qwen4 modern families + mocks).
     let generic_res = (|| -> Result<Option<MlxArray>, MlxError> {
-        let out = model.forward_tokens_mode(
-            &chunk_tokens,
-            pre.cache.as_dyn_mut(),
-            false,
-            logits_mode,
-            Some(trace.as_ref()),
-        )?;
+        let out = if let Some(mm) = pre.multimodal.as_mut() {
+            let pad_id = pre.image_pad_token_id.ok_or_else(|| {
+                MlxError::InvalidArg("multimodal prefill missing image_pad_token_id".into())
+            })?;
+            let n_chunk_vis = chunk_tokens.iter().filter(|&&id| id == pad_id).count();
+            if n_chunk_vis > 0 {
+                let vis_slice = mm.visual_embeds.slice_axis(
+                    0,
+                    mm.vis_cursor as i32,
+                    (mm.vis_cursor + n_chunk_vis) as i32,
+                )?;
+                mm.vis_cursor += n_chunk_vis;
+                model.forward_multimodal_tokens_mode(
+                    &chunk_tokens,
+                    &[vis_slice],
+                    pre.cache.as_dyn_mut(),
+                    logits_mode,
+                    Some(trace.as_ref()),
+                )?
+            } else {
+                model.forward_tokens_mode(
+                    &chunk_tokens,
+                    pre.cache.as_dyn_mut(),
+                    false,
+                    logits_mode,
+                    Some(trace.as_ref()),
+                )?
+            }
+        } else {
+            model.forward_tokens_mode(
+                &chunk_tokens,
+                pre.cache.as_dyn_mut(),
+                false,
+                logits_mode,
+                Some(trace.as_ref()),
+            )?
+        };
         if let Some(ref mut spec_st) = pre.generic_spec_state {
             model.observe_speculative_taps(
                 &out.hidden_taps,
@@ -3151,7 +3376,7 @@ fn step_lightning_mtp_cohort(
             req.last_tok = tok;
             req.context_copy.push_tokens(&[tok]);
             req.decode_round += 1;
-            if let Some(reason) = req.emit_tokens_coalesced(&[tok], &engine.tokenizer) {
+            if let Some(reason) = req.emit_tokens_coalesced_ex(&[tok], &engine.tokenizer, true) {
                 req.flush_and_finish(engine, reason);
             } else if req.generated_ids.len() >= req.effective_max_tokens
                 || req.cache.token_pos() >= engine.params.max_context
@@ -3926,17 +4151,31 @@ fn step_generic_speculative_round(
         )
     })?;
 
-    let draft_densities: Vec<DraftDensityGpu> = proposal
-        .densities
-        .into_iter()
-        .map(|d| match d {
-            GenericDraftDensity::Greedy => DraftDensityGpu::Greedy,
+    let verify_vocab = verify_out.logits.dim(2);
+    let mut draft_densities: Vec<DraftDensityGpu> = Vec::with_capacity(proposal.densities.len());
+    for d in proposal.densities {
+        match d {
+            GenericDraftDensity::Greedy => draft_densities.push(DraftDensityGpu::Greedy),
             GenericDraftDensity::TopK { ids, log_density } => {
-                DraftDensityGpu::TopK { ids, log_density }
+                let (ids_2d, ld_2d) = normalize_topk_density_step(&ids, &log_density)?;
+                draft_densities.push(DraftDensityGpu::TopK {
+                    ids: ids_2d,
+                    log_density: ld_2d,
+                });
             }
-            GenericDraftDensity::Full { log_density } => DraftDensityGpu::Full { log_density },
-        })
-        .collect();
+            GenericDraftDensity::Full { log_density } => {
+                let full_2d = normalize_draft_row_2d(
+                    &log_density,
+                    Some(verify_vocab),
+                    "generic draft full_log_density",
+                )?
+                .astype(Dtype::Float32)?;
+                draft_densities.push(DraftDensityGpu::Full {
+                    log_density: full_2d,
+                });
+            }
+        }
+    }
 
     let summary_arr = gpu_verify_speculative_round(
         &verify_out.logits,
@@ -3997,8 +4236,9 @@ fn step_standard_decode(
     let trace = &engine.base_state.trace;
 
     // Optional 3-gram ContextCopy-15 fast draft when greedy and no pipelined step is pending!
+    let cc_enabled = engine.params.context_copy_enabled.unwrap_or(true);
     let has_pending = matches!(&req.mode, DecodeMode::Standard { pending_tok: Some(_) });
-    if !has_pending && req.sampling.is_greedy() {
+    if !has_pending && cc_enabled && req.sampling.is_greedy() {
         let remaining_budget = req.effective_max_tokens.saturating_sub(req.generated_ids.len());
         let max_ctx_draft = engine
             .params
@@ -4031,15 +4271,44 @@ fn step_standard_decode(
     eval_and_record_experts(&[&tok_arr], &expert_indices, trace)?;
     let tok = tok_arr.item_u32()?;
     req.last_tok = tok;
+    req.decode_round += 1;
 
     let is_stop_id = req.stop_ids.contains(&tok);
     let will_hit_max = req.generated_ids.len() + 1 >= req.effective_max_tokens;
     let has_ctx_room = req.cache.token_pos() < engine.params.max_context;
     let next_cancelled = req.is_cancelled();
 
+    // Update 3-gram ContextCopy table and probe next window BEFORE launching `pending_tok`
+    // so warm ContextCopy-15 matches pre-empt pipelined M=1 decode (aligned with
+    // `step_generic_standard_decode`).
+    let mut pushed_cc = false;
+    if !is_stop_id && !will_hit_max && has_ctx_room && !next_cancelled {
+        req.context_copy.push_token(tok);
+        pushed_cc = true;
+        if cc_enabled && req.sampling.is_greedy() {
+            let next_rem = req
+                .effective_max_tokens
+                .saturating_sub(req.generated_ids.len() + 1);
+            let next_ctx = engine
+                .params
+                .max_context
+                .saturating_sub(req.cache.token_pos() + 1);
+            let max_cc = MAX_COPY.min(next_rem).min(next_ctx);
+            if max_cc >= 2 {
+                req.pending_context_copy = req.context_copy.propose_window(max_cc, Some(max_cc));
+            }
+        }
+    }
+
     // Launch NEXT step via `async_eval` BEFORE UTF-8 decoding & SSE emission (only when solo
-    // so concurrent compatible requests cleanly enter `BatchQwen4Cache` without stalling)!
-    if allow_async_prefetch && !is_stop_id && !will_hit_max && has_ctx_room && !next_cancelled {
+    // and no ContextCopy window is queued so concurrent batches and ContextCopy never stall)!
+    if allow_async_prefetch
+        && req.pending_context_copy.is_none()
+        && !is_stop_id
+        && !will_hit_max
+        && has_ctx_room
+        && !next_cancelled
+    {
         // Include `tok` in penalty history for the next step without duplicating it in `generated_ids`.
         let mut next_hist = req.generated_ids.clone();
         next_hist.push(tok);
@@ -4050,7 +4319,7 @@ fn step_standard_decode(
     }
 
     engine.maybe_periodic_cache_sweep(1);
-    Ok(req.emit_tokens_coalesced(&[tok], &engine.tokenizer))
+    Ok(req.emit_tokens_coalesced_ex(&[tok], &engine.tokenizer, pushed_cc))
 }
 
 fn launch_gpu_decode_step(
@@ -4997,14 +5266,18 @@ fn step_dflash_round(
     let draft_tok_arrs = active_draft.draft_tok_arrs;
     let draft_toks_cat = active_draft.tokens_cat;
     let mut draft_densities = Vec::with_capacity(draft_k);
-    for (ids_opt, lq_opt) in active_draft
+    for ((ids_opt, lq_opt), full_opt) in active_draft
         .candidate_ids
         .into_iter()
         .zip(active_draft.candidate_log_densities)
+        .zip(active_draft.full_log_densities)
     {
-        match (ids_opt, lq_opt) {
-            (Some(ids), Some(log_density)) => {
+        match (ids_opt, lq_opt, full_opt) {
+            (Some(ids), Some(log_density), _) => {
                 draft_densities.push(DraftDensityGpu::TopK { ids, log_density });
+            }
+            (_, _, Some(log_density)) => {
+                draft_densities.push(DraftDensityGpu::Full { log_density });
             }
             _ => draft_densities.push(DraftDensityGpu::Greedy),
         }
@@ -5676,5 +5949,362 @@ pub fn probe_cohort_pending_draft_transition(
             mtp_next_step_max_diff: 0.0,
             mtp_next_step_argmax_match: true,
         })
+    }
+}
+
+#[cfg(test)]
+mod pass_a_scheduler_tests {
+    use super::*;
+    use crate::tokenizer::{
+        DEEPSEEK_V41_TOOL_CALLS_END, DEEPSEEK_V41_TOOL_CALLS_START, DeepSeekV41ResponseParser,
+    };
+    use rumlx_mlx::{eval, init_embedded_mlx_runtime};
+    use serde_json::json;
+
+    fn make_synthetic_tokenizer(tokens: &[(&str, u32)]) -> Qwen4Tokenizer {
+        let mut vocab = serde_json::Map::new();
+        for &(tok, id) in tokens {
+            vocab.insert(tok.to_string(), json!(id));
+        }
+        let tok_json = json!({
+            "version": "1.0",
+            "truncation": null,
+            "padding": null,
+            "added_tokens": [],
+            "normalizer": null,
+            "pre_tokenizer": {
+                "type": "ByteLevel",
+                "add_prefix_space": false,
+                "trim_offsets": true,
+                "use_regex": false
+            },
+            "post_processor": null,
+            "decoder": {
+                "type": "ByteLevel",
+                "add_prefix_space": false,
+                "trim_offsets": true,
+                "use_regex": false
+            },
+            "model": {
+                "type": "BPE",
+                "dropout": null,
+                "unk_token": null,
+                "continuing_subword_prefix": null,
+                "end_of_word_suffix": null,
+                "fuse_unk": false,
+                "byte_fallback": false,
+                "vocab": vocab,
+                "merges": []
+            }
+        });
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(
+            tmp.path().join("tokenizer.json"),
+            serde_json::to_string(&tok_json).unwrap(),
+        )
+        .unwrap();
+        Qwen4Tokenizer::from_dir(tmp.path()).unwrap()
+    }
+
+    #[test]
+    fn test_pass_a_d3_stochastic_verify_normalizes_rank3_1_1_20_topk_and_full_densities() {
+        let _ = init_embedded_mlx_runtime(None, None);
+        let vocab = 64i32;
+        let k = 20i32;
+
+        // Build target logits `[1, draft_k + 1, 64]` and draft `[1, 1, 20]` TopK densities
+        // matching what `gpu_sample_with_density` produces on `[1, 1, V]` generic drafter logits.
+        let params = SamplingParams {
+            temperature: 0.8,
+            top_k: k as usize,
+            top_p: 1.0,
+            min_p: 0.0,
+            ..Default::default()
+        };
+        let cfg = params.to_gpu_config();
+
+        for draft_k in [1usize, 3usize] {
+            let mut logits_data = vec![-2.0f32; (draft_k + 1) * (vocab as usize)];
+            for row in 0..=draft_k {
+                for v in 0..k as usize {
+                    logits_data[row * (vocab as usize) + v] = 3.0 - (v as f32) * 0.1;
+                }
+            }
+            let verify_logits =
+                MlxArray::from_slice_f32(&logits_data, &[1, (draft_k + 1) as i32, vocab]).unwrap();
+
+            let mut draft_tok_arrs = Vec::with_capacity(draft_k);
+            let mut draft_densities = Vec::with_capacity(draft_k);
+            let mut key_gen = GpuKeyGen::new(1234 + draft_k as u64);
+
+            for row in 0..draft_k {
+                // Intentionally shape `[1, 1, V]` so `gpu_sample_with_density` emits `[1, 1, 20]`!
+                let step_logits = verify_logits
+                    .slice_axis(1, row as i32, row as i32 + 1)
+                    .unwrap();
+                let rk = key_gen.next_key().unwrap();
+                let res = gpu_sample_with_density(&step_logits, None, &cfg, Some(&rk)).unwrap();
+                let ids = res.topk_ids.expect("fused topk active for k=20 < vocab=64");
+                let ld = res.topk_log_density.expect("fused topk log_density");
+                assert_eq!(ids.shape(), vec![1, 1, k]);
+                assert_eq!(ld.shape(), vec![1, 1, k]);
+                draft_tok_arrs.push(res.tokens.reshape(&[1]).unwrap());
+                draft_densities.push(DraftDensityGpu::TopK {
+                    ids,
+                    log_density: ld,
+                });
+            }
+
+            let summary = gpu_verify_speculative_round(
+                &verify_logits,
+                &draft_tok_arrs,
+                &draft_densities,
+                &[],
+                &params,
+                &mut key_gen,
+            )
+            .expect("[1, 1, 20] TopK densities must normalize cleanly without shape mismatch");
+            eval(&[&summary]).unwrap();
+            let s = summary.to_vec_i32().unwrap();
+            // Identical proposal `q == p` must accept ALL `draft_k` tokens!
+            assert_eq!(
+                s[0] as usize, draft_k,
+                "exact q == p with [1, 1, 20] TopK must accept all {draft_k} drafts, got {s:?}"
+            );
+            assert!(s[1] >= 0 && s[1] < vocab);
+        }
+
+        // Also validate `[1, 1, V]` Full density normalization under fallback (`top_k = 0`)
+        let params_full = SamplingParams {
+            temperature: 0.9,
+            top_k: 0,
+            top_p: 0.95,
+            min_p: 0.0,
+            ..Default::default()
+        };
+        let cfg_full = params_full.to_gpu_config();
+        let verify_logits = MlxArray::from_slice_f32(&vec![0.1f32; 2 * vocab as usize], &[1, 2, vocab]).unwrap();
+        let step0 = verify_logits.slice_axis(1, 0, 1).unwrap(); // [1, 1, V]
+        let mut kg = GpuKeyGen::new(77);
+        let rk = kg.next_key().unwrap();
+        let sample = gpu_sample_with_density(&step0, None, &cfg_full, Some(&rk)).unwrap();
+        let full_ld = sample
+            .full_log_density
+            .expect("fallback stochastic sampling must yield full_log_density");
+        assert_eq!(full_ld.shape(), vec![1, 1, vocab]);
+        let summary_full = gpu_verify_speculative_round(
+            &verify_logits,
+            &[sample.tokens.reshape(&[1]).unwrap()],
+            &[DraftDensityGpu::Full {
+                log_density: full_ld,
+            }],
+            &[],
+            &params_full,
+            &mut kg,
+        )
+        .expect("[1, 1, V] Full density must normalize cleanly");
+        eval(&[&summary_full]).unwrap();
+        assert_eq!(summary_full.to_vec_i32().unwrap()[0], 1);
+
+        // Invalid non-unit leading dimension `[2, 20]` must be rejected with ShapeMismatch.
+        let bad = MlxArray::zeros(&[2, 20], Dtype::Float32).unwrap();
+        assert!(matches!(
+            normalize_draft_row_2d(&bad, None, "bad"),
+            Err(MlxError::ShapeMismatch(_))
+        ));
+    }
+
+    #[test]
+    fn test_pass_a_d4_greedy_dirac_proposal_preserves_exact_lossless_rejection_distribution() {
+        let _ = init_embedded_mlx_runtime(None, None);
+        // Target probabilities at step 0: p = [0.2, 0.5, 0.2, 0.1] (logits = ln(p))
+        let probs = [0.2f32, 0.5, 0.2, 0.1];
+        let step0_logits: Vec<f32> = probs.iter().map(|p| p.ln()).collect();
+        let mut logits_data = Vec::with_capacity(8);
+        logits_data.extend_from_slice(&step0_logits);
+        logits_data.extend_from_slice(&step0_logits); // bonus row
+        let verify_logits = MlxArray::from_slice_f32(&logits_data, &[1, 2, 4]).unwrap();
+
+        // Draft token d = 0 (whose target probability is p(0) = 0.20) with DraftDensityGpu::Greedy
+        let draft_tok = MlxArray::from_slice_u32(&[0u32], &[1]).unwrap();
+        let params = SamplingParams {
+            temperature: 1.0,
+            top_k: 0,
+            top_p: 1.0,
+            min_p: 0.0,
+            ..Default::default()
+        };
+
+        let trials = 400usize;
+        let mut accepted_cnt = 0usize;
+        let mut rejected_counts = [0usize; 4];
+        let mut kg = GpuKeyGen::new(2026_1214);
+        for _ in 0..trials {
+            let summary = gpu_verify_speculative_round(
+                &verify_logits,
+                std::slice::from_ref(&draft_tok),
+                &[DraftDensityGpu::Greedy],
+                &[],
+                &params,
+                &mut kg,
+            )
+            .unwrap();
+            eval(&[&summary]).unwrap();
+            let s = summary.to_vec_i32().unwrap();
+            if s[0] == 1 {
+                accepted_cnt += 1;
+            } else {
+                let corr = s[1] as usize;
+                assert!(corr < 4);
+                rejected_counts[corr] += 1;
+            }
+        }
+
+        let accept_rate = (accepted_cnt as f64) / (trials as f64);
+        // True probability is 0.20 (sigma = sqrt(0.2*0.8/400) = 0.02 -> 5-sigma window [0.10, 0.30]).
+        // Old broken all-`-inf` bug gave accept_rate == 1.00!
+        assert!(
+            (0.10..=0.30).contains(&accept_rate),
+            "Dirac Greedy proposal accept rate must match p(0)=0.20, got {accept_rate:.3} ({accepted_cnt}/{trials})"
+        );
+        // Dirac residual `max(p - delta_0, 0)` MUST strictly zero out rejected draft token `0`!
+        assert_eq!(
+            rejected_counts[0], 0,
+            "rejected Dirac proposal must NEVER re-sample draft token 0 in residual, got {rejected_counts:?}"
+        );
+        // Residual conditional distribution over {1,2,3} is [0.625, 0.25, 0.125]: token 1 must dominate.
+        assert!(
+            rejected_counts[1] > rejected_counts[2] && rejected_counts[2] > rejected_counts[3],
+            "residual distribution must follow p(x)/(1-p(0)) = [0, 0.625, 0.25, 0.125], got {rejected_counts:?}"
+        );
+    }
+
+    #[test]
+    fn test_pass_a_d10b_emit_tokens_coalesced_ex_skips_double_push_into_context_copy() {
+        let tok = make_synthetic_tokenizer(&[("a", 1), ("b", 2), ("c", 3)]);
+        let sem = Arc::new(Semaphore::new(1));
+        let permit = sem.try_acquire_owned().unwrap();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let dummy_cache = crate::cache::StandardKvLlmCache::new(1, None);
+
+        let mut req = ActiveDecodeRequest {
+            uid: 1,
+            request_id: "cc-dedup".into(),
+            tx,
+            cancel_flag: Arc::new(AtomicBool::new(false)),
+            _permit: permit,
+            sampling: SamplingParams::default(),
+            stop_ids: vec![99],
+            effective_max_tokens: 32,
+            prompt_len: 3,
+            cached_tokens: 0,
+            pinned_prefix_blocks: Vec::new(),
+            prefill_tok_s: 0.0,
+            ttft_ms: 0.0,
+            t_decode_start: Instant::now(),
+            cache: RequestCache::Generic(Box::new(dummy_cache)),
+            mode: DecodeMode::Standard { pending_tok: None },
+            context_copy: ContextCopy::new(&[1, 2, 3]),
+            pending_context_copy: None,
+            decode_round: 0,
+            key_gen: GpuKeyGen::new(1),
+            last_tok: 3,
+            generated_ids: Vec::new(),
+            utf8_decoder: IncrementalTokenDecoder::new(),
+            stop_matcher: StopSequenceMatcher::new(Vec::new()),
+            resp_parser: Box::new(crate::traits::PlainTextResponseParser::new()),
+            mtp_drafted: 0,
+            mtp_accepted: 0,
+        };
+
+        assert_eq!(req.context_copy.len(), 3);
+        // Simulate MTP cohort / step_standard_decode pre-pushing tok=1, then calling `already_pushed_to_cc=true`
+        req.context_copy.push_tokens(&[1]);
+        assert!(req.emit_tokens_coalesced_ex(&[1], &tok, true).is_none());
+        assert_eq!(
+            req.context_copy.len(),
+            4,
+            "already_pushed_to_cc=true must NOT double-push into ContextCopy 3-gram table"
+        );
+        // Contrast with `already_pushed_to_cc=false`: pushes once.
+        assert!(req.emit_tokens_coalesced_ex(&[2], &tok, false).is_none());
+        assert_eq!(req.context_copy.len(), 5);
+    }
+
+    #[test]
+    fn test_pass_a_d11_deepseek_dsml_closing_tag_stops_decoding_immediately() {
+        let dsml_invoke = format!(
+            "{DEEPSEEK_V41_TOOL_CALLS_START}\n<｜DSML｜ invoke name=\"ping\">\n<｜DSML｜ parameter name=\"k\" string=\"true\">v</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n"
+        );
+        let tok = make_synthetic_tokenizer(&[
+            ("hello", 1),
+            (&dsml_invoke, 2),
+            (DEEPSEEK_V41_TOOL_CALLS_END, 3),
+            ("trailing_junk", 4),
+        ]);
+        let sem = Arc::new(Semaphore::new(1));
+        let permit = sem.try_acquire_owned().unwrap();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let dummy_cache = crate::cache::StandardKvLlmCache::new(1, None);
+
+        let mut req = ActiveDecodeRequest {
+            uid: 2,
+            request_id: "dsml-stop".into(),
+            tx,
+            cancel_flag: Arc::new(AtomicBool::new(false)),
+            _permit: permit,
+            sampling: SamplingParams::default(),
+            stop_ids: vec![99], // Deliberately does NOT include token 3!
+            effective_max_tokens: 1000,
+            prompt_len: 1,
+            cached_tokens: 0,
+            pinned_prefix_blocks: Vec::new(),
+            prefill_tok_s: 0.0,
+            ttft_ms: 0.0,
+            t_decode_start: Instant::now(),
+            cache: RequestCache::Generic(Box::new(dummy_cache)),
+            mode: DecodeMode::Standard { pending_tok: None },
+            context_copy: ContextCopy::new(&[1]),
+            pending_context_copy: None,
+            decode_round: 0,
+            key_gen: GpuKeyGen::new(2),
+            last_tok: 1,
+            generated_ids: Vec::new(),
+            utf8_decoder: IncrementalTokenDecoder::new(),
+            stop_matcher: StopSequenceMatcher::new(Vec::new()),
+            resp_parser: Box::new(DeepSeekV41ResponseParser::new(false)),
+            mtp_drafted: 0,
+            mtp_accepted: 0,
+        };
+
+        assert!(!req.resp_parser.is_stopped());
+        assert_eq!(req.emit_tokens_coalesced(&[1], &tok), None);
+        assert_eq!(req.emit_tokens_coalesced(&[2], &tok), None);
+        assert!(!req.resp_parser.is_stopped());
+
+        // Emit token 3 (closing `</｜DSML｜ calls>`) + speculative trailing token 4 in the same batch:
+        // scheduler MUST stop immediately at token 3 with `finish_reason = "stop"` and NEVER emit token 4!
+        let reason = req.emit_tokens_coalesced(&[3, 4], &tok);
+        assert_eq!(
+            reason.as_deref(),
+            Some("stop"),
+            "DeepSeekV41ResponseParser closing DSML block must terminate decoding immediately"
+        );
+        assert!(req.resp_parser.is_stopped());
+        assert_eq!(
+            req.generated_ids,
+            vec![1, 2, 3],
+            "trailing token 4 after closed DSML block must not be consumed"
+        );
+
+        let mut seen_tool = None;
+        while let Ok(ev) = rx.try_recv() {
+            if let GenerationEvent::Delta(d) = ev
+                && !d.tool_calls.is_empty()
+            {
+                seen_tool = Some(d.tool_calls[0].name.clone());
+            }
+        }
+        assert_eq!(seen_tool.as_deref(), Some("ping"));
     }
 }

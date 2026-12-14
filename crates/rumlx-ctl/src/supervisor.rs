@@ -788,6 +788,8 @@ impl Supervisor {
             .arg(entry.kind.as_str())
             .arg("--model-dir")
             .arg(&entry.path)
+            .arg("--model-id")
+            .arg(&entry.id)
             .arg("--host")
             .arg(&self.config.host)
             .arg("--port")
@@ -1351,7 +1353,7 @@ pub fn fallback_architecture_budget(
         }
         ArchitectureId::Qwen35 => {
             let resident = if entry.disk_bytes > 0 {
-                entry.disk_bytes.clamp(2 * GIB, 96 * GIB)
+                entry.disk_bytes.max(2 * GIB)
             } else {
                 20 * GIB
             };
@@ -1370,7 +1372,7 @@ pub fn fallback_architecture_budget(
         }
         ArchitectureId::Inkling2Loop => {
             let resident = if entry.disk_bytes > 0 {
-                entry.disk_bytes.clamp(2 * GIB, 48 * GIB)
+                entry.disk_bytes.max(2 * GIB)
             } else {
                 18 * GIB
             };
@@ -1385,7 +1387,7 @@ pub fn fallback_architecture_budget(
         }
         ArchitectureId::InklingSmall => {
             let resident = if entry.disk_bytes > 0 {
-                entry.disk_bytes.clamp(GIB, 24 * GIB)
+                entry.disk_bytes.max(GIB)
             } else {
                 6 * GIB
             };
@@ -1400,7 +1402,7 @@ pub fn fallback_architecture_budget(
         }
         ArchitectureId::Glm4MoeHyV3 => {
             let resident = if entry.disk_bytes > 0 {
-                entry.disk_bytes.clamp(2 * GIB, 64 * GIB)
+                entry.disk_bytes.max(2 * GIB)
             } else {
                 (21.5 * GIB as f64) as u64
             };
@@ -1415,7 +1417,7 @@ pub fn fallback_architecture_budget(
         }
         ArchitectureId::Gemma4 => {
             let resident = if entry.disk_bytes > 0 {
-                entry.disk_bytes.clamp(GIB, 64 * GIB)
+                entry.disk_bytes.max(GIB)
             } else {
                 16 * GIB
             };
@@ -1430,7 +1432,7 @@ pub fn fallback_architecture_budget(
         }
         ArchitectureId::DeepSeekV41Flash => {
             let resident = if entry.disk_bytes > 0 {
-                entry.disk_bytes.clamp(4 * GIB, 80 * GIB)
+                entry.disk_bytes.max(4 * GIB)
             } else {
                 36 * GIB
             };
@@ -1735,4 +1737,59 @@ pub fn enumerate_lan_ips() -> Vec<String> {
     }
     ips.sort();
     ips
+}
+
+#[cfg(test)]
+mod pass_a_supervisor_tests {
+    use super::*;
+    use rumlx_core::ModelCapabilities;
+    use serde_json::json;
+
+    #[test]
+    fn test_fallback_architecture_budget_never_clamps_down_large_models() {
+        let hw = HardwareProfile {
+            chip_name: "Apple M5 Max".into(),
+            total_ram_bytes: 256 * GIB,
+            metal_wired_limit_bytes: 216 * GIB,
+            has_metal4_nax: true,
+        };
+        let huge_disk = 140 * GIB;
+        for arch in [
+            ArchitectureId::Qwen35,
+            ArchitectureId::Inkling2Loop,
+            ArchitectureId::InklingSmall,
+            ArchitectureId::Glm4MoeHyV3,
+            ArchitectureId::Gemma4,
+            ArchitectureId::DeepSeekV41Flash,
+        ] {
+            let entry = ModelEntry {
+                id: format!("large-{arch:?}"),
+                name: format!("large-{arch:?}"),
+                path: PathBuf::from("/tmp/nonexistent"),
+                kind: ModelKind::Llm,
+                arch: arch.clone(),
+                capabilities: ModelCapabilities {
+                    chat: true,
+                    ..Default::default()
+                },
+                disk_bytes: huge_disk,
+                default_params: json!({}),
+            };
+            let bud = fallback_architecture_budget(&entry, &json!({}), &hw).unwrap();
+            assert_eq!(
+                bud.resident_weights_bytes, huge_disk,
+                "fallback budget for {arch:?} must NOT clamp down 140 GiB weights to an arbitrary upper cap"
+            );
+
+            // Tiny disk bytes still respect the `.max(min)` safety floor.
+            let mut tiny_entry = entry;
+            tiny_entry.disk_bytes = 256 * MIB;
+            let tiny_bud = fallback_architecture_budget(&tiny_entry, &json!({}), &hw).unwrap();
+            assert!(
+                tiny_bud.resident_weights_bytes >= GIB,
+                "fallback budget floor violated for {arch:?}: {}",
+                tiny_bud.resident_weights_bytes
+            );
+        }
+    }
 }

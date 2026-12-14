@@ -800,3 +800,149 @@ fn test_discovery_v2_real_all_local_models_2level_gguf_and_drafter_filter() {
     assert_eq!(gguf_discovered.len(), 1);
     assert_eq!(gguf_discovered[0].arch, ArchitectureId::Qwen35);
 }
+
+#[test]
+fn test_pass_a_discovery_gguf_whitelist_deepseek_543b_and_honest_vision() {
+    use serde_json::json;
+    use std::fs;
+
+    let tmp = tempfile::tempdir().expect("pass_a discovery tempdir");
+
+    // 1. Real 40L x 5120 x 384E x 2304 (543.6B) quantized DeepSeek-V4.1-Flash MUST be admitted;
+    //    >560B and unquantized 543.6B BF16 MUST be rejected.
+    let ds_543b_q = tmp.path().join("DeepSeek-V4.1-Flash-543B-Q4");
+    fs::create_dir_all(&ds_543b_q).unwrap();
+    fs::write(
+        ds_543b_q.join("config.json"),
+        serde_json::to_string_pretty(&json!({
+            "model_type": "deepseek_v41",
+            "num_hidden_layers": 40,
+            "hidden_size": 5120,
+            "n_routed_experts": 384,
+            "moe_intermediate_size": 2304,
+            "quantization": {"bits": 4, "group_size": 64, "mode": "affine"}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let e_543b = inspect_model_dir(&ds_543b_q)
+        .unwrap()
+        .expect("real 543.6B quantized DeepSeek-V4.1 Flash must be recognized");
+    assert_eq!(e_543b.arch, ArchitectureId::DeepSeekV41Flash);
+    assert!(!e_543b.capabilities.vision_input);
+
+    let ds_543b_bf16 = tmp.path().join("DeepSeek-V4.1-Flash-543B-BF16");
+    fs::create_dir_all(&ds_543b_bf16).unwrap();
+    fs::write(
+        ds_543b_bf16.join("config.json"),
+        serde_json::to_string_pretty(&json!({
+            "model_type": "deepseek_v41",
+            "num_hidden_layers": 40,
+            "hidden_size": 5120,
+            "n_routed_experts": 384,
+            "moe_intermediate_size": 2304
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(matches!(
+        inspect_model_dir_with_reason(&ds_543b_bf16).unwrap(),
+        ModelInspection::Rejected(DiscoveryRejection::OversizedNonSingleMachine { .. })
+    ));
+
+    let ds_over_560b = tmp.path().join("DeepSeek-V4.1-Over560B");
+    fs::create_dir_all(&ds_over_560b).unwrap();
+    fs::write(
+        ds_over_560b.join("config.json"),
+        serde_json::to_string_pretty(&json!({
+            "model_type": "deepseek_v41",
+            "num_hidden_layers": 40,
+            "hidden_size": 5120,
+            "n_routed_experts": 400,
+            "moe_intermediate_size": 2400,
+            "quantization": {"bits": 4, "group_size": 64, "mode": "affine"}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(matches!(
+        inspect_model_dir_with_reason(&ds_over_560b).unwrap(),
+        ModelInspection::Rejected(DiscoveryRejection::OversizedNonSingleMachine { .. })
+    ));
+
+    // 2. Honest `vision_input`: Qwen4 & Inkling2 with `vision_config` => true;
+    //    Qwen3.5 / InklingSmall / Gemma4 with `vision_config` => false until wired!
+    for (dir_name, mt, expect_vis) in [
+        ("Qwen4-VL", "qwen4_moe", true),
+        ("Inkling2-VL", "inkling2_loop", true),
+        ("Qwen35-VL", "qwen3_5", false),
+        ("InklingSmall-VL", "inkling", false),
+        ("Gemma4-VL", "gemma4", false),
+    ] {
+        let d = tmp.path().join(dir_name);
+        fs::create_dir_all(&d).unwrap();
+        fs::write(
+            d.join("config.json"),
+            serde_json::to_string_pretty(&json!({
+                "model_type": mt,
+                "vision_config": {"hidden_size": 1024}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let entry = inspect_model_dir(&d).unwrap().expect(dir_name);
+        assert_eq!(
+            entry.capabilities.vision_input, expect_vis,
+            "vision_input mismatch for {dir_name} ({mt})"
+        );
+    }
+
+    // 3. GGUF carrier whitelist: ONLY Qwen4Moe, Inkling2Loop, Qwen35 accepted;
+    //    InklingSmall / Glm4MoeHyV3 / Gemma4 / valid-size DeepSeekV41Flash rejected!
+    let write_min_gguf = |filename: &str, arch: &str, block_count: u32| {
+        let path = tmp.path().join(filename);
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"GGUF");
+        buf.extend_from_slice(&3u32.to_le_bytes());
+        buf.extend_from_slice(&0u64.to_le_bytes());
+        buf.extend_from_slice(&2u64.to_le_bytes());
+        let k0 = "general.architecture";
+        buf.extend_from_slice(&(k0.len() as u64).to_le_bytes());
+        buf.extend_from_slice(k0.as_bytes());
+        buf.extend_from_slice(&8u32.to_le_bytes());
+        buf.extend_from_slice(&(arch.len() as u64).to_le_bytes());
+        buf.extend_from_slice(arch.as_bytes());
+        let k1 = format!("{arch}.block_count");
+        buf.extend_from_slice(&(k1.len() as u64).to_le_bytes());
+        buf.extend_from_slice(k1.as_bytes());
+        buf.extend_from_slice(&4u32.to_le_bytes());
+        buf.extend_from_slice(&block_count.to_le_bytes());
+        fs::write(&path, &buf).unwrap();
+        path
+    };
+
+    for (fname, arch, expected_arch) in [
+        ("ok-qwen4.gguf", "qwen4exp", ArchitectureId::Qwen4Moe),
+        ("ok-qwen35.gguf", "qwen35moe", ArchitectureId::Qwen35),
+        ("ok-inkling2.gguf", "inkling2_loop", ArchitectureId::Inkling2Loop),
+    ] {
+        let p = write_min_gguf(fname, arch, 24);
+        let entry = inspect_model_dir(&p).unwrap().expect(fname);
+        assert_eq!(entry.arch, expected_arch);
+    }
+
+    for (fname, arch) in [
+        ("rej-inkling-small.gguf", "inkling_small"),
+        ("rej-glm4moe.gguf", "glm4_moe"),
+        ("rej-hyv3.gguf", "hy_v3"),
+        ("rej-gemma4.gguf", "gemma4"),
+        ("rej-deepseek-v41.gguf", "deepseek_v41"),
+    ] {
+        let p = write_min_gguf(fname, arch, 32);
+        let insp = inspect_model_dir_with_reason(&p).unwrap();
+        assert!(
+            matches!(insp, ModelInspection::Rejected(DiscoveryRejection::Unrecognized { ref reason }) if reason.contains("GGUF")),
+            "unsupported GGUF `{fname}` ({arch}) must be rejected, got {insp:?}"
+        );
+    }
+}

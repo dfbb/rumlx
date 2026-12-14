@@ -73,6 +73,13 @@ pub trait ChatResponseParser: Send {
 
     /// Finalizes any remaining buffered state at end-of-stream.
     fn finish(&mut self) -> StreamingDelta;
+
+    /// Returns `true` when the response parser has reached a logical end-of-turn boundary
+    /// (e.g., a complete DeepSeek-V4.1 `</｜DSML｜ calls>` tool-call block) so the
+    /// scheduler terminates decoding immediately with `finish_reason = "stop"`.
+    fn is_stopped(&self) -> bool {
+        false
+    }
 }
 
 /// Plain pass-through response parser for models without Qwen4 `<think>` / `<tool_call>`
@@ -330,9 +337,35 @@ pub trait LlmModel: Send {
         &[]
     }
 
-    /// Returns `true` if a vision tower / multimodal encoder is loaded on this instance.
+    /// Returns `true` if a vision tower / multimodal encoder is loaded and fully wired for
+    /// raw image byte encoding + multimodal prefill on this instance.
     fn has_vision(&self) -> bool {
         self.info().has_vision
+    }
+
+    /// Encodes raw encoded image bytes (PNG/JPEG/WebP) into visual feature tokens `[N_vis, H]`
+    /// and returns `(visual_features, num_vision_tokens)` for generic multimodal models.
+    fn encode_vision_image(&self, _raw_bytes: &[u8]) -> Result<(MlxArray, usize), MlxError> {
+        Err(MlxError::Core(CoreError::UnsupportedCapability(format!(
+            "model `{}` does not implement generic vision image encoding",
+            self.info().model_id
+        ))))
+    }
+
+    /// Executes a multimodal prefill chunk where image placeholder tokens in `token_ids` are
+    /// replaced in order by visual features from `image_features`.
+    fn forward_multimodal_tokens_mode(
+        &self,
+        _token_ids: &[u32],
+        _image_features: &[MlxArray],
+        _cache: &mut dyn LlmCache,
+        _logits_mode: LogitsMode,
+        _trace: Option<&TraceRegistry>,
+    ) -> Result<LlmForwardOutput, MlxError> {
+        Err(MlxError::Core(CoreError::UnsupportedCapability(format!(
+            "model `{}` does not implement generic multimodal prefill forward",
+            self.info().model_id
+        ))))
     }
 
     /// Allocates a fresh per-request cache configured according to `params`.

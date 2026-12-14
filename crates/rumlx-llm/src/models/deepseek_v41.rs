@@ -244,7 +244,9 @@ impl DeepSeekV41Config {
             )))
         })?;
         let val: Value = serde_json::from_str(&raw)?;
-        Self::from_json_value(&val, disk_bytes)
+        // `validate_deepseek_v41_flash_path` above already deducted `.engram.embed.` bytes
+        // and verified the non-Engram disk ceiling; pass `0` to avoid double-counting raw disk bytes.
+        Self::from_json_value(&val, 0)
     }
 
     pub fn from_json_value(root: &Value, disk_bytes: u64) -> Result<Self, MlxError> {
@@ -518,7 +520,7 @@ impl DeepSeekV41Config {
         }
         if !self.has_quantization {
             let est_unquant_bytes = est_moe_params.saturating_mul(2);
-            if est_unquant_bytes > DEEPSEEK_V41_FLASH_MAX_DISK_BYTES as u128 {
+            if est_unquant_bytes > crate::config::DEEPSEEK_V41_FLASH_MAX_UNQUANTIZED_BYTES as u128 {
                 return Err(MlxError::Core(CoreError::UnsupportedCapability(format!(
                     "unquantized DeepSeek-V4.1 estimated BF16 footprint ({:.1} GiB) exceeds single-machine Flash ceiling",
                     est_unquant_bytes as f64 / (1024.0 * 1024.0 * 1024.0)

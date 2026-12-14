@@ -25,22 +25,24 @@ pub use cache::{
     PagedSsdCacheStore, PendingMtpCatchup, PleLayerSnap, PrefixCachePool, PrefixCacheStats,
     QsaIndexerSnap, Qwen4BoundarySnapshot, Qwen4SpeculativeWindow, StandardKvLlmCache,
     VisionCacheStats, VisionFeatureCache, array_all_finite, compute_paged_block_hashes,
+    model_cache_identity,
 };
 pub use config::{
     BASE_ACTIVATION_SCRATCH_BYTES, DEEPSEEK_V41_FLASH_MAX_DISK_BYTES,
     DEEPSEEK_V41_FLASH_MAX_HIDDEN_SIZE, DEEPSEEK_V41_FLASH_MAX_LAYERS,
-    DEEPSEEK_V41_FLASH_MAX_MOE_PARAMS, DEFAULT_UNBOUNDED_PREFIX_CACHE_BYTES,
-    DELTANET_STATE_PER_SLOT_BYTES, DFlash2Config, EosTokenId, HOST_OVERHEAD_BYTES,
-    INDEXER_BYTES_PER_TOKEN, KvQuantFormat, LayerType, LlmEffectiveParams, LlmFactory,
-    LlmModelGeometry, LlmWeightBreakdown, MtpConfig, PleMode, PreprocessorConfig, Qwen4MoeConfig,
-    Qwen4TextConfig, Qwen4VisionConfig, ResolvedPleMode, RopeParameters, RuntimeMemoryPlan,
-    activation_scratch_bytes_for_resident, deltanet_state_bytes_for_config,
+    DEEPSEEK_V41_FLASH_MAX_MOE_PARAMS, DEEPSEEK_V41_FLASH_MAX_UNQUANTIZED_BYTES,
+    DEFAULT_UNBOUNDED_PREFIX_CACHE_BYTES, DELTANET_STATE_PER_SLOT_BYTES, DFlash2Config, EosTokenId,
+    HOST_OVERHEAD_BYTES, INDEXER_BYTES_PER_TOKEN, KvQuantFormat, LayerType, LlmEffectiveParams,
+    LlmFactory, LlmModelGeometry, LlmWeightBreakdown, MtpConfig, PleMode, PreprocessorConfig,
+    Qwen4MoeConfig, Qwen4TextConfig, Qwen4VisionConfig, ResolvedPleMode, RopeParameters,
+    RuntimeMemoryPlan, activation_scratch_bytes_for_resident, deltanet_state_bytes_for_config,
     estimate_kv_and_runtime_workspace_bytes,
     estimate_kv_and_runtime_workspace_bytes_for_breakdown, indexer_bytes_per_token_for_config,
     kv_bytes_per_token, kv_bytes_per_token_for_config, kv_bytes_per_token_for_format,
     per_token_kv_indexer_bytes, per_token_kv_indexer_bytes_for_config, plan_runtime_memory_caps,
-    plan_runtime_memory_caps_for_config, should_quantize_kv_layer,
-    validate_deepseek_v41_flash_config_json, validate_deepseek_v41_flash_path,
+    plan_runtime_memory_caps_for_breakdown, plan_runtime_memory_caps_for_config,
+    should_quantize_kv_layer, validate_deepseek_v41_flash_config_json,
+    validate_deepseek_v41_flash_path,
 };
 pub use models::deepseek_v41::{
     DEEPSEEK_ENGRAM_SSD_CACHE_MAX_BYTES, DeepSeekEngramHasher, DeepSeekEngramLayer,
@@ -68,7 +70,8 @@ pub use models::glm4_moe::{
 pub use models::inkling2::{
     Inkling2Cache, Inkling2CheckpointAuditReport, Inkling2Config, Inkling2GgufKeyMap,
     Inkling2LoopConfig, Inkling2Model, Inkling2TextConfig, Inkling2VisionConfig,
-    Inkling2VisionTower, build_inkling2_graph_spec, validate_inkling2_checkpoint_layout,
+    Inkling2VisionTower, build_inkling2_graph_spec, preprocess_inkling2_image_bytes,
+    validate_inkling2_checkpoint_layout,
 };
 pub use models::inkling_small::{
     InklingSmallCache, InklingSmallConfig, InklingSmallModel, InklingSmallMtp,

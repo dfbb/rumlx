@@ -771,13 +771,15 @@ impl Default for GpuSamplingConfig {
     }
 }
 
-/// Result of [`gpu_sample_with_density`]: sampled token IDs (`UInt32`) and optional
-/// top-K normalized sampling log-densities (for MTP stochastic verification).
+/// Result of [`gpu_sample_with_density`]: sampled token IDs (`UInt32`), optional
+/// top-K normalized sampling log-densities (fused fast path), and optional full-vocab
+/// post-filter normalized sampling log-densities (fallback stochastic path).
 #[derive(Debug, Clone)]
 pub struct GpuSampleResult {
     pub tokens: MlxArray,
     pub topk_ids: Option<MlxArray>,
     pub topk_log_density: Option<MlxArray>,
+    pub full_log_density: Option<MlxArray>,
 }
 
 /// Full GPU-resident sampling pipeline:
@@ -839,6 +841,7 @@ pub fn gpu_sample_with_density(
             tokens: tok,
             topk_ids: None,
             topk_log_density: None,
+            full_log_density: None,
         });
     }
 
@@ -897,6 +900,7 @@ pub fn gpu_sample_with_density(
             tokens,
             topk_ids: Some(ids),
             topk_log_density: Some(raw_density.reshape(&density_shape)?),
+            full_log_density: None,
         });
     }
 
@@ -915,10 +919,13 @@ pub fn gpu_sample_with_density(
         logprobs = apply_top_k(&logprobs, config.top_k)?;
     }
     let scaled = logprobs.mul(&MlxArray::from_f32(1.0 / config.temperature))?;
+    let norm_lse = ops::logsumexp_axis(&scaled, -1, true)?;
+    let full_log_density = scaled.sub(&norm_lse)?;
     let sampled = ops::random_categorical(&scaled, -1, rng_key)?.astype(Dtype::UInt32)?;
     Ok(GpuSampleResult {
         tokens: sampled,
         topk_ids: None,
         topk_log_density: None,
+        full_log_density: Some(full_log_density),
     })
 }

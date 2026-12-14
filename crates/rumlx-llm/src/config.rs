@@ -38,10 +38,13 @@ pub const QWEN4_OQ6E_VISION_BYTES: u64 = 893_142_496; // 0.832 GiB
 pub const DEEPSEEK_V41_FLASH_MAX_LAYERS: u64 = 40;
 /// Maximum single-machine hidden dimension ceiling for `deepseek_v41` Flash checkpoints.
 pub const DEEPSEEK_V41_FLASH_MAX_HIDDEN_SIZE: u64 = 5120;
-/// Maximum single-machine on-disk weight ceiling for `deepseek_v41` Flash checkpoints (180 GiB).
-pub const DEEPSEEK_V41_FLASH_MAX_DISK_BYTES: u64 = 180 * GIB;
-/// Maximum estimated MoE parameter count for single-machine `deepseek_v41` Flash (~220B).
-pub const DEEPSEEK_V41_FLASH_MAX_MOE_PARAMS: u128 = 220_000_000_000;
+/// Maximum non-Engram quantized resident on-disk weight ceiling for `deepseek_v41` Flash (320 GiB).
+pub const DEEPSEEK_V41_FLASH_MAX_DISK_BYTES: u64 = 320 * GIB;
+/// Maximum estimated unquantized BF16 footprint ceiling for single-machine `deepseek_v41` Flash (180 GiB).
+pub const DEEPSEEK_V41_FLASH_MAX_UNQUANTIZED_BYTES: u64 = 180 * GIB;
+/// Maximum estimated MoE parameter count for single-machine `deepseek_v41` Flash (`560B`,
+/// admitting real 40L×5120×384E×2304 = 543.6B Flash while rejecting >560B flagship).
+pub const DEEPSEEK_V41_FLASH_MAX_MOE_PARAMS: u128 = 560_000_000_000;
 
 fn read_json_u64_any(primary: &Value, fallback: &Value, keys: &[&str]) -> Option<u64> {
     for &k in keys {
@@ -159,14 +162,15 @@ pub fn validate_deepseek_v41_flash_config_json(
             )));
         }
         // Reject unquantized giant checkpoints whose BF16/FP16 footprint alone exceeds
-        // the single-machine Flash ceiling (e.g. unquantized >90B BF16 > 180 GiB).
+        // the single-machine unquantized ceiling (e.g. unquantized >90B BF16 > 180 GiB,
+        // including unquantized 543.6B BF16 ~1.1 TiB).
         if !deepseek_v41_has_quantization(cfg, text) {
             let est_unquant_bytes = est_moe_params.saturating_mul(2);
-            if est_unquant_bytes > DEEPSEEK_V41_FLASH_MAX_DISK_BYTES as u128 {
+            if est_unquant_bytes > DEEPSEEK_V41_FLASH_MAX_UNQUANTIZED_BYTES as u128 {
                 return Err(CoreError::UnsupportedCapability(format!(
                     "unquantized DeepSeek-V4.1 estimated BF16 footprint ({:.1} GiB) exceeds single-machine quantized Flash ceiling ({} GiB)",
                     est_unquant_bytes as f64 / GIB as f64,
-                    DEEPSEEK_V41_FLASH_MAX_DISK_BYTES / GIB
+                    DEEPSEEK_V41_FLASH_MAX_UNQUANTIZED_BYTES / GIB
                 )));
             }
         }
@@ -174,7 +178,7 @@ pub fn validate_deepseek_v41_flash_config_json(
 
     if disk_bytes > DEEPSEEK_V41_FLASH_MAX_DISK_BYTES {
         return Err(CoreError::UnsupportedCapability(format!(
-            "DeepSeek-V4.1 on-disk footprint ({:.1} GiB) exceeds single-machine Flash ceiling ({} GiB)",
+            "DeepSeek-V4.1 non-Engram on-disk footprint ({:.1} GiB) exceeds single-machine Flash ceiling ({} GiB)",
             disk_bytes as f64 / GIB as f64,
             DEEPSEEK_V41_FLASH_MAX_DISK_BYTES / GIB
         )));
@@ -186,27 +190,106 @@ pub fn validate_deepseek_v41_flash_config_json(
 /// Validates a `DeepSeek-V4.1 Flash` model directory or GGUF path against the hard
 /// single-machine size gate before budget admission or weight loading.
 pub fn validate_deepseek_v41_flash_path(path: &Path, disk_bytes: u64) -> Result<(), CoreError> {
-    if disk_bytes > DEEPSEEK_V41_FLASH_MAX_DISK_BYTES {
-        return Err(CoreError::UnsupportedCapability(format!(
-            "DeepSeek-V4.1 on-disk footprint ({:.1} GiB) exceeds single-machine Flash ceiling ({} GiB)",
-            disk_bytes as f64 / GIB as f64,
-            DEEPSEEK_V41_FLASH_MAX_DISK_BYTES / GIB
-        )));
-    }
     let cfg_path = path.join("config.json");
     if cfg_path.is_file() {
         let raw = fs::read_to_string(&cfg_path).map_err(|e| {
             CoreError::InvalidConfig(format!("failed to read {}: {e}", cfg_path.display()))
         })?;
         let val: Value = serde_json::from_str(&raw)?;
-        let actual_disk = if disk_bytes > 0 {
+        let breakdown = inspect_safetensors_breakdown(path, false);
+        let engram_offload_bytes = breakdown.map(|b| b.ple_shards_bytes).unwrap_or(0);
+        let total_disk = if disk_bytes > 0 {
             disk_bytes
         } else {
-            inspect_safetensors_breakdown(path, false)
-                .map(|b| b.total_bytes())
-                .unwrap_or(0)
+            breakdown.map(|b| b.total_bytes()).unwrap_or(0)
         };
-        validate_deepseek_v41_flash_config_json(&val, actual_disk)?;
+        let non_engram_disk = total_disk.saturating_sub(engram_offload_bytes);
+        validate_deepseek_v41_flash_config_json(&val, non_engram_disk)?;
+        return Ok(());
+    }
+
+    if let Ok(index) = GgufMetadataIndex::open_dir_or_file(path) {
+        let arch = index.architecture().unwrap_or("deepseek_v41");
+        let block_count = index
+            .get_u64(&format!("{arch}.block_count"))
+            .or_else(|| index.get_u64("deepseek_v41.block_count"));
+        if let Some(layers) = block_count
+            && layers > DEEPSEEK_V41_FLASH_MAX_LAYERS
+        {
+            return Err(CoreError::UnsupportedCapability(format!(
+                "GGUF DeepSeek-V4.1 has block_count={layers} (> {DEEPSEEK_V41_FLASH_MAX_LAYERS}); non-Flash multi-node checkpoints are rejected"
+            )));
+        }
+        let emb_len = index
+            .get_u64(&format!("{arch}.embedding_length"))
+            .or_else(|| index.get_u64("deepseek_v41.embedding_length"));
+        if let Some(dim) = emb_len
+            && dim > DEEPSEEK_V41_FLASH_MAX_HIDDEN_SIZE
+        {
+            return Err(CoreError::UnsupportedCapability(format!(
+                "GGUF DeepSeek-V4.1 embedding_length={dim} (> {DEEPSEEK_V41_FLASH_MAX_HIDDEN_SIZE}) exceeds single-machine Flash limit"
+            )));
+        }
+        let has_quantized_tensor = index.tensors.iter().any(|t| t.ggml_type.is_quantized());
+        if !has_quantized_tensor {
+            return Err(CoreError::UnsupportedCapability(
+                "GGUF DeepSeek-V4.1 contains no quantized tensors; only single-machine quantized Flash checkpoints are supported".into(),
+            ));
+        }
+        if let (Some(layers), Some(dim), Some(experts), Some(moe_inter)) = (
+            block_count,
+            emb_len,
+            index
+                .get_u64(&format!("{arch}.expert_count"))
+                .or_else(|| index.get_u64("deepseek_v41.expert_count")),
+            index
+                .get_u64(&format!("{arch}.expert_feed_forward_length"))
+                .or_else(|| index.get_u64("deepseek_v41.expert_feed_forward_length")),
+        ) {
+            let est_moe_params = (layers as u128)
+                .saturating_mul(experts as u128)
+                .saturating_mul(3)
+                .saturating_mul(dim as u128)
+                .saturating_mul(moe_inter as u128);
+            if est_moe_params > DEEPSEEK_V41_FLASH_MAX_MOE_PARAMS {
+                return Err(CoreError::UnsupportedCapability(format!(
+                    "GGUF DeepSeek-V4.1 estimated MoE parameter count ({:.1}B) exceeds single-machine Flash ceiling ({}B)",
+                    est_moe_params as f64 / 1e9,
+                    DEEPSEEK_V41_FLASH_MAX_MOE_PARAMS / 1_000_000_000
+                )));
+            }
+        }
+        let ssd_offload_bytes: u64 = index
+            .tensors
+            .iter()
+            .filter(|t| {
+                classify_tensor(t) == GgufTensorClass::SsdStreamingRows
+                    || t.name.contains(".engram.embed.")
+            })
+            .map(|t| t.byte_len)
+            .sum();
+        let total_disk = if disk_bytes > 0 {
+            disk_bytes
+        } else {
+            index.total_disk_bytes()
+        };
+        let non_engram_disk = total_disk.saturating_sub(ssd_offload_bytes);
+        if non_engram_disk > DEEPSEEK_V41_FLASH_MAX_DISK_BYTES {
+            return Err(CoreError::UnsupportedCapability(format!(
+                "GGUF DeepSeek-V4.1 non-Engram footprint ({:.1} GiB) exceeds single-machine Flash ceiling ({} GiB)",
+                non_engram_disk as f64 / GIB as f64,
+                DEEPSEEK_V41_FLASH_MAX_DISK_BYTES / GIB
+            )));
+        }
+        return Ok(());
+    }
+
+    if disk_bytes > DEEPSEEK_V41_FLASH_MAX_DISK_BYTES {
+        return Err(CoreError::UnsupportedCapability(format!(
+            "DeepSeek-V4.1 on-disk footprint ({:.1} GiB) exceeds single-machine Flash ceiling ({} GiB)",
+            disk_bytes as f64 / GIB as f64,
+            DEEPSEEK_V41_FLASH_MAX_DISK_BYTES / GIB
+        )));
     }
     Ok(())
 }
@@ -232,6 +315,11 @@ pub struct LlmModelGeometry {
     pub num_experts: u32,
     pub num_experts_per_tok: u32,
     pub moe_weight_bytes: u64,
+    /// `true` ONLY for architectures that actually implement quantized KV cache storage
+    /// (`Qwen4Moe`). Non-Qwen4 architectures using BF16/FP16 `KvCache` set this to `false`
+    /// so admission & runtime memory caps always bill exact 2 B/elem full-precision KV.
+    #[serde(default)]
+    pub supports_kv_quant: bool,
 }
 
 impl LlmModelGeometry {
@@ -253,6 +341,7 @@ impl LlmModelGeometry {
             num_experts: 256,
             num_experts_per_tok: 8,
             moe_weight_bytes: 25_000_000_000,
+            supports_kv_quant: true,
         }
     }
 
@@ -283,6 +372,7 @@ impl LlmModelGeometry {
             num_experts: cfg.num_experts.max(0) as u32,
             num_experts_per_tok: cfg.num_experts_per_tok.max(0) as u32,
             moe_weight_bytes,
+            supports_kv_quant: true,
         }
     }
 
@@ -305,7 +395,8 @@ impl LlmModelGeometry {
             one_kv_tensor_bytes_per_token(n_kv, hd, k_bits)
                 .saturating_add(one_kv_tensor_bytes_per_token(n_kv, hd, v_bits))
         };
-        let quant_active = is_nvfp4 || k_bits.is_some() || v_bits.is_some();
+        let quant_active =
+            self.supports_kv_quant && (is_nvfp4 || k_bits.is_some() || v_bits.is_some());
         let mut kv_total = 0u64;
         for i in 0..num_full {
             if quant_active && should_quantize_kv_layer(i, num_full) {
@@ -324,7 +415,11 @@ impl LlmModelGeometry {
             kv_total = kv_total.saturating_add(mtp_layers.saturating_mul(per_mtp));
         }
         let ratio = self.indexer_compress_ratio.max(1) as u64;
-        let idx_per_layer = ((self.indexer_head_dim.max(1) as u64) * 2).div_ceil(ratio);
+        let idx_per_layer = if self.indexer_head_dim == 0 {
+            0
+        } else {
+            ((self.indexer_head_dim as u64) * 2).div_ceil(ratio)
+        };
         let idx_total = (num_full as u64)
             .saturating_add(mtp_layers)
             .saturating_mul(idx_per_layer);
@@ -359,6 +454,13 @@ pub struct LlmWeightBreakdown {
     /// even on 128 GB Apple Silicon hosts.
     #[serde(default)]
     pub is_gguf_ssd_ple: bool,
+    /// `true` for architectures with mandatory Engram tables (DeepSeek-V4.1) that cannot be
+    /// disabled under `ple_mode/engram_mode=off` (and thus must be billed `InRam` rather than 0 B).
+    #[serde(default)]
+    pub has_required_engram: bool,
+    /// Number of distinct Engram layers carrying `.engram.embed.` tables (for SSD cache billing).
+    #[serde(default)]
+    pub engram_layer_count: u32,
     /// Optional real model architecture geometry for exact KV/DeltaNet/Indexer accounting.
     #[serde(default)]
     pub geometry: Option<LlmModelGeometry>,
@@ -374,6 +476,8 @@ impl LlmWeightBreakdown {
             mtp_bytes: QWEN4_OQ6E_MTP_BYTES,
             vision_bytes: QWEN4_OQ6E_VISION_BYTES,
             is_gguf_ssd_ple: false,
+            has_required_engram: false,
+            engram_layer_count: 0,
             geometry: Some(LlmModelGeometry::qwen4_35b_default()),
         }
     }
@@ -416,7 +520,7 @@ impl LlmWeightBreakdown {
         {
             return b;
         }
-        if let Some(b) = inspect_gguf_breakdown(model_dir)
+        if let Some(b) = inspect_gguf_breakdown(model_dir, true)
             && b.total_bytes() > 0
         {
             return b;
@@ -435,12 +539,20 @@ impl LlmWeightBreakdown {
         if let Some(mut b) = inspect_safetensors_breakdown(&entry.path, false)
             && b.total_bytes() > 0
         {
+            if entry.arch == ArchitectureId::DeepSeekV41Flash
+                && (b.ple_shards_bytes > 0 || b.ple_small_bytes > 0)
+            {
+                b.has_required_engram = true;
+                if b.engram_layer_count == 0 && b.ple_shards_bytes > 0 {
+                    b.engram_layer_count = 1;
+                }
+            }
             if b.geometry.is_none() {
                 b.geometry = inspect_generic_config_geometry(&entry.path, &entry.arch, b.mtp_bytes > 0);
             }
             return b;
         }
-        if let Some(b) = inspect_gguf_breakdown(&entry.path)
+        if let Some(b) = inspect_gguf_breakdown(&entry.path, false)
             && b.total_bytes() > 0
         {
             return b;
@@ -459,6 +571,8 @@ impl LlmWeightBreakdown {
                 _ => QWEN4_OQ6E_BACKBONE_BYTES,
             }
         };
+        let geom = inspect_generic_config_geometry(&entry.path, &entry.arch, false)
+            .unwrap_or_else(|| default_geometry_for_arch(&entry.arch, fallback_backbone));
         Self {
             backbone_bytes: fallback_backbone,
             ple_shards_bytes: 0,
@@ -466,7 +580,9 @@ impl LlmWeightBreakdown {
             mtp_bytes: 0,
             vision_bytes: 0,
             is_gguf_ssd_ple: false,
-            geometry: Some(default_geometry_for_arch(&entry.arch, fallback_backbone)),
+            has_required_engram: false,
+            engram_layer_count: 0,
+            geometry: Some(geom),
         }
     }
 }
@@ -490,6 +606,7 @@ fn default_geometry_for_arch(arch: &ArchitectureId, moe_weight_bytes: u64) -> Ll
             num_experts: 256,
             num_experts_per_tok: 8,
             moe_weight_bytes,
+            supports_kv_quant: false,
         },
         ArchitectureId::Inkling2Loop => LlmModelGeometry {
             num_hidden_layers: 48,
@@ -508,6 +625,7 @@ fn default_geometry_for_arch(arch: &ArchitectureId, moe_weight_bytes: u64) -> Ll
             num_experts: 128,
             num_experts_per_tok: 8,
             moe_weight_bytes,
+            supports_kv_quant: false,
         },
         ArchitectureId::InklingSmall => LlmModelGeometry {
             num_hidden_layers: 24,
@@ -526,6 +644,7 @@ fn default_geometry_for_arch(arch: &ArchitectureId, moe_weight_bytes: u64) -> Ll
             num_experts: 0,
             num_experts_per_tok: 0,
             moe_weight_bytes: 0,
+            supports_kv_quant: false,
         },
         ArchitectureId::Glm4MoeHyV3 => LlmModelGeometry {
             num_hidden_layers: 48,
@@ -544,6 +663,7 @@ fn default_geometry_for_arch(arch: &ArchitectureId, moe_weight_bytes: u64) -> Ll
             num_experts: 128,
             num_experts_per_tok: 8,
             moe_weight_bytes,
+            supports_kv_quant: false,
         },
         ArchitectureId::Gemma4 => LlmModelGeometry {
             num_hidden_layers: 30,
@@ -562,6 +682,7 @@ fn default_geometry_for_arch(arch: &ArchitectureId, moe_weight_bytes: u64) -> Ll
             num_experts: 128,
             num_experts_per_tok: 8,
             moe_weight_bytes,
+            supports_kv_quant: false,
         },
         ArchitectureId::DeepSeekV41Flash => LlmModelGeometry {
             num_hidden_layers: 32,
@@ -580,6 +701,7 @@ fn default_geometry_for_arch(arch: &ArchitectureId, moe_weight_bytes: u64) -> Ll
             num_experts: 128,
             num_experts_per_tok: 8,
             moe_weight_bytes,
+            supports_kv_quant: false,
         },
         _ => LlmModelGeometry::qwen4_35b_default(),
     }
@@ -597,41 +719,240 @@ fn inspect_generic_config_geometry(
         .filter(|v| v.is_object())
         .unwrap_or(&val);
     let mut base = default_geometry_for_arch(arch, 0);
-    if let Some(n) = text
-        .get("num_hidden_layers")
-        .or_else(|| text.get("n_layers"))
-        .and_then(Value::as_u64)
-    {
-        base.num_hidden_layers = n.max(1) as u32;
-        if matches!(arch, ArchitectureId::Glm4MoeHyV3 | ArchitectureId::InklingSmall) {
-            base.num_full_attention_layers = base.num_hidden_layers;
+    base.supports_kv_quant = false;
+
+    let read_u64 = |keys: &[&str]| -> Option<u64> {
+        for &k in keys {
+            if let Some(v) = text.get(k).or_else(|| val.get(k)).and_then(Value::as_u64) {
+                return Some(v);
+            }
         }
+        None
+    };
+
+    if let Some(n) = read_u64(&["num_hidden_layers", "n_layers"]) {
+        base.num_hidden_layers = n.max(1) as u32;
     }
-    if let Some(n) = text.get("num_key_value_heads").and_then(Value::as_u64) {
+    if let Some(n) = read_u64(&["num_key_value_heads", "n_kv_heads"]) {
         base.num_key_value_heads = n.max(1) as u32;
     }
-    if let Some(d) = text.get("head_dim").and_then(Value::as_u64) {
+    if let Some(d) = read_u64(&["head_dim"]) {
         base.head_dim = d.max(1) as u32;
-    }
-    if let Some(e) = text
-        .get("n_routed_experts")
-        .or_else(|| text.get("num_experts"))
-        .and_then(Value::as_u64)
+    } else if let (Some(h), Some(nh)) = (
+        read_u64(&["hidden_size", "dim"]),
+        read_u64(&["num_attention_heads", "n_heads"]),
+    ) && nh > 0
     {
+        base.head_dim = (h / nh).max(1) as u32;
+    }
+
+    // Derive exact per-architecture full-attention vs linear-attention layer distribution.
+    match arch {
+        ArchitectureId::Glm4MoeHyV3 => {
+            base.num_full_attention_layers = base.num_hidden_layers;
+            base.num_linear_attention_layers = 0;
+            base.indexer_head_dim = 0;
+        }
+        ArchitectureId::Qwen35 => {
+            if let Some(arr) = text
+                .get("layer_types")
+                .or_else(|| val.get("layer_types"))
+                .and_then(Value::as_array)
+                && !arr.is_empty()
+            {
+                let mut full = 0u32;
+                let mut linear = 0u32;
+                for item in arr {
+                    if item.as_str() == Some("linear_attention") {
+                        linear += 1;
+                    } else {
+                        full += 1;
+                    }
+                }
+                base.num_hidden_layers = (full + linear).max(1);
+                base.num_full_attention_layers = full;
+                base.num_linear_attention_layers = linear;
+            } else {
+                let interval = read_u64(&["full_attention_interval"]).unwrap_or(4).max(1) as u32;
+                let full = (base.num_hidden_layers / interval).max(1);
+                base.num_full_attention_layers = full;
+                base.num_linear_attention_layers = base.num_hidden_layers.saturating_sub(full);
+            }
+            if let Some(v) = read_u64(&["linear_num_key_heads"]) {
+                base.linear_num_key_heads = v.max(1) as u32;
+            }
+            if let Some(v) = read_u64(&["linear_num_value_heads"]) {
+                base.linear_num_value_heads = v.max(1) as u32;
+            }
+            if let Some(v) = read_u64(&["linear_key_head_dim"]) {
+                base.linear_key_head_dim = v.max(1) as u32;
+            }
+            if let Some(v) = read_u64(&["linear_value_head_dim"]) {
+                base.linear_value_head_dim = v.max(1) as u32;
+            }
+            if let Some(v) = read_u64(&["linear_conv_kernel_dim"]) {
+                base.linear_conv_kernel_dim = v.max(1) as u32;
+            }
+            base.indexer_head_dim = 0;
+        }
+        ArchitectureId::Inkling2Loop => {
+            let n = base.num_hidden_layers as usize;
+            let schedule_layers: Vec<usize> = if let Some(lp) = text
+                .get("loop_config")
+                .or_else(|| val.get("loop_config"))
+                .and_then(Value::as_object)
+            {
+                let cs = lp.get("core_start").and_then(Value::as_u64).unwrap_or(0) as usize;
+                let ce = lp.get("core_end").and_then(Value::as_u64).unwrap_or(0) as usize;
+                let np = lp.get("num_passes").and_then(Value::as_u64).unwrap_or(1) as usize;
+                if cs > 0 && cs < ce && ce <= n && np > 0 {
+                    let mut s = Vec::with_capacity(cs + np * (ce - cs) + (n - ce));
+                    for i in 0..cs {
+                        s.push(i);
+                    }
+                    for _ in 0..np {
+                        for i in cs..ce {
+                            s.push(i);
+                        }
+                    }
+                    for i in ce..n {
+                        s.push(i);
+                    }
+                    s
+                } else {
+                    (0..n).collect()
+                }
+            } else {
+                (0..n).collect()
+            };
+            let local_ids: Option<HashSet<usize>> = text
+                .get("local_layer_ids")
+                .and_then(Value::as_array)
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|v| v.as_u64().map(|x| x as usize))
+                        .collect()
+                });
+            let layer_types: Option<Vec<&str>> = text
+                .get("layer_types")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(Value::as_str).collect());
+            let block = read_u64(&["n_layers_per_attn_res_block"])
+                .unwrap_or(6)
+                .max(1) as usize;
+            let mut full = 0u32;
+            for &li in &schedule_layers {
+                let is_sliding = if let Some(ref lt) = layer_types
+                    && let Some(&t) = lt.get(li)
+                {
+                    t == "hybrid_sliding" || t == "sliding_attention"
+                } else if let Some(ref locals) = local_ids {
+                    locals.contains(&li)
+                } else {
+                    !(li + 1).is_multiple_of(block)
+                };
+                if !is_sliding {
+                    full += 1;
+                }
+            }
+            base.num_hidden_layers = schedule_layers.len().max(1) as u32;
+            base.num_full_attention_layers = full.max(1);
+            base.num_linear_attention_layers = 0;
+            base.indexer_head_dim = 0;
+        }
+        ArchitectureId::InklingSmall => {
+            let n = base.num_hidden_layers as usize;
+            let local_ids: Option<HashSet<usize>> = text
+                .get("local_layer_ids")
+                .and_then(Value::as_array)
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|v| v.as_u64().map(|x| x as usize))
+                        .collect()
+                });
+            let layer_types: Option<Vec<&str>> = text
+                .get("layer_types")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(Value::as_str).collect());
+            let full = if let Some(ref lt) = layer_types
+                && lt.len() == n
+            {
+                lt.iter()
+                    .filter(|&&t| t != "hybrid_sliding" && t != "sliding_attention")
+                    .count() as u32
+            } else if let Some(ref locals) = local_ids {
+                (0..n).filter(|i| !locals.contains(i)).count() as u32
+            } else {
+                base.num_hidden_layers
+            };
+            base.num_full_attention_layers = full.max(1);
+            base.num_linear_attention_layers = 0;
+            base.indexer_head_dim = 0;
+        }
+        ArchitectureId::Gemma4 => {
+            let n = base.num_hidden_layers as usize;
+            let num_shared = read_u64(&["num_kv_shared_layers"]).unwrap_or(0) as usize;
+            let active_kv_layers = n.saturating_sub(num_shared);
+            let pattern = read_u64(&["sliding_window_pattern"]).unwrap_or(5).max(1) as usize;
+            let full = if let Some(arr) = text.get("layer_types").and_then(Value::as_array)
+                && !arr.is_empty()
+            {
+                arr.iter()
+                    .take(active_kv_layers)
+                    .filter(|v| v.as_str() == Some("full_attention"))
+                    .count() as u32
+            } else {
+                (0..active_kv_layers)
+                    .filter(|&i| (i + 1).is_multiple_of(pattern))
+                    .count() as u32
+            };
+            base.num_full_attention_layers = full.max(1);
+            base.num_linear_attention_layers = 0;
+            if let Some(gd) = read_u64(&["global_head_dim"]) {
+                base.head_dim = gd.max(1) as u32;
+            }
+            if let Some(gn) = read_u64(&["num_global_key_value_heads"]) {
+                base.num_key_value_heads = gn.max(1) as u32;
+            }
+            base.indexer_head_dim = 0;
+        }
+        ArchitectureId::DeepSeekV41Flash => {
+            let kv_sources = text
+                .get("kv_source_layer_ids")
+                .or_else(|| text.get("kv_source_layers"))
+                .or_else(|| val.get("kv_source_layer_ids"))
+                .or_else(|| val.get("kv_source_layers"))
+                .and_then(Value::as_array)
+                .map(|a| a.len() as u32)
+                .filter(|&c| c > 0);
+            base.num_full_attention_layers = kv_sources.unwrap_or(base.num_hidden_layers);
+            base.num_linear_attention_layers = 0;
+            if let Some(idx_d) = read_u64(&["index_head_dim"]) {
+                base.indexer_head_dim = idx_d as u32;
+            }
+            if let Some(ratios) = text
+                .get("compress_ratios")
+                .or_else(|| val.get("compress_ratios"))
+                .and_then(Value::as_array)
+                && let Some(r) = ratios.iter().filter_map(Value::as_u64).find(|&r| r > 0)
+            {
+                base.indexer_compress_ratio = r as u32;
+            }
+        }
+        _ => {}
+    }
+
+    if let Some(e) = read_u64(&["n_routed_experts", "num_experts"]) {
         base.num_experts = e as u32;
     }
-    if let Some(k) = text
-        .get("num_experts_per_tok")
-        .or_else(|| text.get("n_activated_experts"))
-        .and_then(Value::as_u64)
-    {
+    if let Some(k) = read_u64(&["num_experts_per_tok", "n_activated_experts"]) {
         base.num_experts_per_tok = k as u32;
     }
     base.has_mtp = has_mtp;
     Some(base)
 }
 
-fn inspect_gguf_breakdown(model_path: &Path) -> Option<LlmWeightBreakdown> {
+fn inspect_gguf_breakdown(model_path: &Path, supports_kv_quant: bool) -> Option<LlmWeightBreakdown> {
     let index = GgufMetadataIndex::open_dir_or_file(model_path).ok()?;
     let mut out = LlmWeightBreakdown {
         backbone_bytes: 0,
@@ -640,6 +961,8 @@ fn inspect_gguf_breakdown(model_path: &Path) -> Option<LlmWeightBreakdown> {
         mtp_bytes: 0,
         vision_bytes: 0,
         is_gguf_ssd_ple: false,
+        has_required_engram: false,
+        engram_layer_count: 0,
         geometry: None,
     };
     let mut moe_weight_bytes = 0u64;
@@ -663,11 +986,16 @@ fn inspect_gguf_breakdown(model_path: &Path) -> Option<LlmWeightBreakdown> {
         out.vision_bytes = mm.tensors.iter().map(|t| t.byte_len).sum();
     }
     if let Ok(cfg) = Qwen4MoeConfig::from_gguf_index(&index) {
-        out.geometry = Some(LlmModelGeometry::from_text_config(
+        let mut geom = LlmModelGeometry::from_text_config(
             &cfg.text_config,
             out.mtp_bytes > 0,
             moe_weight_bytes,
-        ));
+        );
+        geom.supports_kv_quant = supports_kv_quant;
+        if !supports_kv_quant {
+            geom.indexer_head_dim = 0;
+        }
+        out.geometry = Some(geom);
     }
     Some(out)
 }
@@ -730,9 +1058,12 @@ fn inspect_safetensors_breakdown(
         mtp_bytes: 0,
         vision_bytes: 0,
         is_gguf_ssd_ple: false,
+        has_required_engram: false,
+        engram_layer_count: 0,
         geometry: None,
     };
     let mut moe_weight_bytes = 0u64;
+    let mut engram_layer_prefixes: HashSet<String> = HashSet::new();
 
     for shard_path in shard_paths {
         let is_mtp_shard = shard_path
@@ -768,7 +1099,11 @@ fn inspect_safetensors_breakdown(
                     out.ple_small_bytes = out.ple_small_bytes.saturating_add(nb);
                 }
             } else if key.contains(".engram.") {
-                if key.contains(".engram.embed.") {
+                out.has_required_engram = true;
+                if let Some((layer_pfx, _)) = key.split_once(".engram.embed.") {
+                    out.ple_shards_bytes = out.ple_shards_bytes.saturating_add(nb);
+                    engram_layer_prefixes.insert(layer_pfx.to_string());
+                } else if key.contains(".engram.embed.") {
                     out.ple_shards_bytes = out.ple_shards_bytes.saturating_add(nb);
                 } else {
                     out.ple_small_bytes = out.ple_small_bytes.saturating_add(nb);
@@ -781,6 +1116,8 @@ fn inspect_safetensors_breakdown(
             }
         }
     }
+
+    out.engram_layer_count = engram_layer_prefixes.len() as u32;
 
     if parse_qwen4_geometry
         && let Ok(cfg) = Qwen4MoeConfig::from_model_dir(model_dir)
@@ -997,7 +1334,11 @@ impl LlmEffectiveParams {
             }
         };
 
-        if let Some(v) = obj.get("ple_mode").and_then(Value::as_str) {
+        if let Some(v) = obj
+            .get("ple_mode")
+            .or_else(|| obj.get("engram_mode"))
+            .and_then(Value::as_str)
+        {
             cfg.ple_mode = PleMode::parse(v)?;
         }
         if let Some(v) = obj.get("language_only").and_then(Value::as_bool) {
@@ -1192,8 +1533,14 @@ impl LlmFactory {
         let in_ram_total = in_ram_resident.saturating_add(in_ram_kv);
 
         // SSD PLE keeps only small projections + bounded 237 MiB `SsdPleRowCache` resident.
+        // For DeepSeek-V4.1 mandatory Engram layers, bill the cumulative per-layer SSD cache cap.
         let ssd_row_cache_bytes = if ple_shards > 0 {
-            PLE_ROW_CACHE_MAX_BYTES as u64
+            if breakdown.has_required_engram {
+                let layers = breakdown.engram_layer_count.max(1) as u64;
+                layers.saturating_mul(PLE_ROW_CACHE_MAX_BYTES as u64)
+            } else {
+                PLE_ROW_CACHE_MAX_BYTES as u64
+            }
         } else {
             0
         };
@@ -1204,7 +1551,11 @@ impl LlmFactory {
             estimate_kv_and_runtime_workspace_bytes_for_breakdown(eff, breakdown, ssd_resident);
         let ssd_total = ssd_resident.saturating_add(ssd_kv);
 
-        let off_resident = base_non_ple;
+        let off_resident = if breakdown.has_required_engram {
+            in_ram_resident
+        } else {
+            base_non_ple
+        };
         let off_kv =
             estimate_kv_and_runtime_workspace_bytes_for_breakdown(eff, breakdown, off_resident);
         let off_total = off_resident.saturating_add(off_kv);
@@ -1212,7 +1563,7 @@ impl LlmFactory {
         let (resolved_mode, resident_weights_bytes, kv_reserve) = match eff.ple_mode {
             PleMode::Auto => {
                 if ple_shards == 0 {
-                    // Model has no PLE shards; check base weights against 90% wired cap.
+                    // Model has no PLE/Engram shards; check base (plus required small Engram) against 90% wired cap.
                     if off_total > wired_90_pct {
                         return Err(CoreError::Admission(
                             AdmissionError::MetalWiredLimitExceeded {
@@ -1221,7 +1572,12 @@ impl LlmFactory {
                             },
                         ));
                     }
-                    (ResolvedPleMode::Off, off_resident, off_kv)
+                    let mode = if breakdown.has_required_engram && ple_small > 0 {
+                        ResolvedPleMode::InRam
+                    } else {
+                        ResolvedPleMode::Off
+                    };
+                    (mode, off_resident, off_kv)
                 } else if breakdown.is_gguf_ssd_ple {
                     // GGUF `SsdStreamingRows` PLE (e.g. 26.822 GiB Flash-Next) ALWAYS defaults to
                     // `ResolvedPleMode::Ssd` (+237 MiB `SsdPleRowCache`), even on 128 GB M5 Max!
@@ -1270,15 +1626,28 @@ impl LlmFactory {
                 (ResolvedPleMode::Ssd, ssd_resident, ssd_kv)
             }
             PleMode::Off => {
-                if off_total > wired_90_pct {
-                    return Err(CoreError::Admission(
-                        AdmissionError::MetalWiredLimitExceeded {
-                            required_bytes: off_total,
-                            limit_bytes: wired_90_pct,
-                        },
-                    ));
+                if breakdown.has_required_engram && (ple_shards > 0 || ple_small > 0) {
+                    // DeepSeek-V4.1 Engram tables cannot be disabled; bill InRam honestly!
+                    if in_ram_total > wired_90_pct {
+                        return Err(CoreError::Admission(
+                            AdmissionError::MetalWiredLimitExceeded {
+                                required_bytes: in_ram_total,
+                                limit_bytes: wired_90_pct,
+                            },
+                        ));
+                    }
+                    (ResolvedPleMode::InRam, in_ram_resident, in_ram_kv)
+                } else {
+                    if off_total > wired_90_pct {
+                        return Err(CoreError::Admission(
+                            AdmissionError::MetalWiredLimitExceeded {
+                                required_bytes: off_total,
+                                limit_bytes: wired_90_pct,
+                            },
+                        ));
+                    }
+                    (ResolvedPleMode::Off, off_resident, off_kv)
                 }
-                (ResolvedPleMode::Off, off_resident, off_kv)
             }
         };
 
@@ -1564,6 +1933,43 @@ pub fn plan_runtime_memory_caps_for_config(
         eff.mtp_enabled,
     ));
     let dn_slot = deltanet_state_bytes_for_config(text_cfg);
+    plan_runtime_memory_caps_inner(
+        eff,
+        resident_weights_bytes,
+        memory_cap_bytes,
+        per_tok,
+        dn_slot,
+        hw,
+    )
+}
+
+/// Dynamically enforces `memory_cap_bytes` using exact per-token KV/Indexer and DeltaNet
+/// byte counts derived from `breakdown.geometry` (automatically enforcing full 2 B/elem BF16
+/// KV billing on non-Qwen4 architectures where `supports_kv_quant == false`).
+pub fn plan_runtime_memory_caps_for_breakdown(
+    eff: &mut LlmEffectiveParams,
+    breakdown: &LlmWeightBreakdown,
+    resident_weights_bytes: u64,
+    memory_cap_bytes: u64,
+    hw: Option<&HardwareProfile>,
+) -> RuntimeMemoryPlan {
+    let is_nvfp4 = eff.kv_nvfp4 || eff.kv_format.is_some_and(KvQuantFormat::is_nvfp4);
+    let (per_tok, dn_slot) = if let Some(geom) = breakdown.geometry {
+        (
+            geom.per_token_kv_indexer_bytes(
+                is_nvfp4,
+                eff.effective_kv_k_bits(),
+                eff.effective_kv_v_bits(),
+                eff.mtp_enabled,
+            ),
+            geom.deltanet_state_per_slot_bytes(),
+        )
+    } else {
+        (
+            per_token_kv_indexer_bytes(eff.effective_kv_k_bits()),
+            DELTANET_STATE_PER_SLOT_BYTES,
+        )
+    };
     plan_runtime_memory_caps_inner(
         eff,
         resident_weights_bytes,

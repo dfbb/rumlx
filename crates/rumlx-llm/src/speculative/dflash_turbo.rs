@@ -15,7 +15,8 @@
 
 use rumlx_mlx::{
     Dtype, GpuSamplingConfig, MaybeQuantizedEmbedding, MaybeQuantizedLinear, MlxArray, MlxError,
-    QmmDispatchMode, QuantMode, QuantizedLinear, async_eval, ops, with_qmm_dispatch_mode,
+    QmmDispatchMode, QuantMode, QuantizedLinear, async_eval, gpu_sample_with_density, ops,
+    with_qmm_dispatch_mode,
 };
 
 use crate::qwen4::dflash::DFlash2DraftModel;
@@ -491,6 +492,9 @@ pub struct DFlashTurboDraft {
     pub candidate_ids: Vec<Option<MlxArray>>,
     /// Per-position normalized log-probabilities `[1, C]` (`Float32`) when stochastic.
     pub candidate_log_densities: Vec<Option<MlxArray>>,
+    /// Per-position normalized full-vocab log-probabilities `[1, V]` (`Float32`) when
+    /// stochastic fallback runs without a compact top-K path (`top_k == 0` or `top_k > 64`).
+    pub full_log_densities: Vec<Option<MlxArray>>,
     /// Per-position selector confidence `[1, draft_k]` (`Float32`) when fused selector ran.
     pub confidences: Option<MlxArray>,
     pub draft_k: usize,
@@ -508,6 +512,7 @@ impl DFlashTurboDraft {
         self.draft_tok_arrs.truncate(k);
         self.candidate_ids.truncate(k);
         self.candidate_log_densities.truncate(k);
+        self.full_log_densities.truncate(k);
         if let Some(ref conf) = self.confidences {
             self.confidences = Some(conf.slice_axis(1, 0, k as i32)?);
         }
@@ -691,27 +696,69 @@ impl DFlashTurboSession {
                 draft_tok_arrs,
                 candidate_ids,
                 candidate_log_densities,
+                full_log_densities: vec![None; draft_k],
                 confidences: Some(conf_2d),
                 draft_k,
             }
-        } else {
-            // Greedy/stochastic fallback without CandidateSelector
+        } else if sampling_cfg.temperature <= 0.0 {
+            // Greedy fallback without CandidateSelector
             let greedy_ids = ops::argmax_axis(&draft_logits, -1, false)?
                 .reshape(&[draft_k as i32])?
                 .astype(Dtype::Int32)?;
             let mut draft_tok_arrs = Vec::with_capacity(draft_k);
             let mut candidate_ids = Vec::with_capacity(draft_k);
             let mut candidate_log_densities = Vec::with_capacity(draft_k);
+            let mut full_log_densities = Vec::with_capacity(draft_k);
             for p in 0..draft_k as i32 {
                 draft_tok_arrs.push(greedy_ids.slice_axis(0, p, p + 1)?.astype(Dtype::UInt32)?);
                 candidate_ids.push(None);
                 candidate_log_densities.push(None);
+                full_log_densities.push(None);
             }
             DFlashTurboDraft {
                 tokens_cat: greedy_ids,
                 draft_tok_arrs,
                 candidate_ids,
                 candidate_log_densities,
+                full_log_densities,
+                confidences: None,
+                draft_k,
+            }
+        } else {
+            // Stochastic fallback without CandidateSelector: sample with exact post-filter density
+            let vocab = draft_logits.dim(2);
+            let logits_2d = draft_logits.reshape(&[draft_k as i32, vocab])?;
+            let sample = gpu_sample_with_density(&logits_2d, None, sampling_cfg, None)?;
+            let tokens_cat = sample
+                .tokens
+                .reshape(&[draft_k as i32])?
+                .astype(Dtype::Int32)?;
+            let mut draft_tok_arrs = Vec::with_capacity(draft_k);
+            let mut candidate_ids = Vec::with_capacity(draft_k);
+            let mut candidate_log_densities = Vec::with_capacity(draft_k);
+            let mut full_log_densities = Vec::with_capacity(draft_k);
+            for p in 0..draft_k as i32 {
+                draft_tok_arrs.push(tokens_cat.slice_axis(0, p, p + 1)?.astype(Dtype::UInt32)?);
+                if let (Some(ids), Some(ld)) = (&sample.topk_ids, &sample.topk_log_density) {
+                    candidate_ids.push(Some(ids.slice_axis(0, p, p + 1)?));
+                    candidate_log_densities.push(Some(ld.slice_axis(0, p, p + 1)?));
+                    full_log_densities.push(None);
+                } else if let Some(ref fld) = sample.full_log_density {
+                    candidate_ids.push(None);
+                    candidate_log_densities.push(None);
+                    full_log_densities.push(Some(fld.slice_axis(0, p, p + 1)?));
+                } else {
+                    candidate_ids.push(None);
+                    candidate_log_densities.push(None);
+                    full_log_densities.push(None);
+                }
+            }
+            DFlashTurboDraft {
+                tokens_cat,
+                draft_tok_arrs,
+                candidate_ids,
+                candidate_log_densities,
+                full_log_densities,
                 confidences: None,
                 draft_k,
             }
@@ -858,6 +905,9 @@ impl DFlashTurboSession {
         }
         for lq in draft.candidate_log_densities.iter().flatten() {
             to_eval.push(lq);
+        }
+        for flq in draft.full_log_densities.iter().flatten() {
+            to_eval.push(flq);
         }
         if let Some(ref conf) = draft.confidences {
             to_eval.push(conf);

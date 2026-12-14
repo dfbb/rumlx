@@ -1300,6 +1300,95 @@ fn gelu(x: &MlxArray) -> Result<MlxArray, MlxError> {
     ops::multiply(&ops::multiply(x, &half)?, &ops::add(&one, &erf_term)?)
 }
 
+/// Decodes PNG/JPEG/WebP image bytes into Inkling-2 vision blocks
+/// `[rows * cols, patch * merge, patch * merge, 3]` and `(grid_thw, num_vision_tokens)`,
+/// matching `Inkling2ImageProcessor` (8px 204/153 alpha checkerboard compositing, proportional
+/// downscale inside the 4096-token budget, right/bottom `-1.0` padding on the 0-255 scale, and
+/// `(x - 127.5) / 127.5` Float32 normalization).
+pub fn preprocess_inkling2_image_bytes(
+    image_bytes: &[u8],
+    cfg: &Inkling2VisionConfig,
+) -> Result<(MlxArray, [usize; 3], usize), MlxError> {
+    use image::imageops::FilterType;
+
+    let mut img = image::load_from_memory(image_bytes)
+        .map_err(|e| MlxError::InvalidArg(format!("failed to decode Inkling-2 image bytes: {e}")))?;
+    let block = cfg.patch_size.saturating_mul(cfg.spatial_merge_size).max(1);
+    let max_tokens: usize = 4096;
+
+    let (mut w, mut h) = (img.width() as usize, img.height() as usize);
+    if w == 0 || h == 0 {
+        return Err(MlxError::InvalidArg("Inkling-2 image has zero dimension".into()));
+    }
+    let cur_tokens = h.div_ceil(block).saturating_mul(w.div_ceil(block));
+    if cur_tokens > max_tokens {
+        let scale = ((max_tokens as f64) / (cur_tokens as f64)).sqrt();
+        let new_w = ((w as f64 * scale).floor() as u32).max(1);
+        let new_h = ((h as f64 * scale).floor() as u32).max(1);
+        img = img.resize_exact(new_w, new_h, FilterType::CatmullRom);
+        w = img.width() as usize;
+        h = img.height() as usize;
+    }
+
+    let rgb_pixels: Vec<u8> = if img.color().has_alpha() {
+        let rgba = img.to_rgba8();
+        let raw = rgba.as_raw();
+        let mut out = Vec::with_capacity(w * h * 3);
+        for y in 0..h {
+            let cy = y / 8;
+            for x in 0..w {
+                let cx = x / 8;
+                let bg: u32 = if (cy + cx) % 2 == 0 { 204 } else { 153 };
+                let idx = (y * w + x) * 4;
+                let a = raw[idx + 3] as u32;
+                let inv_a = 255 - a;
+                for c in 0..3 {
+                    let v = (raw[idx + c] as u32 * a + bg * inv_a + 127) / 255;
+                    out.push(v as u8);
+                }
+            }
+        }
+        out
+    } else {
+        img.to_rgb8().into_raw()
+    };
+
+    let rows = h.div_ceil(block).max(1);
+    let cols = w.div_ceil(block).max(1);
+    let num_tokens = rows * cols;
+    let pad_val = (-1.0f32 - 127.5f32) / 127.5f32;
+    let mut blocks = vec![pad_val; num_tokens * block * block * 3];
+
+    for br in 0..rows {
+        for bc in 0..cols {
+            let tok_off = (br * cols + bc) * block * block * 3;
+            for py in 0..block {
+                let y = br * block + py;
+                if y >= h {
+                    break;
+                }
+                for px in 0..block {
+                    let x = bc * block + px;
+                    if x >= w {
+                        break;
+                    }
+                    let src = (y * w + x) * 3;
+                    let dst = tok_off + (py * block + px) * 3;
+                    blocks[dst] = (rgb_pixels[src] as f32 - 127.5) / 127.5;
+                    blocks[dst + 1] = (rgb_pixels[src + 1] as f32 - 127.5) / 127.5;
+                    blocks[dst + 2] = (rgb_pixels[src + 2] as f32 - 127.5) / 127.5;
+                }
+            }
+        }
+    }
+
+    let pixel_values = MlxArray::from_slice_f32(
+        &blocks,
+        &[num_tokens as i32, block as i32, block as i32, 3],
+    )?;
+    Ok((pixel_values, [1, rows, cols], num_tokens))
+}
+
 /// Inkling-2 23-layer Vision Transformer (`vision_tower.*`) with bilinear 32x32 position table,
 /// axial 2D interleaved RoPE, LayerScale, and 2x2 spatial merge projector.
 #[derive(Debug, Clone)]
@@ -4533,6 +4622,47 @@ impl LlmModel for Inkling2Model {
             })?;
         let embeds = self.embed_inputs(token_ids, None)?;
         self.forward_embeddings_mode(&embeds, ic, is_speculative_verify, logits_mode, trace)
+    }
+
+    fn encode_vision_image(&self, raw_bytes: &[u8]) -> Result<(MlxArray, usize), MlxError> {
+        let vt = self.vision_tower.as_ref().ok_or_else(|| {
+            MlxError::Core(CoreError::UnsupportedCapability(format!(
+                "Inkling2Model `{}` loaded without vision_tower",
+                self.model_id
+            )))
+        })?;
+        let (pixel_values, grid_thw, num_tokens) =
+            preprocess_inkling2_image_bytes(raw_bytes, &vt.config)?;
+        let feats = vt.forward(&pixel_values, &[grid_thw])?;
+        Ok((feats, num_tokens))
+    }
+
+    fn forward_multimodal_tokens_mode(
+        &self,
+        token_ids: &[u32],
+        image_features: &[MlxArray],
+        cache: &mut dyn LlmCache,
+        logits_mode: LogitsMode,
+        trace: Option<&TraceRegistry>,
+    ) -> Result<LlmForwardOutput, MlxError> {
+        let ic = cache
+            .as_any_mut()
+            .downcast_mut::<Inkling2Cache>()
+            .ok_or_else(|| {
+                MlxError::InvalidArg("Inkling2Model requires Inkling2Cache".into())
+            })?;
+        let combined;
+        let vis_opt = if image_features.is_empty() {
+            None
+        } else if image_features.len() == 1 {
+            Some(&image_features[0])
+        } else {
+            let refs: Vec<&MlxArray> = image_features.iter().collect();
+            combined = ops::concatenate(&refs, 0)?;
+            Some(&combined)
+        };
+        let embeds = self.embed_inputs(token_ids, vis_opt)?;
+        self.forward_embeddings_mode(&embeds, ic, false, logits_mode, trace)
     }
 
     fn rollback_cache(

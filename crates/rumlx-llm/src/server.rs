@@ -23,8 +23,8 @@ use tokio::sync::watch;
 use uuid::Uuid;
 
 use crate::config::{
-    LlmEffectiveParams, LlmFactory, Qwen4MoeConfig, plan_runtime_memory_caps,
-    plan_runtime_memory_caps_for_config,
+    LlmEffectiveParams, LlmFactory, LlmWeightBreakdown, Qwen4MoeConfig,
+    plan_runtime_memory_caps_for_breakdown, plan_runtime_memory_caps_for_config,
 };
 use crate::models::load_llm_model;
 use crate::scheduler::{ChatGenerationRequest, GenerationEvent, LlmEngine, SamplingParams};
@@ -630,7 +630,14 @@ pub async fn run_worker(
             Some(&hw),
         )
     } else {
-        plan_runtime_memory_caps(&mut eff, budget.resident_weights_bytes, memory_cap_bytes)
+        let breakdown = LlmWeightBreakdown::inspect_entry(&entry);
+        plan_runtime_memory_caps_for_breakdown(
+            &mut eff,
+            &breakdown,
+            budget.resident_weights_bytes,
+            memory_cap_bytes,
+            Some(&hw),
+        )
     };
     if eff.max_context < requested_max_context {
         tracing::warn!(

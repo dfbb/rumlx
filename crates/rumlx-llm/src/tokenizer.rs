@@ -5426,6 +5426,10 @@ impl crate::traits::ChatResponseParser for DeepSeekV41ResponseParser {
         self.consume(true, &mut delta);
         delta
     }
+
+    fn is_stopped(&self) -> bool {
+        self.stopped
+    }
 }
 
 #[cfg(test)]
