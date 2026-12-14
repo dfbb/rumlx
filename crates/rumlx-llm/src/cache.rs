@@ -4302,3 +4302,63 @@ impl PendingMtpCatchup {
         Ok(())
     }
 }
+
+// ============================================================================
+// Generic Standard KV Cache implementing `LlmCache` (for Modern Non-Qwen4 Models)
+// ============================================================================
+
+/// Reusable per-request `LlmCache` backed by standard per-layer [`rumlx_mlx::KvCache`] slots,
+/// suitable for standard GQA / MoE transformer models (`Hy-MT3` / `glm4_moe` / `hy_v3`, etc.).
+#[derive(Debug)]
+pub struct StandardKvLlmCache {
+    pub layers: Vec<rumlx_mlx::KvCache>,
+    pub max_context: Option<usize>,
+}
+
+impl StandardKvLlmCache {
+    pub fn new(num_layers: usize, max_context: Option<usize>) -> Self {
+        let mut layers = Vec::with_capacity(num_layers);
+        for _ in 0..num_layers {
+            let mut c = rumlx_mlx::KvCache::new();
+            c.set_max_capacity(max_context);
+            layers.push(c);
+        }
+        Self {
+            layers,
+            max_context,
+        }
+    }
+}
+
+impl crate::traits::LlmCache for StandardKvLlmCache {
+    fn token_pos(&self) -> usize {
+        self.layers.first().map(|c| c.offset).unwrap_or(0)
+    }
+
+    fn set_max_context(&mut self, max_context: usize) {
+        self.max_context = Some(max_context);
+        for c in &mut self.layers {
+            c.set_max_capacity(Some(max_context));
+        }
+    }
+
+    fn reset(&mut self) {
+        for c in &mut self.layers {
+            c.reset();
+        }
+    }
+
+    fn collect_eval_arrays<'a>(&'a self, out: &mut Vec<&'a MlxArray>) {
+        for c in &self.layers {
+            c.collect_eval_arrays(out);
+        }
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+}

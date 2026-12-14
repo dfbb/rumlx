@@ -2,11 +2,11 @@ use std::path::PathBuf;
 use std::str::FromStr;
 
 use rumlx_core::{
-    ActiveAllocation, AdmissionError, ArchitectureId, GIB, GraphEdge, GraphNode, HardwareProfile,
-    MachVmStats, MemoryBudget, MemorySnapshot, ModelGraphSpec, ModelKind, PersistedState,
-    StateStore, TraceRegistry, check_admission, compute_effective_available_bytes, discover_models,
-    hardware_default_params, inspect_model_dir, merge_params, metal_wired_cap_bytes,
-    safety_margin_bytes,
+    ActiveAllocation, AdmissionError, ArchitectureId, DiscoveryRejection, GIB, GraphEdge,
+    GraphNode, HardwareProfile, MachVmStats, MemoryBudget, MemorySnapshot, ModelGraphSpec,
+    ModelInspection, ModelKind, PersistedState, StateStore, TraceRegistry, check_admission,
+    compute_effective_available_bytes, discover_models, hardware_default_params, inspect_model_dir,
+    inspect_model_dir_with_reason, merge_params, metal_wired_cap_bytes, safety_margin_bytes,
 };
 
 #[test]
@@ -479,4 +479,324 @@ fn test_macos_live_memory_snapshot_and_process_rss() {
     );
     assert!(rss_bytes > 0, "self RSS must be > 0");
     assert!(rss_bytes < 4 * GIB, "test process RSS should be reasonable");
+}
+
+#[test]
+fn test_discovery_v2_real_all_local_models_2level_gguf_and_drafter_filter() {
+    // 1. Scan real local models directory `/Volumes/DFBBDISK/ai/local/models`.
+    let models_dir = PathBuf::from("/Volumes/DFBBDISK/ai/local/models");
+    let entries =
+        discover_models(std::slice::from_ref(&models_dir)).expect("discover_models should succeed");
+
+    let find = |name: &str| {
+        entries
+            .iter()
+            .find(|e| e.name == name)
+            .unwrap_or_else(|| {
+                panic!("missing expected model `{name}` in discovered: {entries:#?}")
+            })
+    };
+
+    // Assert all 4 real LLMs are precisely recognized:
+    let qwen4 = find("Qwen4-35B-A3B-Uncensored-oQ6e-mtp");
+    assert_eq!(qwen4.kind, ModelKind::Llm);
+    assert_eq!(qwen4.arch, ArchitectureId::Qwen4Moe);
+    assert!(qwen4.capabilities.chat);
+    assert!(qwen4.capabilities.vision_input);
+
+    let flash_next = find("Qwen3.8-Flash-Next-Uncensored-GGUF");
+    assert_eq!(flash_next.kind, ModelKind::Llm);
+    assert_eq!(flash_next.arch, ArchitectureId::Qwen4Moe);
+    assert!(flash_next.capabilities.chat);
+    assert!(flash_next.capabilities.vision_input);
+    assert_eq!(flash_next.default_params["is_gguf"], true);
+    assert_eq!(flash_next.default_params["has_ssd_streaming_ple"], true);
+
+    let inkling2 = find("Inkling-2-Mini-Uncensored-MLX-oQ8");
+    assert_eq!(inkling2.kind, ModelKind::Llm);
+    assert_eq!(inkling2.arch, ArchitectureId::Inkling2Loop);
+    assert!(inkling2.capabilities.chat);
+    assert!(inkling2.capabilities.vision_input);
+    let quant_modes = inkling2.default_params["quantization_summary"]["modes"]
+        .as_array()
+        .expect("inkling2 quantization_summary.modes");
+    let mode_strs: Vec<&str> = quant_modes.iter().filter_map(|v| v.as_str()).collect();
+    assert!(mode_strs.contains(&"affine"));
+    assert!(mode_strs.contains(&"nvfp4"));
+    assert!(mode_strs.contains(&"mxfp8"));
+
+    let hy_mt3 = find("Hy-MT3-30B-A3B-abliterated-MLX");
+    assert_eq!(hy_mt3.kind, ModelKind::Llm);
+    assert_eq!(hy_mt3.arch, ArchitectureId::Glm4MoeHyV3);
+    assert!(hy_mt3.capabilities.chat);
+    assert!(
+        hy_mt3
+            .path
+            .ends_with("Hy-MT3-30B-A3B-abliterated-MLX/Hy-MT3-30B-A3B-abliterated-MLX-22GB"),
+        "Hy-MT3 must point to 2-level weights subdir, got {}",
+        hy_mt3.path.display()
+    );
+    assert!(hy_mt3.disk_bytes > 0);
+
+    // Direct 2-level container inspection must also resolve to the nested weights subdir.
+    let hy_direct = inspect_model_dir(&models_dir.join("Hy-MT3-30B-A3B-abliterated-MLX"))
+        .expect("inspect_model_dir on 2-level container")
+        .expect("Hy-MT3 container must resolve");
+    assert_eq!(hy_direct.arch, ArchitectureId::Glm4MoeHyV3);
+    assert_eq!(hy_direct.path, hy_mt3.path);
+
+    // Assert all non-LLM modalities in real directory are precisely recognized:
+    assert_eq!(find("Qwen-Image-2.1").arch, ArchitectureId::QwenImage21);
+    assert_eq!(find("Qwen-Image-2.1-Turbo").arch, ArchitectureId::QwenImage21);
+    assert_eq!(find("fish-audio-drama-3-4bit").arch, ArchitectureId::FishDrama3);
+    assert_eq!(find("cohere-transcribe-2.0-8bit").arch, ArchitectureId::CohereAsrV2);
+    assert_eq!(
+        find("FastVideo-FastH3-4-step-Preview-v1-VSA-DataFree").arch,
+        ArchitectureId::MiniMaxH3Fast
+    );
+
+    // Assert exact LLM count = 4 and DFlash2 drafter subdir is NEVER listed as a standalone model.
+    let llm_count = entries.iter().filter(|e| e.kind == ModelKind::Llm).count();
+    assert_eq!(llm_count, 4, "expected exactly 4 LLMs, got {entries:#?}");
+    assert!(
+        !entries.iter().any(|e| {
+            e.name.to_ascii_lowercase().contains("dflash")
+                || e.id.to_ascii_lowercase().contains("dflash")
+                || e.path.to_string_lossy().to_ascii_lowercase().contains("dflash")
+        }),
+        "Qwen4-35B-A3B-DFlash2 drafter subdirectory must NEVER be listed as an independent model"
+    );
+
+    // Direct inspection of the real DFlash2 drafter directory must return DraftOrAuxiliary rejection.
+    let dflash_dir = models_dir
+        .join("Qwen4-35B-A3B-Uncensored-oQ6e-mtp")
+        .join("Qwen4-35B-A3B-DFlash2");
+    assert!(
+        inspect_model_dir(&dflash_dir)
+            .expect("inspect_model_dir on drafter")
+            .is_none()
+    );
+    match inspect_model_dir_with_reason(&dflash_dir).expect("inspect with reason on drafter") {
+        ModelInspection::Rejected(DiscoveryRejection::DraftOrAuxiliary { reason }) => {
+            assert!(!reason.is_empty());
+        }
+        other => panic!("expected DraftOrAuxiliary rejection for DFlash2 dir, got {other:?}"),
+    }
+
+    // 2. Synthetic tests: modern 7 families + oQh metadata + text_config.model_type + rejections.
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let write_cfg = |rel: &str, val: serde_json::Value| {
+        let dir = tmp.path().join(rel);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("config.json"),
+            serde_json::to_vec_pretty(&val).unwrap(),
+        )
+        .unwrap();
+        dir
+    };
+
+    // Modern architectures accepted
+    let qwen35_dir = write_cfg(
+        "Synth-Qwen35-MoE-oQh2",
+        serde_json::json!({
+            "model_type": "qwen3_5_moe",
+            "text_config": { "model_type": "qwen3_5_moe_text", "num_hidden_layers": 40 },
+            "omlx_oqh": { "version": 2 },
+            "quantization": { "bits": 4, "group_size": 64, "mode": "affine" }
+        }),
+    );
+    let qwen3_next_dir = write_cfg(
+        "Synth-Qwen3-Next",
+        serde_json::json!({
+            "text_config": { "model_type": "qwen3_next", "num_hidden_layers": 36 }
+        }),
+    );
+    let inkling_small_dir = write_cfg(
+        "Synth-Inkling-Small",
+        serde_json::json!({
+            "model_type": "inkling_mm_model",
+            "vision_config": {}
+        }),
+    );
+    let gemma4_dir = write_cfg(
+        "Synth-Gemma4-26B",
+        serde_json::json!({
+            "model_type": "gemma4_unified",
+            "text_config": { "model_type": "gemma4_text", "num_hidden_layers": 30 }
+        }),
+    );
+    let ds_flash_dir = write_cfg(
+        "Synth-DeepSeek-V41-Flash-Q4",
+        serde_json::json!({
+            "model_type": "deepseek_v41",
+            "num_hidden_layers": 32,
+            "hidden_size": 3072,
+            "n_routed_experts": 128,
+            "moe_intermediate_size": 768,
+            "quantization": { "bits": 4, "group_size": 64, "mode": "affine" }
+        }),
+    );
+
+    // Draft / auxiliary directories rejected
+    let aux_mtp = write_cfg(
+        "Synth-Model_mtp",
+        serde_json::json!({ "model_type": "qwen4_moe" }),
+    );
+    let aux_asst = write_cfg(
+        "Synth-Gemma4_assistant",
+        serde_json::json!({ "model_type": "gemma4_assistant" }),
+    );
+    let aux_tok = write_cfg(
+        "tokenizer-compat",
+        serde_json::json!({ "model_type": "qwen4_moe" }),
+    );
+
+    // Legacy architectures explicitly rejected
+    let legacy_cases = [
+        ("Legacy-Qwen2", "qwen2"),
+        ("Legacy-Qwen2-MoE", "qwen2_moe"),
+        ("Legacy-Qwen3", "qwen3"),
+        ("Legacy-Qwen3-MoE", "qwen3_moe"),
+        ("Legacy-DeepSeek-V3", "deepseek_v3"),
+        ("Legacy-Gemma3", "gemma3"),
+    ];
+    let mut legacy_dirs = Vec::new();
+    for (dir_name, mt) in legacy_cases {
+        legacy_dirs.push((
+            mt,
+            write_cfg(dir_name, serde_json::json!({ "model_type": mt })),
+        ));
+    }
+
+    // Oversized non-Flash DeepSeek-V4.1 explicitly rejected
+    let giant_ds_dir = write_cfg(
+        "Giant-DeepSeek-V41-Full",
+        serde_json::json!({
+            "model_type": "deepseek_v41",
+            "num_hidden_layers": 61,
+            "hidden_size": 7168,
+            "n_routed_experts": 256,
+            "moe_intermediate_size": 2048
+        }),
+    );
+
+    // Verify accepted synthetic entries
+    let q35 = inspect_model_dir(&qwen35_dir).unwrap().expect("qwen3_5_moe");
+    assert_eq!(q35.arch, ArchitectureId::Qwen35);
+    assert_eq!(q35.default_params["oqh_version"], 2);
+    assert_eq!(
+        inspect_model_dir(&qwen3_next_dir).unwrap().unwrap().arch,
+        ArchitectureId::Qwen35
+    );
+    assert_eq!(
+        inspect_model_dir(&inkling_small_dir).unwrap().unwrap().arch,
+        ArchitectureId::InklingSmall
+    );
+    assert_eq!(
+        inspect_model_dir(&gemma4_dir).unwrap().unwrap().arch,
+        ArchitectureId::Gemma4
+    );
+    assert_eq!(
+        inspect_model_dir(&ds_flash_dir).unwrap().unwrap().arch,
+        ArchitectureId::DeepSeekV41Flash
+    );
+
+    // Verify draft/aux rejections
+    for d in [&aux_mtp, &aux_asst, &aux_tok] {
+        assert!(inspect_model_dir(d).unwrap().is_none());
+        assert!(matches!(
+            inspect_model_dir_with_reason(d).unwrap(),
+            ModelInspection::Rejected(DiscoveryRejection::DraftOrAuxiliary { .. })
+        ));
+    }
+
+    // Verify legacy rejections
+    for (mt, d) in &legacy_dirs {
+        assert!(inspect_model_dir(d).unwrap().is_none());
+        match inspect_model_dir_with_reason(d).unwrap() {
+            ModelInspection::Rejected(DiscoveryRejection::LegacyArchitecture {
+                model_type,
+                reason,
+            }) => {
+                assert_eq!(model_type, *mt);
+                assert!(!reason.is_empty());
+            }
+            other => panic!("expected LegacyArchitecture rejection for {mt}, got {other:?}"),
+        }
+    }
+
+    // Verify oversized non-Flash DeepSeek-V4.1 rejection
+    assert!(inspect_model_dir(&giant_ds_dir).unwrap().is_none());
+    match inspect_model_dir_with_reason(&giant_ds_dir).unwrap() {
+        ModelInspection::Rejected(DiscoveryRejection::OversizedNonSingleMachine {
+            model_type,
+            reason,
+        }) => {
+            assert_eq!(model_type, "deepseek_v41");
+            assert!(reason.contains("40") || reason.to_ascii_lowercase().contains("flash"));
+        }
+        other => panic!("expected OversizedNonSingleMachine rejection, got {other:?}"),
+    }
+
+    // `discover_models` over the synthetic tempdir must return ONLY the 5 valid modern entries.
+    let synth_entries = discover_models(&[tmp.path().to_path_buf()]).unwrap();
+    assert_eq!(
+        synth_entries.len(),
+        5,
+        "only the 5 valid modern checkpoints should be discovered, got: {synth_entries:#?}"
+    );
+
+    // 3. Synthetic single-file GGUF checks: modern `qwen35moe` accepted, legacy `qwen3` &
+    //    oversized non-Flash `deepseek_v41` (`block_count = 61`) explicitly rejected.
+    let gguf_tmp = tempfile::tempdir().expect("gguf tempdir");
+    let write_min_gguf = |filename: &str, arch: &str, block_count: Option<u32>| {
+        let path = gguf_tmp.path().join(filename);
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"GGUF");
+        buf.extend_from_slice(&3u32.to_le_bytes()); // v3
+        buf.extend_from_slice(&0u64.to_le_bytes()); // 0 tensors
+        let kv_cnt: u64 = if block_count.is_some() { 2 } else { 1 };
+        buf.extend_from_slice(&kv_cnt.to_le_bytes());
+        // KV 0: general.architecture (string = type 8)
+        let k0 = "general.architecture";
+        buf.extend_from_slice(&(k0.len() as u64).to_le_bytes());
+        buf.extend_from_slice(k0.as_bytes());
+        buf.extend_from_slice(&8u32.to_le_bytes());
+        buf.extend_from_slice(&(arch.len() as u64).to_le_bytes());
+        buf.extend_from_slice(arch.as_bytes());
+        if let Some(bc) = block_count {
+            let k1 = format!("{arch}.block_count");
+            buf.extend_from_slice(&(k1.len() as u64).to_le_bytes());
+            buf.extend_from_slice(k1.as_bytes());
+            buf.extend_from_slice(&4u32.to_le_bytes()); // uint32
+            buf.extend_from_slice(&bc.to_le_bytes());
+        }
+        std::fs::write(&path, &buf).unwrap();
+        path
+    };
+
+    let gguf_q35 = write_min_gguf("Qwen35-MoE-Q4.gguf", "qwen35moe", Some(40));
+    let gguf_legacy_q3 = write_min_gguf("Legacy-Qwen3-Q4.gguf", "qwen3", Some(32));
+    let gguf_giant_ds = write_min_gguf("Giant-DSV41-Full.gguf", "deepseek_v41", Some(61));
+
+    let q35_entry = inspect_model_dir(&gguf_q35).unwrap().expect("qwen35moe gguf");
+    assert_eq!(q35_entry.arch, ArchitectureId::Qwen35);
+    assert_eq!(q35_entry.default_params["is_gguf"], true);
+
+    assert!(inspect_model_dir(&gguf_legacy_q3).unwrap().is_none());
+    assert!(matches!(
+        inspect_model_dir_with_reason(&gguf_legacy_q3).unwrap(),
+        ModelInspection::Rejected(DiscoveryRejection::LegacyArchitecture { .. })
+    ));
+
+    assert!(inspect_model_dir(&gguf_giant_ds).unwrap().is_none());
+    assert!(matches!(
+        inspect_model_dir_with_reason(&gguf_giant_ds).unwrap(),
+        ModelInspection::Rejected(DiscoveryRejection::OversizedNonSingleMachine { .. })
+    ));
+
+    let gguf_discovered = discover_models(&[gguf_tmp.path().to_path_buf()]).unwrap();
+    assert_eq!(gguf_discovered.len(), 1);
+    assert_eq!(gguf_discovered[0].arch, ArchitectureId::Qwen35);
 }

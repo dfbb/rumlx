@@ -14,7 +14,7 @@ use axum::routing::post;
 use axum::{Json, Router};
 use base64::Engine as _;
 use futures::stream::Stream;
-use rumlx_core::{ModelEntry, TraceRegistry};
+use rumlx_core::{ArchitectureId, ModelEntry, TraceRegistry};
 use rumlx_mlx::MlxGpuExecutor;
 use rumlx_server::{WorkerServerState, build_base_router, serve_worker};
 use serde::Deserialize;
@@ -26,7 +26,7 @@ use crate::config::{
     LlmEffectiveParams, LlmFactory, Qwen4MoeConfig, plan_runtime_memory_caps,
     plan_runtime_memory_caps_for_config,
 };
-use crate::qwen4::model::Qwen4Model;
+use crate::models::load_llm_model;
 use crate::scheduler::{ChatGenerationRequest, GenerationEvent, LlmEngine, SamplingParams};
 use crate::tokenizer::{
     ChatMessage, ChatOptions, ChatPart, ChatRole, ChatToolCall, ParsedToolCall, Qwen4Tokenizer,
@@ -313,7 +313,9 @@ fn parse_openai_request(
         repetition_context_size: req.repetition_context_size.unwrap_or(0),
         max_tokens: req.max_tokens.unwrap_or(2048).min(max_context),
         seed: req.seed,
-        stop_token_ids: vec![248_046, 248_044],
+        // Stop tokens are supplied by the active model's `ModelChatAdapter::stop_token_ids()`
+        // in the scheduler — never hardcode Qwen4 IDs (`248046`/`248044`) in the HTTP layer.
+        stop_token_ids: Vec::new(),
         stop_sequences: req.stop.map(StopParam::into_vec).unwrap_or_default(),
     };
 
@@ -614,18 +616,21 @@ pub async fn run_worker(
     let (resolved_ple_mode, budget) =
         LlmFactory::new().resolve_ple_mode_and_budget(&entry, &effective_params, &hw)?;
 
-    // Enforce application-level memory hard cap dynamically using actual `Qwen4TextConfig`
+    // Enforce application-level memory hard cap dynamically using actual checkpoint
     // geometry (and safe non-zero Prefix Cache default when `memory_cap_bytes == 0`, P2-6).
     let requested_max_context = eff.max_context;
-    let mem_plan = match Qwen4MoeConfig::from_model_dir(&entry.path) {
-        Ok(cfg) => plan_runtime_memory_caps_for_config(
+    let mem_plan = if entry.arch == ArchitectureId::Qwen4Moe
+        && let Ok(cfg) = Qwen4MoeConfig::from_model_dir(&entry.path)
+    {
+        plan_runtime_memory_caps_for_config(
             &mut eff,
             &cfg.text_config,
             budget.resident_weights_bytes,
             memory_cap_bytes,
             Some(&hw),
-        ),
-        Err(_) => plan_runtime_memory_caps(&mut eff, budget.resident_weights_bytes, memory_cap_bytes),
+        )
+    } else {
+        plan_runtime_memory_caps(&mut eff, budget.resident_weights_bytes, memory_cap_bytes)
     };
     if eff.max_context < requested_max_context {
         tracing::warn!(
@@ -654,32 +659,20 @@ pub async fn run_worker(
         "starting rumlx-llm worker"
     );
 
-    // 2. Load tokenizer on CPU & Qwen4Model on dedicated single-thread GPU executor.
+    // 2. Load tokenizer on CPU & route concrete `LlmModel` on dedicated single-thread GPU executor.
     let tokenizer = Arc::new(Qwen4Tokenizer::from_dir(&entry.path)?);
     let executor = MlxGpuExecutor::spawn();
-    let model_id = entry.id.clone();
-    let model_dir = entry.path.clone();
-    let language_only = eff.language_only;
-    let mtp_enabled = eff.mtp_enabled;
-    let dflash_enabled = eff.dflash_enabled;
+    let entry_for_load = entry.clone();
+    let eff_for_load = eff.clone();
 
-    let model = executor.run(move || {
-        Qwen4Model::load_from_dir(
-            &model_id,
-            &model_dir,
-            resolved_ple_mode,
-            language_only,
-            mtp_enabled,
-            dflash_enabled,
-        )
-    })?;
+    let model = executor.run(move || load_llm_model(&entry_for_load, &eff_for_load, resolved_ple_mode))?;
 
     // 3. Build static ModelGraphSpec -> TraceRegistry -> WorkerServerState
-    let trace = Arc::new(TraceRegistry::new(model.graph_spec.clone()));
+    let trace = Arc::new(TraceRegistry::new(model.graph_spec().clone()));
     let base_state = Arc::new(WorkerServerState::new(entry, trace));
 
     let idle_release_secs = eff.idle_release_secs;
-    let engine = Arc::new(LlmEngine::new_with_data_dir(
+    let engine = Arc::new(LlmEngine::from_boxed_with_data_dir(
         executor,
         model,
         tokenizer,

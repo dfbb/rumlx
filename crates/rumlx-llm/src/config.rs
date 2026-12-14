@@ -229,7 +229,7 @@ impl LlmWeightBreakdown {
     /// (zero GPU allocation, zero tensor reads). Falls back to [`Self::qwen4_oq6e_default`]
     /// if the path contains neither `.safetensors` nor `.gguf` files (e.g., synthetic test entries).
     pub fn inspect_dir(model_dir: &Path) -> Self {
-        if let Some(b) = inspect_safetensors_breakdown(model_dir)
+        if let Some(b) = inspect_safetensors_breakdown(model_dir, true)
             && b.total_bytes() > 0
         {
             return b;
@@ -241,6 +241,212 @@ impl LlmWeightBreakdown {
         }
         Self::qwen4_oq6e_default()
     }
+
+    /// Architecture-aware header inspection for any discovered [`ModelEntry`].
+    ///
+    /// Preserves exact [`Self::inspect_dir`] behavior for [`ArchitectureId::Qwen4Moe`] and
+    /// derives accurate non-PLE geometry and fallback defaults for the other 6 modern LLM families.
+    pub fn inspect_entry(entry: &ModelEntry) -> Self {
+        if matches!(entry.arch, ArchitectureId::Qwen4Moe | ArchitectureId::Unknown(_)) {
+            return Self::inspect_dir(&entry.path);
+        }
+        if let Some(mut b) = inspect_safetensors_breakdown(&entry.path, false)
+            && b.total_bytes() > 0
+        {
+            if b.geometry.is_none() {
+                b.geometry = inspect_generic_config_geometry(&entry.path, &entry.arch, b.mtp_bytes > 0);
+            }
+            return b;
+        }
+        if let Some(b) = inspect_gguf_breakdown(&entry.path)
+            && b.total_bytes() > 0
+        {
+            return b;
+        }
+
+        let fallback_backbone = if entry.disk_bytes > 0 {
+            entry.disk_bytes
+        } else {
+            match entry.arch {
+                ArchitectureId::Qwen35 => 20 * GIB,
+                ArchitectureId::Inkling2Loop => 18 * GIB,
+                ArchitectureId::InklingSmall => 6 * GIB,
+                ArchitectureId::Glm4MoeHyV3 => (21.5 * GIB as f64) as u64,
+                ArchitectureId::Gemma4 => 16 * GIB,
+                ArchitectureId::DeepSeekV41Flash => 36 * GIB,
+                _ => QWEN4_OQ6E_BACKBONE_BYTES,
+            }
+        };
+        Self {
+            backbone_bytes: fallback_backbone,
+            ple_shards_bytes: 0,
+            ple_small_bytes: 0,
+            mtp_bytes: 0,
+            vision_bytes: 0,
+            is_gguf_ssd_ple: false,
+            geometry: Some(default_geometry_for_arch(&entry.arch, fallback_backbone)),
+        }
+    }
+}
+
+fn default_geometry_for_arch(arch: &ArchitectureId, moe_weight_bytes: u64) -> LlmModelGeometry {
+    match arch {
+        ArchitectureId::Qwen35 => LlmModelGeometry {
+            num_hidden_layers: 40,
+            num_full_attention_layers: 10,
+            num_linear_attention_layers: 30,
+            num_key_value_heads: 2,
+            head_dim: 256,
+            indexer_head_dim: 0,
+            indexer_compress_ratio: 1,
+            linear_num_key_heads: 16,
+            linear_num_value_heads: 32,
+            linear_key_head_dim: 128,
+            linear_value_head_dim: 128,
+            linear_conv_kernel_dim: 4,
+            has_mtp: false,
+            num_experts: 256,
+            num_experts_per_tok: 8,
+            moe_weight_bytes,
+        },
+        ArchitectureId::Inkling2Loop => LlmModelGeometry {
+            num_hidden_layers: 48,
+            num_full_attention_layers: 8,
+            num_linear_attention_layers: 0,
+            num_key_value_heads: 8,
+            head_dim: 128,
+            indexer_head_dim: 0,
+            indexer_compress_ratio: 1,
+            linear_num_key_heads: 1,
+            linear_num_value_heads: 1,
+            linear_key_head_dim: 1,
+            linear_value_head_dim: 1,
+            linear_conv_kernel_dim: 1,
+            has_mtp: true,
+            num_experts: 128,
+            num_experts_per_tok: 8,
+            moe_weight_bytes,
+        },
+        ArchitectureId::InklingSmall => LlmModelGeometry {
+            num_hidden_layers: 24,
+            num_full_attention_layers: 24,
+            num_linear_attention_layers: 0,
+            num_key_value_heads: 4,
+            head_dim: 128,
+            indexer_head_dim: 0,
+            indexer_compress_ratio: 1,
+            linear_num_key_heads: 1,
+            linear_num_value_heads: 1,
+            linear_key_head_dim: 1,
+            linear_value_head_dim: 1,
+            linear_conv_kernel_dim: 1,
+            has_mtp: true,
+            num_experts: 0,
+            num_experts_per_tok: 0,
+            moe_weight_bytes: 0,
+        },
+        ArchitectureId::Glm4MoeHyV3 => LlmModelGeometry {
+            num_hidden_layers: 48,
+            num_full_attention_layers: 48,
+            num_linear_attention_layers: 0,
+            num_key_value_heads: 4,
+            head_dim: 128,
+            indexer_head_dim: 0,
+            indexer_compress_ratio: 1,
+            linear_num_key_heads: 1,
+            linear_num_value_heads: 1,
+            linear_key_head_dim: 1,
+            linear_value_head_dim: 1,
+            linear_conv_kernel_dim: 1,
+            has_mtp: false,
+            num_experts: 128,
+            num_experts_per_tok: 8,
+            moe_weight_bytes,
+        },
+        ArchitectureId::Gemma4 => LlmModelGeometry {
+            num_hidden_layers: 30,
+            num_full_attention_layers: 6,
+            num_linear_attention_layers: 0,
+            num_key_value_heads: 4,
+            head_dim: 256,
+            indexer_head_dim: 0,
+            indexer_compress_ratio: 1,
+            linear_num_key_heads: 1,
+            linear_num_value_heads: 1,
+            linear_key_head_dim: 1,
+            linear_value_head_dim: 1,
+            linear_conv_kernel_dim: 1,
+            has_mtp: false,
+            num_experts: 128,
+            num_experts_per_tok: 8,
+            moe_weight_bytes,
+        },
+        ArchitectureId::DeepSeekV41Flash => LlmModelGeometry {
+            num_hidden_layers: 32,
+            num_full_attention_layers: 16,
+            num_linear_attention_layers: 0,
+            num_key_value_heads: 4,
+            head_dim: 128,
+            indexer_head_dim: 64,
+            indexer_compress_ratio: 2,
+            linear_num_key_heads: 1,
+            linear_num_value_heads: 1,
+            linear_key_head_dim: 1,
+            linear_value_head_dim: 1,
+            linear_conv_kernel_dim: 1,
+            has_mtp: true,
+            num_experts: 128,
+            num_experts_per_tok: 8,
+            moe_weight_bytes,
+        },
+        _ => LlmModelGeometry::qwen4_35b_default(),
+    }
+}
+
+fn inspect_generic_config_geometry(
+    model_dir: &Path,
+    arch: &ArchitectureId,
+    has_mtp: bool,
+) -> Option<LlmModelGeometry> {
+    let raw = fs::read_to_string(model_dir.join("config.json")).ok()?;
+    let val: Value = serde_json::from_str(&raw).ok()?;
+    let text = val
+        .get("text_config")
+        .filter(|v| v.is_object())
+        .unwrap_or(&val);
+    let mut base = default_geometry_for_arch(arch, 0);
+    if let Some(n) = text
+        .get("num_hidden_layers")
+        .or_else(|| text.get("n_layers"))
+        .and_then(Value::as_u64)
+    {
+        base.num_hidden_layers = n.max(1) as u32;
+        if matches!(arch, ArchitectureId::Glm4MoeHyV3 | ArchitectureId::InklingSmall) {
+            base.num_full_attention_layers = base.num_hidden_layers;
+        }
+    }
+    if let Some(n) = text.get("num_key_value_heads").and_then(Value::as_u64) {
+        base.num_key_value_heads = n.max(1) as u32;
+    }
+    if let Some(d) = text.get("head_dim").and_then(Value::as_u64) {
+        base.head_dim = d.max(1) as u32;
+    }
+    if let Some(e) = text
+        .get("n_routed_experts")
+        .or_else(|| text.get("num_experts"))
+        .and_then(Value::as_u64)
+    {
+        base.num_experts = e as u32;
+    }
+    if let Some(k) = text
+        .get("num_experts_per_tok")
+        .or_else(|| text.get("n_activated_experts"))
+        .and_then(Value::as_u64)
+    {
+        base.num_experts_per_tok = k as u32;
+    }
+    base.has_mtp = has_mtp;
+    Some(base)
 }
 
 fn inspect_gguf_breakdown(model_path: &Path) -> Option<LlmWeightBreakdown> {
@@ -284,7 +490,10 @@ fn inspect_gguf_breakdown(model_path: &Path) -> Option<LlmWeightBreakdown> {
     Some(out)
 }
 
-fn inspect_safetensors_breakdown(model_dir: &Path) -> Option<LlmWeightBreakdown> {
+fn inspect_safetensors_breakdown(
+    model_dir: &Path,
+    parse_qwen4_geometry: bool,
+) -> Option<LlmWeightBreakdown> {
     if !model_dir.is_dir() {
         return None;
     }
@@ -320,6 +529,12 @@ fn inspect_safetensors_breakdown(model_dir: &Path) -> Option<LlmWeightBreakdown>
             }
         }
         shard_paths.sort();
+    } else {
+        // Also include standalone sibling `mtp.safetensors` (e.g. Inkling-2-Mini DSpark weights).
+        let mtp_file = model_dir.join("mtp.safetensors");
+        if mtp_file.is_file() && !shard_paths.contains(&mtp_file) {
+            shard_paths.push(mtp_file);
+        }
     }
 
     if shard_paths.is_empty() {
@@ -338,23 +553,30 @@ fn inspect_safetensors_breakdown(model_dir: &Path) -> Option<LlmWeightBreakdown>
     let mut moe_weight_bytes = 0u64;
 
     for shard_path in shard_paths {
+        let is_mtp_shard = shard_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case("mtp.safetensors"));
         let file = File::open(&shard_path).ok()?;
         // SAFETY: Read-only header inspection of immutable safetensors shard.
         let mmap = unsafe { Mmap::map(&file).ok()? };
         let (_, meta) = SafeTensors::read_metadata(&mmap).ok()?;
         for (key, info) in meta.tensors() {
             let nb = info.data_offsets.1.saturating_sub(info.data_offsets.0) as u64;
-            if key.starts_with("vision_tower.")
-                || key.starts_with("model.vision_tower.")
-                || key.starts_with("visual.")
-                || key.starts_with("model.visual.")
-            {
-                out.vision_bytes = out.vision_bytes.saturating_add(nb);
-            } else if key.starts_with("mtp.")
+            if is_mtp_shard
+                || key.starts_with("mtp.")
                 || key.starts_with("language_model.mtp.")
                 || key.starts_with("model.mtp.")
             {
                 out.mtp_bytes = out.mtp_bytes.saturating_add(nb);
+            } else if key.starts_with("vision_tower.")
+                || key.starts_with("model.vision_tower.")
+                || key.starts_with("vision_model.")
+                || key.starts_with("vision_encoder.")
+                || key.starts_with("visual.")
+                || key.starts_with("model.visual.")
+            {
+                out.vision_bytes = out.vision_bytes.saturating_add(nb);
             } else if key.contains(".ple.") {
                 if key.contains(".ngram_embedding.shards.")
                     || key.contains(".ngram_embedding.shard_")
@@ -372,7 +594,9 @@ fn inspect_safetensors_breakdown(model_dir: &Path) -> Option<LlmWeightBreakdown>
         }
     }
 
-    if let Ok(cfg) = Qwen4MoeConfig::from_model_dir(model_dir) {
+    if parse_qwen4_geometry
+        && let Ok(cfg) = Qwen4MoeConfig::from_model_dir(model_dir)
+    {
         let has_mtp = out.mtp_bytes > 0 && cfg.text_config.effective_mtp().is_some();
         out.geometry = Some(LlmModelGeometry::from_text_config(
             &cfg.text_config,
@@ -723,7 +947,7 @@ impl LlmFactory {
         hw: &HardwareProfile,
     ) -> Result<(ResolvedPleMode, MemoryBudget), CoreError> {
         let eff = LlmEffectiveParams::from_value(params)?;
-        let breakdown = LlmWeightBreakdown::inspect_dir(&entry.path);
+        let breakdown = LlmWeightBreakdown::inspect_entry(entry);
         self.resolve_with_breakdown(&breakdown, &eff, hw)
     }
 
@@ -1312,7 +1536,14 @@ impl ModelFactory for LlmFactory {
         entry.kind == ModelKind::Llm
             && matches!(
                 entry.arch,
-                ArchitectureId::Qwen4Moe | ArchitectureId::Unknown(_)
+                ArchitectureId::Qwen4Moe
+                    | ArchitectureId::Qwen35
+                    | ArchitectureId::Inkling2Loop
+                    | ArchitectureId::InklingSmall
+                    | ArchitectureId::Glm4MoeHyV3
+                    | ArchitectureId::Gemma4
+                    | ArchitectureId::DeepSeekV41Flash
+                    | ArchitectureId::Unknown(_)
             )
     }
 

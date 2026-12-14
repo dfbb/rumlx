@@ -7,10 +7,10 @@ use anyhow::{Context, bail};
 use clap::{Args, Parser, Subcommand};
 use rumlx_asr::AsrFactory;
 use rumlx_core::{
-    ArchitectureId, GIB, HardwareProfile, ModelCapabilities, ModelEntry, ModelFactory, ModelKind,
-    StateStore, discover_models, hardware_default_params, inspect_model_dir, merge_params,
-    metal_wired_cap_bytes, read_chip_name, read_memory_snapshot, read_total_ram_bytes,
-    safety_margin_bytes,
+    ArchitectureId, GIB, HardwareProfile, ModelCapabilities, ModelEntry, ModelFactory,
+    ModelInspection, ModelKind, StateStore, discover_models, hardware_default_params,
+    inspect_model_dir_with_reason, merge_params, metal_wired_cap_bytes, read_chip_name,
+    read_memory_snapshot, read_total_ram_bytes, safety_margin_bytes,
 };
 use rumlx_ctl::{Supervisor, SupervisorConfig, serve_control_plane};
 use rumlx_image::ImageFactory;
@@ -467,17 +467,31 @@ fn load_or_synthesize_entry(
     model_dir: &Path,
     allow_synthetic: bool,
 ) -> anyhow::Result<ModelEntry> {
-    if let Ok(Some(mut entry)) = inspect_model_dir(model_dir) {
-        entry.kind = kind;
-        return Ok(entry);
-    }
-
-    if !allow_synthetic {
-        bail!(
-            "unrecognized or missing model directory `{}` for kind `{}`",
-            model_dir.display(),
-            kind
-        );
+    match inspect_model_dir_with_reason(model_dir) {
+        Ok(ModelInspection::Recognized(mut entry)) => {
+            entry.kind = kind;
+            return Ok(entry);
+        }
+        Ok(ModelInspection::Rejected(rej)) => {
+            if !allow_synthetic {
+                bail!(
+                    "model path `{}` rejected for kind `{}`: {}",
+                    model_dir.display(),
+                    kind,
+                    rej
+                );
+            }
+        }
+        Err(err) => {
+            if !allow_synthetic {
+                bail!(
+                    "failed to inspect model path `{}` for kind `{}`: {}",
+                    model_dir.display(),
+                    kind,
+                    err
+                );
+            }
+        }
     }
 
     let name = model_dir
@@ -571,6 +585,7 @@ fn cmd_models(args: ModelsArgs) -> anyhow::Result<()> {
                 json!({
                     "id": e.id,
                     "name": e.name,
+                    "path": e.path,
                     "kind": e.kind,
                     "port": e.kind.default_port(),
                     "arch": e.arch,
@@ -602,10 +617,10 @@ fn cmd_models(args: ModelsArgs) -> anyhow::Result<()> {
     }
 
     println!(
-        "{:<46} {:<6} {:<5} {:<16} {:>9} {:>10}  STATUS",
+        "{:<46} {:<6} {:<5} {:<18} {:>9} {:>10}  STATUS",
         "MODEL", "KIND", "PORT", "ARCH", "DISK", "EST RAM"
     );
-    println!("{}", "-".repeat(114));
+    println!("{}", "-".repeat(116));
 
     for e in &entries {
         let eff = merge_params(
@@ -631,7 +646,7 @@ fn cmd_models(args: ModelsArgs) -> anyhow::Result<()> {
             Err(err) => ("—".to_string(), format!("INCOMPATIBLE: {err}")),
         };
         println!(
-            "{:<46} {:<6} {:<5} {:<16} {:>8.1}G {:>10}  {}",
+            "{:<46} {:<6} {:<5} {:<18} {:>8.1}G {:>10}  {}",
             truncate(&e.name, 46),
             e.kind.as_str(),
             e.kind.default_port(),

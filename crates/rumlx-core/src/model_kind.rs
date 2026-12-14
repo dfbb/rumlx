@@ -85,7 +85,15 @@ impl FromStr for ModelKind {
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ArchitectureId {
+    // 7 modern single-machine LLM families
     Qwen4Moe,
+    Qwen35,
+    Inkling2Loop,
+    InklingSmall,
+    Glm4MoeHyV3,
+    Gemma4,
+    DeepSeekV41Flash,
+    // Non-LLM multimodal engines
     QwenImage21,
     FishDrama3,
     CohereAsrV2,
@@ -94,9 +102,42 @@ pub enum ArchitectureId {
 }
 
 impl ArchitectureId {
+    /// All 7 modern single-machine LLM architecture families supported by `rumlx`.
+    pub fn all_modern_llm() -> [ArchitectureId; 7] {
+        [
+            ArchitectureId::Qwen4Moe,
+            ArchitectureId::Qwen35,
+            ArchitectureId::Inkling2Loop,
+            ArchitectureId::InklingSmall,
+            ArchitectureId::Glm4MoeHyV3,
+            ArchitectureId::Gemma4,
+            ArchitectureId::DeepSeekV41Flash,
+        ]
+    }
+
+    /// Returns `true` if this architecture is one of the 7 supported modern LLM families.
+    pub fn is_modern_llm(&self) -> bool {
+        matches!(
+            self,
+            ArchitectureId::Qwen4Moe
+                | ArchitectureId::Qwen35
+                | ArchitectureId::Inkling2Loop
+                | ArchitectureId::InklingSmall
+                | ArchitectureId::Glm4MoeHyV3
+                | ArchitectureId::Gemma4
+                | ArchitectureId::DeepSeekV41Flash
+        )
+    }
+
     pub fn as_str(&self) -> &str {
         match self {
             ArchitectureId::Qwen4Moe => "qwen4_moe",
+            ArchitectureId::Qwen35 => "qwen3_5",
+            ArchitectureId::Inkling2Loop => "inkling2_loop",
+            ArchitectureId::InklingSmall => "inkling_small",
+            ArchitectureId::Glm4MoeHyV3 => "glm4_moe_hy_v3",
+            ArchitectureId::Gemma4 => "gemma4",
+            ArchitectureId::DeepSeekV41Flash => "deepseek_v41_flash",
             ArchitectureId::QwenImage21 => "qwen_image_21",
             ArchitectureId::FishDrama3 => "fish_drama3",
             ArchitectureId::CohereAsrV2 => "cohere_asr_v2",

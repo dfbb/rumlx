@@ -3873,3 +3873,214 @@ fn load_gguf_moe_layer(
         shared_expert_gate,
     ))
 }
+
+// ============================================================================
+// Unified `LlmCache` & `LlmModel: Send` Implementations for Qwen4-MoE
+// ============================================================================
+
+impl crate::traits::LlmCache for Qwen4Cache {
+    fn token_pos(&self) -> usize {
+        Qwen4Cache::token_pos(self)
+    }
+
+    fn set_max_context(&mut self, max_context: usize) {
+        Qwen4Cache::set_max_context(self, max_context);
+    }
+
+    fn reset(&mut self) {
+        Qwen4Cache::reset(self);
+    }
+
+    fn collect_eval_arrays<'a>(&'a self, out: &mut Vec<&'a MlxArray>) {
+        Qwen4Cache::collect_eval_arrays(self, out);
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+}
+
+const QWEN4_SUPPORTED_HIDDEN_TAPS: &[crate::traits::HiddenTapKind] = &[
+    crate::traits::HiddenTapKind::PreMixer4Stream,
+    crate::traits::HiddenTapKind::NextLayerMix,
+];
+
+impl crate::traits::LlmModel for Qwen4Model {
+    fn info(&self) -> crate::traits::LlmModelInfo {
+        let tc = &self.config.text_config;
+        crate::traits::LlmModelInfo {
+            model_id: self.graph_spec.model_id.clone(),
+            arch: rumlx_core::ArchitectureId::Qwen4Moe,
+            vocab_size: tc.vocab_size.max(0) as usize,
+            hidden_size: tc.hidden_size.max(0) as usize,
+            num_hidden_layers: tc.num_hidden_layers.max(0) as usize,
+            max_position_embeddings: tc.max_position_embeddings.max(0) as usize,
+            has_vision: self.vision_tower.is_some(),
+            has_speculative_drafter: self.mtp.is_some() || self.dflash.is_some(),
+            has_rotating_window_cache: false,
+            has_independent_ring_pointers: true,
+        }
+    }
+
+    fn graph_spec(&self) -> &ModelGraphSpec {
+        &self.graph_spec
+    }
+
+    fn chat_adapter(&self) -> std::sync::Arc<dyn crate::traits::ModelChatAdapter> {
+        std::sync::Arc::new(crate::traits::Qwen4ChatAdapter::from_config(&self.config))
+    }
+
+    fn speculative_capability(&self) -> crate::traits::SpeculativeCapability {
+        if self.dflash.is_some() {
+            crate::traits::SpeculativeCapability::DFlash
+        } else if self.mtp.is_some() {
+            crate::traits::SpeculativeCapability::Mtp
+        } else {
+            crate::traits::SpeculativeCapability::None
+        }
+    }
+
+    fn supported_hidden_taps(&self) -> &[crate::traits::HiddenTapKind] {
+        QWEN4_SUPPORTED_HIDDEN_TAPS
+    }
+
+    fn make_llm_cache(
+        &self,
+        params: &crate::config::LlmEffectiveParams,
+    ) -> Box<dyn crate::traits::LlmCache> {
+        let kv_format = params.effective_kv_format(Some(&self.config.text_config));
+        let mut cache = self.make_cache_with_format(
+            kv_format,
+            params.effective_kv_k_bits(),
+            params.effective_kv_v_bits(),
+            params.kv_rht,
+        );
+        cache.set_max_context(params.max_context);
+        Box::new(cache)
+    }
+
+    fn forward_tokens_mode(
+        &self,
+        token_ids: &[u32],
+        cache: &mut dyn crate::traits::LlmCache,
+        is_speculative_verify: bool,
+        logits_mode: LogitsMode,
+        trace: Option<&TraceRegistry>,
+    ) -> Result<crate::traits::LlmForwardOutput, MlxError> {
+        let q4_cache = cache
+            .as_any_mut()
+            .downcast_mut::<Qwen4Cache>()
+            .ok_or_else(|| MlxError::InvalidArg("Qwen4Model requires Qwen4Cache".into()))?;
+        let out = self.forward_tokens_with_logits_mode(
+            token_ids,
+            q4_cache,
+            is_speculative_verify,
+            logits_mode,
+            trace,
+        )?;
+        let mut hidden_taps = Vec::with_capacity(2);
+        hidden_taps.push(crate::traits::HiddenTap {
+            kind: crate::traits::HiddenTapKind::PreMixer4Stream,
+            source_index: None,
+            tensor: out.hc_hidden,
+        });
+        if let Some(df_h) = out.dflash_target_hiddens {
+            hidden_taps.push(crate::traits::HiddenTap {
+                kind: crate::traits::HiddenTapKind::NextLayerMix,
+                source_index: None,
+                tensor: df_h,
+            });
+        }
+        Ok(crate::traits::LlmForwardOutput {
+            logits: out.logits,
+            hidden_taps,
+            expert_indices: out.expert_indices,
+        })
+    }
+
+    fn forward_verify_tree(
+        &self,
+        token_ids: &[u32],
+        cache: &mut dyn crate::traits::LlmCache,
+        tree: &VerifyTree,
+        trace: Option<&TraceRegistry>,
+    ) -> Result<crate::traits::LlmForwardOutput, MlxError> {
+        let q4_cache = cache
+            .as_any_mut()
+            .downcast_mut::<Qwen4Cache>()
+            .ok_or_else(|| MlxError::InvalidArg("Qwen4Model requires Qwen4Cache".into()))?;
+        let out = self.forward_tokens_with_verify_tree(token_ids, q4_cache, tree, trace)?;
+        let mut hidden_taps = Vec::with_capacity(2);
+        hidden_taps.push(crate::traits::HiddenTap {
+            kind: crate::traits::HiddenTapKind::PreMixer4Stream,
+            source_index: None,
+            tensor: out.hc_hidden,
+        });
+        if let Some(df_h) = out.dflash_target_hiddens {
+            hidden_taps.push(crate::traits::HiddenTap {
+                kind: crate::traits::HiddenTapKind::NextLayerMix,
+                source_index: None,
+                tensor: df_h,
+            });
+        }
+        Ok(crate::traits::LlmForwardOutput {
+            logits: out.logits,
+            hidden_taps,
+            expert_indices: out.expert_indices,
+        })
+    }
+
+    fn rollback_cache(
+        &self,
+        cache: &mut dyn crate::traits::LlmCache,
+        accepted: usize,
+        num_drafts: usize,
+    ) -> Result<(), MlxError> {
+        let q4_cache = cache
+            .as_any_mut()
+            .downcast_mut::<Qwen4Cache>()
+            .ok_or_else(|| MlxError::InvalidArg("Qwen4Model requires Qwen4Cache".into()))?;
+        self.rollback_backbone_cache(q4_cache, accepted, num_drafts)
+    }
+
+    fn commit_accepted_tree_path(
+        &self,
+        cache: &mut dyn crate::traits::LlmCache,
+        accepted_rows: &[usize],
+    ) -> Result<(), MlxError> {
+        let q4_cache = cache
+            .as_any_mut()
+            .downcast_mut::<Qwen4Cache>()
+            .ok_or_else(|| MlxError::InvalidArg("Qwen4Model requires Qwen4Cache".into()))?;
+        q4_cache.commit_accepted_path(accepted_rows)
+    }
+
+    fn release_idle_memory(&mut self) -> Result<(), MlxError> {
+        Qwen4Model::release_idle_memory(self)
+    }
+
+    fn ple_prefetch_stats(&self) -> Vec<(usize, u64, u64)> {
+        let mut out: Vec<(usize, u64, u64)> = self
+            .ple_layers
+            .iter()
+            .map(|(&idx, ple)| {
+                let (h, m) = ple.prefetch_stats();
+                (idx, h, m)
+            })
+            .collect();
+        out.sort_by_key(|(idx, _, _)| *idx);
+        out
+    }
+
+    fn as_qwen4(&self) -> Option<&Qwen4Model> {
+        Some(self)
+    }
+
+    fn as_qwen4_mut(&mut self) -> Option<&mut Qwen4Model> {
+        Some(self)
+    }
+}

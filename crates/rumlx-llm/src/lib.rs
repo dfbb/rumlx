@@ -9,11 +9,13 @@
 
 pub mod cache;
 pub mod config;
+pub mod models;
 pub mod qwen4;
 pub mod scheduler;
 pub mod server;
 pub mod speculative;
 pub mod tokenizer;
+pub mod traits;
 
 pub use cache::{
     BlockPagedPrefixCache, CacheBlock, CachedVisionFeatures, CompressedDeltaNetSnap,
@@ -21,8 +23,8 @@ pub use cache::{
     DEFAULT_VISION_CACHE_SSD_BYTES, DeltaNetSidecarDtype, DeltaNetSnap, HybridRecurrentSidecar,
     IndexerBlockSlice, KvBlockSlice, MtpSnap, PREFIX_BLOCK_SIZE, PagedPrefixMatch,
     PagedSsdCacheStore, PendingMtpCatchup, PleLayerSnap, PrefixCachePool, PrefixCacheStats,
-    QsaIndexerSnap, Qwen4BoundarySnapshot, Qwen4SpeculativeWindow, VisionCacheStats,
-    VisionFeatureCache, array_all_finite, compute_paged_block_hashes,
+    QsaIndexerSnap, Qwen4BoundarySnapshot, Qwen4SpeculativeWindow, StandardKvLlmCache,
+    VisionCacheStats, VisionFeatureCache, array_all_finite, compute_paged_block_hashes,
 };
 pub use config::{
     BASE_ACTIVATION_SCRATCH_BYTES, DEFAULT_UNBOUNDED_PREFIX_CACHE_BYTES,
@@ -37,6 +39,7 @@ pub use config::{
     per_token_kv_indexer_bytes, per_token_kv_indexer_bytes_for_config, plan_runtime_memory_caps,
     plan_runtime_memory_caps_for_config, should_quantize_kv_layer,
 };
+pub use models::load_llm_model;
 pub use qwen4::dflash::{
     CandidateSelector, DFlash2DraftModel, DFlashConfidenceSizer, DFlashSelectedPosition,
     GroupedDynamicCausalConv,
@@ -76,4 +79,9 @@ pub use tokenizer::{
     ChatMessage, ChatOptions, ChatPart, ChatRole, ChatToolCall, IncrementalTokenDecoder,
     ParsedToolCall, Qwen4ChatEncoder, Qwen4Tokenizer, ReasoningEffort, StreamingDelta,
     StreamingResponseParser, TiktokenBpe, ToolDefinition,
+};
+pub use traits::{
+    ChatResponseParser, HiddenTap, HiddenTapKind, LlmCache, LlmForwardOutput, LlmModel,
+    LlmModelInfo, ModelChatAdapter, PlainTextResponseParser, Qwen4ChatAdapter,
+    SpeculativeCapability, VerifyTree,
 };

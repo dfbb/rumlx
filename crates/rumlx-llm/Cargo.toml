@@ -41,6 +41,7 @@ uuid = { workspace = true }
 [dev-dependencies]
 http-body-util = { workspace = true }
 reqwest = { workspace = true }
+rumlx-ctl = { workspace = true }
 tempfile = { workspace = true }
 tower = { workspace = true }
 

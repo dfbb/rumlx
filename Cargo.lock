@@ -2173,6 +2173,7 @@ dependencies = [
  "regex",
  "reqwest",
  "rumlx-core",
+ "rumlx-ctl",
  "rumlx-mlx",
  "rumlx-server",
  "safetensors",

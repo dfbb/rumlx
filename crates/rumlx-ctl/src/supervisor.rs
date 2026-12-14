@@ -1286,6 +1286,30 @@ pub fn fallback_architecture_budget(
                 .get("ple_mode")
                 .and_then(Value::as_str)
                 .unwrap_or("auto");
+            let is_gguf_ssd_ple = entry
+                .default_params
+                .get("has_ssd_streaming_ple")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+
+            if is_gguf_ssd_ple {
+                // GGUF Flash-Next (79.35 GiB + 0.85 GiB mmproj) keeps 26.82 GiB PLE on SSD
+                // with a 237 MiB row cache -> ~53.6 GiB resident (52.75 GiB language-only).
+                let resident: u64 = if language_only {
+                    (52.8 * GIB as f64) as u64
+                } else {
+                    (53.65 * GIB as f64) as u64
+                };
+                let kv_reserve: u64 = 4 * GIB;
+                let wired = resident.saturating_add(kv_reserve);
+                return Ok(MemoryBudget {
+                    resident_weights_bytes: resident,
+                    runtime_workspace_bytes: kv_reserve,
+                    metal_wired_bytes: wired,
+                    hard_ram_cap_bytes: wired.saturating_add(GIB),
+                });
+            }
+
             let non_ple_bytes: u64 = if language_only {
                 (27.83 * GIB as f64) as u64
             } else {
@@ -1321,6 +1345,100 @@ pub fn fallback_architecture_budget(
             Ok(MemoryBudget {
                 resident_weights_bytes: resident,
                 runtime_workspace_bytes: kv_reserve,
+                metal_wired_bytes: wired,
+                hard_ram_cap_bytes: wired.saturating_add(2 * GIB),
+            })
+        }
+        ArchitectureId::Qwen35 => {
+            let resident = if entry.disk_bytes > 0 {
+                entry.disk_bytes.clamp(2 * GIB, 96 * GIB)
+            } else {
+                20 * GIB
+            };
+            let workspace = if hw.total_ram_bytes >= 48 * GIB {
+                3 * GIB
+            } else {
+                2 * GIB
+            };
+            let wired = resident.saturating_add(workspace);
+            Ok(MemoryBudget {
+                resident_weights_bytes: resident,
+                runtime_workspace_bytes: workspace,
+                metal_wired_bytes: wired,
+                hard_ram_cap_bytes: wired.saturating_add(GIB),
+            })
+        }
+        ArchitectureId::Inkling2Loop => {
+            let resident = if entry.disk_bytes > 0 {
+                entry.disk_bytes.clamp(2 * GIB, 48 * GIB)
+            } else {
+                18 * GIB
+            };
+            let workspace = (2.5 * GIB as f64) as u64;
+            let wired = resident.saturating_add(workspace);
+            Ok(MemoryBudget {
+                resident_weights_bytes: resident,
+                runtime_workspace_bytes: workspace,
+                metal_wired_bytes: wired,
+                hard_ram_cap_bytes: wired.saturating_add(GIB),
+            })
+        }
+        ArchitectureId::InklingSmall => {
+            let resident = if entry.disk_bytes > 0 {
+                entry.disk_bytes.clamp(GIB, 24 * GIB)
+            } else {
+                6 * GIB
+            };
+            let workspace = (1.5 * GIB as f64) as u64;
+            let wired = resident.saturating_add(workspace);
+            Ok(MemoryBudget {
+                resident_weights_bytes: resident,
+                runtime_workspace_bytes: workspace,
+                metal_wired_bytes: wired,
+                hard_ram_cap_bytes: wired.saturating_add(512 * MIB),
+            })
+        }
+        ArchitectureId::Glm4MoeHyV3 => {
+            let resident = if entry.disk_bytes > 0 {
+                entry.disk_bytes.clamp(2 * GIB, 64 * GIB)
+            } else {
+                (21.5 * GIB as f64) as u64
+            };
+            let workspace = 3 * GIB;
+            let wired = resident.saturating_add(workspace);
+            Ok(MemoryBudget {
+                resident_weights_bytes: resident,
+                runtime_workspace_bytes: workspace,
+                metal_wired_bytes: wired,
+                hard_ram_cap_bytes: wired.saturating_add(GIB),
+            })
+        }
+        ArchitectureId::Gemma4 => {
+            let resident = if entry.disk_bytes > 0 {
+                entry.disk_bytes.clamp(GIB, 64 * GIB)
+            } else {
+                16 * GIB
+            };
+            let workspace = (2.5 * GIB as f64) as u64;
+            let wired = resident.saturating_add(workspace);
+            Ok(MemoryBudget {
+                resident_weights_bytes: resident,
+                runtime_workspace_bytes: workspace,
+                metal_wired_bytes: wired,
+                hard_ram_cap_bytes: wired.saturating_add(GIB),
+            })
+        }
+        ArchitectureId::DeepSeekV41Flash => {
+            let resident = if entry.disk_bytes > 0 {
+                entry.disk_bytes.clamp(4 * GIB, 80 * GIB)
+            } else {
+                36 * GIB
+            };
+            let workspace = 4 * GIB;
+            let wired = resident.saturating_add(workspace);
+            Ok(MemoryBudget {
+                resident_weights_bytes: resident,
+                runtime_workspace_bytes: workspace,
                 metal_wired_bytes: wired,
                 hard_ram_cap_bytes: wired.saturating_add(2 * GIB),
             })

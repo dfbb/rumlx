@@ -10865,3 +10865,381 @@ fn test_p2_carbon_coarse_draft_head_fp16_oqh_with_bf16_and_f32_hidden() {
         }
     }
 }
+
+#[tokio::test]
+async fn test_llm_model_trait_adapter_removes_hardcoded_qwen4_stops_and_thinking_deadlock() {
+    use std::any::Any;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use http_body_util::BodyExt as _;
+    use rumlx_core::{
+        ArchitectureId, CoreError, GIB, GraphEdge, GraphNode, HardwareProfile, ModelCapabilities,
+        ModelEntry, ModelFactory, ModelGraphSpec, ModelKind, TraceRegistry, hardware_default_params,
+    };
+    use rumlx_llm::{
+        ChatMessage, ChatOptions, ChatResponseParser, HiddenTapKind, LlmCache, LlmEffectiveParams,
+        LlmEngine, LlmFactory, LlmForwardOutput, LlmModel, LlmModelInfo, LogitsMode,
+        ModelChatAdapter, PlainTextResponseParser, Qwen4Tokenizer, ResolvedPleMode, SamplingParams,
+        SpeculativeCapability, ToolDefinition, build_llm_router, load_llm_model,
+    };
+    use rumlx_mlx::{MlxArray, MlxError, MlxGpuExecutor};
+    use rumlx_server::WorkerServerState;
+    use serde_json::{Value, json};
+    use tower::ServiceExt as _;
+
+    drop(mlx_lock());
+
+    // 1. SamplingParams::default() must NOT hardcode Qwen4 stop tokens (248046 / 248044).
+    let default_sampling = SamplingParams::default();
+    assert!(
+        !default_sampling.stop_token_ids.contains(&248_046)
+            && !default_sampling.stop_token_ids.contains(&248_044),
+        "SamplingParams::default() must not hardcode Qwen4 stop tokens, got {:?}",
+        default_sampling.stop_token_ids
+    );
+
+    // 2. Verify all 7 modern LLM architectures are covered by LlmFactory::supports,
+    //    hardware_default_params, fallback_architecture_budget, and load_llm_model routing.
+    let all_modern = ArchitectureId::all_modern_llm();
+    assert_eq!(all_modern.len(), 7);
+    let factory = LlmFactory::new();
+    let hw_128g = HardwareProfile {
+        chip_name: "Apple M5 Max".into(),
+        total_ram_bytes: 128 * GIB,
+        metal_wired_limit_bytes: 108 * GIB,
+        has_metal4_nax: true,
+    };
+
+    for arch in all_modern {
+        let entry = ModelEntry {
+            id: format!("synth-{}", arch.as_str()),
+            name: format!("synth-{}", arch.as_str()),
+            path: std::path::PathBuf::from(format!("/nonexistent/synth-{}", arch.as_str())),
+            kind: ModelKind::Llm,
+            arch: arch.clone(),
+            capabilities: ModelCapabilities {
+                chat: true,
+                ..Default::default()
+            },
+            disk_bytes: 18 * GIB,
+            default_params: json!({
+                "language_only": false,
+                "max_context": 32768,
+                "enable_mtp": false,
+                "kv_cache_bits": null
+            }),
+        };
+
+        assert!(
+            factory.supports(&entry),
+            "LlmFactory::supports must return true for {arch:?}"
+        );
+        let hw_params = hardware_default_params(&entry, &hw_128g);
+        assert!(
+            hw_params.is_object(),
+            "hardware_default_params must produce a JSON object for {arch:?}"
+        );
+        let fallback_budget =
+            rumlx_ctl::supervisor::fallback_architecture_budget(&entry, &hw_params, &hw_128g)
+                .unwrap_or_else(|e| {
+                    panic!("fallback_architecture_budget must succeed for {arch:?}: {e}")
+                });
+        assert!(fallback_budget.resident_weights_bytes > 0);
+        assert!(fallback_budget.hard_ram_cap_bytes >= fallback_budget.metal_wired_bytes);
+
+        let factory_budget = factory
+            .estimate_budget(&entry, &hw_params, &hw_128g)
+            .unwrap_or_else(|e| panic!("LlmFactory::estimate_budget must succeed for {arch:?}: {e}"));
+        assert!(factory_budget.resident_weights_bytes > 0);
+
+        // Unimplemented 6 modern architectures must fail cleanly via load_llm_model with
+        // an explicit UnsupportedCapability error rather than falling into Qwen4 loader.
+        if arch != ArchitectureId::Qwen4Moe {
+            let err = match load_llm_model(
+                &entry,
+                &LlmEffectiveParams::default(),
+                ResolvedPleMode::Off,
+            ) {
+                Ok(_) => panic!("unimplemented architecture {arch:?} must return Unsupported error"),
+                Err(e) => e,
+            };
+            assert!(
+                matches!(err, MlxError::Core(CoreError::UnsupportedCapability(_))),
+                "expected CoreError::UnsupportedCapability for {arch:?}, got {err:?}"
+            );
+        }
+    }
+
+    // 3. Build a custom non-Qwen4 mock ModelChatAdapter + LlmModel (custom stop ID = 99,
+    //    custom image pad ID = 88, no Qwen4 `<think>` deadlock, never uses 248046 / 248069).
+    const CUSTOM_STOP_ID: u32 = 99;
+    const CUSTOM_IMAGE_PAD_ID: u32 = 88;
+    const CUSTOM_VOCAB: usize = 320;
+
+    #[derive(Debug)]
+    struct MockNonQwenAdapter {
+        stops: Vec<u32>,
+    }
+
+    impl ModelChatAdapter for MockNonQwenAdapter {
+        fn family_name(&self) -> &str {
+            "mock_non_qwen"
+        }
+
+        fn stop_token_ids(&self) -> &[u32] {
+            &self.stops
+        }
+
+        fn image_pad_token_id(&self) -> Option<u32> {
+            Some(CUSTOM_IMAGE_PAD_ID)
+        }
+
+        fn encode_chat_prompt(
+            &self,
+            _messages: &[ChatMessage],
+            _tools: &[ToolDefinition],
+            _options: &ChatOptions,
+            _tokenizer: &Qwen4Tokenizer,
+        ) -> Result<(Vec<u32>, bool), CoreError> {
+            // Non-Qwen4 model does NOT enter Qwen4 Thinking phase by default.
+            Ok((vec![72, 105], false))
+        }
+
+        fn build_response_parser(
+            &self,
+            _in_thinking: bool,
+            _tools: Vec<ToolDefinition>,
+        ) -> Box<dyn ChatResponseParser> {
+            Box::new(PlainTextResponseParser::new())
+        }
+    }
+
+    struct MockCache {
+        pos: usize,
+        max_ctx: usize,
+    }
+
+    impl LlmCache for MockCache {
+        fn token_pos(&self) -> usize {
+            self.pos
+        }
+
+        fn set_max_context(&mut self, max_context: usize) {
+            self.max_ctx = max_context;
+        }
+
+        fn reset(&mut self) {
+            self.pos = 0;
+        }
+
+        fn collect_eval_arrays<'a>(&'a self, _out: &mut Vec<&'a MlxArray>) {}
+
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+
+        fn as_any_mut(&mut self) -> &mut dyn Any {
+            self
+        }
+    }
+
+    struct MockNonQwenModel {
+        graph_spec: ModelGraphSpec,
+        adapter: Arc<dyn ModelChatAdapter>,
+        emitted_seq: Vec<u32>,
+        step_cursor: AtomicUsize,
+    }
+
+    impl LlmModel for MockNonQwenModel {
+        fn info(&self) -> LlmModelInfo {
+            LlmModelInfo {
+                model_id: "mock-non-qwen".into(),
+                arch: ArchitectureId::Inkling2Loop,
+                vocab_size: CUSTOM_VOCAB,
+                hidden_size: 64,
+                num_hidden_layers: 1,
+                max_position_embeddings: 4096,
+                has_vision: false,
+                has_speculative_drafter: false,
+                has_rotating_window_cache: true,
+                has_independent_ring_pointers: false,
+            }
+        }
+
+        fn graph_spec(&self) -> &ModelGraphSpec {
+            &self.graph_spec
+        }
+
+        fn chat_adapter(&self) -> Arc<dyn ModelChatAdapter> {
+            Arc::clone(&self.adapter)
+        }
+
+        fn speculative_capability(&self) -> SpeculativeCapability {
+            SpeculativeCapability::None
+        }
+
+        fn supported_hidden_taps(&self) -> &[HiddenTapKind] {
+            &[HiddenTapKind::AttnResVisit, HiddenTapKind::PostFinalNorm]
+        }
+
+        fn make_llm_cache(&self, params: &LlmEffectiveParams) -> Box<dyn LlmCache> {
+            Box::new(MockCache {
+                pos: 0,
+                max_ctx: params.max_context,
+            })
+        }
+
+        fn forward_tokens_mode(
+            &self,
+            token_ids: &[u32],
+            cache: &mut dyn LlmCache,
+            _is_speculative_verify: bool,
+            logits_mode: LogitsMode,
+            trace: Option<&TraceRegistry>,
+        ) -> Result<LlmForwardOutput, MlxError> {
+            let mc = cache
+                .as_any_mut()
+                .downcast_mut::<MockCache>()
+                .ok_or_else(|| MlxError::InvalidArg("unexpected cache type".into()))?;
+            mc.pos += token_ids.len();
+            if let Some(t) = trace {
+                t.inc_node(0);
+            }
+            let step = self.step_cursor.fetch_add(1, Ordering::SeqCst);
+            let target_tok = self
+                .emitted_seq
+                .get(step)
+                .copied()
+                .unwrap_or(CUSTOM_STOP_ID);
+
+            let out_len = match logits_mode {
+                LogitsMode::Skip => 0,
+                LogitsMode::LastTokenOnly => 1,
+                LogitsMode::AllTokens => token_ids.len(),
+            };
+            let logits = if out_len == 0 {
+                MlxArray::from_slice_f32(&[], &[1, 0, CUSTOM_VOCAB as i32])?
+            } else {
+                let mut buf = vec![-10.0f32; out_len * CUSTOM_VOCAB];
+                for row in 0..out_len {
+                    buf[row * CUSTOM_VOCAB + target_tok as usize] = 10.0;
+                }
+                MlxArray::from_slice_f32(&buf, &[1, out_len as i32, CUSTOM_VOCAB as i32])?
+            };
+            Ok(LlmForwardOutput {
+                logits,
+                hidden_taps: Vec::new(),
+                expert_indices: Vec::new(),
+            })
+        }
+    }
+
+    let adapter: Arc<dyn ModelChatAdapter> = Arc::new(MockNonQwenAdapter {
+        stops: vec![CUSTOM_STOP_ID],
+    });
+    assert_eq!(adapter.stop_token_ids(), &[CUSTOM_STOP_ID]);
+    assert_eq!(adapter.image_pad_token_id(), Some(CUSTOM_IMAGE_PAD_ID));
+
+    // Verify PlainTextResponseParser never deadlocks in Thinking and ignores Qwen4 control IDs
+    // (248069 THINK_END_ID / 248058 TOOL_CALL_START_ID).
+    let mut parser = adapter.build_response_parser(true, Vec::new());
+    let d1 = parser.push_token_text(Some(248_069), "hello ");
+    let d2 = parser.push_token_text(Some(248_046), "world");
+    assert_eq!(d1.content_delta, "hello ");
+    assert!(d1.reasoning_delta.is_empty());
+    assert_eq!(d2.content_delta, "world");
+    assert!(d2.reasoning_delta.is_empty());
+
+    // Emit ASCII 'O' (79), 'K' (75), '!' (33), then CUSTOM_STOP_ID (99).
+    let graph_spec = ModelGraphSpec {
+        model_id: "mock-non-qwen".into(),
+        arch: ArchitectureId::Inkling2Loop.as_str().into(),
+        nodes: vec![GraphNode {
+            id: 0,
+            label: "Mock Layer".into(),
+            stage: "decoder".into(),
+            layer_idx: Some(0),
+            layer_type: "mock".into(),
+            num_experts: None,
+            top_k: None,
+        }],
+        edges: Vec::<GraphEdge>::new(),
+    };
+
+    let mock_model = MockNonQwenModel {
+        graph_spec: graph_spec.clone(),
+        adapter: Arc::clone(&adapter),
+        emitted_seq: vec![79, 75, 33, CUSTOM_STOP_ID],
+        step_cursor: AtomicUsize::new(0),
+    };
+
+    let entry = ModelEntry {
+        id: "mock-non-qwen".into(),
+        name: "mock-non-qwen".into(),
+        path: std::path::PathBuf::from("/tmp/mock-non-qwen"),
+        kind: ModelKind::Llm,
+        arch: ArchitectureId::Inkling2Loop,
+        capabilities: ModelCapabilities {
+            chat: true,
+            ..Default::default()
+        },
+        disk_bytes: 1024,
+        default_params: json!({}),
+    };
+    let trace = Arc::new(TraceRegistry::new(graph_spec));
+    let base_state = Arc::new(WorkerServerState::new(entry, trace));
+    let tokenizer = build_synthetic_byte_tokenizer();
+    let executor = MlxGpuExecutor::spawn();
+    let engine = Arc::new(LlmEngine::from_boxed(
+        executor,
+        Box::new(mock_model),
+        tokenizer,
+        LlmEffectiveParams {
+            mtp_enabled: false,
+            dflash_enabled: false,
+            max_context: 256,
+            ..LlmEffectiveParams::default()
+        },
+        Arc::clone(&base_state),
+        0,
+    ));
+
+    let router = build_llm_router(engine, base_state);
+
+    // Send real HTTP POST /v1/chat/completions with enable_thinking=true:
+    // non-Qwen4 model must still emit visible `content == "OK!"` (no Thinking deadlock)
+    // and stop cleanly on CUSTOM_STOP_ID (99) with finish_reason == "stop"!
+    let req_body = json!({
+        "model": "mock-non-qwen",
+        "stream": false,
+        "temperature": 0.0,
+        "max_tokens": 16,
+        "enable_thinking": true,
+        "messages": [{"role": "user", "content": "Say OK!"}]
+    });
+    let resp = router
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .body(Body::from(req_body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .expect("oneshot request");
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body_bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let payload: Value = serde_json::from_slice(&body_bytes).expect("valid JSON response");
+    assert_eq!(payload["choices"][0]["message"]["content"], "OK!");
+    assert!(
+        payload["choices"][0]["message"]
+            .get("reasoning_content")
+            .is_none(),
+        "non-Qwen4 plain adapter must not trap content inside reasoning_content"
+    );
+    assert_eq!(payload["choices"][0]["finish_reason"], "stop");
+    assert_eq!(payload["usage"]["completion_tokens"], 3);
+}

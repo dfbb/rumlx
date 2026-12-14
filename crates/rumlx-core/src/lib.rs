@@ -12,7 +12,10 @@ pub mod model_kind;
 pub mod trace;
 
 pub use config::{PersistedState, StateStore, hardware_default_params, merge_params};
-pub use discovery::{ModelEntry, discover_models, inspect_model_dir};
+pub use discovery::{
+    DiscoveryRejection, ModelEntry, ModelInspection, discover_models, inspect_model_dir,
+    inspect_model_dir_with_reason,
+};
 pub use engine::{EngineStats, ModelFactory, ProgressSnapshot, WorkerEngine, WorkerStatus};
 pub use gguf_meta::{
     GgmlType, GgufMetadataIndex, GgufModelFiles, GgufShardInfo, GgufSubIndex, GgufTensorClass,

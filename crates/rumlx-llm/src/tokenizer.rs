@@ -1628,6 +1628,20 @@ impl StreamingResponseParser {
     }
 }
 
+impl crate::traits::ChatResponseParser for StreamingResponseParser {
+    fn push_token_text(&mut self, token_id: Option<u32>, text: &str) -> StreamingDelta {
+        StreamingResponseParser::push_token_text(self, token_id, text)
+    }
+
+    fn push(&mut self, chunk: &str) -> StreamingDelta {
+        StreamingResponseParser::push(self, chunk)
+    }
+
+    fn finish(&mut self) -> StreamingDelta {
+        StreamingResponseParser::finish(self)
+    }
+}
+
 #[cfg(test)]
 mod p2_carbon_tokenizer_tests {
     use super::*;

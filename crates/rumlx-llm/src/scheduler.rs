@@ -49,9 +49,10 @@ use crate::speculative::{
     ParkMemory, max_speculative_batch_size,
 };
 use crate::tokenizer::{
-    ChatMessage, ChatOptions, ChatPart, IMAGE_PAD_ID, IncrementalTokenDecoder, Qwen4ChatEncoder,
-    Qwen4Tokenizer, StreamingDelta, StreamingResponseParser, ToolDefinition,
+    ChatMessage, ChatOptions, ChatPart, IncrementalTokenDecoder, Qwen4Tokenizer, StreamingDelta,
+    ToolDefinition,
 };
+use crate::traits::{ChatResponseParser, LlmCache, LlmModel, ModelChatAdapter};
 
 /// Temperature threshold at or below which greedy argmax sampling is used.
 const GREEDY_TEMP_EPS: f32 = 1e-5;
@@ -94,7 +95,8 @@ impl Default for SamplingParams {
             repetition_context_size: 0,
             max_tokens: 2048,
             seed: None,
-            stop_token_ids: vec![248_046, 248_044],
+            // Stop tokens are supplied by the active model's `ModelChatAdapter::stop_token_ids()`.
+            stop_token_ids: Vec::new(),
             stop_sequences: Vec::new(),
         }
     }
@@ -937,6 +939,61 @@ enum DecodeMode {
     },
 }
 
+/// Per-request cache container preserving zero-overhead typed access for Qwen4's specialized
+/// speculative/batching pipelines while supporting any generic [`LlmCache`] implementation.
+enum RequestCache {
+    Qwen4(Qwen4Cache),
+    Generic(Box<dyn LlmCache>),
+}
+
+impl RequestCache {
+    fn token_pos(&self) -> usize {
+        match self {
+            Self::Qwen4(c) => c.token_pos(),
+            Self::Generic(c) => c.token_pos(),
+        }
+    }
+
+    fn as_qwen4(&self) -> Option<&Qwen4Cache> {
+        match self {
+            Self::Qwen4(c) => Some(c),
+            Self::Generic(_) => None,
+        }
+    }
+
+    fn qwen4(&self) -> Result<&Qwen4Cache, MlxError> {
+        match self {
+            Self::Qwen4(c) => Ok(c),
+            Self::Generic(_) => Err(MlxError::InvalidArg(
+                "expected Qwen4Cache for Qwen4 specialized path".into(),
+            )),
+        }
+    }
+
+    fn qwen4_mut(&mut self) -> Result<&mut Qwen4Cache, MlxError> {
+        match self {
+            Self::Qwen4(c) => Ok(c),
+            Self::Generic(_) => Err(MlxError::InvalidArg(
+                "expected Qwen4Cache for Qwen4 specialized path".into(),
+            )),
+        }
+    }
+
+    fn as_dyn_mut(&mut self) -> &mut dyn LlmCache {
+        match self {
+            Self::Qwen4(c) => c,
+            Self::Generic(c) => c.as_mut(),
+        }
+    }
+
+    fn collect_eval_arrays<'a>(&'a self, out: &mut Vec<&'a MlxArray>) {
+        match self {
+            Self::Qwen4(c) => c.collect_eval_arrays(out),
+            Self::Generic(c) => c.collect_eval_arrays(out),
+        }
+    }
+}
+
 struct PrefillingRequest {
     request_id: String,
     tx: mpsc::UnboundedSender<GenerationEvent>,
@@ -945,6 +1002,7 @@ struct PrefillingRequest {
 
     sampling: SamplingParams,
     stop_ids: Vec<u32>,
+    image_pad_token_id: Option<u32>,
     effective_max_tokens: usize,
     tools: Vec<ToolDefinition>,
     in_thinking: bool,
@@ -955,7 +1013,7 @@ struct PrefillingRequest {
     cached_tokens: usize,
     cursor: usize,
 
-    cache: Qwen4Cache,
+    cache: RequestCache,
     mtp_cache: Option<Vec<QsaCache>>,
     dflash_cache: Option<Vec<RotatingKvCache>>,
     dflash_target_chunks: Vec<MlxArray>,
@@ -983,7 +1041,7 @@ struct ActiveDecodeRequest {
     ttft_ms: f64,
     t_decode_start: Instant,
 
-    cache: Qwen4Cache,
+    cache: RequestCache,
     mode: DecodeMode,
     context_copy: ContextCopy,
     pending_context_copy: Option<Vec<u32>>,
@@ -994,7 +1052,7 @@ struct ActiveDecodeRequest {
     generated_ids: Vec<u32>,
     utf8_decoder: IncrementalTokenDecoder,
     stop_matcher: StopSequenceMatcher,
-    resp_parser: StreamingResponseParser,
+    resp_parser: Box<dyn ChatResponseParser>,
 
     mtp_drafted: u64,
     mtp_accepted: u64,
@@ -1009,12 +1067,14 @@ impl ActiveDecodeRequest {
         if !matches!(self.mode, DecodeMode::Standard { .. }) {
             return false;
         }
+        let Some(q4_cache) = self.cache.as_qwen4() else {
+            return false;
+        };
         let budget = config.indexer_budget as usize;
-        let max_final_pos = self
-            .cache
+        let max_final_pos = q4_cache
             .token_pos()
             .saturating_add(self.effective_max_tokens.saturating_sub(self.generated_ids.len()));
-        BatchQwen4Cache::is_compatible_single(&self.cache, config) && max_final_pos < budget
+        BatchQwen4Cache::is_compatible_single(q4_cache, config) && max_final_pos < budget
     }
 
     /// Processes a batch of 1 or more newly accepted tokens, emitting at most ONE coalesced
@@ -1083,10 +1143,9 @@ impl ActiveDecodeRequest {
 
     fn flush_and_finish(mut self, engine: &LlmEngine, finish_reason: String) {
         if !self.pinned_prefix_blocks.is_empty() {
-            engine
-                .prefix_cache
-                .lock()
-                .unpin_blocks(&self.pinned_prefix_blocks);
+            if let Some(ref pc) = engine.prefix_cache {
+                pc.lock().unpin_blocks(&self.pinned_prefix_blocks);
+            }
             self.pinned_prefix_blocks.clear();
         }
         engine.unregister_cancel_token(&self.request_id);
@@ -1128,7 +1187,7 @@ impl ActiveDecodeRequest {
             } else {
                 None
             };
-            let p_stats = engine.prefix_cache.lock().stats();
+            let p_stats = engine.prefix_cache_stats();
             let hit_rate = if p_stats.total_prompt_tokens > 0 {
                 Some(p_stats.hit_rate())
             } else {
@@ -1209,17 +1268,18 @@ fn now_epoch_secs() -> u64 {
 }
 
 /// Thread-safe LLM inference engine wrapping a dedicated single-thread [`MlxGpuExecutor`],
-/// loaded [`Qwen4Model`], [`Qwen4Tokenizer`], [`BlockPagedPrefixCache`] (RAM + optional SSD),
-/// [`VisionFeatureCache`] (RAM + optional SSD), per-request cancel tokens, and iteration-level
-/// continuous batching scheduler.
+/// loaded [`LlmModel`], [`ModelChatAdapter`], [`Qwen4Tokenizer`], optional [`BlockPagedPrefixCache`]
+/// (RAM + optional SSD), [`VisionFeatureCache`] (RAM + optional SSD), per-request cancel tokens,
+/// and iteration-level continuous batching scheduler.
 pub struct LlmEngine {
     pub executor: MlxGpuExecutor,
-    model: Mutex<Qwen4Model>,
+    model: Mutex<Box<dyn LlmModel>>,
+    chat_adapter: Arc<dyn ModelChatAdapter>,
     has_vision_loaded: bool,
     pub tokenizer: Arc<Qwen4Tokenizer>,
     pub params: LlmEffectiveParams,
     pub base_state: Arc<WorkerServerState>,
-    prefix_cache: Arc<Mutex<BlockPagedPrefixCache>>,
+    prefix_cache: Option<Arc<Mutex<BlockPagedPrefixCache>>>,
     vision_cache: Arc<Mutex<VisionFeatureCache>>,
     concurrency: Arc<Semaphore>,
     incoming: Arc<Mutex<VecDeque<SubmittedJob>>>,
@@ -1237,15 +1297,54 @@ pub struct LlmEngine {
 }
 
 impl LlmEngine {
-    pub fn new(
+    pub fn new<M: LlmModel + 'static>(
         executor: MlxGpuExecutor,
-        model: Qwen4Model,
+        model: M,
         tokenizer: Arc<Qwen4Tokenizer>,
         params: LlmEffectiveParams,
         base_state: Arc<WorkerServerState>,
         prefix_cache_max_bytes: u64,
     ) -> Self {
-        Self::new_with_data_dir(
+        Self::from_boxed_with_data_dir(
+            executor,
+            Box::new(model),
+            tokenizer,
+            params,
+            base_state,
+            prefix_cache_max_bytes,
+            None,
+        )
+    }
+
+    pub fn new_with_data_dir<M: LlmModel + 'static>(
+        executor: MlxGpuExecutor,
+        model: M,
+        tokenizer: Arc<Qwen4Tokenizer>,
+        params: LlmEffectiveParams,
+        base_state: Arc<WorkerServerState>,
+        prefix_cache_max_bytes: u64,
+        data_dir: Option<PathBuf>,
+    ) -> Self {
+        Self::from_boxed_with_data_dir(
+            executor,
+            Box::new(model),
+            tokenizer,
+            params,
+            base_state,
+            prefix_cache_max_bytes,
+            data_dir,
+        )
+    }
+
+    pub fn from_boxed(
+        executor: MlxGpuExecutor,
+        model: Box<dyn LlmModel>,
+        tokenizer: Arc<Qwen4Tokenizer>,
+        params: LlmEffectiveParams,
+        base_state: Arc<WorkerServerState>,
+        prefix_cache_max_bytes: u64,
+    ) -> Self {
+        Self::from_boxed_with_data_dir(
             executor,
             model,
             tokenizer,
@@ -1256,16 +1355,18 @@ impl LlmEngine {
         )
     }
 
-    pub fn new_with_data_dir(
+    pub fn from_boxed_with_data_dir(
         executor: MlxGpuExecutor,
-        model: Qwen4Model,
+        mut model: Box<dyn LlmModel>,
         tokenizer: Arc<Qwen4Tokenizer>,
         params: LlmEffectiveParams,
         base_state: Arc<WorkerServerState>,
         prefix_cache_max_bytes: u64,
         data_dir: Option<PathBuf>,
     ) -> Self {
-        let model_name = model.graph_spec.model_id.clone();
+        let model_name = model.graph_spec().model_id.clone();
+        let chat_adapter = model.chat_adapter();
+        let has_vision_loaded = model.has_vision();
         let ssd_prefix_dir = data_dir.as_ref().map(|d| d.join("prefix_cache"));
         let ssd_vision_dir = data_dir.as_ref().map(|d| d.join("vision_cache"));
 
@@ -1273,27 +1374,31 @@ impl LlmEngine {
         let vision_ssd_cap = params
             .vision_cache_max_bytes
             .unwrap_or(DEFAULT_VISION_CACHE_SSD_BYTES);
-        let mut ple_layer_ids: Vec<usize> = model.ple_layers.keys().copied().collect();
-        ple_layer_ids.sort_unstable();
-        let sidecar_dtype = if params.row_exact_verify {
-            DeltaNetSidecarDtype::Float32
-        } else {
-            DeltaNetSidecarDtype::BFloat16
-        };
-        let kv_format = params.effective_kv_format(Some(&model.config.text_config));
-        let prefix_cache = BlockPagedPrefixCache::new_with_kv_format(
-            &model_name,
-            &model.config.text_config,
-            prefix_cache_max_bytes,
-            kv_format,
-            params.effective_kv_k_bits(),
-            params.effective_kv_v_bits(),
-            params.kv_rht,
-            sidecar_dtype,
-            ssd_prefix_dir,
-            ssd_prefix_cap,
-            &ple_layer_ids,
-        );
+
+        let prefix_cache = model.as_qwen4().map(|q4| {
+            let mut ple_layer_ids: Vec<usize> = q4.ple_layers.keys().copied().collect();
+            ple_layer_ids.sort_unstable();
+            let sidecar_dtype = if params.row_exact_verify {
+                DeltaNetSidecarDtype::Float32
+            } else {
+                DeltaNetSidecarDtype::BFloat16
+            };
+            let kv_format = params.effective_kv_format(Some(&q4.config.text_config));
+            Arc::new(Mutex::new(BlockPagedPrefixCache::new_with_kv_format(
+                &model_name,
+                &q4.config.text_config,
+                prefix_cache_max_bytes,
+                kv_format,
+                params.effective_kv_k_bits(),
+                params.effective_kv_v_bits(),
+                params.kv_rht,
+                sidecar_dtype,
+                ssd_prefix_dir,
+                ssd_prefix_cap,
+                &ple_layer_ids,
+            )))
+        });
+
         let vision_cache = VisionFeatureCache::new(
             &model_name,
             DEFAULT_VISION_CACHE_RAM_BYTES.min(vision_ssd_cap.max(64 * 1024 * 1024)),
@@ -1302,7 +1407,6 @@ impl LlmEngine {
             vision_ssd_cap,
         );
 
-        let has_vision_loaded = model.vision_tower.is_some();
         let max_conc = params.max_concurrent_requests.max(1);
         let cancel_tokens: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>> =
             Arc::new(Mutex::new(HashMap::new()));
@@ -1318,10 +1422,10 @@ impl LlmEngine {
             }
         }));
 
-        let mut model = model;
         // Phase 1 DFlash2 Turbo load-time Q4 linear-only whitelist (real large checkpoints)
-        if params.dflash_enabled
-            && let Some(ref mut df) = model.dflash
+        if let Some(q4) = model.as_qwen4_mut()
+            && params.dflash_enabled
+            && let Some(ref mut df) = q4.dflash
             && df.config.hidden_size >= 1024
         {
             match df.quantize_linear_layers_only_q4() {
@@ -1337,9 +1441,12 @@ impl LlmEngine {
                 }
             }
         }
-        let coarse_draft_head = if params.mtp_enabled && !params.dflash_enabled && model.mtp.is_some()
+        let coarse_draft_head = if let Some(q4) = model.as_qwen4()
+            && params.mtp_enabled
+            && !params.dflash_enabled
+            && q4.mtp.is_some()
         {
-            if let Some(ref lm_head) = model.lm_head {
+            if let Some(ref lm_head) = q4.lm_head {
                 match CoarseDraftHead::build_if_beneficial(lm_head) {
                     Ok(head) => head,
                     Err(e) => {
@@ -1353,8 +1460,11 @@ impl LlmEngine {
         } else {
             None
         };
-        let draft_vocabulary = if params.dflash_enabled && model.dflash.is_some() {
-            DraftVocabulary::qwen_pruned_60(model.config.text_config.vocab_size as usize)
+        let draft_vocabulary = if let Some(q4) = model.as_qwen4()
+            && params.dflash_enabled
+            && q4.dflash.is_some()
+        {
+            DraftVocabulary::qwen_pruned_60(q4.config.text_config.vocab_size as usize)
                 .ok()
                 .flatten()
         } else {
@@ -1364,11 +1474,12 @@ impl LlmEngine {
         Self {
             executor,
             model: Mutex::new(model),
+            chat_adapter,
             has_vision_loaded,
             tokenizer,
             params,
             base_state,
-            prefix_cache: Arc::new(Mutex::new(prefix_cache)),
+            prefix_cache,
             vision_cache: Arc::new(Mutex::new(vision_cache)),
             concurrency: Arc::new(Semaphore::new(max_conc)),
             incoming: Arc::new(Mutex::new(VecDeque::new())),
@@ -1384,6 +1495,11 @@ impl LlmEngine {
             telemetry: Arc::new(Mutex::new(CumulativeTelemetry::default())),
             last_active_epoch_secs: AtomicU64::new(now_epoch_secs()),
         }
+    }
+
+    /// Returns the active model family's [`ModelChatAdapter`].
+    pub fn chat_adapter(&self) -> &Arc<dyn ModelChatAdapter> {
+        &self.chat_adapter
     }
 
     /// Touches the idle activity timestamp (`idle_release_secs` hook).
@@ -1431,11 +1547,17 @@ impl LlmEngine {
     }
 
     pub fn prefix_cache_stats(&self) -> PrefixCacheStats {
-        self.prefix_cache.lock().stats()
+        self.prefix_cache
+            .as_ref()
+            .map(|pc| pc.lock().stats())
+            .unwrap_or_default()
     }
 
     pub fn prefix_cache_compat_sig(&self) -> String {
-        self.prefix_cache.lock().compat_sig().to_string()
+        self.prefix_cache
+            .as_ref()
+            .map(|pc| pc.lock().compat_sig().to_string())
+            .unwrap_or_default()
     }
 
     pub fn vision_cache_stats(&self) -> VisionCacheStats {
@@ -1460,17 +1582,7 @@ impl LlmEngine {
 
     /// Returns `(layer_idx, prefetch_hits, prefetch_misses)` for all loaded PLE layers.
     pub fn ple_prefetch_stats(&self) -> Vec<(usize, u64, u64)> {
-        let model = self.model.lock();
-        let mut out: Vec<(usize, u64, u64)> = model
-            .ple_layers
-            .iter()
-            .map(|(&idx, ple)| {
-                let (h, m) = ple.prefetch_stats();
-                (idx, h, m)
-            })
-            .collect();
-        out.sort_by_key(|(idx, _, _)| *idx);
-        out
+        self.model.lock().ple_prefetch_stats()
     }
 
     /// Cancels all currently registered in-flight requests without affecting future submissions.
@@ -1643,7 +1755,7 @@ fn run_continuous_scheduler_loop(engine: &Arc<LlmEngine>) {
                 continue;
             }
             let model_guard = engine.model.lock();
-            match prepare_prefilling_request(engine, &model_guard, job) {
+            match prepare_prefilling_request(engine, &**model_guard, job) {
                 Ok(pre) => prefilling.push_back(pre),
                 Err((req_id, tx, err)) => {
                     engine.unregister_cancel_token(&req_id);
@@ -1660,10 +1772,9 @@ fn run_continuous_scheduler_loop(engine: &Arc<LlmEngine>) {
         while let Some(mut pre) = prefilling.pop_front() {
             if pre.cancel_flag.load(Ordering::Acquire) || pre.tx.is_closed() {
                 if !pre.pinned_prefix_blocks.is_empty() {
-                    engine
-                        .prefix_cache
-                        .lock()
-                        .unpin_blocks(&pre.pinned_prefix_blocks);
+                    if let Some(ref pc) = engine.prefix_cache {
+                        pc.lock().unpin_blocks(&pre.pinned_prefix_blocks);
+                    }
                     pre.pinned_prefix_blocks.clear();
                 }
                 engine.unregister_cancel_token(&pre.request_id);
@@ -1690,12 +1801,14 @@ fn run_continuous_scheduler_loop(engine: &Arc<LlmEngine>) {
         // 4. Form / expand `BatchQwen4Cache` group when >= 2 compatible standard requests run.
         {
             let model_guard = engine.model.lock();
-            try_form_or_expand_batch_group(
-                engine,
-                &model_guard.config.text_config,
-                &mut running_singles,
-                &mut batch_group,
-            );
+            if let Some(q4) = model_guard.as_qwen4() {
+                try_form_or_expand_batch_group(
+                    engine,
+                    &q4.config.text_config,
+                    &mut running_singles,
+                    &mut batch_group,
+                );
+            }
         }
 
         let has_running = !running_singles.is_empty() || batch_group.is_some();
@@ -1720,14 +1833,15 @@ fn run_continuous_scheduler_loop(engine: &Arc<LlmEngine>) {
             let model_guard = engine.model.lock();
 
             // 5a. Step `BatchQwen4Cache` multi-request batch (1 batched GPU forward for B >= 2!).
-            if let Some(grp) = batch_group.take()
-                && let Some(surviving) = step_batched_decode_group(engine, &model_guard, grp)
+            if let Some(q4) = model_guard.as_qwen4()
+                && let Some(grp) = batch_group.take()
+                && let Some(surviving) = step_batched_decode_group(engine, q4, grp)
             {
                 if surviving.members.len() == 1 {
                     // Demote back to single for optimal B=1 `async_eval` pipelining
                     let mut single = surviving.members.into_iter().next().unwrap();
                     if let Ok(extracted) = surviving.batch_cache.extract_row(0) {
-                        single.cache = extracted;
+                        single.cache = RequestCache::Qwen4(extracted);
                     }
                     running_singles.push_back(single);
                 } else {
@@ -1743,8 +1857,17 @@ fn run_continuous_scheduler_loop(engine: &Arc<LlmEngine>) {
                 .iter()
                 .filter(|r| matches!(r.mode, DecodeMode::Mtp { .. }))
                 .count();
-            let max_spec_b = max_speculative_batch_size(false, true, max_active);
-            if mtp_ready_count >= 2 && max_spec_b >= 2 && model_guard.mtp.is_some() {
+            let info = model_guard.info();
+            let max_spec_b = max_speculative_batch_size(
+                info.has_rotating_window_cache,
+                info.has_independent_ring_pointers,
+                max_active,
+            );
+            if let Some(q4) = model_guard.as_qwen4()
+                && mtp_ready_count >= 2
+                && max_spec_b >= 2
+                && q4.mtp.is_some()
+            {
                 let mut cohort = Vec::with_capacity(mtp_ready_count.min(max_spec_b));
                 let mut others = VecDeque::with_capacity(running_singles.len());
                 while let Some(r) = running_singles.pop_front() {
@@ -1774,7 +1897,7 @@ fn run_continuous_scheduler_loop(engine: &Arc<LlmEngine>) {
                 let policy = mtp_policy.as_mut().unwrap();
                 let survivors = step_lightning_mtp_cohort(
                     engine,
-                    &model_guard,
+                    q4,
                     cohort,
                     policy,
                     &mut mtp_last_depth,
@@ -1789,7 +1912,7 @@ fn run_continuous_scheduler_loop(engine: &Arc<LlmEngine>) {
                 let allow_async_prefetch =
                     batch_group.is_none() && running_singles.is_empty() && prefilling.is_empty();
                 if let Some(still_running) =
-                    step_single_decode_request(engine, &model_guard, req, allow_async_prefetch)
+                    step_single_decode_request(engine, &**model_guard, req, allow_async_prefetch)
                 {
                     running_singles.push_back(still_running);
                 }
@@ -1799,7 +1922,7 @@ fn run_continuous_scheduler_loop(engine: &Arc<LlmEngine>) {
         } else if let Some(pre) = prefilling.pop_front() {
             let t_pre = Instant::now();
             let model_guard = engine.model.lock();
-            match step_prefill_chunk(engine, &model_guard, pre) {
+            match step_prefill_chunk(engine, &**model_guard, pre) {
                 PrefillStepOutcome::MoreChunks(next_pre) => {
                     prefilling.push_back(*next_pre);
                 }
@@ -1838,10 +1961,9 @@ fn abort_submitted_job(engine: &LlmEngine, job: SubmittedJob, reason: &str) {
 
 fn fail_active_decode_request(engine: &LlmEngine, mut req: ActiveDecodeRequest, err: MlxError) {
     if !req.pinned_prefix_blocks.is_empty() {
-        engine
-            .prefix_cache
-            .lock()
-            .unpin_blocks(&req.pinned_prefix_blocks);
+        if let Some(ref pc) = engine.prefix_cache {
+            pc.lock().unpin_blocks(&req.pinned_prefix_blocks);
+        }
         req.pinned_prefix_blocks.clear();
     }
     engine.unregister_cancel_token(&req.request_id);
@@ -1942,7 +2064,7 @@ fn try_form_or_expand_batch_group(
         }
         if ok_all {
             for (mut m, c) in grp.members.into_iter().zip(old_caches) {
-                m.cache = c;
+                m.cache = RequestCache::Qwen4(c);
                 extracted_members.push(m);
             }
         } else {
@@ -1958,7 +2080,16 @@ fn try_form_or_expand_batch_group(
     extracted_members.extend(ready_singles);
     *running_singles = remaining;
 
-    let extracted_caches: Vec<Qwen4Cache> = extracted_members.iter().map(|m| m.cache.clone()).collect();
+    let Some(extracted_caches) = extracted_members
+        .iter()
+        .map(|m| m.cache.as_qwen4().cloned())
+        .collect::<Option<Vec<Qwen4Cache>>>()
+    else {
+        for m in extracted_members {
+            running_singles.push_back(m);
+        }
+        return;
+    };
     match BatchQwen4Cache::merge(extracted_caches) {
         Ok(batch_cache) => {
             *batch_group = Some(BatchedDecodeGroup {
@@ -1981,12 +2112,13 @@ fn try_form_or_expand_batch_group(
 #[allow(clippy::type_complexity)]
 fn prepare_prefilling_request(
     engine: &LlmEngine,
-    model: &Qwen4Model,
+    model: &dyn LlmModel,
     mut job: SubmittedJob,
 ) -> Result<PrefillingRequest, (String, mpsc::UnboundedSender<GenerationEvent>, MlxError)> {
     let t_start = Instant::now();
     let params = &engine.params;
     let trace = &engine.base_state.trace;
+    let adapter = engine.chat_adapter();
 
     // 1. Vision encoding with `VisionFeatureCache` (P1-10): cache hits skip BOTH image
     //    preprocessing and the 27-layer ViT forward pass!
@@ -1996,7 +2128,14 @@ fn prepare_prefilling_request(
     let mut img_hashes: Vec<[u8; 32]> = Vec::new();
 
     if !job.req.raw_images.is_empty() {
-        let Some(vt) = model.vision_tower.as_ref() else {
+        let Some(q4) = model.as_qwen4() else {
+            return Err((
+                job.request_id,
+                job.tx,
+                MlxError::InvalidArg("vision encoding is not yet implemented for this model family".into()),
+            ));
+        };
+        let Some(vt) = q4.vision_tower.as_ref() else {
             return Err((
                 job.request_id,
                 job.tx,
@@ -2017,7 +2156,7 @@ fn prepare_prefilling_request(
                     Ok(v) => v,
                     Err(e) => return Err((job.request_id, job.tx, e)),
                 };
-                if let Some(vid) = model.graph_ids.vision {
+                if let Some(vid) = q4.graph_ids.vision {
                     trace.inc_node(vid);
                 }
                 let vis_emb = match vt.forward(&pi.pixel_values, &[pi.grid_thw]) {
@@ -2050,9 +2189,8 @@ fn prepare_prefilling_request(
         }
     }
 
-    // 2. Render chat template into anti-injection Qwen4 token IDs.
-    let encoder = Qwen4ChatEncoder::new();
-    let (mut prompt_ids, in_thinking) = match encoder.render_tokens(
+    // 2. Render chat template through the active model's `ModelChatAdapter` (decoupled from Qwen4!).
+    let (mut prompt_ids, in_thinking) = match adapter.encode_chat_prompt(
         &job.req.messages,
         &job.req.tools,
         &job.req.chat_options,
@@ -2079,12 +2217,14 @@ fn prepare_prefilling_request(
         prompt_ids.drain(..keep_from);
     }
 
+    let image_pad_token_id = adapter.image_pad_token_id();
     // Build VLM `extra_key_ranges: Vec<(start_tok, end_tok, image_sha256)>` for multimodal
     // prefix cache isolation (P0-10)!
-    let extra_key_ranges = build_vlm_extra_key_ranges(&prompt_ids, &img_hashes);
+    let extra_key_ranges =
+        build_vlm_extra_key_ranges(&prompt_ids, image_pad_token_id, &img_hashes);
 
     let mut stop_ids = job.req.sampling.stop_token_ids.clone();
-    for id in model.config.stop_token_ids() {
+    for &id in adapter.stop_token_ids() {
         if !stop_ids.contains(&id) {
             stop_ids.push(id);
         }
@@ -2097,125 +2237,136 @@ fn prepare_prefilling_request(
     });
     let effective_max_tokens = job.req.sampling.max_tokens.min(params.max_context);
 
-    let use_dflash = params.dflash_enabled && model.dflash.is_some();
-    let use_mtp = params.mtp_enabled && !use_dflash && model.mtp.is_some();
-    let kv_format = params.effective_kv_format(Some(&model.config.text_config));
-    let k_bits = params.effective_kv_k_bits();
-    let v_bits = params.effective_kv_v_bits();
-
-    let mut cache = model.make_cache_with_format(kv_format, k_bits, v_bits, params.kv_rht);
-    cache.set_max_context(params.max_context);
-    let _ = cache.reserve_prefill_capacity(
-        prompt_ids.len().min(params.max_context),
-        1,
-        &model.config.text_config,
-        Dtype::BFloat16,
-    );
-
-    let mut mtp_cache = if use_mtp {
-        model
-            .make_mtp_cache_with_format(kv_format, k_bits, v_bits, params.kv_rht)
-            .map(|mut mc| {
-                for c in &mut mc {
-                    c.kv.set_max_capacity(Some(params.max_context));
-                }
-                mc
-            })
-    } else {
-        None
-    };
-    let dflash_cache = if use_dflash {
-        model.dflash.as_ref().map(|df| df.make_cache())
-    } else {
-        None
-    };
-
-    // 3. Block-Paged Prefix Cache lookup (works for BOTH text AND multimodal VLM prompts!)
-    //    NOTE: When DFlash2 is active we skip prefix restore if it needs full target hidden
-    //    context, or start from cached boundary cleanly for standard/MTP paths.
     let mut cached_tokens = 0usize;
     let mut pinned_prefix_blocks = Vec::new();
     let mut prev_last_hc: Option<MlxArray> = None;
 
-    if !use_dflash {
-        let match_res = engine.prefix_cache.lock().match_and_restore(
-            &prompt_ids,
-            &extra_key_ranges,
-            &mut cache,
-            mtp_cache.as_deref_mut(),
+    let (cache, mtp_cache, dflash_cache, multimodal) = if let Some(q4) = model.as_qwen4() {
+        let use_dflash = params.dflash_enabled && q4.dflash.is_some();
+        let use_mtp = params.mtp_enabled && !use_dflash && q4.mtp.is_some();
+        let kv_format = params.effective_kv_format(Some(&q4.config.text_config));
+        let k_bits = params.effective_kv_k_bits();
+        let v_bits = params.effective_kv_v_bits();
+
+        let mut cache = q4.make_cache_with_format(kv_format, k_bits, v_bits, params.kv_rht);
+        cache.set_max_context(params.max_context);
+        let _ = cache.reserve_prefill_capacity(
+            prompt_ids.len().min(params.max_context),
+            1,
+            &q4.config.text_config,
+            Dtype::BFloat16,
         );
-        if let Ok(Some(hit)) = match_res {
-            if use_mtp && !hit.mtp_restored && hit.matched_tokens < 64 {
-                // Skipping < 64 prefill tokens is NOT worth losing 3× MTP decode speed when the
-                // matched block has no MTP sidecar (e.g. a sub-chunk aligned prefix); reset and
-                // prefill cleanly with MTP active!
-                cache.reset();
-                if let Some(mc) = mtp_cache.as_deref_mut() {
-                    for c in mc.iter_mut() {
-                        c.reset();
+
+        let mut mtp_cache = if use_mtp {
+            q4.make_mtp_cache_with_format(kv_format, k_bits, v_bits, params.kv_rht)
+                .map(|mut mc| {
+                    for c in &mut mc {
+                        c.kv.set_max_capacity(Some(params.max_context));
+                    }
+                    mc
+                })
+        } else {
+            None
+        };
+        let dflash_cache = if use_dflash {
+            q4.dflash.as_ref().map(|df| df.make_cache())
+        } else {
+            None
+        };
+
+        // 3. Block-Paged Prefix Cache lookup (works for BOTH text AND multimodal VLM prompts!)
+        if !use_dflash
+            && let Some(ref pc) = engine.prefix_cache
+        {
+            let match_res = pc.lock().match_and_restore(
+                &prompt_ids,
+                &extra_key_ranges,
+                &mut cache,
+                mtp_cache.as_deref_mut(),
+            );
+            if let Ok(Some(hit)) = match_res {
+                if use_mtp && !hit.mtp_restored && hit.matched_tokens < 64 {
+                    cache.reset();
+                    if let Some(mc) = mtp_cache.as_deref_mut() {
+                        for c in mc.iter_mut() {
+                            c.reset();
+                        }
+                    }
+                } else {
+                    cached_tokens = hit.matched_tokens;
+                    pc.lock().pin_blocks(&hit.block_hashes);
+                    pinned_prefix_blocks = hit.block_hashes;
+                    prev_last_hc = hit.restored_last_hc;
+                    if use_mtp && !hit.mtp_restored {
+                        mtp_cache = None;
                     }
                 }
-            } else {
-                cached_tokens = hit.matched_tokens;
-                engine.prefix_cache.lock().pin_blocks(&hit.block_hashes);
-                pinned_prefix_blocks = hit.block_hashes;
-                prev_last_hc = hit.restored_last_hc;
-                if use_mtp && !hit.mtp_restored {
-                    mtp_cache = None;
-                }
             }
         }
-    }
 
-    // 4. Prepare multimodal M-RoPE + spliced visual embeddings (fast-forwarding `vis_cursor`
-    //    past any prefix-cached image tokens!).
-    let multimodal = if !cached_vis_embeds.is_empty() {
-        let vt = model.vision_tower.as_ref().unwrap();
-        let visual_embeds = if cached_vis_embeds.len() == 1 {
-            cached_vis_embeds.into_iter().next().unwrap()
-        } else {
-            let refs: Vec<&MlxArray> = cached_vis_embeds.iter().collect();
-            match ops::concatenate(&refs, 0) {
+        // 4. Prepare multimodal M-RoPE + spliced visual embeddings (fast-forwarding `vis_cursor`
+        //    past any prefix-cached image tokens!).
+        let multimodal = if !cached_vis_embeds.is_empty() {
+            let Some(pad_id) = image_pad_token_id else {
+                return Err((
+                    job.request_id,
+                    job.tx,
+                    MlxError::InvalidArg("model chat adapter has no image_pad_token_id".into()),
+                ));
+            };
+            let vt = q4.vision_tower.as_ref().unwrap();
+            let visual_embeds = if cached_vis_embeds.len() == 1 {
+                cached_vis_embeds.into_iter().next().unwrap()
+            } else {
+                let refs: Vec<&MlxArray> = cached_vis_embeds.iter().collect();
+                match ops::concatenate(&refs, 0) {
+                    Ok(v) => v,
+                    Err(e) => return Err((job.request_id, job.tx, e)),
+                }
+            };
+            let total_pad_count = prompt_ids.iter().filter(|&&id| id == pad_id).count();
+            let total_vis_rows = visual_embeds.dim(0) as usize;
+            if total_pad_count != total_vis_rows {
+                return Err((
+                    job.request_id,
+                    job.tx,
+                    MlxError::ShapeMismatch(format!(
+                        "image_pad token count ({total_pad_count}) != visual_embeds rows ({total_vis_rows})"
+                    )),
+                ));
+            }
+            let mrope = match compute_mrope_prefill(
+                &prompt_ids,
+                pad_id,
+                &grids,
+                vt.config.spatial_merge_size,
+                q4.config.text_config.rotary_dim() as usize,
+                q4.config.text_config.rope_parameters.rope_theta,
+                q4.config.text_config.mrope_section_array(),
+                q4.config.text_config.rope_parameters.mrope_interleaved,
+            ) {
                 Ok(v) => v,
                 Err(e) => return Err((job.request_id, job.tx, e)),
-            }
+            };
+            cache.mrope_position_delta = mrope.mrope_position_delta;
+            let vis_cursor = prompt_ids[..cached_tokens]
+                .iter()
+                .filter(|&&id| id == pad_id)
+                .count();
+            Some(MultimodalPrefillContext {
+                visual_embeds,
+                mrope,
+                vis_cursor,
+            })
+        } else {
+            None
         };
-        let total_pad_count = prompt_ids.iter().filter(|&&id| id == IMAGE_PAD_ID).count();
-        let total_vis_rows = visual_embeds.dim(0) as usize;
-        if total_pad_count != total_vis_rows {
-            return Err((
-                job.request_id,
-                job.tx,
-                MlxError::ShapeMismatch(format!(
-                    "image_pad token count ({total_pad_count}) != visual_embeds rows ({total_vis_rows})"
-                )),
-            ));
-        }
-        let mrope = match compute_mrope_prefill(
-            &prompt_ids,
-            IMAGE_PAD_ID,
-            &grids,
-            vt.config.spatial_merge_size,
-            model.config.text_config.rotary_dim() as usize,
-            model.config.text_config.rope_parameters.rope_theta,
-            model.config.text_config.mrope_section_array(),
-            model.config.text_config.rope_parameters.mrope_interleaved,
-        ) {
-            Ok(v) => v,
-            Err(e) => return Err((job.request_id, job.tx, e)),
-        };
-        cache.mrope_position_delta = mrope.mrope_position_delta;
-        let vis_cursor = prompt_ids[..cached_tokens]
-            .iter()
-            .filter(|&&id| id == IMAGE_PAD_ID)
-            .count();
-        Some(MultimodalPrefillContext {
-            visual_embeds,
-            mrope,
-            vis_cursor,
-        })
+
+        (RequestCache::Qwen4(cache), mtp_cache, dflash_cache, multimodal)
     } else {
-        None
+        let mut generic_cache = model.make_llm_cache(params);
+        generic_cache.set_max_context(params.max_context);
+        (RequestCache::Generic(generic_cache), None, None, None)
     };
 
     Ok(PrefillingRequest {
@@ -2225,6 +2376,7 @@ fn prepare_prefilling_request(
         _permit: job._permit,
         sampling: job.req.sampling,
         stop_ids,
+        image_pad_token_id,
         effective_max_tokens,
         tools: job.req.tools,
         in_thinking,
@@ -2246,18 +2398,22 @@ fn prepare_prefilling_request(
 
 fn build_vlm_extra_key_ranges(
     prompt_ids: &[u32],
+    image_pad_token_id: Option<u32>,
     img_hashes: &[[u8; 32]],
 ) -> Vec<(usize, usize, [u8; 32])> {
     if img_hashes.is_empty() {
         return Vec::new();
     }
+    let Some(pad_id) = image_pad_token_id else {
+        return Vec::new();
+    };
     let mut ranges = Vec::with_capacity(img_hashes.len());
     let mut i = 0usize;
     let mut img_i = 0usize;
     while i < prompt_ids.len() && img_i < img_hashes.len() {
-        if prompt_ids[i] == IMAGE_PAD_ID {
+        if prompt_ids[i] == pad_id {
             let start = i;
-            while i < prompt_ids.len() && prompt_ids[i] == IMAGE_PAD_ID {
+            while i < prompt_ids.len() && prompt_ids[i] == pad_id {
                 i += 1;
             }
             ranges.push((start, i, img_hashes[img_i]));
@@ -2290,7 +2446,7 @@ fn compute_prefill_chunk_take(cursor: usize, prompt_len: usize, chunk_size: usiz
 
 fn step_prefill_chunk(
     engine: &LlmEngine,
-    model: &Qwen4Model,
+    model: &dyn LlmModel,
     mut pre: PrefillingRequest,
 ) -> PrefillStepOutcome {
     let prompt_len = pre.prompt_ids.len();
@@ -2307,125 +2463,258 @@ fn step_prefill_chunk(
         LogitsMode::Skip
     };
 
-    let chunk_res = (|| -> Result<(Option<MlxArray>, MlxArray, Option<MlxArray>), MlxError> {
-        let (out, chunk_embeds_opt) = if let Some(mm) = pre.multimodal.as_mut() {
-            let chunk_ids_i32: Vec<i32> = chunk_tokens.iter().map(|&t| t as i32).collect();
-            let chunk_ids_i64: Vec<i64> = chunk_tokens.iter().map(|&t| t as i64).collect();
-            let chunk_ids_arr = MlxArray::from_slice_i32(&chunk_ids_i32, &[1, take as i32])?;
-            trace.inc_node(model.graph_ids.embed);
-            let chunk_text_embeds = model.embed_tokens(&chunk_ids_arr)?;
-            let n_chunk_vis = chunk_tokens
-                .iter()
-                .filter(|&&id| id == IMAGE_PAD_ID)
-                .count();
-            let chunk_embeds = if n_chunk_vis > 0 {
-                let vis_slice = mm
-                    .visual_embeds
-                    .slice_axis(0, mm.vis_cursor as i32, (mm.vis_cursor + n_chunk_vis) as i32)?
-                    .astype(chunk_text_embeds.dtype())?;
-                mm.vis_cursor += n_chunk_vis;
-                splice_visual_embeddings(
-                    &chunk_text_embeds,
+    if let Some(q4) = model.as_qwen4() {
+        let chunk_res = (|| -> Result<(Option<MlxArray>, MlxArray, Option<MlxArray>), MlxError> {
+            let q4_cache = pre.cache.qwen4_mut()?;
+            let (out, chunk_embeds_opt) = if let Some(mm) = pre.multimodal.as_mut() {
+                let pad_id = pre.image_pad_token_id.ok_or_else(|| {
+                    MlxError::InvalidArg("multimodal prefill missing image_pad_token_id".into())
+                })?;
+                let chunk_ids_i32: Vec<i32> = chunk_tokens.iter().map(|&t| t as i32).collect();
+                let chunk_ids_i64: Vec<i64> = chunk_tokens.iter().map(|&t| t as i64).collect();
+                let chunk_ids_arr = MlxArray::from_slice_i32(&chunk_ids_i32, &[1, take as i32])?;
+                trace.inc_node(q4.graph_ids.embed);
+                let chunk_text_embeds = q4.embed_tokens(&chunk_ids_arr)?;
+                let n_chunk_vis = chunk_tokens.iter().filter(|&&id| id == pad_id).count();
+                let chunk_embeds = if n_chunk_vis > 0 {
+                    let vis_slice = mm
+                        .visual_embeds
+                        .slice_axis(
+                            0,
+                            mm.vis_cursor as i32,
+                            (mm.vis_cursor + n_chunk_vis) as i32,
+                        )?
+                        .astype(chunk_text_embeds.dtype())?;
+                    mm.vis_cursor += n_chunk_vis;
+                    splice_visual_embeddings(&chunk_text_embeds, &chunk_tokens, pad_id, &vis_slice)?
+                } else {
+                    chunk_text_embeds
+                };
+                let chunk_cos = mm
+                    .mrope
+                    .cos
+                    .slice_axis(1, pre.cursor as i32, (pre.cursor + take) as i32)?;
+                let chunk_sin = mm
+                    .mrope
+                    .sin
+                    .slice_axis(1, pre.cursor as i32, (pre.cursor + take) as i32)?;
+                let out = q4.forward_embeddings_with_logits_mode(
+                    &chunk_embeds,
+                    Some(&chunk_ids_i64),
+                    q4_cache,
+                    Some((&chunk_cos, &chunk_sin)),
+                    false,
+                    logits_mode,
+                    Some(trace.as_ref()),
+                )?;
+                (out, Some(chunk_embeds))
+            } else {
+                let out = q4.forward_tokens_with_logits_mode(
                     &chunk_tokens,
-                    IMAGE_PAD_ID,
-                    &vis_slice,
+                    q4_cache,
+                    false,
+                    logits_mode,
+                    Some(trace.as_ref()),
+                )?;
+                (out, None)
+            };
+
+            let mtp_topk_opt = if let Some(mc) = pre.mtp_cache.as_mut() {
+                prime_mtp_chunk(
+                    q4,
+                    mc,
+                    &out.hc_hidden,
+                    &chunk_tokens,
+                    chunk_embeds_opt.as_ref(),
+                    pre.prev_last_hc.take(),
+                    q4_cache.mrope_position_delta,
+                    trace,
                 )?
             } else {
-                chunk_text_embeds
+                None
             };
-            let chunk_cos = mm
-                .mrope
-                .cos
-                .slice_axis(1, pre.cursor as i32, (pre.cursor + take) as i32)?;
-            let chunk_sin = mm
-                .mrope
-                .sin
-                .slice_axis(1, pre.cursor as i32, (pre.cursor + take) as i32)?;
-            let out = model.forward_embeddings_with_logits_mode(
-                &chunk_embeds,
-                Some(&chunk_ids_i64),
-                &mut pre.cache,
-                Some((&chunk_cos, &chunk_sin)),
-                false,
-                logits_mode,
-                Some(trace.as_ref()),
-            )?;
-            (out, Some(chunk_embeds))
-        } else {
-            let out = model.forward_tokens_with_logits_mode(
-                &chunk_tokens,
-                &mut pre.cache,
-                false,
-                logits_mode,
-                Some(trace.as_ref()),
-            )?;
-            (out, None)
+
+            let last_h = out
+                .hc_hidden
+                .slice_axis(1, (take - 1) as i32, take as i32)?;
+
+            let first_tok_arr = if is_final {
+                let key = pre.key_gen.next_key()?;
+                Some(gpu_sample_from_logits(
+                    &out.logits,
+                    &[],
+                    &pre.sampling,
+                    Some(&key),
+                )?)
+            } else {
+                None
+            };
+
+            let mut extra_experts = out.expert_indices.clone();
+            if let (Some(nid), Some(tk)) = (q4.graph_ids.mtp, mtp_topk_opt) {
+                extra_experts.push((nid, tk));
+            }
+
+            if !is_final {
+                let next_start = pre.cursor + take;
+                let next_take = compute_prefill_chunk_take(next_start, prompt_len, chunk_size);
+                q4.prefetch_ple_next_chunk(
+                    q4_cache,
+                    &pre.prompt_ids[next_start..next_start + next_take],
+                );
+            }
+
+            let mut to_eval: Vec<&MlxArray> = Vec::new();
+            to_eval.push(&last_h);
+            if let Some(ref ft) = first_tok_arr {
+                to_eval.push(ft);
+            }
+            if let Some(ref df_h) = out.dflash_target_hiddens {
+                to_eval.push(df_h);
+            }
+            q4_cache.collect_eval_arrays(&mut to_eval);
+            if let Some(mc) = pre.mtp_cache.as_deref() {
+                for c in mc {
+                    c.collect_eval_arrays(&mut to_eval);
+                }
+            }
+            eval_and_record_experts(&to_eval, &extra_experts, trace)?;
+
+            Ok((first_tok_arr, last_h, out.dflash_target_hiddens))
+        })();
+
+        let (first_tok_arr, last_h, dflash_h_opt) = match chunk_res {
+            Ok(v) => v,
+            Err(e) => {
+                fail_prefilling_request(engine, pre, e);
+                return PrefillStepOutcome::Finished;
+            }
         };
 
-        let mtp_topk_opt = if let Some(mc) = pre.mtp_cache.as_mut() {
-            prime_mtp_chunk(
-                model,
-                mc,
-                &out.hc_hidden,
-                &chunk_tokens,
-                chunk_embeds_opt.as_ref(),
-                pre.prev_last_hc.take(),
-                pre.cache.mrope_position_delta,
-                trace,
-            )?
-        } else {
-            None
-        };
-
-        let last_h = out
-            .hc_hidden
-            .slice_axis(1, (take - 1) as i32, take as i32)?;
-
-        let first_tok_arr = if is_final {
-            let key = pre.key_gen.next_key()?;
-            Some(gpu_sample_from_logits(&out.logits, &[], &pre.sampling, Some(&key))?)
-        } else {
-            None
-        };
-
-        let mut extra_experts = out.expert_indices.clone();
-        if let (Some(nid), Some(tk)) = (model.graph_ids.mtp, mtp_topk_opt) {
-            extra_experts.push((nid, tk));
+        if let Some(df_h) = dflash_h_opt {
+            pre.dflash_target_chunks.push(df_h);
         }
+        pre.cursor += take;
+        pre.prev_last_hc = Some(last_h.clone());
 
-        // P1-4 SSD PLE lookahead prefetch: trigger background coalesced pread for chunk[i+1]
-        // AFTER `forward_*` has consumed chunk[i]'s prefetch slot and updated `pre.cache`
-        // PLE `token_history` with chunk[i]'s trailing tokens, and BEFORE GPU `eval` runs so
-        // SSD I/O overlaps with chunk[i]'s 40-layer GPU forward pass!
-        if !is_final {
-            let next_start = pre.cursor + take;
-            let next_take = compute_prefill_chunk_take(next_start, prompt_len, chunk_size);
-            model.prefetch_ple_next_chunk(
-                &pre.cache,
-                &pre.prompt_ids[next_start..next_start + next_take],
+        if pre.cursor > pre.cached_tokens
+            && (pre.cursor.is_multiple_of(PREFIX_BLOCK_SIZE) || is_final)
+            && let Some(ref pc) = engine.prefix_cache
+            && let Some(q4_cache) = pre.cache.as_qwen4()
+        {
+            let _ = pc.lock().store_from_cache(
+                &pre.prompt_ids[..pre.cursor],
+                &pre.extra_key_ranges,
+                q4_cache,
+                pre.mtp_cache.as_deref(),
+                Some(&last_h),
+                &q4.config.text_config,
             );
         }
 
+        if !is_final {
+            return PrefillStepOutcome::MoreChunks(Box::new(pre));
+        }
+
+        let first_tok = match first_tok_arr.unwrap().item_u32() {
+            Ok(t) => t,
+            Err(e) => {
+                fail_prefilling_request(engine, pre, e);
+                return PrefillStepOutcome::Finished;
+            }
+        };
+
+        let prefill_elapsed = pre.t_start.elapsed().as_secs_f64();
+        let ttft_ms = prefill_elapsed * 1000.0;
+        let computed_prompt_tokens = prompt_len.saturating_sub(pre.cached_tokens).max(1);
+        let prefill_tok_s = if prefill_elapsed > 1e-6 {
+            (computed_prompt_tokens as f64) / prefill_elapsed
+        } else {
+            0.0
+        };
+
+        let mode = if pre.dflash_cache.take().is_some()
+            && let Some(df) = q4.dflash.as_ref()
+        {
+            let refs: Vec<&MlxArray> = pre.dflash_target_chunks.iter().collect();
+            let target_cat = if refs.len() == 1 {
+                refs[0].clone()
+            } else {
+                match ops::concatenate(&refs, 1) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        fail_prefilling_request(engine, pre, e);
+                        return PrefillStepOutcome::Finished;
+                    }
+                }
+            };
+            let draft_vocab = engine.draft_vocabulary.lock().clone();
+            let turbo = match DFlashTurboSession::new(df, draft_vocab, target_cat.dtype()) {
+                Ok(t) => t,
+                Err(e) => {
+                    fail_prefilling_request(engine, pre, e);
+                    return PrefillStepOutcome::Finished;
+                }
+            };
+            let causal_max_draft = df.default_causal_block_size().saturating_sub(1).max(1);
+            DecodeMode::DFlash {
+                turbo: Box::new(turbo),
+                pending_target_hiddens: Some(target_cat),
+                pending_draft: None,
+                sizer: DFlashConfidenceSizer::new(causal_max_draft),
+            }
+        } else if let Some(mc) = pre.mtp_cache.take() {
+            DecodeMode::Mtp {
+                mtp_cache: mc,
+                last_hc: last_h,
+                depth_ctrl: DepthController::new(engine.params.num_draft_tokens),
+                pending_draft: None,
+                pending_catchup: PendingMtpCatchup::default(),
+            }
+        } else {
+            DecodeMode::Standard { pending_tok: None }
+        };
+
+        return finalize_prefill_to_active(
+            engine,
+            pre,
+            first_tok,
+            prefill_tok_s,
+            ttft_ms,
+            mode,
+        );
+    }
+
+    // Generic `LlmModel` prefill chunk path (all non-Qwen4 modern families + mocks).
+    let generic_res = (|| -> Result<Option<MlxArray>, MlxError> {
+        let out = model.forward_tokens_mode(
+            &chunk_tokens,
+            pre.cache.as_dyn_mut(),
+            false,
+            logits_mode,
+            Some(trace.as_ref()),
+        )?;
+        let first_tok_arr = if is_final {
+            let key = pre.key_gen.next_key()?;
+            Some(gpu_sample_from_logits(
+                &out.logits,
+                &[],
+                &pre.sampling,
+                Some(&key),
+            )?)
+        } else {
+            None
+        };
         let mut to_eval: Vec<&MlxArray> = Vec::new();
-        to_eval.push(&last_h);
         if let Some(ref ft) = first_tok_arr {
             to_eval.push(ft);
         }
-        if let Some(ref df_h) = out.dflash_target_hiddens {
-            to_eval.push(df_h);
-        }
         pre.cache.collect_eval_arrays(&mut to_eval);
-        if let Some(mc) = pre.mtp_cache.as_deref() {
-            for c in mc {
-                c.collect_eval_arrays(&mut to_eval);
-            }
-        }
-        eval_and_record_experts(&to_eval, &extra_experts, trace)?;
-
-        Ok((first_tok_arr, last_h, out.dflash_target_hiddens))
+        eval_and_record_experts(&to_eval, &out.expert_indices, trace)?;
+        Ok(first_tok_arr)
     })();
 
-    let (first_tok_arr, last_h, dflash_h_opt) = match chunk_res {
+    let first_tok_arr = match generic_res {
         Ok(v) => v,
         Err(e) => {
             fail_prefilling_request(engine, pre, e);
@@ -2433,32 +2722,11 @@ fn step_prefill_chunk(
         }
     };
 
-    if let Some(df_h) = dflash_h_opt {
-        pre.dflash_target_chunks.push(df_h);
-    }
     pre.cursor += take;
-    pre.prev_last_hc = Some(last_h.clone());
-
-    // Store incremental blocks into `BlockPagedPrefixCache` at every block-16 boundary (or final
-    // tail boundary) so subsequent requests share blocks via O(1) CoW without O(N²) copies!
-    if pre.cursor > pre.cached_tokens
-        && (pre.cursor.is_multiple_of(PREFIX_BLOCK_SIZE) || is_final)
-    {
-        let _ = engine.prefix_cache.lock().store_from_cache(
-            &pre.prompt_ids[..pre.cursor],
-            &pre.extra_key_ranges,
-            &pre.cache,
-            pre.mtp_cache.as_deref(),
-            Some(&last_h),
-            &model.config.text_config,
-        );
-    }
-
     if !is_final {
         return PrefillStepOutcome::MoreChunks(Box::new(pre));
     }
 
-    // Final chunk finished: sample first token (4-byte readback), emit immediately for min TTFT!
     let first_tok = match first_tok_arr.unwrap().item_u32() {
         Ok(t) => t,
         Err(e) => {
@@ -2466,7 +2734,6 @@ fn step_prefill_chunk(
             return PrefillStepOutcome::Finished;
         }
     };
-
     let prefill_elapsed = pre.t_start.elapsed().as_secs_f64();
     let ttft_ms = prefill_elapsed * 1000.0;
     let computed_prompt_tokens = prompt_len.saturating_sub(pre.cached_tokens).max(1);
@@ -2476,54 +2743,29 @@ fn step_prefill_chunk(
         0.0
     };
 
-    let mode = if pre.dflash_cache.take().is_some()
-        && let Some(df) = model.dflash.as_ref()
-    {
-        let refs: Vec<&MlxArray> = pre.dflash_target_chunks.iter().collect();
-        let target_cat = if refs.len() == 1 {
-            refs[0].clone()
-        } else {
-            match ops::concatenate(&refs, 1) {
-                Ok(c) => c,
-                Err(e) => {
-                    fail_prefilling_request(engine, pre, e);
-                    return PrefillStepOutcome::Finished;
-                }
-            }
-        };
-        let draft_vocab = engine.draft_vocabulary.lock().clone();
-        let turbo = match DFlashTurboSession::new(
-            df,
-            draft_vocab,
-            target_cat.dtype(),
-        ) {
-            Ok(t) => t,
-            Err(e) => {
-                fail_prefilling_request(engine, pre, e);
-                return PrefillStepOutcome::Finished;
-            }
-        };
-        let causal_max_draft = df.default_causal_block_size().saturating_sub(1).max(1);
-        DecodeMode::DFlash {
-            turbo: Box::new(turbo),
-            pending_target_hiddens: Some(target_cat),
-            pending_draft: None,
-            sizer: DFlashConfidenceSizer::new(causal_max_draft),
-        }
-    } else if let Some(mc) = pre.mtp_cache {
-        DecodeMode::Mtp {
-            mtp_cache: mc,
-            last_hc: last_h,
-            depth_ctrl: DepthController::new(engine.params.num_draft_tokens),
-            pending_draft: None,
-            pending_catchup: PendingMtpCatchup::default(),
-        }
-    } else {
-        DecodeMode::Standard { pending_tok: None }
-    };
+    finalize_prefill_to_active(
+        engine,
+        pre,
+        first_tok,
+        prefill_tok_s,
+        ttft_ms,
+        DecodeMode::Standard { pending_tok: None },
+    )
+}
 
+fn finalize_prefill_to_active(
+    engine: &LlmEngine,
+    pre: PrefillingRequest,
+    first_tok: u32,
+    prefill_tok_s: f64,
+    ttft_ms: f64,
+    mode: DecodeMode,
+) -> PrefillStepOutcome {
+    let prompt_len = pre.prompt_ids.len();
     let stop_matcher = StopSequenceMatcher::new(pre.sampling.stop_sequences.clone());
-    let resp_parser = StreamingResponseParser::with_tools(pre.in_thinking, pre.tools);
+    let resp_parser = engine
+        .chat_adapter()
+        .build_response_parser(pre.in_thinking, pre.tools);
     let context_copy = ContextCopy::new_wide_15(&pre.prompt_ids, ENTER_MATCH, true);
     let uid = engine.next_uid.fetch_add(1, Ordering::Relaxed);
 
@@ -2581,10 +2823,9 @@ fn step_prefill_chunk(
 
 fn fail_prefilling_request(engine: &LlmEngine, mut pre: PrefillingRequest, err: MlxError) {
     if !pre.pinned_prefix_blocks.is_empty() {
-        engine
-            .prefix_cache
-            .lock()
-            .unpin_blocks(&pre.pinned_prefix_blocks);
+        if let Some(ref pc) = engine.prefix_cache {
+            pc.lock().unpin_blocks(&pre.pinned_prefix_blocks);
+        }
         pre.pinned_prefix_blocks.clear();
     }
     engine.unregister_cancel_token(&pre.request_id);
@@ -2765,12 +3006,14 @@ fn step_lightning_mtp_cohort(
             let mut verify_reqs: Vec<LightningMtpVerifyRequest<'_>> = active
                 .iter_mut()
                 .zip(single_toks.iter())
-                .map(|(r, tok_slice)| LightningMtpVerifyRequest {
-                    uid: r.uid,
-                    tokens: tok_slice.as_slice(),
-                    cache: &mut r.cache,
+                .map(|(r, tok_slice)| -> Result<LightningMtpVerifyRequest<'_>, MlxError> {
+                    Ok(LightningMtpVerifyRequest {
+                        uid: r.uid,
+                        tokens: tok_slice.as_slice(),
+                        cache: r.cache.qwen4_mut()?,
+                    })
                 })
-                .collect();
+                .collect::<Result<Vec<_>, _>>()?;
             let out = LightningMtpCoordinator::verify_shared_batch(
                 model,
                 &mut verify_reqs,
@@ -2831,7 +3074,11 @@ fn step_lightning_mtp_cohort(
         let mut survivors = Vec::with_capacity(active.len());
         for (mut req, (tok, next_hc)) in active.into_iter().zip(pairs) {
             // `verify_shared_batch` uses deferred GDN commit even for W=1 -> commit accepted=0, draft_k=0!
-            if let Err(e) = LightningMtpCoordinator::rollback_request(model, &mut req.cache, 0, 0) {
+            let rb_res = req
+                .cache
+                .qwen4_mut()
+                .and_then(|c| LightningMtpCoordinator::rollback_request(model, c, 0, 0));
+            if let Err(e) = rb_res {
                 fail_active_decode_request(engine, req, e);
                 continue;
             }
@@ -2987,11 +3234,12 @@ fn step_lightning_mtp_cohort(
                     }
                 } else if !pending_catchup.is_empty()
                     && let Err(e) = with_qmm_dispatch_mode(engine.verify_dispatch_mode(), || {
+                        let mrope_delta = req.cache.qwen4()?.mrope_position_delta;
                         pending_catchup.flush_into_mtp(
                             model,
                             mtp,
                             mtp_cache,
-                            req.cache.mrope_position_delta,
+                            mrope_delta,
                             Some(trace),
                         )
                     })
@@ -2999,20 +3247,22 @@ fn step_lightning_mtp_cohort(
                     Err(e)
                 } else {
                     let coarse_guard = engine.coarse_draft_head.lock();
-                    build_gpu_mtp_draft_chain_from_scratch(
-                        model,
-                        mtp,
-                        mtp_cache,
-                        last_hc,
-                        req.last_tok,
-                        req_k,
-                        req.cache.mrope_position_delta,
-                        &req.generated_ids,
-                        &req.sampling,
-                        &mut req.key_gen,
-                        coarse_guard.as_ref(),
-                        trace,
-                    )
+                    req.cache.qwen4().and_then(|c| {
+                        build_gpu_mtp_draft_chain_from_scratch(
+                            model,
+                            mtp,
+                            mtp_cache,
+                            last_hc,
+                            req.last_tok,
+                            req_k,
+                            c.mrope_position_delta,
+                            &req.generated_ids,
+                            &req.sampling,
+                            &mut req.key_gen,
+                            coarse_guard.as_ref(),
+                            trace,
+                        )
+                    })
                 }
             }
             _ => unreachable!(),
@@ -3064,12 +3314,14 @@ fn step_lightning_mtp_cohort(
         let mut verify_reqs: Vec<LightningMtpVerifyRequest<'_>> = active
             .iter_mut()
             .zip(per_req_windows.iter())
-            .map(|(r, win)| LightningMtpVerifyRequest {
-                uid: r.uid,
-                tokens: win.as_slice(),
-                cache: &mut r.cache,
+            .map(|(r, win)| -> Result<LightningMtpVerifyRequest<'_>, MlxError> {
+                Ok(LightningMtpVerifyRequest {
+                    uid: r.uid,
+                    tokens: win.as_slice(),
+                    cache: r.cache.qwen4_mut()?,
+                })
             })
-            .collect();
+            .collect::<Result<Vec<_>, _>>()?;
         let out = LightningMtpCoordinator::verify_shared_batch(
             model,
             &mut verify_reqs,
@@ -3151,9 +3403,11 @@ fn step_lightning_mtp_cohort(
         let draft_k = per_req_draft_toks[b].len();
         accepted_counts.push(accepted);
 
-        if let Err(e) =
-            LightningMtpCoordinator::rollback_request(model, &mut req.cache, accepted, draft_k)
-        {
+        let rb_res = req
+            .cache
+            .qwen4_mut()
+            .and_then(|c| LightningMtpCoordinator::rollback_request(model, c, accepted, draft_k));
+        if let Err(e) = rb_res {
             fail_active_decode_request(engine, req, e);
             continue;
         }
@@ -3259,7 +3513,7 @@ fn step_lightning_mtp_cohort(
 
 fn step_single_decode_request(
     engine: &LlmEngine,
-    model: &Qwen4Model,
+    model: &dyn LlmModel,
     mut req: ActiveDecodeRequest,
     allow_async_prefetch: bool,
 ) -> Option<ActiveDecodeRequest> {
@@ -3274,12 +3528,18 @@ fn step_single_decode_request(
         return None;
     }
 
-    let outcome = match &req.mode {
-        DecodeMode::Standard { .. } => {
-            step_standard_decode(engine, model, &mut req, allow_async_prefetch)
+    let outcome = match (&req.mode, model.as_qwen4()) {
+        (DecodeMode::Standard { .. }, Some(q4)) => {
+            step_standard_decode(engine, q4, &mut req, allow_async_prefetch)
         }
-        DecodeMode::Mtp { .. } => step_async_mtp_round(engine, model, &mut req),
-        DecodeMode::DFlash { .. } => step_dflash_round(engine, model, &mut req),
+        (DecodeMode::Standard { .. }, None) => {
+            step_generic_standard_decode(engine, model, &mut req, allow_async_prefetch)
+        }
+        (DecodeMode::Mtp { .. }, Some(q4)) => step_async_mtp_round(engine, q4, &mut req),
+        (DecodeMode::DFlash { .. }, Some(q4)) => step_dflash_round(engine, q4, &mut req),
+        (_, None) => Err(MlxError::InvalidArg(
+            "Qwen4 speculative decode mode invoked on non-Qwen4 LlmModel".into(),
+        )),
     };
 
     match outcome {
@@ -3302,6 +3562,70 @@ fn step_single_decode_request(
             None
         }
     }
+}
+
+/// Generic single-token GPU-sampled decode step with `async_eval` pipelining for any
+/// non-Qwen4 [`LlmModel`] implementation.
+fn step_generic_standard_decode(
+    engine: &LlmEngine,
+    model: &dyn LlmModel,
+    req: &mut ActiveDecodeRequest,
+    allow_async_prefetch: bool,
+) -> Result<Option<String>, MlxError> {
+    let trace = &engine.base_state.trace;
+
+    let (tok_arr, expert_indices) = match &mut req.mode {
+        DecodeMode::Standard { pending_tok } => match pending_tok.take() {
+            Some(p) => p,
+            None => {
+                let hist = req.generated_ids.clone();
+                launch_generic_gpu_decode_step(model, req, &hist, trace)?
+            }
+        },
+        _ => unreachable!(),
+    };
+
+    eval_and_record_experts(&[&tok_arr], &expert_indices, trace)?;
+    let tok = tok_arr.item_u32()?;
+    req.last_tok = tok;
+
+    let is_stop_id = req.stop_ids.contains(&tok);
+    let will_hit_max = req.generated_ids.len() + 1 >= req.effective_max_tokens;
+    let has_ctx_room = req.cache.token_pos() < engine.params.max_context;
+    let next_cancelled = req.is_cancelled();
+
+    if allow_async_prefetch && !is_stop_id && !will_hit_max && has_ctx_room && !next_cancelled {
+        let mut next_hist = req.generated_ids.clone();
+        next_hist.push(tok);
+        let next_pending = launch_generic_gpu_decode_step(model, req, &next_hist, trace)?;
+        if let DecodeMode::Standard { pending_tok } = &mut req.mode {
+            *pending_tok = Some(next_pending);
+        }
+    }
+
+    engine.maybe_periodic_cache_sweep(1);
+    Ok(req.emit_tokens_coalesced(&[tok], &engine.tokenizer))
+}
+
+fn launch_generic_gpu_decode_step(
+    model: &dyn LlmModel,
+    req: &mut ActiveDecodeRequest,
+    history: &[u32],
+    trace: &TraceRegistry,
+) -> Result<(MlxArray, Vec<(usize, MlxArray)>), MlxError> {
+    let out = model.forward_decode_step(req.last_tok, req.cache.as_dyn_mut(), Some(trace))?;
+    let key = req.key_gen.next_key()?;
+    let tok_arr = gpu_sample_from_logits(&out.logits, history, &req.sampling, Some(&key))?
+        .reshape(&[1])?
+        .astype(Dtype::UInt32)?;
+    let mut async_refs: Vec<&MlxArray> = vec![&tok_arr];
+    if trace.expert_tracing_enabled() {
+        for (_, tk) in &out.expert_indices {
+            async_refs.push(tk);
+        }
+    }
+    async_eval(&async_refs)?;
+    Ok((tok_arr, out.expert_indices))
 }
 
 /// Standard single-token GPU-sampled decode step with `async_eval` pipelining (P0-14).
@@ -3387,7 +3711,8 @@ fn launch_gpu_decode_step_with_hist(
     history: &[u32],
     trace: &TraceRegistry,
 ) -> Result<(MlxArray, Vec<(usize, MlxArray)>), MlxError> {
-    let out = model.forward_tokens_last_logits(&[req.last_tok], &mut req.cache, Some(trace))?;
+    let q4_cache = req.cache.qwen4_mut()?;
+    let out = model.forward_tokens_last_logits(&[req.last_tok], q4_cache, Some(trace))?;
     let key = req.key_gen.next_key()?;
     let tok_arr = gpu_sample_from_logits(&out.logits, history, &req.sampling, Some(&key))?
         .reshape(&[1])?
@@ -3421,7 +3746,7 @@ fn execute_context_copy_verify_round(
     verify_ids.push(req.last_tok);
     verify_ids.extend_from_slice(draft_tokens);
     let verify_out = with_qmm_dispatch_mode(engine.verify_dispatch_mode(), || {
-        model.forward_tokens(&verify_ids, &mut req.cache, true, Some(trace))
+        model.forward_tokens(&verify_ids, req.cache.qwen4_mut()?, true, Some(trace))
     })?;
 
     let mut draft_arrs = Vec::with_capacity(draft_k);
@@ -3448,7 +3773,7 @@ fn execute_context_copy_verify_round(
     let accepted = (summary[0].max(0) as usize).min(draft_k);
     let final_tok = summary[1] as u32;
 
-    model.rollback_backbone_cache(&mut req.cache, accepted, draft_k)?;
+    model.rollback_backbone_cache(req.cache.qwen4_mut()?, accepted, draft_k)?;
 
     if let Some((catchup, last_hc, anchor_in_mtp)) = mtp_catchup.as_mut() {
         // Queue exact `(hc_hidden, tok)` pairs for lazy batched MTP replay before next MTP round!
@@ -3531,7 +3856,7 @@ fn step_async_mtp_round(
 
     // Edge case: exactly 1 KV slot remaining (`cur_pos + 1 == max_context`) -> 1-token target step.
     if max_draft_by_ctx == 0 {
-        let out = model.forward_tokens_last_logits(&[req.last_tok], &mut req.cache, Some(trace))?;
+        let out = model.forward_tokens_last_logits(&[req.last_tok], req.cache.qwen4_mut()?, Some(trace))?;
         let key = req.key_gen.next_key()?;
         let tok_arr = gpu_sample_from_logits(
             &out.logits,
@@ -3561,7 +3886,7 @@ fn step_async_mtp_round(
 
     if is_parked && !has_pending_draft {
         // Parked cooldown: cheap single-token target decode + queue `(hc, tok)` for lazy MTP catchup.
-        let out = model.forward_tokens_last_logits(&[req.last_tok], &mut req.cache, Some(trace))?;
+        let out = model.forward_tokens_last_logits(&[req.last_tok], req.cache.qwen4_mut()?, Some(trace))?;
         let key = req.key_gen.next_key()?;
         let tok_arr = gpu_sample_from_logits(
             &out.logits,
@@ -3665,18 +3990,20 @@ fn step_async_mtp_round(
             } else {
                 // Flush any lazy ContextCopy/parked catchup in ONE batched MTP forward.
                 if !pending_catchup.is_empty() {
+                    let mrope_delta = req.cache.qwen4()?.mrope_position_delta;
                     with_qmm_dispatch_mode(engine.verify_dispatch_mode(), || {
                         pending_catchup.flush_into_mtp(
                             model,
                             mtp,
                             mtp_cache,
-                            req.cache.mrope_position_delta,
+                            mrope_delta,
                             Some(trace),
                         )
                     })?;
                 }
                 let rec_k = depth_ctrl.recommended_depth().max(1);
                 let draft_k = rec_k.min(remaining_budget.max(1)).min(max_draft_by_ctx);
+                let mrope_delta = req.cache.qwen4()?.mrope_position_delta;
                 let coarse_guard = engine.coarse_draft_head.lock();
                 build_gpu_mtp_draft_chain_from_scratch(
                     model,
@@ -3685,7 +4012,7 @@ fn step_async_mtp_round(
                     last_hc,
                     req.last_tok,
                     draft_k,
-                    req.cache.mrope_position_delta,
+                    mrope_delta,
                     &req.generated_ids,
                     &req.sampling,
                     &mut req.key_gen,
@@ -3709,7 +4036,7 @@ fn step_async_mtp_round(
         let out = with_qmm_dispatch_mode(engine.verify_dispatch_mode(), || {
             model.forward_gpu_tokens_with_logits_mode(
                 &verify_ids_gpu,
-                &mut req.cache,
+                req.cache.qwen4_mut()?,
                 true,
                 LogitsMode::AllTokens,
                 Some(trace),
@@ -3737,7 +4064,7 @@ fn step_async_mtp_round(
             mtp_step0_snap: pending_draft.step0_snap.clone(),
         };
         let out = with_qmm_dispatch_mode(engine.verify_dispatch_mode(), || {
-            tmp_window.verify_target(model, &mut req.cache, req.last_tok, Some(trace))
+            tmp_window.verify_target(model, req.cache.qwen4_mut()?, req.last_tok, Some(trace))
         })?;
         let ex = out.expert_indices.clone();
         (out, ex, Some(draft_tokens))
@@ -3864,7 +4191,7 @@ fn step_async_mtp_round(
                 with_qmm_dispatch_mode(engine.verify_dispatch_mode(), || {
                     window.rollback_and_fused_step0_hidden(
                         model,
-                        &mut req.cache,
+                        req.cache.qwen4_mut()?,
                         mtp,
                         mtp_cache,
                         &verify_out,
@@ -3879,6 +4206,7 @@ fn step_async_mtp_round(
             let mut next_history = req.generated_ids.clone();
             next_history.extend_from_slice(&emitted_round);
 
+            let mrope_delta = req.cache.qwen4()?.mrope_position_delta;
             let coarse_guard = engine.coarse_draft_head.lock();
             let pd = finish_gpu_mtp_draft_chain_from_step0_hidden(
                 model,
@@ -3889,7 +4217,7 @@ fn step_async_mtp_round(
                 next_step0_snap,
                 replay_topk,
                 next_k,
-                req.cache.mrope_position_delta,
+                mrope_delta,
                 &next_history,
                 &req.sampling,
                 &mut req.key_gen,
@@ -3903,7 +4231,7 @@ fn step_async_mtp_round(
                 with_qmm_dispatch_mode(engine.verify_dispatch_mode(), || {
                     window.rollback_and_resync(
                         model,
-                        &mut req.cache,
+                        req.cache.qwen4_mut()?,
                         mtp,
                         mtp_cache,
                         &verify_out,
@@ -4166,7 +4494,7 @@ fn step_dflash_round(
     let remaining_budget = req.effective_max_tokens.saturating_sub(req.generated_ids.len());
     let max_draft_by_ctx = engine.params.max_context.saturating_sub(cur_pos + 1);
     if max_draft_by_ctx == 0 {
-        let out = model.forward_tokens_last_logits(&[req.last_tok], &mut req.cache, Some(trace))?;
+        let out = model.forward_tokens_last_logits(&[req.last_tok], req.cache.qwen4_mut()?, Some(trace))?;
         let key = req.key_gen.next_key()?;
         let tok_arr = gpu_sample_from_logits(
             &out.logits,
@@ -4333,7 +4661,7 @@ fn step_dflash_round(
         let out = with_qmm_dispatch_mode(engine.verify_dispatch_mode(), || {
             model.forward_gpu_tokens_with_logits_mode(
                 &verify_ids_gpu,
-                &mut req.cache,
+                req.cache.qwen4_mut()?,
                 true,
                 LogitsMode::AllTokens,
                 Some(trace),
@@ -4351,7 +4679,7 @@ fn step_dflash_round(
         verify_ids.push(req.last_tok);
         verify_ids.extend_from_slice(&draft_tokens);
         let out = with_qmm_dispatch_mode(engine.verify_dispatch_mode(), || {
-            model.forward_tokens(&verify_ids, &mut req.cache, true, Some(trace))
+            model.forward_tokens(&verify_ids, req.cache.qwen4_mut()?, true, Some(trace))
         })?;
         (out, Some(draft_tokens))
     };
@@ -4417,7 +4745,7 @@ fn step_dflash_round(
     let accepted = (summary[0].max(0) as usize).min(draft_k);
     let final_tok = summary[1] as u32;
 
-    model.rollback_backbone_cache(&mut req.cache, accepted, draft_k)?;
+    model.rollback_backbone_cache(req.cache.qwen4_mut()?, accepted, draft_k)?;
 
     let mut emitted_round = Vec::with_capacity(accepted + 1);
     emitted_round.extend_from_slice(&draft_tokens[..accepted]);
@@ -4719,7 +5047,7 @@ pub fn probe_cohort_pending_draft_transition(
             prefill_tok_s: 0.0,
             ttft_ms: 0.0,
             t_decode_start: Instant::now(),
-            cache,
+            cache: RequestCache::Qwen4(cache),
             mode: DecodeMode::Mtp {
                 mtp_cache,
                 last_hc,
@@ -4735,7 +5063,7 @@ pub fn probe_cohort_pending_draft_transition(
             generated_ids: vec![first_tok],
             utf8_decoder: IncrementalTokenDecoder::new(),
             stop_matcher: StopSequenceMatcher::new(Vec::new()),
-            resp_parser: StreamingResponseParser::with_tools(false, Vec::new()),
+            resp_parser: eng.chat_adapter().build_response_parser(false, Vec::new()),
             mtp_drafted: 0,
             mtp_accepted: 0,
         };
@@ -4746,9 +5074,10 @@ pub fn probe_cohort_pending_draft_transition(
     // 1. Prefill A and B; step A once in single-request async MTP so it holds a live `PendingMtpDraft`!
     let (mut req_a, mut rx_a, req_b, _rx_b, pre_backbone_pos, pre_mtp_offset, pre_draft_k, pre_drafted) = {
         let model_guard = engine_pre.model.lock();
-        let (mut req_a, rx_a) = build_active_req(&engine_pre, &model_guard, 1, "probe-a", prompt_a)?;
-        let (req_b, rx_b) = build_active_req(&engine_pre, &model_guard, 2, "probe-b", prompt_b)?;
-        let stop_opt = step_async_mtp_round(&engine_pre, &model_guard, &mut req_a)?;
+        let q4 = model_guard.as_qwen4().unwrap();
+        let (mut req_a, rx_a) = build_active_req(&engine_pre, q4, 1, "probe-a", prompt_a)?;
+        let (req_b, rx_b) = build_active_req(&engine_pre, q4, 2, "probe-b", prompt_b)?;
+        let stop_opt = step_async_mtp_round(&engine_pre, q4, &mut req_a)?;
         if stop_opt.is_some() {
             return Err(MlxError::InvalidArg(
                 "probe req_a stopped unexpectedly on round 0".into(),
@@ -4793,7 +5122,7 @@ pub fn probe_cohort_pending_draft_transition(
         }
         CohortPendingDraftScenario::Warmup | CohortPendingDraftScenario::ContextCopy => {}
     }
-    let engine_cohort = LlmEngine::new(
+    let engine_cohort = LlmEngine::from_boxed(
         executor,
         model,
         tokenizer,
@@ -4802,7 +5131,8 @@ pub fn probe_cohort_pending_draft_transition(
         0,
     );
     let model_guard = engine_cohort.model.lock();
-    let mtp = model_guard.mtp.as_ref().unwrap();
+    let q4_cohort = model_guard.as_qwen4().unwrap();
+    let mtp = q4_cohort.mtp.as_ref().unwrap();
     let trace = &engine_cohort.base_state.trace;
 
     let mut policy = BatchPolicy::new(
@@ -4833,7 +5163,7 @@ pub fn probe_cohort_pending_draft_transition(
     let mut park_memory = ParkMemory::default();
     let survivors = step_lightning_mtp_cohort(
         &engine_cohort,
-        &model_guard,
+        q4_cohort,
         vec![req_a, req_b],
         &mut policy,
         &mut last_depth,
@@ -4843,6 +5173,7 @@ pub fn probe_cohort_pending_draft_transition(
     if let Some(mut surv_a) = survivors.into_iter().find(|r| r.uid == 1) {
         let post_backbone_pos = surv_a.cache.token_pos();
         let verified_draft_k = (surv_a.mtp_drafted - pre_drafted) as usize;
+        let surv_mrope_delta = surv_a.cache.qwen4()?.mrope_position_delta;
 
         let (mtp_offset_before_flush, pending_catchup_len, mtp_offset_after_flush, next_logits_got) =
             match &mut surv_a.mode {
@@ -4863,27 +5194,27 @@ pub fn probe_cohort_pending_draft_transition(
                     if !pending_catchup.is_empty() {
                         with_qmm_dispatch_mode(engine_cohort.verify_dispatch_mode(), || {
                             pending_catchup.flush_into_mtp(
-                                &model_guard,
+                                q4_cohort,
                                 mtp,
                                 mtp_cache,
-                                surv_a.cache.mrope_position_delta,
+                                surv_mrope_delta,
                                 Some(trace),
                             )
                         })?;
                     }
                     let off_after = mtp_cache[0].offset();
                     let tok_arr = MlxArray::from_slice_i32(&[surv_a.last_tok as i32], &[1, 1])?;
-                    let tok_emb = model_guard.embed_tokens(&tok_arr)?;
+                    let tok_emb = q4_cohort.embed_tokens(&tok_arr)?;
                     let (mixed, _, _) = mtp.forward_with_last_only(
                         last_hc,
                         &tok_emb,
                         mtp_cache,
-                        surv_a.cache.mrope_position_delta,
+                        surv_mrope_delta,
                         true,
                         Some(trace),
-                        model_guard.graph_ids.mtp,
+                        q4_cohort.graph_ids.mtp,
                     )?;
-                    let logits = model_guard.apply_lm_head(&mixed)?;
+                    let logits = q4_cohort.apply_lm_head(&mixed)?;
                     (off_before, catchup_len, off_after, logits)
                 }
                 _ => unreachable!(),
@@ -4901,11 +5232,11 @@ pub fn probe_cohort_pending_draft_transition(
                 committed.len()
             )));
         }
-        let mut ref_cache = model_guard.make_cache(None);
+        let mut ref_cache = q4_cohort.make_cache(None);
         let mut ref_mtp_cache = mtp.make_cache(None);
-        let ref_out = model_guard.forward_tokens(&committed, &mut ref_cache, false, None)?;
+        let ref_out = q4_cohort.forward_tokens(&committed, &mut ref_cache, false, None)?;
         let _ = prime_mtp_chunk(
-            &model_guard,
+            q4_cohort,
             &mut ref_mtp_cache,
             &ref_out.hc_hidden,
             &committed,
@@ -4920,7 +5251,7 @@ pub fn probe_cohort_pending_draft_transition(
             post_backbone_pos as i32,
         )?;
         let tok_arr = MlxArray::from_slice_i32(&[surv_a.last_tok as i32], &[1, 1])?;
-        let tok_emb = model_guard.embed_tokens(&tok_arr)?;
+        let tok_emb = q4_cohort.embed_tokens(&tok_arr)?;
         let (ref_mixed, _, _) = mtp.forward_with_last_only(
             &ref_last_hc,
             &tok_emb,
@@ -4928,9 +5259,9 @@ pub fn probe_cohort_pending_draft_transition(
             0,
             true,
             None,
-            model_guard.graph_ids.mtp,
+            q4_cohort.graph_ids.mtp,
         )?;
-        let ref_logits = model_guard.apply_lm_head(&ref_mixed)?;
+        let ref_logits = q4_cohort.apply_lm_head(&ref_mixed)?;
         let diff_arr = ops::abs(
             &next_logits_got
                 .astype(Dtype::Float32)?
