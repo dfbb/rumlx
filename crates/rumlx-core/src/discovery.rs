@@ -562,6 +562,24 @@ fn inspect_model_dir_shallow(dir: &Path) -> Result<ModelInspection, CoreError> {
         }));
     }
 
+    // 2.5. Topaz-StarLightPrecise video restoration checkpoint (SLP26: 3B NaDiT + 3D Causal VAE)
+    if is_topaz_slp_dir(dir) {
+        let disk_bytes = compute_dir_disk_bytes(dir);
+        return Ok(ModelInspection::Recognized(ModelEntry {
+            id,
+            name,
+            path: dir.to_path_buf(),
+            kind: ModelKind::Restore,
+            arch: ArchitectureId::TopazStarLightPrecise,
+            capabilities: ModelCapabilities {
+                video_restore: true,
+                ..Default::default()
+            },
+            disk_bytes,
+            default_params: topaz_slp_default_params(),
+        }));
+    }
+
     // 3. Transformers / MLX checkpoint (`config.json`)
     let config_path = dir.join("config.json");
     if config_path.is_file()
@@ -1612,6 +1630,37 @@ fn extract_quantization_metadata(cfg: &Value, params: &mut Map<String, Value>) {
             }),
         );
     }
+}
+
+fn is_topaz_slp_dir(dir: &Path) -> bool {
+    const ANCHORS: [&str; 6] = [
+        "nadit_blocks_3b/blocks/block_0000.safetensors",
+        "nadit_blocks_3b/io_components/vid_in.safetensors",
+        "vae_encoder_bf16.safetensors",
+        "vae_decoder_bf16.safetensors",
+        "pos_emb.pt",
+        "neg_emb.pt",
+    ];
+    ANCHORS.iter().all(|rel| dir.join(rel).is_file())
+}
+
+fn topaz_slp_default_params() -> Value {
+    json!({
+        "block_residency": "resident",
+        "precision": "bf16",
+        "resolution_mode": "auto",
+        "decoder": "vae_decoder_bf16.safetensors",
+        "step_cache_mode": "off",
+        "steps": 50,
+        "cfg_scale": 7.5,
+        "cfg_cache": false,
+        "noise_scale": 0.25,
+        "seed": 42,
+        "shared_noise": false,
+        "chunk_size": 9,
+        "overlap": 3,
+        "vae_split_size": 4,
+    })
 }
 
 fn read_json_optional(path: &Path) -> Option<Value> {

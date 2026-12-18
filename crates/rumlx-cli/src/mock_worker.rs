@@ -82,6 +82,9 @@ pub async fn run_mock_worker(
             .route("/v1/videos/generations", post(mock_video_generations))
             .route("/api/mock/params", get(mock_params_handler))
             .with_state(ctx),
+        ModelKind::Restore => Router::new()
+            .route("/api/mock/params", get(mock_params_handler))
+            .with_state(ctx),
     };
 
     let router = build_base_router(base).merge(modality_router);
@@ -319,6 +322,27 @@ pub fn build_mock_graph(kind: ModelKind, entry: &ModelEntry) -> ModelGraphSpec {
                 None,
                 None,
             );
+        }
+        ModelKind::Restore => {
+            push_node("FFmpeg Decode".into(), "ffmpeg_decode", None, "media_io", None, None);
+            push_node(
+                "3D Causal VAE Encode".into(),
+                "vae_encode",
+                None,
+                "vae",
+                None,
+                None,
+            );
+            push_node("NaDiT-3B (32 Blocks)".into(), "nadit_3b", None, "dit", None, None);
+            push_node(
+                "3D Causal VAE Decode".into(),
+                "vae_decode",
+                None,
+                "vae",
+                None,
+                None,
+            );
+            push_node("FFmpeg Encode".into(), "ffmpeg_encode", None, "media_io", None, None);
         }
     }
 

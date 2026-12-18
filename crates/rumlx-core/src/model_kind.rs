@@ -6,7 +6,7 @@ use thiserror::Error;
 
 use crate::memory::AdmissionError;
 
-/// Inference modality kind and its deterministic port offset (`1..=5`).
+/// Inference modality kind and its deterministic port offset (`1..=6`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ModelKind {
@@ -15,19 +15,21 @@ pub enum ModelKind {
     Tts,
     Asr,
     Video,
+    Restore,
 }
 
 impl ModelKind {
     /// All supported modalities in port-offset order.
-    pub const ALL: [ModelKind; 5] = [
+    pub const ALL: [ModelKind; 6] = [
         ModelKind::Llm,
         ModelKind::Image,
         ModelKind::Tts,
         ModelKind::Asr,
         ModelKind::Video,
+        ModelKind::Restore,
     ];
 
-    /// Port offset relative to the control-plane serve port (`1..=5`).
+    /// Port offset relative to the control-plane serve port (`1..=6`).
     pub const fn port_offset(&self) -> u16 {
         match self {
             ModelKind::Llm => 1,
@@ -35,10 +37,11 @@ impl ModelKind {
             ModelKind::Tts => 3,
             ModelKind::Asr => 4,
             ModelKind::Video => 5,
+            ModelKind::Restore => 6,
         }
     }
 
-    /// Default worker port when control plane runs on `:9000` (`9001..=9005`).
+    /// Default worker port when control plane runs on `:9000` (`9001..=9006`).
     pub const fn default_port(&self) -> u16 {
         9000 + self.port_offset()
     }
@@ -56,6 +59,7 @@ impl ModelKind {
             ModelKind::Tts => "tts",
             ModelKind::Asr => "asr",
             ModelKind::Video => "video",
+            ModelKind::Restore => "restore",
         }
     }
 }
@@ -76,6 +80,7 @@ impl FromStr for ModelKind {
             "tts" => Ok(ModelKind::Tts),
             "asr" => Ok(ModelKind::Asr),
             "video" => Ok(ModelKind::Video),
+            "restore" | "video_restore" => Ok(ModelKind::Restore),
             other => Err(CoreError::InvalidModelKind(other.to_string())),
         }
     }
@@ -98,6 +103,7 @@ pub enum ArchitectureId {
     FishDrama3,
     CohereAsrV2,
     MiniMaxH3Fast,
+    TopazStarLightPrecise,
     Unknown(String),
 }
 
@@ -142,6 +148,7 @@ impl ArchitectureId {
             ArchitectureId::FishDrama3 => "fish_drama3",
             ArchitectureId::CohereAsrV2 => "cohere_asr_v2",
             ArchitectureId::MiniMaxH3Fast => "minimax_h3_fast",
+            ArchitectureId::TopazStarLightPrecise => "topaz_starlight_precise",
             ArchitectureId::Unknown(s) => s.as_str(),
         }
     }
@@ -167,6 +174,8 @@ pub struct ModelCapabilities {
     pub t2av: bool,
     pub fl2va: bool,
     pub ref2va: bool,
+    #[serde(default)]
+    pub video_restore: bool,
 }
 
 /// Core error type shared across `rumlx` crates.

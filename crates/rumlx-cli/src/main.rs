@@ -468,6 +468,9 @@ async fn cmd_worker(args: WorkerArgs) -> anyhow::Result<()> {
             )
             .await
         }
+        ModelKind::Restore => {
+            anyhow::bail!("restore worker not yet wired")
+        }
     }
 }
 
@@ -560,6 +563,13 @@ fn load_or_synthesize_entry(
                 t2av: true,
                 fl2va: false,
                 ref2va: false,
+                ..Default::default()
+            },
+        ),
+        ModelKind::Restore => (
+            ArchitectureId::TopazStarLightPrecise,
+            ModelCapabilities {
+                video_restore: true,
                 ..Default::default()
             },
         ),

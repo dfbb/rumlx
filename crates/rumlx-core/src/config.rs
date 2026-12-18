@@ -241,6 +241,36 @@ pub fn hardware_default_params(entry: &ModelEntry, hw: &HardwareProfile) -> Valu
                 obj.insert("num_frames".into(), json!(33));
             }
         }
+        ArchitectureId::TopazStarLightPrecise => {
+            let block_residency = if hw.total_ram_bytes >= 24 * GIB {
+                "resident"
+            } else {
+                "streaming"
+            };
+            obj.insert("block_residency".into(), json!(block_residency));
+            obj.insert("precision".into(), json!("bf16"));
+            obj.entry("resolution_mode".to_string())
+                .or_insert_with(|| json!("auto"));
+            obj.entry("decoder".to_string())
+                .or_insert_with(|| json!("vae_decoder_bf16.safetensors"));
+            obj.entry("step_cache_mode".to_string())
+                .or_insert_with(|| json!("off"));
+            obj.entry("steps".to_string()).or_insert_with(|| json!(50));
+            obj.entry("cfg_scale".to_string())
+                .or_insert_with(|| json!(7.5));
+            obj.entry("cfg_cache".to_string())
+                .or_insert_with(|| json!(false));
+            obj.entry("noise_scale".to_string())
+                .or_insert_with(|| json!(0.25));
+            obj.entry("seed".to_string()).or_insert_with(|| json!(42));
+            obj.entry("shared_noise".to_string())
+                .or_insert_with(|| json!(false));
+            obj.entry("chunk_size".to_string())
+                .or_insert_with(|| json!(9));
+            obj.entry("overlap".to_string()).or_insert_with(|| json!(3));
+            obj.entry("vae_split_size".to_string())
+                .or_insert_with(|| json!(4));
+        }
         ArchitectureId::FishDrama3 | ArchitectureId::CohereAsrV2 | ArchitectureId::Unknown(_) => {}
     }
 

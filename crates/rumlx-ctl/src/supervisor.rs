@@ -1540,6 +1540,42 @@ pub fn fallback_architecture_budget(
                 })
             }
         }
+        ArchitectureId::TopazStarLightPrecise => {
+            let block_residency = params
+                .get("block_residency")
+                .and_then(Value::as_str)
+                .unwrap_or(if hw.total_ram_bytes >= 24 * GIB {
+                    "resident"
+                } else {
+                    "streaming"
+                });
+            let precision = params
+                .get("precision")
+                .and_then(Value::as_str)
+                .unwrap_or("bf16");
+            if block_residency.eq_ignore_ascii_case("streaming") {
+                Ok(MemoryBudget {
+                    resident_weights_bytes: (1.2 * GIB as f64) as u64,
+                    runtime_workspace_bytes: (4.8 * GIB as f64) as u64,
+                    metal_wired_bytes: (5.0 * GIB as f64) as u64,
+                    hard_ram_cap_bytes: (6.0 * GIB as f64) as u64,
+                })
+            } else if precision.eq_ignore_ascii_case("q8_mixed") {
+                Ok(MemoryBudget {
+                    resident_weights_bytes: (4.3 * GIB as f64) as u64,
+                    runtime_workspace_bytes: (5.0 * GIB as f64) as u64,
+                    metal_wired_bytes: (8.0 * GIB as f64) as u64,
+                    hard_ram_cap_bytes: (9.5 * GIB as f64) as u64,
+                })
+            } else {
+                Ok(MemoryBudget {
+                    resident_weights_bytes: (7.0 * GIB as f64) as u64,
+                    runtime_workspace_bytes: (5.0 * GIB as f64) as u64,
+                    metal_wired_bytes: (10.5 * GIB as f64) as u64,
+                    hard_ram_cap_bytes: (12.0 * GIB as f64) as u64,
+                })
+            }
+        }
         ArchitectureId::Unknown(_) => {
             // Never blindly mirror raw disk size for unknown checkpoints; use a bounded heuristic.
             let est_weights = entry.disk_bytes.clamp(512 * MIB, 32 * GIB);
@@ -1685,6 +1721,12 @@ fn build_openai_example(
             format!(
                 "curl -s {direct_base_url}/videos/generations \\\n  -H 'Content-Type: application/json' \\\n  -d '{{\"model\":\"{}\",\"prompt\":\"ocean waves hitting volcanic cliffs at golden hour\",\"width\":768,\"height\":448,\"num_frames\":49,\"steps\":4}}'",
                 entry.id
+            ),
+        ),
+        ModelKind::Restore => (
+            "/v1/restore/jobs".to_string(),
+            format!(
+                "curl -s http://127.0.0.1:{worker_port}/v1/restore/jobs \\\n  -H 'Content-Type: application/json' \\\n  -d '{{\"input_path\":\"/path/to/video.mp4\",\"resolution_mode\":\"auto\"}}'"
             ),
         ),
     };

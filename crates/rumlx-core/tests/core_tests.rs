@@ -946,3 +946,126 @@ fn test_pass_a_discovery_gguf_whitelist_deepseek_543b_and_honest_vision() {
         );
     }
 }
+
+#[test]
+fn test_model_kind_restore_contract() {
+    assert_eq!(ModelKind::ALL.len(), 6);
+    assert_eq!(ModelKind::Restore.port_offset(), 6);
+    assert_eq!(ModelKind::Restore.default_port(), 9006);
+    assert_eq!(ModelKind::Restore.port_for_serve(19000), 19006);
+    assert_eq!(ModelKind::Restore.as_str(), "restore");
+    assert_eq!("restore".parse::<ModelKind>().unwrap(), ModelKind::Restore);
+    assert_eq!(
+        "video_restore".parse::<ModelKind>().unwrap(),
+        ModelKind::Restore
+    );
+    assert_eq!(
+        ArchitectureId::TopazStarLightPrecise.as_str(),
+        "topaz_starlight_precise"
+    );
+
+    // Backwards-compatible ModelCapabilities deserialization when `video_restore` is omitted.
+    let legacy_caps: rumlx_core::ModelCapabilities = serde_json::from_value(serde_json::json!({
+        "chat": true,
+        "vision_input": false,
+        "txt2img": false,
+        "img2img": false,
+        "tts": false,
+        "voice_clone_requires_ref_text": false,
+        "asr": false,
+        "word_timestamps": false,
+        "t2av": false,
+        "fl2va": false,
+        "ref2va": false
+    }))
+    .expect("legacy ModelCapabilities JSON should deserialize without video_restore");
+    assert!(legacy_caps.chat);
+    assert!(!legacy_caps.video_restore);
+}
+
+#[test]
+fn test_discover_topaz_starlight_precise_shallow_no_recurse() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let slp_dir = tmp.path().join("Topaz-StarLightPrecise");
+    std::fs::create_dir_all(slp_dir.join("nadit_blocks_3b/blocks")).unwrap();
+    std::fs::create_dir_all(slp_dir.join("nadit_blocks_3b/io_components")).unwrap();
+
+    for rel in [
+        "nadit_blocks_3b/blocks/block_0000.safetensors",
+        "nadit_blocks_3b/io_components/vid_in.safetensors",
+        "vae_encoder_bf16.safetensors",
+        "vae_decoder_bf16.safetensors",
+        "pos_emb.pt",
+        "neg_emb.pt",
+    ] {
+        std::fs::write(slp_dir.join(rel), b"stub").unwrap();
+    }
+
+    // Plant a decoy config.json inside nadit_blocks_3b/ to ensure level-1 match never recurses.
+    std::fs::write(
+        slp_dir.join("nadit_blocks_3b/config.json"),
+        serde_json::to_vec(&serde_json::json!({ "model_type": "qwen4_moe" })).unwrap(),
+    )
+    .unwrap();
+
+    let entries = discover_models(&[tmp.path().to_path_buf()]).expect("discover_models");
+    assert_eq!(entries.len(), 1, "must discover exactly 1 entry: {entries:#?}");
+    let entry = &entries[0];
+    assert_eq!(entry.name, "Topaz-StarLightPrecise");
+    assert_eq!(entry.kind, ModelKind::Restore);
+    assert_eq!(entry.arch, ArchitectureId::TopazStarLightPrecise);
+    assert!(entry.capabilities.video_restore);
+    assert!(entry.disk_bytes > 0);
+}
+
+#[test]
+fn test_hardware_default_params_topaz_slp() {
+    let entry = rumlx_core::ModelEntry {
+        id: "Topaz-StarLightPrecise".into(),
+        name: "Topaz-StarLightPrecise".into(),
+        path: PathBuf::from("/Volumes/DFBBDISK/ai/local/models/Topaz-StarLightPrecise"),
+        kind: ModelKind::Restore,
+        arch: ArchitectureId::TopazStarLightPrecise,
+        capabilities: rumlx_core::ModelCapabilities {
+            video_restore: true,
+            ..Default::default()
+        },
+        disk_bytes: 7 * GIB,
+        default_params: serde_json::json!({}),
+    };
+
+    let hw_128g = HardwareProfile {
+        chip_name: "Apple M5 Max".into(),
+        total_ram_bytes: 128 * GIB,
+        metal_wired_limit_bytes: 96 * GIB,
+        has_metal4_nax: true,
+    };
+    let params_128 = hardware_default_params(&entry, &hw_128g);
+    assert_eq!(params_128["block_residency"], "resident");
+    assert_eq!(params_128["precision"], "bf16");
+    assert_eq!(params_128["resolution_mode"], "auto");
+    assert_eq!(params_128["decoder"], "vae_decoder_bf16.safetensors");
+    assert_eq!(params_128["step_cache_mode"], "off");
+    assert_eq!(params_128["steps"], 50);
+    assert_eq!(params_128["cfg_scale"], 7.5);
+    assert_eq!(params_128["cfg_cache"], false);
+    assert_eq!(params_128["noise_scale"], 0.25);
+    assert_eq!(params_128["seed"], 42);
+    assert_eq!(params_128["shared_noise"], false);
+    assert_eq!(params_128["chunk_size"], 9);
+    assert_eq!(params_128["overlap"], 3);
+    assert_eq!(params_128["vae_split_size"], 4);
+
+    let hw_16g = HardwareProfile {
+        chip_name: "Apple M3".into(),
+        total_ram_bytes: 16 * GIB,
+        metal_wired_limit_bytes: 12 * GIB,
+        has_metal4_nax: false,
+    };
+    let params_16 = hardware_default_params(&entry, &hw_16g);
+    assert_eq!(params_16["block_residency"], "streaming");
+    assert_eq!(params_16["precision"], "bf16");
+    assert_eq!(params_16["steps"], 50);
+    assert_eq!(params_16["cfg_scale"], 7.5);
+    assert_eq!(params_16["cfg_cache"], false);
+}
