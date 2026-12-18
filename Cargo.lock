@@ -2230,6 +2230,36 @@ dependencies = [
 ]
 
 [[package]]
+name = "rumlx-restore"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "axum",
+ "bytemuck",
+ "half",
+ "http",
+ "http-body-util",
+ "libc",
+ "memmap2",
+ "parking_lot",
+ "rand",
+ "reqwest",
+ "rumlx-core",
+ "rumlx-mlx",
+ "rumlx-server",
+ "safetensors",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tower",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "rumlx-server"
 version = "0.1.0"
 dependencies = [
