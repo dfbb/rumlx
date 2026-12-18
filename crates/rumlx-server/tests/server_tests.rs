@@ -687,3 +687,281 @@ async fn test_r2_worker_server_cancel_hook_invoked_on_post_cancel() {
     let _ = handle.await;
 }
 
+#[test]
+fn test_strict_loopback_header_and_peer_validators() {
+    use axum::http::{HeaderMap, HeaderValue, header};
+    use rumlx_server::{
+        LoopbackRejection, is_loopback_bind_host, validate_loopback_request,
+    };
+    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+
+    // Bind-host whitelist: only 127.0.0.1 and ::1.
+    assert!(is_loopback_bind_host("127.0.0.1"));
+    assert!(is_loopback_bind_host("::1"));
+    assert!(!is_loopback_bind_host("0.0.0.0"));
+    assert!(!is_loopback_bind_host("::"));
+    assert!(!is_loopback_bind_host("192.168.1.50"));
+    assert!(!is_loopback_bind_host("localhost"));
+
+    let loopback_v4_ephemeral = SocketAddr::from((Ipv4Addr::LOCALHOST, 54321));
+    let loopback_v6_ephemeral = SocketAddr::from((Ipv6Addr::LOCALHOST, 61234));
+    let lan_peer = SocketAddr::from(([192, 168, 1, 50], 54321));
+
+    let make_headers = |pairs: &[(&str, &str)]| {
+        let mut h = HeaderMap::new();
+        for (k, v) in pairs {
+            h.append(
+                axum::http::header::HeaderName::from_bytes(k.as_bytes()).unwrap(),
+                HeaderValue::from_str(v).unwrap(),
+            );
+        }
+        h
+    };
+
+    // Missing ConnectInfo or non-loopback peer -> LocalOnly.
+    let valid_h = make_headers(&[("host", "127.0.0.1:9006")]);
+    assert_eq!(
+        validate_loopback_request(None, &valid_h, 9006),
+        Err(LoopbackRejection::LocalOnly)
+    );
+    assert_eq!(
+        validate_loopback_request(Some(lan_peer), &valid_h, 9006),
+        Err(LoopbackRejection::LocalOnly)
+    );
+
+    // Valid loopback requests with arbitrary client ephemeral peer.port() pass.
+    for host in ["127.0.0.1:9006", "localhost:9006", "[::1]:9006"] {
+        let h = make_headers(&[
+            ("host", host),
+            ("origin", &format!("http://{host}")),
+            ("sec-fetch-site", "same-origin"),
+        ]);
+        assert_eq!(
+            validate_loopback_request(Some(loopback_v4_ephemeral), &h, 9006),
+            Ok(())
+        );
+        assert_eq!(
+            validate_loopback_request(Some(loopback_v6_ephemeral), &h, 9006),
+            Ok(())
+        );
+    }
+
+    // Sec-Fetch-Site: none is allowed; cross-site / same-site rejected.
+    let sfs_none = make_headers(&[("host", "127.0.0.1:9006"), ("sec-fetch-site", "none")]);
+    assert_eq!(
+        validate_loopback_request(Some(loopback_v4_ephemeral), &sfs_none, 9006),
+        Ok(())
+    );
+    for bad_sfs in ["cross-site", "same-site", ""] {
+        let h = make_headers(&[("host", "127.0.0.1:9006"), ("sec-fetch-site", bad_sfs)]);
+        assert_eq!(
+            validate_loopback_request(Some(loopback_v4_ephemeral), &h, 9006),
+            Err(LoopbackRejection::ForbiddenOrigin)
+        );
+    }
+
+    // DNS rebinding Host or wrong Host port rejected.
+    for bad_host in [
+        "evil.example:9006",
+        "127.0.0.1.evil.example:9006",
+        "127.0.0.1:9000",
+        "127.0.0.1:54321",
+        "127.0.0.1",
+        "[::2]:9006",
+    ] {
+        let h = make_headers(&[("host", bad_host)]);
+        assert_eq!(
+            validate_loopback_request(Some(loopback_v4_ephemeral), &h, 9006),
+            Err(LoopbackRejection::ForbiddenOrigin),
+            "bad host `{bad_host}` must be rejected"
+        );
+    }
+
+    // Missing Host or duplicate Host rejected.
+    let empty_h = HeaderMap::new();
+    assert_eq!(
+        validate_loopback_request(Some(loopback_v4_ephemeral), &empty_h, 9006),
+        Err(LoopbackRejection::ForbiddenOrigin)
+    );
+    let mut dup_host = HeaderMap::new();
+    dup_host.append(header::HOST, HeaderValue::from_static("127.0.0.1:9006"));
+    dup_host.append(header::HOST, HeaderValue::from_static("127.0.0.1:9006"));
+    assert_eq!(
+        validate_loopback_request(Some(loopback_v4_ephemeral), &dup_host, 9006),
+        Err(LoopbackRejection::ForbiddenOrigin)
+    );
+
+    // Null / cross-origin / scheme-mismatch / port-mismatch Origin rejected.
+    for bad_origin in [
+        "null",
+        "https://127.0.0.1:9006",
+        "https://evil.example",
+        "http://evil.example:9006",
+        "http://127.0.0.1:9000",
+        "http://127.0.0.1:54321",
+        "http://127.0.0.1:9006/",
+    ] {
+        let h = make_headers(&[("host", "127.0.0.1:9006"), ("origin", bad_origin)]);
+        assert_eq!(
+            validate_loopback_request(Some(loopback_v4_ephemeral), &h, 9006),
+            Err(LoopbackRejection::ForbiddenOrigin),
+            "bad origin `{bad_origin}` must be rejected"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_serve_worker_loopback_strict_rejects_non_loopback_bind() {
+    let state = sample_state();
+    let (_tx, rx) = watch::channel(false);
+    for bad_host in ["0.0.0.0", "::", "192.168.1.5", "localhost"] {
+        let router = build_base_router(Arc::clone(&state));
+        let err = rumlx_server::serve_worker_loopback_strict(bad_host, 0, router, rx.clone())
+            .await
+            .expect_err("non-loopback bind must be rejected");
+        assert!(
+            matches!(err, rumlx_server::ServerError::NonLoopbackBind(_)),
+            "expected NonLoopbackBind for `{bad_host}`, got {err:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_serve_worker_loopback_strict_on_listener_blocks_cross_origin_and_dns_rebinding() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+
+    let state = sample_state();
+    let router = build_base_router(Arc::clone(&state)).route(
+        "/v1/restore/jobs",
+        post(|| async { (axum::http::StatusCode::ACCEPTED, axum::Json(json!({"job_id": "ok"}))) }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback ephemeral");
+    let addr = listener.local_addr().expect("local_addr");
+    let port = addr.port();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let handle = tokio::spawn(async move {
+        rumlx_server::serve_worker_loopback_strict_on_listener(listener, router, shutdown_rx).await
+    });
+
+    let client = reqwest::Client::new();
+    let base_url = format!("http://127.0.0.1:{port}");
+
+    // 1. Clean loopback GET /health & POST /v1/restore/jobs with arbitrary client peer.port() pass
+    //    AND include ZERO `Access-Control-Allow-Origin` header.
+    let resp = client
+        .get(format!("{base_url}/health"))
+        .send()
+        .await
+        .expect("GET /health");
+    assert_eq!(resp.status(), 200);
+    assert!(
+        resp.headers().get("access-control-allow-origin").is_none(),
+        "strict loopback worker must NOT mount CorsLayer::permissive()"
+    );
+
+    // Same-origin loopback Origin + Sec-Fetch-Site: same-origin passes.
+    let ok_job = client
+        .post(format!("{base_url}/v1/restore/jobs"))
+        .header("origin", format!("http://127.0.0.1:{port}"))
+        .header("sec-fetch-site", "same-origin")
+        .send()
+        .await
+        .expect("same-origin POST /v1/restore/jobs");
+    assert_eq!(ok_job.status(), 202);
+    assert!(ok_job.headers().get("access-control-allow-origin").is_none());
+
+    // 2. Cross-origin Origin on /v1/restore/jobs and /api/cancel -> 403 forbidden_origin, no ACAO.
+    for path in ["/v1/restore/jobs", "/api/cancel"] {
+        let bad_origin = client
+            .post(format!("{base_url}{path}"))
+            .header("origin", "https://evil.example")
+            .send()
+            .await
+            .expect("cross-origin POST");
+        assert_eq!(bad_origin.status(), 403, "path {path} must reject cross-origin");
+        assert!(bad_origin.headers().get("access-control-allow-origin").is_none());
+        let body: Value = bad_origin.json().await.expect("error json");
+        assert_eq!(body["error"], "forbidden_origin");
+
+        let null_origin = client
+            .post(format!("{base_url}{path}"))
+            .header("origin", "null")
+            .send()
+            .await
+            .expect("null origin POST");
+        assert_eq!(null_origin.status(), 403);
+        assert!(null_origin.headers().get("access-control-allow-origin").is_none());
+        let body: Value = null_origin.json().await.expect("error json");
+        assert_eq!(body["error"], "forbidden_origin");
+
+        let bad_sfs = client
+            .post(format!("{base_url}{path}"))
+            .header("sec-fetch-site", "cross-site")
+            .send()
+            .await
+            .expect("cross-site POST");
+        assert_eq!(bad_sfs.status(), 403);
+        assert!(bad_sfs.headers().get("access-control-allow-origin").is_none());
+        let body: Value = bad_sfs.json().await.expect("error json");
+        assert_eq!(body["error"], "forbidden_origin");
+    }
+    assert!(
+        !state.is_cancelled(),
+        "blocked cross-origin POST /api/cancel must NOT invoke cancel handler"
+    );
+
+    // 3. Port-mismatched loopback Origin (e.g. :9000 calling :9006 directly) -> 403 forbidden_origin.
+    let wrong_port_origin = client
+        .post(format!("{base_url}/v1/restore/jobs"))
+        .header("origin", format!("http://127.0.0.1:{}", port.wrapping_add(1)))
+        .send()
+        .await
+        .expect("wrong port origin");
+    assert_eq!(wrong_port_origin.status(), 403);
+    assert!(wrong_port_origin.headers().get("access-control-allow-origin").is_none());
+    let body: Value = wrong_port_origin.json().await.expect("error json");
+    assert_eq!(body["error"], "forbidden_origin");
+
+    // 4. Raw TCP DNS-rebinding Host (`Host: evil.example:<port>`) -> 403 forbidden_origin, no ACAO.
+    let mut stream = TcpStream::connect(addr).await.expect("raw tcp connect");
+    let raw_req = format!(
+        "POST /api/cancel HTTP/1.1\r\nHost: evil.example:{port}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+    );
+    stream.write_all(raw_req.as_bytes()).await.unwrap();
+    let mut raw_resp = String::new();
+    stream.read_to_string(&mut raw_resp).await.unwrap();
+    assert!(
+        raw_resp.starts_with("HTTP/1.1 403"),
+        "DNS-rebinding Host must return 403, got: {raw_resp}"
+    );
+    assert!(
+        !raw_resp
+            .to_ascii_lowercase()
+            .contains("access-control-allow-origin"),
+        "strict loopback response must not contain ACAO: {raw_resp}"
+    );
+    assert!(
+        raw_resp.contains("\"forbidden_origin\""),
+        "expected forbidden_origin error code, got: {raw_resp}"
+    );
+    assert!(
+        !state.is_cancelled(),
+        "DNS-rebinding POST /api/cancel must NOT trigger cancel"
+    );
+
+    // 5. Legitimate loopback POST /api/cancel succeeds.
+    let ok_cancel = client
+        .post(format!("{base_url}/api/cancel"))
+        .send()
+        .await
+        .expect("clean loopback POST /api/cancel");
+    assert_eq!(ok_cancel.status(), 200);
+    assert!(state.is_cancelled());
+
+    let _ = shutdown_tx.send(true);
+    let _ = handle.await;
+}
+
