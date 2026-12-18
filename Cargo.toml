@@ -12,6 +12,7 @@ members = [
     "crates/rumlx-tts",
     "crates/rumlx-image",
     "crates/rumlx-video",
+    "crates/rumlx-restore",
     "crates/rumlx-ctl",
     "crates/rumlx-cli",
 ]
@@ -35,6 +36,7 @@ rumlx-asr = { path = "crates/rumlx-asr" }
 rumlx-tts = { path = "crates/rumlx-tts" }
 rumlx-image = { path = "crates/rumlx-image" }
 rumlx-video = { path = "crates/rumlx-video" }
+rumlx-restore = { path = "crates/rumlx-restore" }
 rumlx-ctl = { path = "crates/rumlx-ctl" }
 
 # Core / serialization / async / errors

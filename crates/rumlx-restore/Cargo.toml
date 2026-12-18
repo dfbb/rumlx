@@ -1,0 +1,38 @@
+[package]
+name = "rumlx-restore"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+rumlx-core.workspace = true
+rumlx-mlx.workspace = true
+rumlx-server.workspace = true
+
+anyhow.workspace = true
+async-trait.workspace = true
+axum.workspace = true
+bytemuck.workspace = true
+half.workspace = true
+http.workspace = true
+libc.workspace = true
+memmap2.workspace = true
+parking_lot.workspace = true
+rand.workspace = true
+safetensors.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+http-body-util.workspace = true
+reqwest.workspace = true
+tempfile.workspace = true
+tower.workspace = true
+
+[lints]
+workspace = true
