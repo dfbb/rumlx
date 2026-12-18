@@ -6,6 +6,8 @@ const TYPE_COLORS = {
   full_attn_qsa: { fill: '#1d193a', stroke: '#a78bfa', badge: '#a78bfa' },
   full_attn: { fill: '#1d193a', stroke: '#a78bfa', badge: '#a78bfa' },
   dit_block: { fill: '#112a24', stroke: '#34d399', badge: '#34d399' },
+  dit: { fill: '#112a24', stroke: '#34d399', badge: '#34d399' },
+  media_io: { fill: '#122436', stroke: '#38bdf8', badge: '#38bdf8' },
   conformer: { fill: '#132838', stroke: '#38bdf8', badge: '#38bdf8' },
   decoder: { fill: '#221b38', stroke: '#c084fc', badge: '#c084fc' },
   tower: { fill: '#2a2213', stroke: '#fbbf24', badge: '#fbbf24' },
@@ -104,6 +106,10 @@ export class ArchitectureVisualizer {
     try {
       const resp = await fetch(`/proxy/${kind}/api/graph`);
       if (!resp.ok) {
+        if (kind === 'restore' && resp.status === 403) {
+          const port = window.location.port || '9000';
+          throw new Error(`local_only: 请在本机通过 http://127.0.0.1:${port} 打开以查看本地视频修复监控与架构图`);
+        }
         throw new Error(`HTTP ${resp.status}`);
       }
       const graph = await resp.json();
@@ -269,6 +275,13 @@ export class ArchitectureVisualizer {
         { label: 'DiT 步耗', value: fmtFloat(stats.sec_per_dit_step, 2, ' s/step') },
         { label: '有效 FPS', value: fmtFloat(stats.effective_fps, 2, ' fps') },
         { label: '累计出片', value: fmtNum(stats.total_clips || 0) },
+      ];
+    } else if (kind === 'restore') {
+      items = [
+        { label: '单片耗时', value: fmtFloat(stats.sec_per_clip ?? stats.last_generation_secs, 1, ' s') },
+        { label: 'NaDiT 步耗', value: fmtFloat(stats.sec_per_dit_step, 2, ' s/step') },
+        { label: '有效 FPS', value: fmtFloat(stats.effective_fps, 2, ' fps') },
+        { label: '累计修复', value: fmtNum(stats.total_clips || stats.requests_completed || 0) },
       ];
     } else {
       items = [{ label: '请求数', value: fmtNum(stats.requests_completed || 0) }];

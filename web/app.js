@@ -6,6 +6,7 @@ const KIND_META = {
   tts: { label: '语音合成 · TTS', offset: 3 },
   asr: { label: '语音识别 · ASR', offset: 4 },
   video: { label: '音视频生成 · Video', offset: 5 },
+  restore: { label: '视频修复 · Restore', offset: 6 },
 };
 
 const PARAM_ENUMS = {
@@ -15,6 +16,15 @@ const PARAM_ENUMS = {
   transcript_mode: ['clean', 'verbatim'],
   compute_mode: ['metal4_nax_int8', 'mps_fp16'],
   residency: ['resident', 'staged', 'adaptive_block_stream'],
+  block_residency: ['resident', 'streaming'],
+  precision: ['bf16', 'q8_mixed'],
+  resolution_mode: ['auto', '480', '720'],
+  decoder: [
+    'vae_decoder_bf16.safetensors',
+    'vae_decoder_m05_bf16.safetensors',
+    'vae_decoder_m10_bf16.safetensors',
+  ],
+  step_cache_mode: ['off', 'fb_cache', 'taylor_seer', 'tea_cache', 'mag_cache', 'velocity_guard'],
 };
 
 const state = {
@@ -29,6 +39,11 @@ const state = {
   ttsPlayUrl: null,
   ttsDownloadUrl: null,
   videoDefaultsKey: null,
+  restoreDefaultsKey: null,
+  restoreActiveJobId: null,
+  restorePollTimer: null,
+  restoreLastDir: '',
+  fsBrowserParent: null,
   modalRefreshFn: null,
   openParamPanels: new Set(),
 };
@@ -205,6 +220,41 @@ function applyVideoDefaultsFromModel(model) {
   if (eff.fps !== undefined) setPositive('vid-fps', eff.fps);
 }
 
+function applyRestoreDefaultsFromModel(model) {
+  const eff = model?.effective_params || model?.default_params || {};
+  const setSelect = (id, val) => {
+    const el = document.getElementById(id);
+    if (!el || val === undefined || val === null) return;
+    const strVal = String(val);
+    if (Array.from(el.options).some((opt) => opt.value === strVal)) {
+      el.value = strVal;
+    }
+  };
+  const setNum = (id, val) => {
+    const el = document.getElementById(id);
+    const num = Number(val);
+    if (el && Number.isFinite(num)) {
+      el.value = String(num);
+    }
+  };
+  const setCheck = (id, val) => {
+    const el = document.getElementById(id);
+    if (el && typeof val === 'boolean') {
+      el.checked = val;
+    }
+  };
+  if (eff.resolution_mode !== undefined) setSelect('restore-resolution', eff.resolution_mode);
+  if (eff.decoder !== undefined) setSelect('restore-decoder', eff.decoder);
+  if (eff.step_cache_mode !== undefined) setSelect('restore-step-cache', eff.step_cache_mode);
+  if (eff.steps !== undefined) setNum('restore-steps', eff.steps);
+  if (eff.cfg_scale !== undefined) setNum('restore-cfg-scale', eff.cfg_scale);
+  if (eff.seed !== undefined) setNum('restore-seed', eff.seed);
+  if (eff.noise_scale !== undefined) setNum('restore-noise-scale', eff.noise_scale);
+  if (eff.cfg_cache !== undefined) setCheck('restore-cfg-cache', eff.cfg_cache);
+  if (eff.shared_noise !== undefined) setCheck('restore-shared-noise', eff.shared_noise);
+  updateRestoreOutputPreview();
+}
+
 const visualizer = new ArchitectureVisualizer();
 
 function fmtGiB(bytes, digits = 1) {
@@ -356,6 +406,8 @@ function buildCapabilityBadges(m) {
     tags.push({ label: 'T2AV', on: c.t2av });
     tags.push({ label: 'FL2VA', on: c.fl2va });
     tags.push({ label: 'Ref2VA', on: c.ref2va });
+  } else if (m.kind === 'restore') {
+    tags.push({ label: '视频修复', on: Boolean(c.video_restore) });
   }
   return tags
     .map((t) => `<span class="badge ${t.on ? 'badge-cyan' : 'badge-off'}">${t.label}</span>`)
@@ -611,7 +663,12 @@ function wireModelCardHandlers(container) {
           payload[key] = Number.isNaN(num) ? input.value : num;
         } else if (input.value === 'null' || input.value === '') {
           payload[key] = null;
-        } else if (input.tagName === 'SELECT' && !Number.isNaN(Number(input.value))) {
+        } else if (
+          input.tagName === 'SELECT' &&
+          Array.isArray(PARAM_ENUMS[key]) &&
+          PARAM_ENUMS[key].some((o) => typeof o === 'number') &&
+          !Number.isNaN(Number(input.value))
+        ) {
           payload[key] = Number(input.value);
         } else {
           payload[key] = input.value;
@@ -657,6 +714,10 @@ function switchTab(tab) {
   if (tab === 'video') {
     // Force re-alignment to the active worker's effective_params when opening/switching to Video.
     state.videoDefaultsKey = null;
+  } else if (tab === 'restore') {
+    state.restoreDefaultsKey = null;
+    updateRestoreLocalOnlyHint();
+    updateRestoreOutputPreview();
   }
 
   syncWorkbenchHeaderAndCapabilities(tab);
@@ -737,6 +798,15 @@ function syncWorkbenchHeaderAndCapabilities(kind) {
     if (videoSource && videoKey !== state.videoDefaultsKey) {
       applyVideoDefaultsFromModel(videoSource);
       state.videoDefaultsKey = videoKey;
+    }
+  } else if (kind === 'restore') {
+    const restoreSource = running || state.models.find((m) => m.kind === 'restore') || null;
+    const restoreKey = restoreSource
+      ? `${running ? 'run' : 'idle'}:${restoreSource.id}:${running?.status?.pid ?? ''}:${JSON.stringify(restoreSource.effective_params || {})}`
+      : null;
+    if (restoreSource && restoreKey !== state.restoreDefaultsKey) {
+      applyRestoreDefaultsFromModel(restoreSource);
+      state.restoreDefaultsKey = restoreKey;
     }
   }
 }
@@ -1389,6 +1459,475 @@ async function generateVideo() {
   }
 }
 
+/* ==================== Studio 6: Video Restore (:9006) ==================== */
+
+const RESTORE_STAGE_LABELS = {
+  queued: '排队初始化',
+  probing: '探测视频元数据 (ffprobe)',
+  ffmpeg_decode: 'FFmpeg 流式解码',
+  decode: 'FFmpeg 流式解码',
+  vae_encode: '3D Causal VAE 编码',
+  nadit_3b: 'NaDiT-3B 扩散修复',
+  diffusion: 'NaDiT-3B 扩散修复',
+  vae_decode: '3D Causal VAE 解码',
+  ffmpeg_encode: 'FFmpeg 编码与音频封装',
+  encode: 'FFmpeg 编码与音频封装',
+  finalizing: '原子提交输出文件',
+  completed: '修复完成',
+  cancelled: '任务已取消',
+  failed: '任务失败',
+};
+
+function isLocalLoopbackBrowserHost() {
+  const host = (window.location.hostname || '').toLowerCase();
+  return host === '127.0.0.1' || host === 'localhost' || host === '::1' || host === '[::1]';
+}
+
+function showRestoreLocalOnlyBanner(show) {
+  const banner = document.getElementById('restore-local-only-banner');
+  const msgEl = document.getElementById('restore-local-only-msg');
+  if (!banner || !msgEl) return;
+  const port = state.system?.serve_port || window.location.port || 9000;
+  msgEl.innerHTML = `请在本机通过 <code>http://127.0.0.1:${escapeHtml(String(port))}</code> 打开以使用本地视频修复。`;
+  banner.classList.toggle('hidden', !show);
+}
+
+function updateRestoreLocalOnlyHint() {
+  if (!isLocalLoopbackBrowserHost()) {
+    showRestoreLocalOnlyBanner(true);
+  }
+}
+
+function isLocalOnlyHttpError(status, data) {
+  if (status !== 403) return false;
+  const code = typeof data?.error === 'string' ? data.error : data?.error?.code;
+  return code === 'local_only' || code === 'forbidden_origin';
+}
+
+function basenameOfPath(p) {
+  const cleaned = String(p || '').replace(/\/+$/, '');
+  const idx = cleaned.lastIndexOf('/');
+  return idx >= 0 ? cleaned.slice(idx + 1) : cleaned;
+}
+
+function dirnameOfPath(p) {
+  const cleaned = String(p || '').replace(/\/+$/, '');
+  const idx = cleaned.lastIndexOf('/');
+  if (idx < 0) return '';
+  return idx === 0 ? '/' : cleaned.slice(0, idx);
+}
+
+function computeSameDirRestorePreview(inputPath) {
+  const trimmed = String(inputPath || '').trim();
+  if (!trimmed) return null;
+  const name = basenameOfPath(trimmed);
+  if (!name) return null;
+  const dotIdx = name.lastIndexOf('.');
+  const stem = dotIdx > 0 ? name.slice(0, dotIdx) : name;
+  const dir = dirnameOfPath(trimmed);
+  if (!dir) return `${stem}_slp.mp4`;
+  return dir === '/' ? `/${stem}_slp.mp4` : `${dir}/${stem}_slp.mp4`;
+}
+
+function updateRestoreOutputPreview() {
+  const previewEl = document.getElementById('restore-output-preview');
+  const pathInput = document.getElementById('restore-input-path');
+  const resSelect = document.getElementById('restore-resolution');
+  if (!previewEl || !pathInput) return;
+
+  const inputPath = pathInput.value.trim();
+  const outPath = computeSameDirRestorePreview(inputPath);
+  const resMode = resSelect?.value || 'auto';
+  const resHint =
+    resMode === 'auto'
+      ? '分辨率：自动（≤480→480p，>480→720p）'
+      : `分辨率：显式 ${resMode}p`;
+
+  if (!outPath) {
+    previewEl.textContent = `请先选择本地视频；输出将自动写入同目录 <stem>_slp.mp4（绝不覆盖原文件，重名自动顺延序号） · ${resHint}`;
+  } else {
+    previewEl.textContent = `将输出至同目录（不覆盖原文件）：${outPath}（若已存在自动顺延 _slp_1.mp4） · ${resHint}`;
+  }
+}
+
+function formatBytesHuman(bytes) {
+  if (bytes === null || bytes === undefined || Number.isNaN(bytes)) return '';
+  const n = Number(bytes);
+  if (n >= 1024 ** 3) return `${(n / 1024 ** 3).toFixed(2)} GiB`;
+  if (n >= 1024 ** 2) return `${(n / 1024 ** 2).toFixed(1)} MiB`;
+  if (n >= 1024) return `${(n / 1024).toFixed(1)} KiB`;
+  return `${n} B`;
+}
+
+function formatRestoreTimings(timings) {
+  if (!timings || typeof timings !== 'object') return '';
+  const parts = [];
+  if (typeof timings.decode_ms === 'number') parts.push(`Decode ${(timings.decode_ms / 1000).toFixed(2)}s`);
+  if (typeof timings.vae_encode_ms === 'number') parts.push(`VAE-Enc ${(timings.vae_encode_ms / 1000).toFixed(2)}s`);
+  if (typeof timings.dit_ms === 'number') parts.push(`NaDiT ${(timings.dit_ms / 1000).toFixed(2)}s`);
+  if (typeof timings.vae_decode_ms === 'number') parts.push(`VAE-Dec ${(timings.vae_decode_ms / 1000).toFixed(2)}s`);
+  if (typeof timings.encode_ms === 'number') parts.push(`Encode ${(timings.encode_ms / 1000).toFixed(2)}s`);
+  if (typeof timings.total_ms === 'number') parts.push(`Total ${(timings.total_ms / 1000).toFixed(2)}s`);
+  if (typeof timings.cache_hit_steps === 'number' && typeof timings.total_diffusion_steps === 'number' && timings.total_diffusion_steps > 0) {
+    parts.push(`Cache ${timings.cache_hit_steps}/${timings.total_diffusion_steps}`);
+  }
+  if (typeof timings.peak_memory_bytes === 'number' && timings.peak_memory_bytes > 0) {
+    parts.push(`Peak ${formatBytesHuman(timings.peak_memory_bytes)}`);
+  }
+  return parts.join(' · ');
+}
+
+async function fetchJsonWithStatus(url, opts = {}) {
+  const resp = await fetch(url, opts);
+  const text = await resp.text();
+  let data = null;
+  try {
+    data = text ? JSON.parse(text) : null;
+  } catch {
+    data = { raw: text };
+  }
+  return { status: resp.status, ok: resp.ok, data, text };
+}
+
+async function pickLocalVideo() {
+  const btn = document.getElementById('restore-pick-btn');
+  const errBox = document.getElementById('restore-error-box');
+  errBox.classList.add('hidden');
+  btn.disabled = true;
+  btn.textContent = '正在打开 Finder...';
+
+  try {
+    const res = await fetchJsonWithStatus('/api/fs/pick-video', { method: 'POST' });
+    if (isLocalOnlyHttpError(res.status, res.data)) {
+      showRestoreLocalOnlyBanner(true);
+      toast('本地文件选择仅限本机 127.0.0.1 访问', 'err');
+      return;
+    }
+    if (res.status === 409 && res.data?.error === 'gui_unavailable') {
+      toast('当前无 GUI 会话，已自动切换内置目录浏览器');
+      await openFsBrowser(state.restoreLastDir);
+      return;
+    }
+    if (!res.ok) {
+      throw new Error(res.data?.message || res.data?.error || `HTTP ${res.status}`);
+    }
+    showRestoreLocalOnlyBanner(false);
+    if (res.data?.cancelled) {
+      return;
+    }
+    if (res.data?.path) {
+      setSelectedRestoreInputPath(res.data.path);
+      toast(`已选择: ${basenameOfPath(res.data.path)}`);
+    }
+  } catch (err) {
+    errBox.textContent = `选择本地视频失败: ${err.message}`;
+    errBox.classList.remove('hidden');
+  } finally {
+    btn.disabled = false;
+    btn.textContent = '选择本地视频 (Finder)';
+  }
+}
+
+function setSelectedRestoreInputPath(absPath) {
+  const input = document.getElementById('restore-input-path');
+  if (input) input.value = absPath;
+  const parent = dirnameOfPath(absPath);
+  if (parent) state.restoreLastDir = parent;
+  updateRestoreOutputPreview();
+}
+
+async function openFsBrowser(initialDir = '') {
+  document.getElementById('fs-browser-backdrop').classList.remove('hidden');
+  await loadFsDirectory(initialDir);
+}
+
+function closeFsBrowser() {
+  document.getElementById('fs-browser-backdrop').classList.add('hidden');
+}
+
+async function loadFsDirectory(dir = '') {
+  const errEl = document.getElementById('fs-browser-error');
+  const listEl = document.getElementById('fs-entries-list');
+  const dirInput = document.getElementById('fs-dir-input');
+  const upBtn = document.getElementById('fs-up-btn');
+  errEl.classList.add('hidden');
+  listEl.innerHTML = '<div class="field-hint">正在加载目录...</div>';
+
+  const query = dir ? `?dir=${encodeURIComponent(dir)}` : '';
+  try {
+    const res = await fetchJsonWithStatus(`/api/fs/list${query}`);
+    if (isLocalOnlyHttpError(res.status, res.data)) {
+      showRestoreLocalOnlyBanner(true);
+      const port = state.system?.serve_port || window.location.port || 9000;
+      errEl.textContent = `请在本机通过 http://127.0.0.1:${port} 打开以浏览本地目录 (403 local_only)`;
+      errEl.classList.remove('hidden');
+      listEl.innerHTML = '';
+      return;
+    }
+    if (!res.ok) {
+      throw new Error(res.data?.message || res.data?.error || `HTTP ${res.status}`);
+    }
+    showRestoreLocalOnlyBanner(false);
+    const currentDir = res.data?.dir || dir || '/';
+    state.restoreLastDir = currentDir;
+    state.fsBrowserParent = res.data?.parent || null;
+    dirInput.value = currentDir;
+    upBtn.disabled = !state.fsBrowserParent;
+
+    const entries = Array.isArray(res.data?.entries) ? res.data.entries : [];
+    if (!entries.length) {
+      listEl.innerHTML = '<div class="field-hint">此目录下没有子目录或支持的视频文件（.mp4/.mov/.mkv/.avi/.webm/.m4v/.ts）。</div>';
+      return;
+    }
+
+    listEl.innerHTML = entries
+      .map((entry) => {
+        const icon = entry.is_dir ? '📁' : '🎬';
+        const meta = entry.is_dir ? '目录' : formatBytesHuman(entry.size_bytes);
+        return `
+          <button
+            type="button"
+            class="btn btn-secondary btn-sm"
+            data-fs-path="${escapeHtml(entry.path)}"
+            data-fs-dir="${entry.is_dir ? '1' : '0'}"
+            style="justify-content:space-between;width:100%;text-align:left"
+          >
+            <span class="mono" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${icon} ${escapeHtml(entry.name)}</span>
+            <span class="field-hint mono" style="flex-shrink:0">${escapeHtml(meta)}</span>
+          </button>`;
+      })
+      .join('');
+
+    listEl.querySelectorAll('[data-fs-path]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const targetPath = btn.dataset.fsPath;
+        if (btn.dataset.fsDir === '1') {
+          loadFsDirectory(targetPath);
+        } else {
+          setSelectedRestoreInputPath(targetPath);
+          closeFsBrowser();
+          toast(`已选择: ${basenameOfPath(targetPath)}`);
+        }
+      });
+    });
+  } catch (err) {
+    errEl.textContent = err.message;
+    errEl.classList.remove('hidden');
+    listEl.innerHTML = '';
+  }
+}
+
+function stopRestorePolling() {
+  if (state.restorePollTimer) {
+    clearInterval(state.restorePollTimer);
+    state.restorePollTimer = null;
+  }
+}
+
+async function startRestoreJob() {
+  const active = activeModelForKind('restore');
+  if (!active) return toast('请先启动视频修复模型 (:9006)', 'err');
+
+  const inputPath = document.getElementById('restore-input-path').value.trim();
+  if (!inputPath) return toast('请先选择或输入本地视频路径', 'err');
+
+  const errBox = document.getElementById('restore-error-box');
+  const progressBox = document.getElementById('restore-progress-box');
+  const stageEl = document.getElementById('restore-progress-stage');
+  const pctEl = document.getElementById('restore-progress-pct');
+  const barEl = document.getElementById('restore-progress-bar');
+  const timingsEl = document.getElementById('restore-stage-timings');
+  const startBtn = document.getElementById('restore-start-btn');
+  const cancelBtn = document.getElementById('restore-cancel-btn');
+
+  errBox.classList.add('hidden');
+  stopRestorePolling();
+
+  // Strictly adhere to `HttpRestoreJobRequest` (`#[serde(deny_unknown_fields)]`):
+  // NEVER send `output_path`, `overwrite`, or `model`.
+  const payload = {
+    input_path: inputPath,
+    resolution_mode: document.getElementById('restore-resolution').value || 'auto',
+    decoder: document.getElementById('restore-decoder').value || 'vae_decoder_bf16.safetensors',
+    step_cache_mode: document.getElementById('restore-step-cache').value || 'off',
+    steps: Math.max(1, Math.round(parsePositiveNumber(document.getElementById('restore-steps').value, 50))),
+    cfg_scale: parseFiniteNumber(document.getElementById('restore-cfg-scale').value, 7.5),
+    cfg_cache: Boolean(document.getElementById('restore-cfg-cache').checked),
+    seed: Math.max(0, Math.round(parseFiniteNumber(document.getElementById('restore-seed').value, 42))),
+    noise_scale: parseFiniteNumber(document.getElementById('restore-noise-scale').value, 0.25),
+    shared_noise: Boolean(document.getElementById('restore-shared-noise').checked),
+  };
+
+  startBtn.disabled = true;
+  cancelBtn.classList.remove('hidden');
+  progressBox.classList.remove('hidden');
+  stageEl.textContent = '正在提交视频修复任务...';
+  pctEl.textContent = '0%';
+  barEl.style.width = '0%';
+  timingsEl.textContent = '';
+
+  const t0 = performance.now();
+  try {
+    const res = await fetchJsonWithStatus('/proxy/restore/v1/restore/jobs', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+
+    if (isLocalOnlyHttpError(res.status, res.data)) {
+      showRestoreLocalOnlyBanner(true);
+      const port = state.system?.serve_port || window.location.port || 9000;
+      throw new Error(`请在本机通过 http://127.0.0.1:${port} 打开以使用本地视频修复 (403 local_only)`);
+    }
+    if (res.status === 429) {
+      throw new Error('视频修复 Worker (:9006) 正在执行其他任务（单槽互斥），请等待完成或先取消当前任务。');
+    }
+    if (!res.ok) {
+      const msg =
+        res.data?.error?.message ||
+        res.data?.message ||
+        (typeof res.data?.error === 'string' ? res.data.error : null) ||
+        res.text ||
+        `HTTP ${res.status}`;
+      throw new Error(msg);
+    }
+
+    showRestoreLocalOnlyBanner(false);
+    const jobId = res.data?.job_id || res.data?.id;
+    const initialOutPath = res.data?.output_path || computeSameDirRestorePreview(inputPath);
+    if (!jobId) {
+      throw new Error('Worker 响应缺少 job_id');
+    }
+
+    state.restoreActiveJobId = jobId;
+    stageEl.textContent = `任务已启动 (${jobId.slice(0, 8)}) · 目标 ${basenameOfPath(initialOutPath)}`;
+
+    const pollOnce = async () => {
+      if (state.restoreActiveJobId !== jobId) return;
+      try {
+        const pollRes = await fetchJsonWithStatus(
+          `/proxy/restore/v1/restore/jobs/${encodeURIComponent(jobId)}`
+        );
+        if (isLocalOnlyHttpError(pollRes.status, pollRes.data)) {
+          showRestoreLocalOnlyBanner(true);
+          stopRestorePolling();
+          state.restoreActiveJobId = null;
+          startBtn.disabled = false;
+          cancelBtn.classList.add('hidden');
+          const port = state.system?.serve_port || window.location.port || 9000;
+          errBox.textContent = `请在本机通过 http://127.0.0.1:${port} 打开以使用本地视频修复 (403 local_only)`;
+          errBox.classList.remove('hidden');
+          return;
+        }
+        if (!pollRes.ok) {
+          throw new Error(pollRes.data?.message || pollRes.data?.error || `HTTP ${pollRes.status}`);
+        }
+
+        const job = pollRes.data || {};
+        const elapsedSec = ((performance.now() - t0) / 1000).toFixed(1);
+        const progressVal = Number.isFinite(Number(job.progress)) ? Number(job.progress) : 0;
+        const pct = Math.max(0, Math.min(100, Math.round(progressVal * 100)));
+        const stageKey = String(job.stage || job.status || 'running');
+        const stageLabel = RESTORE_STAGE_LABELS[stageKey] || stageKey;
+        const timings = job.timings || job.stage_timings || null;
+        const timingsLine = formatRestoreTimings(timings);
+
+        stageEl.textContent = `${stageLabel}${job.message ? ` · ${job.message}` : ''}`;
+        pctEl.textContent = `${pct}% · ${elapsedSec}s`;
+        barEl.style.width = `${pct}%`;
+        if (timingsLine) {
+          timingsEl.textContent = timingsLine;
+        }
+
+        if (job.status === 'completed') {
+          stopRestorePolling();
+          state.restoreActiveJobId = null;
+          startBtn.disabled = false;
+          cancelBtn.classList.add('hidden');
+          barEl.style.width = '100%';
+          pctEl.textContent = `100% · ${elapsedSec}s`;
+          stageEl.textContent = '视频修复完成';
+
+          const finalOutputPath = job.output_path || initialOutPath;
+          renderRestoreComparison(inputPath, finalOutputPath, timings, elapsedSec);
+          toast(`修复完成: ${basenameOfPath(finalOutputPath)}`);
+        } else if (job.status === 'cancelled') {
+          stopRestorePolling();
+          state.restoreActiveJobId = null;
+          startBtn.disabled = false;
+          cancelBtn.classList.add('hidden');
+          stageEl.textContent = '任务已取消';
+          toast('视频修复任务已取消');
+        } else if (job.status === 'failed') {
+          stopRestorePolling();
+          state.restoreActiveJobId = null;
+          startBtn.disabled = false;
+          cancelBtn.classList.add('hidden');
+          stageEl.textContent = '任务失败';
+          errBox.textContent = job.error || '视频修复执行失败，请查看 :9006 Worker 日志。';
+          errBox.classList.remove('hidden');
+        }
+      } catch (pollErr) {
+        console.warn('restore job poll error', pollErr);
+      }
+    };
+
+    await pollOnce();
+    if (state.restoreActiveJobId === jobId) {
+      state.restorePollTimer = setInterval(pollOnce, 500);
+    }
+  } catch (err) {
+    stopRestorePolling();
+    state.restoreActiveJobId = null;
+    startBtn.disabled = false;
+    cancelBtn.classList.add('hidden');
+    progressBox.classList.add('hidden');
+    errBox.textContent = err.message;
+    errBox.classList.remove('hidden');
+  }
+}
+
+async function cancelRestoreJob() {
+  const jobId = state.restoreActiveJobId;
+  const cancelBtn = document.getElementById('restore-cancel-btn');
+  cancelBtn.disabled = true;
+  try {
+    if (jobId) {
+      await fetch(`/proxy/restore/v1/restore/jobs/${encodeURIComponent(jobId)}/cancel`, {
+        method: 'POST',
+      });
+    } else {
+      await fetch('/proxy/restore/api/cancel', { method: 'POST' });
+    }
+    toast('已发送取消请求');
+  } catch (err) {
+    toast(`取消请求失败: ${err.message}`, 'err');
+  } finally {
+    cancelBtn.disabled = false;
+  }
+}
+
+function renderRestoreComparison(inputPath, outputPath, timings, elapsedSec) {
+  const box = document.getElementById('restore-result-box');
+  const outLabel = document.getElementById('restore-output-path-label');
+  const metaEl = document.getElementById('restore-result-meta');
+  const origVideo = document.getElementById('restore-orig-video');
+  const outVideo = document.getElementById('restore-out-video');
+  const origNameEl = document.getElementById('restore-orig-name');
+  const outNameEl = document.getElementById('restore-out-name');
+
+  const cacheBust = Date.now();
+  outLabel.textContent = `输出文件：${outputPath}`;
+  const timingsLine = formatRestoreTimings(timings);
+  metaEl.textContent = timingsLine || `总耗时 ${elapsedSec}s`;
+
+  origNameEl.textContent = basenameOfPath(inputPath);
+  outNameEl.textContent = basenameOfPath(outputPath);
+  origVideo.src = `/api/fs/video?path=${encodeURIComponent(inputPath)}`;
+  outVideo.src = `/api/fs/video?path=${encodeURIComponent(outputPath)}&t=${cacheBust}`;
+  box.classList.remove('hidden');
+}
+
 /* ==================== Bootstrap ==================== */
 
 function bindEvents() {
@@ -1497,6 +2036,37 @@ function bindEvents() {
   document.getElementById('vid-generate-btn').addEventListener('click', generateVideo);
   document.getElementById('vid-cancel-btn').addEventListener('click', () => {
     fetch('/proxy/video/api/cancel', { method: 'POST' }).catch(() => {});
+  });
+
+  // Restore controls (:9006)
+  document.getElementById('restore-input-path').addEventListener('input', updateRestoreOutputPreview);
+  document.getElementById('restore-resolution').addEventListener('change', updateRestoreOutputPreview);
+  document.getElementById('restore-pick-btn').addEventListener('click', pickLocalVideo);
+  document.getElementById('restore-browse-btn').addEventListener('click', () => {
+    openFsBrowser(state.restoreLastDir);
+  });
+  document.getElementById('restore-start-btn').addEventListener('click', startRestoreJob);
+  document.getElementById('restore-cancel-btn').addEventListener('click', cancelRestoreJob);
+
+  // Local directory browser modal controls
+  document.getElementById('fs-close-btn').addEventListener('click', closeFsBrowser);
+  document.getElementById('fs-browser-backdrop').addEventListener('click', (e) => {
+    if (e.target.id === 'fs-browser-backdrop') closeFsBrowser();
+  });
+  document.getElementById('fs-up-btn').addEventListener('click', () => {
+    if (state.fsBrowserParent) loadFsDirectory(state.fsBrowserParent);
+  });
+  document.getElementById('fs-volumes-btn').addEventListener('click', () => loadFsDirectory('/Volumes'));
+  document.getElementById('fs-default-btn').addEventListener('click', () => loadFsDirectory(''));
+  document.getElementById('fs-go-btn').addEventListener('click', () => {
+    const dir = document.getElementById('fs-dir-input').value.trim();
+    loadFsDirectory(dir);
+  });
+  document.getElementById('fs-dir-input').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      loadFsDirectory(e.currentTarget.value.trim());
+    }
   });
 
   // Modal controls

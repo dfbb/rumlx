@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use tokio::sync::watch;
 
 use crate::MAX_BODY_LIMIT_BYTES;
-use crate::api::error_response;
+use crate::api::{VerifiedLoopbackRestore, error_response, local_only_response};
 use crate::supervisor::{CtlError, Supervisor};
 
 /// `ANY /proxy/{kind}/{*path}` — streaming same-origin reverse proxy to the running worker.
@@ -39,12 +39,23 @@ async fn proxy_dispatch(
     sup: Arc<Supervisor>,
     kind_str: &str,
     tail: &str,
-    req: Request,
+    mut req: Request,
 ) -> Response {
     let kind = match ModelKind::from_str(kind_str) {
         Ok(k) => k,
         Err(_) => return error_response(CtlError::InvalidModelKind(kind_str.to_string())),
     };
+
+    // Defense-in-depth (`1B`): restore proxy requests MUST have passed the outer
+    // loopback/Host/Origin/Sec-Fetch-Site guard before reaching `proxy_dispatch`.
+    // Strip browser `Origin` and `Sec-Fetch-Site` headers prior to forwarding so
+    // the `:9006` strict-loopback worker does not see `:9000` browser origin headers.
+    if kind == ModelKind::Restore {
+        if req.extensions().get::<VerifiedLoopbackRestore>().is_none() {
+            return local_only_response();
+        }
+        strip_restore_origin_headers(req.headers_mut());
+    }
 
     let (worker_base, _port) = match sup.running_worker_endpoint(kind) {
         Ok(ep) => ep,
@@ -662,6 +673,11 @@ fn is_hop_by_hop_header(name: &str) -> bool {
     )
 }
 
+fn strip_restore_origin_headers(headers: &mut HeaderMap) {
+    headers.remove(header::ORIGIN);
+    headers.remove(HeaderName::from_static("sec-fetch-site"));
+}
+
 fn percent_encode_header(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for b in s.as_bytes() {
@@ -672,4 +688,63 @@ fn percent_encode_header(s: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::supervisor::SupervisorConfig;
+
+    #[test]
+    fn test_strip_restore_origin_headers_removes_origin_and_sec_fetch_site() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("http://127.0.0.1:9000"),
+        );
+        headers.insert(
+            HeaderName::from_static("sec-fetch-site"),
+            HeaderValue::from_static("same-origin"),
+        );
+        headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        );
+
+        strip_restore_origin_headers(&mut headers);
+
+        assert!(headers.get(header::ORIGIN).is_none());
+        assert!(headers.get("sec-fetch-site").is_none());
+        assert_eq!(
+            headers
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("application/json")
+        );
+    }
+
+    #[tokio::test]
+    async fn test_proxy_dispatch_restore_fails_closed_without_verified_extension() {
+        let models_tmp = tempfile::tempdir().expect("models tmp");
+        let data_tmp = tempfile::tempdir().expect("data tmp");
+        let cfg = SupervisorConfig {
+            worker_bin: std::path::PathBuf::from("/usr/bin/false"),
+            host: "127.0.0.1".to_string(),
+            serve_port: 9000,
+            models_dirs: vec![models_tmp.path().to_path_buf()],
+            data_dir: data_tmp.path().to_path_buf(),
+            mock_workers: true,
+            factories: Vec::new(),
+        };
+        let sup = Supervisor::new(cfg).expect("supervisor");
+
+        // Directly calling `proxy_dispatch` without `VerifiedLoopbackRestore` MUST fail closed 403.
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/proxy/restore/v1/restore/jobs")
+            .body(Body::empty())
+            .unwrap();
+        let resp = proxy_dispatch(sup, "restore", "v1/restore/jobs", req).await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    }
 }

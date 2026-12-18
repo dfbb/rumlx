@@ -40,6 +40,10 @@
             <span class="status-dot" data-kind-dot="video"></span>
             <span>视频·<span data-kind-port="video">9005</span></span>
           </button>
+          <button class="tab-btn" data-tab="restore" role="tab">
+            <span class="status-dot" data-kind-dot="restore"></span>
+            <span>修复·<span data-kind-port="restore">9006</span></span>
+          </button>
         </nav>
       </div>
 
@@ -92,7 +96,7 @@
         <div id="models-container" class="modality-sections"></div>
       </section>
 
-      <!-- Tabs 2-6: Split Workbench + Live Telemetry & Static DAG Visualizer -->
+      <!-- Tabs 2-7: Split Workbench + Live Telemetry & Static DAG Visualizer -->
       <section id="view-workbench" class="view">
         <div id="workbench-offline-banner" class="offline-banner hidden">
           <div>
@@ -379,6 +383,163 @@
                 </div>
               </div>
             </div>
+
+            <!-- Video Restore Studio (:9006 · Topaz-StarLightPrecise) -->
+            <div id="studio-restore" class="studio-panel hidden">
+              <div class="panel-header">
+                <div>
+                  <h2 class="panel-title">视频修复 · Restore (Topaz-StarLightPrecise)</h2>
+                  <div class="panel-sub" id="restore-active-model">未运行</div>
+                </div>
+              </div>
+              <div class="studio-scroll">
+                <div id="restore-local-only-banner" class="warn-banner hidden">
+                  <strong>仅限本机回环访问 (403 local_only)：</strong>
+                  <span id="restore-local-only-msg">请在本机通过 <code>http://127.0.0.1:9000</code> 打开以使用本地视频修复。</span>
+                </div>
+
+                <!-- 1. Local File Selection & Output Preview -->
+                <div class="sub-card">
+                  <div class="sub-card-title">本地视频选择（原目录不覆盖输出）</div>
+                  <div class="form-group">
+                    <label>本地视频绝对路径
+                      <input id="restore-input-path" type="text" class="mono" placeholder="/Volumes/.../test.mp4（支持 .mp4 / .mov / .mkv / .avi / .webm / .m4v / .ts）" />
+                    </label>
+                  </div>
+                  <div class="action-row">
+                    <button id="restore-pick-btn" type="button" class="btn btn-secondary btn-sm">选择本地视频 (Finder)</button>
+                    <button id="restore-browse-btn" type="button" class="btn btn-secondary btn-sm">浏览本机目录</button>
+                  </div>
+                  <div id="restore-output-preview" class="info-banner mono">
+                    请先选择本地视频；输出将自动写入同目录 &lt;stem&gt;_slp.mp4（绝不覆盖原文件，重名自动顺延序号）。
+                  </div>
+                </div>
+
+                <!-- 2. Per-Job Hot-Switch Options -->
+                <div class="sub-card">
+                  <div class="sub-card-title">单次任务可热切选项（无需重启 :9006 Worker）</div>
+                  <div class="field-row">
+                    <label>目标分辨率 (resolution_mode)
+                      <select id="restore-resolution">
+                        <option value="auto" selected>自动 (auto · ≤480→480p，&gt;480→720p)</option>
+                        <option value="480">480p（等比缩放到高 480）</option>
+                        <option value="720">720p（等比缩放到高 720）</option>
+                      </select>
+                    </label>
+                    <label>VAE Decoder 变体 (decoder)
+                      <select id="restore-decoder">
+                        <option value="vae_decoder_bf16.safetensors" selected>默认 (vae_decoder_bf16)</option>
+                        <option value="vae_decoder_m05_bf16.safetensors">m05 (vae_decoder_m05_bf16)</option>
+                        <option value="vae_decoder_m10_bf16.safetensors">m10 (vae_decoder_m10_bf16)</option>
+                      </select>
+                    </label>
+                  </div>
+                  <div class="field-hint">
+                    Decoder 变体（288 MB）在任务间按需释放并热切；权重精度（<code>bf16</code> / <code>q8_mixed</code>）与块驻留模式（<code>resident</code> / <code>streaming</code>）归属控制台模型参数区，修改后重启 :9006 生效。
+                  </div>
+                </div>
+
+                <!-- 3. Verified Runtime Optimizations -->
+                <div class="sub-card">
+                  <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+                    <span class="sub-card-title">已验收运行期优化</span>
+                    <span class="badge badge-cyan">保持 50 步完整双分支 CFG</span>
+                  </div>
+                  <div class="form-group">
+                    <label>Tier 2 步骤缓存策略 (step_cache_mode)
+                      <select id="restore-step-cache">
+                        <option value="off" selected>关闭 (off · 严格 BF16 基线)</option>
+                        <option value="fb_cache">First-Block Cache (fb_cache)</option>
+                        <option value="taylor_seer">TaylorSeer 泰勒外推 (taylor_seer)</option>
+                        <option value="tea_cache">TeaCache (tea_cache)</option>
+                        <option value="mag_cache">MagCache (mag_cache)</option>
+                        <option value="velocity_guard">误差门控速度缓存 (velocity_guard)</option>
+                      </select>
+                    </label>
+                  </div>
+                  <div class="field-hint">
+                    在保持完整 50 步双分支 CFG 语义的前提下，运行期可按任务热切经实测通过的步骤缓存策略（默认值自动同步自 :9006 模型参数）。
+                  </div>
+                </div>
+
+                <!-- 4. Speed / Quality Tradeoff Suggestions (Explicitly Non-Lossless) -->
+                <div class="sub-card">
+                  <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+                    <span class="sub-card-title">速度/画质权衡参数建议</span>
+                    <span class="badge badge-amber">非无损优化 · 不计入优化成绩</span>
+                  </div>
+                  <div class="field-grid-4">
+                    <label title="默认 50 步为完整忠实模式；如需提速可手动尝试 20–30 步">采样步数 (steps)
+                      <input id="restore-steps" type="number" min="1" max="100" step="1" value="50" />
+                    </label>
+                    <label>CFG 强度 (cfg_scale)
+                      <input id="restore-cfg-scale" type="number" min="0" max="20" step="0.1" value="7.5" />
+                    </label>
+                    <label>随机种子 (seed)
+                      <input id="restore-seed" type="number" min="0" step="1" value="42" />
+                    </label>
+                    <label>条件噪声 (noise_scale)
+                      <input id="restore-noise-scale" type="number" min="0" max="1" step="0.05" value="0.25" />
+                    </label>
+                  </div>
+                  <div class="field-row">
+                    <label class="checkbox-label" style="padding-top:4px">
+                      <input id="restore-cfg-cache" type="checkbox" />
+                      <span>省 CFG 负分支缓存 (cfg_cache · 默认关闭，有损提速)</span>
+                    </label>
+                    <label class="checkbox-label" style="padding-top:4px">
+                      <input id="restore-shared-noise" type="checkbox" />
+                      <span>跨时间块共享噪声 (shared_noise)</span>
+                    </label>
+                  </div>
+                  <div class="field-hint">
+                    默认 <code>steps=50</code>、<code>cfg_scale=7.5</code>、<code>cfg_cache=false</code> 为完整忠实基线；调低步数（如 20–30 步）或勾选 <code>cfg_cache</code> 属于用户主动的速度/画质权衡，不视为无损优化。
+                  </div>
+                </div>
+
+                <!-- 5. Actions, Progress & Stage Timings -->
+                <div class="action-row">
+                  <button id="restore-start-btn" type="button" class="btn btn-primary">开始修复</button>
+                  <button id="restore-cancel-btn" type="button" class="btn btn-danger hidden">取消任务</button>
+                </div>
+
+                <div id="restore-progress-box" class="progress-box hidden">
+                  <div class="progress-head">
+                    <span id="restore-progress-stage">准备提交任务...</span>
+                    <span class="mono" id="restore-progress-pct">0%</span>
+                  </div>
+                  <div class="meter-track"><div class="meter-fill meter-emerald" id="restore-progress-bar"></div></div>
+                  <div id="restore-stage-timings" class="field-hint mono" style="margin-top:8px;white-space:pre-wrap"></div>
+                </div>
+
+                <div id="restore-error-box" class="error-banner hidden"></div>
+
+                <!-- 6. Side-by-Side Comparison via /api/fs/video (HTTP Range 206) -->
+                <div id="restore-result-box" class="sub-card hidden">
+                  <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+                    <span class="sub-card-title">原视频 vs 修复成片对比</span>
+                    <span id="restore-result-meta" class="field-hint mono"></span>
+                  </div>
+                  <div id="restore-output-path-label" class="info-banner mono" style="word-break:break-all"></div>
+                  <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:10px">
+                    <div class="media-result">
+                      <video id="restore-orig-video" controls playsinline preload="metadata"></video>
+                      <div class="media-result-bar">
+                        <span>原视频</span>
+                        <span id="restore-orig-name" class="mono"></span>
+                      </div>
+                    </div>
+                    <div class="media-result">
+                      <video id="restore-out-video" controls playsinline preload="metadata"></video>
+                      <div class="media-result-bar">
+                        <span>修复成片</span>
+                        <span id="restore-out-name" class="mono"></span>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
           </div>
 
           <!-- Right Pane: Real-time Speed Metrics & Static Architecture DAG + MoE Expert Visualizer -->
@@ -445,6 +606,27 @@
         </div>
       </div>
       <pre id="modal-body" class="modal-pre mono"></pre>
+    </div>
+  </div>
+
+  <!-- Local Directory Browser Modal (Fallback when Finder GUI is unavailable or user browses directly) -->
+  <div id="fs-browser-backdrop" class="modal-backdrop hidden">
+    <div class="modal-dialog">
+      <div class="modal-header">
+        <h3>浏览本机视频目录</h3>
+        <div class="modal-header-actions">
+          <button id="fs-up-btn" type="button" class="btn btn-secondary btn-sm">上级目录</button>
+          <button id="fs-volumes-btn" type="button" class="btn btn-secondary btn-sm">/Volumes</button>
+          <button id="fs-default-btn" type="button" class="btn btn-secondary btn-sm">默认目录</button>
+          <button id="fs-close-btn" type="button" class="btn btn-ghost btn-sm">关闭</button>
+        </div>
+      </div>
+      <div style="padding:10px 16px;border-bottom:1px solid var(--border);display:flex;gap:8px;align-items:center">
+        <input id="fs-dir-input" type="text" class="mono" placeholder="输入目录绝对路径，例如 /Volumes/..." />
+        <button id="fs-go-btn" type="button" class="btn btn-primary btn-sm" style="flex-shrink:0">前往</button>
+      </div>
+      <div id="fs-browser-error" class="error-banner hidden" style="margin:10px 16px 0"></div>
+      <div id="fs-entries-list" style="overflow-y:auto;padding:10px 16px;display:flex;flex-direction:column;gap:6px;min-height:220px;max-height:55vh"></div>
     </div>
   </div>
 

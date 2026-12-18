@@ -121,6 +121,32 @@ impl SupervisorConfig {
             other => other,
         }
     }
+
+    /// Host interface passed via `--host` when spawning a worker for `kind`.
+    ///
+    /// Security invariant (`1B`): `ModelKind::Restore` (`:9006`) ALWAYS binds strictly to a
+    /// local loopback address (`"::1"` when control plane binds `"::"`/`"::1"`, otherwise
+    /// `"127.0.0.1"`), even when `rumlx serve` listens on `"0.0.0.0"` or an explicit LAN IP.
+    pub fn worker_bind_host(&self, kind: ModelKind) -> &str {
+        if kind == ModelKind::Restore {
+            match self.host.trim() {
+                "::" | "[::]" | "::1" | "[::1]" => "::1",
+                _ => "127.0.0.1",
+            }
+        } else {
+            self.host.as_str()
+        }
+    }
+
+    /// Host address used by `rumlx-ctl` when probing `/health`, proxying, or displaying local
+    /// endpoints for `kind`. Matches [`Self::worker_bind_host`] for `ModelKind::Restore`.
+    pub fn local_connect_host_for_kind(&self, kind: ModelKind) -> &str {
+        if kind == ModelKind::Restore {
+            self.worker_bind_host(kind)
+        } else {
+            self.local_connect_host()
+        }
+    }
 }
 
 /// Bounded ring buffer capturing stdout/stderr lines from a worker subprocess.
@@ -527,10 +553,9 @@ impl Supervisor {
     /// effective params, live lifecycle status, and OpenAI usage examples (`GET /api/models`).
     pub fn list_models(&self) -> Vec<ModelInfo> {
         let st = self.state.read();
-        let display_host = self.config.local_connect_host();
         st.entries
             .iter()
-            .map(|entry| self.build_model_info_locked(entry, &st, display_host))
+            .map(|entry| self.build_model_info_locked(entry, &st))
             .collect()
     }
 
@@ -538,7 +563,6 @@ impl Supervisor {
         &self,
         entry: &ModelEntry,
         st: &SupervisorState,
-        display_host: &str,
     ) -> ModelInfo {
         let port = entry.kind.port_for_serve(self.config.serve_port);
         let default_params = hardware_default_params(entry, &self.hw.profile);
@@ -576,6 +600,7 @@ impl Supervisor {
             _ => (WorkerStatus::Stopped, None, None),
         };
 
+        let display_host = self.config.local_connect_host_for_kind(entry.kind);
         let openai_example = build_openai_example(
             entry,
             display_host,
@@ -617,7 +642,6 @@ impl Supervisor {
             ));
         }
 
-        let display_host = self.config.local_connect_host().to_string();
         let mut st = self.state.write();
         let entry = st
             .entries
@@ -630,7 +654,7 @@ impl Supervisor {
             .model_params
             .insert(entry.id.clone(), params);
         self.state_store.save(&st.persisted)?;
-        Ok(self.build_model_info_locked(&entry, &st, &display_host))
+        Ok(self.build_model_info_locked(&entry, &st))
     }
 
     /// Returns ring-buffered stdout/stderr logs for `model_id` (`GET /api/models/{id}/logs`).
@@ -670,7 +694,7 @@ impl Supervisor {
         match st.slots.get(&kind) {
             Some(slot) => match &slot.status {
                 WorkerStatus::Running { port, .. } => {
-                    let host = self.config.local_connect_host();
+                    let host = self.config.local_connect_host_for_kind(kind);
                     let url = if host.contains(':') {
                         format!("http://[{host}]:{port}")
                     } else {
@@ -791,7 +815,7 @@ impl Supervisor {
             .arg("--model-id")
             .arg(&entry.id)
             .arg("--host")
-            .arg(&self.config.host)
+            .arg(self.config.worker_bind_host(entry.kind))
             .arg("--port")
             .arg(port.to_string())
             .arg("--memory-cap-bytes")
@@ -977,7 +1001,7 @@ impl Supervisor {
         {
             let sup = Arc::clone(self);
             let kind = entry.kind;
-            let connect_host = self.config.local_connect_host().to_string();
+            let connect_host = self.config.local_connect_host_for_kind(kind).to_string();
             let health_url = if connect_host.contains(':') {
                 format!("http://[{connect_host}]:{port}/health")
             } else {
@@ -1114,6 +1138,7 @@ impl Supervisor {
             self.stop_kind_locked(ModelKind::Tts, None),
             self.stop_kind_locked(ModelKind::Asr, None),
             self.stop_kind_locked(ModelKind::Video, None),
+            self.stop_kind_locked(ModelKind::Restore, None),
         );
     }
 
@@ -1553,14 +1578,14 @@ pub fn fallback_architecture_budget(
                 .get("precision")
                 .and_then(Value::as_str)
                 .unwrap_or("bf16");
-            if block_residency.eq_ignore_ascii_case("streaming") {
+            if block_residency.trim().eq_ignore_ascii_case("streaming") {
                 Ok(MemoryBudget {
                     resident_weights_bytes: (1.2 * GIB as f64) as u64,
                     runtime_workspace_bytes: (4.8 * GIB as f64) as u64,
                     metal_wired_bytes: (5.0 * GIB as f64) as u64,
                     hard_ram_cap_bytes: (6.0 * GIB as f64) as u64,
                 })
-            } else if precision.eq_ignore_ascii_case("q8_mixed") {
+            } else if precision.trim().eq_ignore_ascii_case("q8_mixed") {
                 Ok(MemoryBudget {
                     resident_weights_bytes: (4.3 * GIB as f64) as u64,
                     runtime_workspace_bytes: (5.0 * GIB as f64) as u64,
@@ -1686,8 +1711,16 @@ fn build_openai_example(
     serve_port: u16,
     worker_port: u16,
 ) -> OpenAiExample {
-    let direct_base_url = format!("http://{host}:{worker_port}/v1");
-    let proxy_base_url = format!("http://{host}:{serve_port}/proxy/{}/v1", entry.kind.as_str());
+    let url_host = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]")
+    } else {
+        host.to_string()
+    };
+    let direct_base_url = format!("http://{url_host}:{worker_port}/v1");
+    let proxy_base_url = format!(
+        "http://{url_host}:{serve_port}/proxy/{}/v1",
+        entry.kind.as_str()
+    );
     let (endpoint, curl) = match entry.kind {
         ModelKind::Llm => (
             "/v1/chat/completions".to_string(),
@@ -1726,7 +1759,7 @@ fn build_openai_example(
         ModelKind::Restore => (
             "/v1/restore/jobs".to_string(),
             format!(
-                "curl -s http://127.0.0.1:{worker_port}/v1/restore/jobs \\\n  -H 'Content-Type: application/json' \\\n  -d '{{\"input_path\":\"/path/to/video.mp4\",\"resolution_mode\":\"auto\"}}'"
+                "curl -s {direct_base_url}/restore/jobs \\\n  -H 'Content-Type: application/json' \\\n  -d '{{\"input_path\":\"/path/to/video.mp4\",\"resolution_mode\":\"auto\"}}'"
             ),
         ),
     };
