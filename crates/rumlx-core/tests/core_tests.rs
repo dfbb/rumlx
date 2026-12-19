@@ -1045,7 +1045,7 @@ fn test_hardware_default_params_topaz_slp() {
     assert_eq!(params_128["precision"], "bf16");
     assert_eq!(params_128["resolution_mode"], "auto");
     assert_eq!(params_128["decoder"], "vae_decoder_bf16.safetensors");
-    assert_eq!(params_128["step_cache_mode"], "off");
+    assert_eq!(params_128["step_cache_mode"], "tea_cache");
     assert_eq!(params_128["steps"], 50);
     assert_eq!(params_128["cfg_scale"], 7.5);
     assert_eq!(params_128["cfg_cache"], false);

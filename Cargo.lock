@@ -2076,6 +2076,7 @@ dependencies = [
  "rumlx-llm",
  "rumlx-metal",
  "rumlx-mlx",
+ "rumlx-restore",
  "rumlx-server",
  "rumlx-tts",
  "rumlx-video",
@@ -2108,6 +2109,7 @@ dependencies = [
  "bytes",
  "chrono",
  "futures-util",
+ "http-body-util",
  "libc",
  "parking_lot",
  "reqwest",
@@ -2120,6 +2122,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "toml",
+ "tower",
  "tower-http",
  "tracing",
 ]

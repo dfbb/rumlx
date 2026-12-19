@@ -256,11 +256,11 @@ struct RestoreArgs {
     vae_split_size: usize,
 
     /// Runtime optimization tier profile: baseline | tier1 | tier2
-    #[arg(long, default_value = "baseline")]
+    #[arg(long, default_value = "tier2")]
     opt_profile: OptProfile,
 
     /// Tier 2 algorithmic step cache: off | fb | taylor | tea | mag | vel
-    #[arg(long, default_value = "off")]
+    #[arg(long, default_value = "tea_cache")]
     step_cache: StepCacheMode,
 
     /// NaDiT weight precision mode: bf16 | q8_mixed
@@ -1221,8 +1221,6 @@ mod tests {
             "/tmp/a.mp4",
             "--resolution",
             "720",
-            "--opt-profile",
-            "baseline",
             "--stage-metrics",
             "/tmp/m.json",
         ])
@@ -1232,7 +1230,7 @@ mod tests {
             Commands::Restore(args) => {
                 assert_eq!(args.input, PathBuf::from("/tmp/a.mp4"));
                 assert_eq!(args.resolution, ResolutionMode::P720);
-                assert_eq!(args.opt_profile, OptProfile::Baseline);
+                assert_eq!(args.opt_profile, OptProfile::Tier2);
                 assert_eq!(args.steps, 50);
                 assert!((args.cfg_scale - 7.5).abs() < 1e-6);
                 assert!(!args.cfg_cache);
@@ -1242,9 +1240,28 @@ mod tests {
                 assert_eq!(args.chunk_size, 9);
                 assert_eq!(args.overlap, 3);
                 assert_eq!(args.vae_split_size, 4);
-                assert_eq!(args.step_cache, StepCacheMode::Off);
+                assert_eq!(args.step_cache, StepCacheMode::TeaCache);
                 assert_eq!(args.precision, PrecisionMode::Bf16);
                 assert_eq!(args.stage_metrics, Some(PathBuf::from("/tmp/m.json")));
+            }
+            other => panic!("expected Restore command, got {other:?}"),
+        }
+
+        let cli_base = Cli::try_parse_from([
+            "rumlx",
+            "restore",
+            "-i",
+            "/tmp/a.mp4",
+            "--opt-profile",
+            "baseline",
+            "--step-cache",
+            "off",
+        ])
+        .expect("restore CLI baseline override should parse");
+        match cli_base.command {
+            Commands::Restore(args) => {
+                assert_eq!(args.opt_profile, OptProfile::Baseline);
+                assert_eq!(args.step_cache, StepCacheMode::Off);
             }
             other => panic!("expected Restore command, got {other:?}"),
         }

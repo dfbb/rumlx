@@ -98,6 +98,9 @@ pub struct VaeOptFlags {
     pub fused_groupnorm_silu_pad: bool,
     /// Fuse `NDHWC` Upsample3D pixel-shuffle + frame-1 drop + causal temporal padding (`T1-5`).
     pub fused_upsample_shuffle_pad: bool,
+    /// Strictly lossless temporal-tap decomposition of `InflatedCausalConv3d` (`ops::conv3d` ->
+    /// `kT` calls to implicit-GEMM `ops::conv2d`), eliminating MLX's explicit 3D im2col buffer.
+    pub conv3d_via_conv2d: bool,
 }
 
 /// Returns the exact sorted list of 106 safetensors keys required by [`Encoder3D`].
@@ -496,7 +499,7 @@ pub fn framewise_norm_silu_causal_conv(
     } else {
         framewise_norm_silu(norm, x)?
     };
-    conv.forward(&act)
+    conv.forward_with_opt(&act, opt)
 }
 
 /// Pointwise `1x1x1` 3D convolution in `NDHWC`, lowered directly to 2D `addmm` / `matmul`
@@ -609,6 +612,9 @@ impl PointwiseConv3d {
 pub struct InflatedCausalConv3d {
     /// Native `NDHWC` weight `[C_out, kT, kH, kW, C_in]`.
     weight: MlxArray,
+    /// Pre-sliced contiguous 2D temporal tap weights `[C_out, kH, kW, C_in]` for implicit-GEMM
+    /// `ops::conv2d` decomposition (`kT` entries).
+    weight_taps: Vec<MlxArray>,
     /// Optional 1D bias `[C_out]`.
     bias: Option<MlxArray>,
     stride: (i32, i32, i32),
@@ -651,8 +657,21 @@ impl InflatedCausalConv3d {
             )));
         }
         let out_c = weight.dim(0);
+        let kt = weight.dim(1);
+        let kh = weight.dim(2);
+        let kw = weight.dim(3);
+        let in_c = weight.dim(4);
         let weight = weight.contiguous()?;
         weight.eval()?;
+        let mut weight_taps = Vec::with_capacity(kt as usize);
+        for k in 0..kt {
+            let tap = weight
+                .slice_axis(1, k, k + 1)?
+                .reshape(&[out_c, kh, kw, in_c])?
+                .contiguous()?;
+            tap.eval()?;
+            weight_taps.push(tap);
+        }
         let bias = match bias {
             Some(b) => {
                 if b.ndim() != 1 || b.dim(0) != out_c {
@@ -669,6 +688,7 @@ impl InflatedCausalConv3d {
         };
         Ok(Self {
             weight,
+            weight_taps,
             bias,
             stride,
             dilation,
@@ -718,16 +738,7 @@ impl InflatedCausalConv3d {
             kernel.2,
         )?;
         let bias = bank.take_vector_bf16(&format!("{prefix}.bias"), out_c)?;
-        Ok(Self {
-            weight,
-            bias: Some(bias),
-            stride,
-            dilation: (1, 1, 1),
-            groups: 1,
-            spatial_same,
-            streaming: false,
-            stream_cache: None,
-        })
+        Self::from_ndhwc_weights(weight, Some(bias), stride, (1, 1, 1), 1, spatial_same)
     }
 
     /// Enables or disables causal temporal streaming and clears any previously cached frames.
@@ -776,6 +787,15 @@ impl InflatedCausalConv3d {
 
     /// Runs causal 3D convolution on `NDHWC` input `[B, T, H, W, C_in]`.
     pub fn forward(&mut self, x: &MlxArray) -> Result<MlxArray, VaeError> {
+        self.forward_with_opt(x, VaeOptFlags::default())
+    }
+
+    /// Runs causal 3D convolution on `NDHWC` input `[B, T, H, W, C_in]` honoring `opt`.
+    pub fn forward_with_opt(
+        &mut self,
+        x: &MlxArray,
+        opt: VaeOptFlags,
+    ) -> Result<MlxArray, VaeError> {
         if x.ndim() != 5 {
             return Err(VaeError::InvalidInput(format!(
                 "InflatedCausalConv3d expects 5D NDHWC [B, T, H, W, C], got shape {:?}",
@@ -835,7 +855,11 @@ impl InflatedCausalConv3d {
             x_cast
         };
 
-        self.run_conv3d(&x_padded, kh, kw)
+        if opt.conv3d_via_conv2d {
+            self.run_conv3d_via_conv2d(&x_padded, kh, kw)
+        } else {
+            self.run_conv3d(&x_padded, kh, kw)
+        }
     }
 
     /// Runs convolution on an already causally time-padded `NDHWC` tensor (extension hook for
@@ -892,6 +916,76 @@ impl InflatedCausalConv3d {
             self.dilation,
             self.groups,
         )?;
+        self.add_bias(out)
+    }
+
+    /// Strictly lossless temporal-tap decomposition of 3D convolution into `kT` calls to MLX's
+    /// implicit-GEMM `ops::conv2d` (`steel_conv`), avoiding MLX's explicit 3D im2col workspace.
+    fn run_conv3d_via_conv2d(
+        &self,
+        x_in: &MlxArray,
+        kh: i32,
+        kw: i32,
+    ) -> Result<MlxArray, VaeError> {
+        let shape = x_in.shape();
+        let (b, t_in, h, w, c_in) = (shape[0], shape[1], shape[2], shape[3], shape[4]);
+        let (kt, _, _) = self.kernel_size();
+        let (st, sh, sw) = self.stride;
+        let (dt_dil, dh, dw) = self.dilation;
+        let eff_kt = dt_dil * (kt - 1) + 1;
+        if t_in < eff_kt {
+            return self.run_conv3d(x_in, kh, kw);
+        }
+        let t_out = (t_in - eff_kt) / st + 1;
+        let (pad_h, pad_w) = if self.spatial_same {
+            (dh * (kh / 2), dw * (kw / 2))
+        } else {
+            (0, 0)
+        };
+        let bt_out = checked_prod_i32(&[b, t_out], "conv3d_via_conv2d B*T_out")?;
+
+        let large_spatial = (h as i64) * (w as i64) >= 65_536;
+        let mut acc: Option<MlxArray> = None;
+        for k in 0..kt {
+            let t_start = k * dt_dil;
+            let x_t = if st == 1 {
+                let s = x_in.slice_axis(1, t_start, t_start + t_out)?;
+                if b == 1 { s } else { s.contiguous()? }
+            } else {
+                let t_stop = t_start + (t_out - 1) * st + 1;
+                x_in.slice(
+                    &[0, t_start, 0, 0, 0],
+                    &[b, t_stop, h, w, c_in],
+                    &[1, st, 1, 1, 1],
+                )?
+                .contiguous()?
+            };
+            let x_2d = x_t.reshape(&[bt_out, h, w, c_in])?;
+            let y_k = ops::conv2d(
+                &x_2d,
+                &self.weight_taps[k as usize],
+                (sh, sw),
+                (pad_h, pad_w),
+                (dh, dw),
+                self.groups,
+            )?;
+            let next = match acc {
+                None => y_k,
+                Some(prev) => prev.add(&y_k)?,
+            };
+            if large_spatial {
+                array::eval(&[&next])?;
+            }
+            acc = Some(next);
+        }
+
+        let y_2d = acc.expect("InflatedCausalConv3d kernel kT must be >= 1");
+        let y_shape = y_2d.shape();
+        let out = y_2d.reshape(&[b, t_out, y_shape[1], y_shape[2], y_shape[3]])?;
+        self.add_bias(out)
+    }
+
+    fn add_bias(&self, out: MlxArray) -> Result<MlxArray, VaeError> {
         match &self.bias {
             Some(bias) => {
                 if bias.dtype() == out.dtype() {
@@ -1091,7 +1185,11 @@ impl ResnetBlock3D {
             Some(sc) => sc.forward(x)?,
             None => x.clone(),
         };
-        Ok(h.add(&residual)?)
+        let out = h.add(&residual)?;
+        if opt.conv3d_via_conv2d && (out.dim(2) as i64) * (out.dim(3) as i64) >= 65_536 {
+            array::eval(&[&out])?;
+        }
+        Ok(out)
     }
 }
 
@@ -1203,6 +1301,15 @@ impl Downsample3D {
 
     /// Applies asymmetric bottom/right spatial pad and causal strided 3D convolution.
     pub fn forward(&mut self, x: &MlxArray) -> Result<MlxArray, VaeError> {
+        self.forward_with_opt(x, VaeOptFlags::default())
+    }
+
+    /// Applies asymmetric bottom/right spatial pad and causal strided 3D convolution honoring `opt`.
+    pub fn forward_with_opt(
+        &mut self,
+        x: &MlxArray,
+        opt: VaeOptFlags,
+    ) -> Result<MlxArray, VaeError> {
         if x.ndim() != 5 {
             return Err(VaeError::InvalidInput(format!(
                 "Downsample3D expects 5D NDHWC [B, T, H, W, C], got shape {:?}",
@@ -1212,7 +1319,7 @@ impl Downsample3D {
         let zero = MlxArray::from_f32(0.0).astype(x.dtype())?;
         // Pad ONLY high side of H (axis 2) and W (axis 3) by 1: [(0,0),(0,0),(0,1),(0,1),(0,0)].
         let padded = ops::pad(x, &[2, 3], &[0, 0], &[1, 1], &zero, "constant")?;
-        self.conv.forward(&padded)
+        self.conv.forward_with_opt(&padded, opt)
     }
 }
 
@@ -1360,7 +1467,7 @@ impl Upsample3D {
             }
         };
 
-        self.conv.forward(&shuffled)
+        self.conv.forward_with_opt(&shuffled, opt)
     }
 }
 
@@ -1384,7 +1491,7 @@ impl DownBlock3D {
         let h = self.resnets[0].forward_with_opt(x, opt)?;
         let h = self.resnets[1].forward_with_opt(&h, opt)?;
         match &mut self.downsampler {
-            Some(d) => d.forward(&h),
+            Some(d) => d.forward_with_opt(&h, opt),
             None => Ok(h),
         }
     }
@@ -1531,9 +1638,12 @@ impl Encoder3D {
     pub fn forward_raw(&mut self, x: &MlxArray) -> Result<MlxArray, VaeError> {
         validate_encoder_input(x)?;
         let opt = self.opt_flags;
-        let mut h = self.conv_in.forward(x)?;
+        let mut h = self.conv_in.forward_with_opt(x, opt)?;
         for block in &mut self.down_blocks {
             h = block.forward_with_opt(&h, opt)?;
+            if opt.conv3d_via_conv2d {
+                array::eval(&[&h])?;
+            }
         }
         h = self.mid_block.forward_with_opt(&h, opt)?;
         framewise_norm_silu_causal_conv(&self.conv_norm_out, &mut self.conv_out, &h, opt)
@@ -1684,10 +1794,13 @@ impl Decoder3D {
     pub fn forward_raw(&mut self, z_unscaled: &MlxArray) -> Result<MlxArray, VaeError> {
         validate_decoder_input(z_unscaled, self.latent_channels)?;
         let opt = self.opt_flags;
-        let mut h = self.conv_in.forward(z_unscaled)?;
+        let mut h = self.conv_in.forward_with_opt(z_unscaled, opt)?;
         h = self.mid_block.forward_with_opt(&h, opt)?;
         for block in &mut self.up_blocks {
             h = block.forward_with_opt(&h, opt)?;
+            if opt.conv3d_via_conv2d {
+                array::eval(&[&h])?;
+            }
         }
         framewise_norm_silu_causal_conv(&self.conv_norm_out, &mut self.conv_out, &h, opt)
     }
@@ -1848,6 +1961,7 @@ impl VideoAutoencoder3D {
         let flags = VaeOptFlags {
             fused_groupnorm_silu_pad: enabled,
             fused_upsample_shuffle_pad: enabled,
+            conv3d_via_conv2d: self.opt_flags.conv3d_via_conv2d,
         };
         self.opt_flags = flags;
         if let Some(enc) = &mut self.encoder {

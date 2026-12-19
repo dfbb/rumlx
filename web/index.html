@@ -448,10 +448,10 @@
                   <div class="form-group">
                     <label>Tier 2 步骤缓存策略 (step_cache_mode)
                       <select id="restore-step-cache">
-                        <option value="off" selected>关闭 (off · 严格 BF16 基线)</option>
+                        <option value="off">关闭 (off · 严格 BF16 无缓存)</option>
                         <option value="fb_cache">First-Block Cache (fb_cache)</option>
                         <option value="taylor_seer">TaylorSeer 泰勒外推 (taylor_seer)</option>
-                        <option value="tea_cache">TeaCache (tea_cache)</option>
+                        <option value="tea_cache" selected>TeaCache (tea_cache · 默认推荐)</option>
                         <option value="mag_cache">MagCache (mag_cache)</option>
                         <option value="velocity_guard">误差门控速度缓存 (velocity_guard)</option>
                       </select>

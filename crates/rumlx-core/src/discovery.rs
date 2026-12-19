@@ -1650,7 +1650,7 @@ fn topaz_slp_default_params() -> Value {
         "precision": "bf16",
         "resolution_mode": "auto",
         "decoder": "vae_decoder_bf16.safetensors",
-        "step_cache_mode": "off",
+        "step_cache_mode": "tea_cache",
         "steps": 50,
         "cfg_scale": 7.5,
         "cfg_cache": false,

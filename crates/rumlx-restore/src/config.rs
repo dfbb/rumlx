@@ -621,7 +621,7 @@ impl Default for RestoreEffectiveParams {
             precision: PrecisionMode::Bf16,
             resolution_mode: ResolutionMode::Auto,
             decoder: DEFAULT_DECODER_FILENAME.to_string(),
-            step_cache_mode: StepCacheMode::Off,
+            step_cache_mode: StepCacheMode::TeaCache,
             steps: 50,
             cfg_scale: 7.5,
             cfg_cache: false,

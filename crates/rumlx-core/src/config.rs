@@ -254,7 +254,7 @@ pub fn hardware_default_params(entry: &ModelEntry, hw: &HardwareProfile) -> Valu
             obj.entry("decoder".to_string())
                 .or_insert_with(|| json!("vae_decoder_bf16.safetensors"));
             obj.entry("step_cache_mode".to_string())
-                .or_insert_with(|| json!("off"));
+                .or_insert_with(|| json!("tea_cache"));
             obj.entry("steps".to_string()).or_insert_with(|| json!(50));
             obj.entry("cfg_scale".to_string())
                 .or_insert_with(|| json!(7.5));

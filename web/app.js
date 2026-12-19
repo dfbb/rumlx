@@ -1749,7 +1749,7 @@ async function startRestoreJob() {
     input_path: inputPath,
     resolution_mode: document.getElementById('restore-resolution').value || 'auto',
     decoder: document.getElementById('restore-decoder').value || 'vae_decoder_bf16.safetensors',
-    step_cache_mode: document.getElementById('restore-step-cache').value || 'off',
+    step_cache_mode: document.getElementById('restore-step-cache').value || 'tea_cache',
     steps: Math.max(1, Math.round(parsePositiveNumber(document.getElementById('restore-steps').value, 50))),
     cfg_scale: parseFiniteNumber(document.getElementById('restore-cfg-scale').value, 7.5),
     cfg_cache: Boolean(document.getElementById('restore-cfg-cache').checked),

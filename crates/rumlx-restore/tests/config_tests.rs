@@ -235,7 +235,7 @@ fn test_restore_factory_budget_tiers() {
     assert_eq!(eff_stream.block_residency, BlockResidency::Streaming);
     assert_eq!(eff_stream.effective_precision(), PrecisionMode::Bf16);
     assert_eq!(eff_stream.decoder, DEFAULT_DECODER_FILENAME);
-    assert_eq!(eff_stream.step_cache_mode, StepCacheMode::Off);
+    assert_eq!(eff_stream.step_cache_mode, StepCacheMode::TeaCache);
     assert_eq!(OptProfile::default(), OptProfile::Baseline);
 
     // Decoder normalization rejects path traversal and accepts aliases.

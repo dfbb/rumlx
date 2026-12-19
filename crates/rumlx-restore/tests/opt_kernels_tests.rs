@@ -9,7 +9,8 @@ use rumlx_restore::kernels::{
     ndhwc_upsample3d_shuffle_bf16, unpack_sdpa_all_vid_bf16,
 };
 use rumlx_restore::vae::{
-    GroupNorm3D, VideoAutoencoder3D, framewise_norm_silu, ndhwc_to_rgb24, ndhwc_to_rgb24_opt,
+    GroupNorm3D, InflatedCausalConv3d, VaeOptFlags, VideoAutoencoder3D, framewise_norm_silu,
+    ndhwc_to_rgb24, ndhwc_to_rgb24_opt,
 };
 
 static MLX_TEST_LOCK: Mutex<()> = Mutex::new(());
@@ -532,6 +533,82 @@ fn test_ndhwc_to_rgb24_finite_bf16_exact_and_non_finite_flags() {
         assert!(
             !all_fin_opt,
             "ndhwc_to_rgb24_opt must report all_finite=false for {label}"
+        );
+    }
+}
+
+#[test]
+fn test_conv3d_via_conv2d_matches_conv3d_stride1_and_stride2_streaming() {
+    let _guard = init_test_mlx();
+    let opt = VaeOptFlags {
+        conv3d_via_conv2d: true,
+        ..VaeOptFlags::default()
+    };
+
+    for (stride, spatial_same, seed) in [((1, 1, 1), true, 901usize), ((2, 2, 2), false, 902usize)]
+    {
+        let (out_c, kt, kh, kw, in_c) = (16usize, 3usize, 3usize, 3usize, 12usize);
+        let w = bf16_array(
+            &deterministic_vec(out_c * kt * kh * kw * in_c, seed, 0.25),
+            &[out_c as i32, kt as i32, kh as i32, kw as i32, in_c as i32],
+        );
+        let bias = bf16_array(&deterministic_vec(out_c, seed + 10, 0.1), &[out_c as i32]);
+
+        let mut conv_ref = InflatedCausalConv3d::from_ndhwc_weights(
+            w.clone(),
+            Some(bias.clone()),
+            stride,
+            (1, 1, 1),
+            1,
+            spatial_same,
+        )
+        .unwrap();
+        let mut conv_opt = InflatedCausalConv3d::from_ndhwc_weights(
+            w,
+            Some(bias),
+            stride,
+            (1, 1, 1),
+            1,
+            spatial_same,
+        )
+        .unwrap();
+
+        // Non-streaming check.
+        let x = bf16_array(
+            &deterministic_vec(1 * 5 * 9 * 11 * in_c, seed + 20, 1.0),
+            &[1, 5, 9, 11, in_c as i32],
+        );
+        let y_ref = conv_ref.forward(&x).unwrap();
+        let y_opt = conv_opt.forward_with_opt(&x, opt).unwrap();
+        assert_eq!(y_opt.shape(), y_ref.shape());
+        let psnr = psnr_db(&y_opt, &y_ref);
+        assert!(
+            psnr >= 50.0,
+            "stride {stride:?} non-streaming conv3d_via_conv2d PSNR {psnr:.2} dB < 50 dB"
+        );
+
+        // Two-chunk streaming check (5 + 4 frames).
+        conv_ref.set_streaming(true);
+        conv_opt.set_streaming(true);
+        let x1 = bf16_array(
+            &deterministic_vec(1 * 5 * 9 * 11 * in_c, seed + 30, 1.0),
+            &[1, 5, 9, 11, in_c as i32],
+        );
+        let x2 = bf16_array(
+            &deterministic_vec(1 * 4 * 9 * 11 * in_c, seed + 40, 1.0),
+            &[1, 4, 9, 11, in_c as i32],
+        );
+        let y1_ref = conv_ref.forward(&x1).unwrap();
+        let y1_opt = conv_opt.forward_with_opt(&x1, opt).unwrap();
+        let y2_ref = conv_ref.forward(&x2).unwrap();
+        let y2_opt = conv_opt.forward_with_opt(&x2, opt).unwrap();
+        assert_eq!(y1_opt.shape(), y1_ref.shape());
+        assert_eq!(y2_opt.shape(), y2_ref.shape());
+        let p1 = psnr_db(&y1_opt, &y1_ref);
+        let p2 = psnr_db(&y2_opt, &y2_ref);
+        assert!(
+            p1 >= 50.0 && p2 >= 50.0,
+            "stride {stride:?} streaming conv3d_via_conv2d PSNR ({p1:.2}, {p2:.2}) dB < 50 dB"
         );
     }
 }

@@ -32,7 +32,9 @@ use crate::schedule::{
     timestep_transform, uniform_trailing_timesteps,
 };
 use crate::step_cache::build_step_cache;
-use crate::vae::{VAE_LATENT_CHANNELS, VaeError, VideoAutoencoder3D, ndhwc_to_rgb24_opt};
+use crate::vae::{
+    VAE_LATENT_CHANNELS, VaeError, VaeOptFlags, VideoAutoencoder3D, ndhwc_to_rgb24_opt,
+};
 
 /// Default precomputed positive text embedding filename inside the SLP26 model directory.
 pub const POS_EMB_FILENAME: &str = "pos_emb.pt";
@@ -136,7 +138,7 @@ impl RestoreJobParams {
             chunk_size: eff.chunk_size,
             overlap: eff.overlap,
             vae_split_size: eff.vae_split_size,
-            opt_profile: OptProfile::Baseline,
+            opt_profile: OptProfile::Tier2,
             step_cache_mode: eff.step_cache_mode,
             noise_dump: None,
             noise_load: None,
@@ -347,8 +349,9 @@ impl RestorePipeline {
         )?;
         check_cancelled(cancel)?;
 
-        let use_vae_kernels = resolve_vae_metal_kernels(params.opt_profile);
-        self.vae.set_use_metal_kernels(use_vae_kernels);
+        let vae_opt = resolve_vae_opt_flags(params.opt_profile);
+        let use_vae_kernels = vae_opt.fused_groupnorm_silu_pad || vae_opt.fused_upsample_shuffle_pad;
+        self.vae.set_opt_flags(vae_opt);
 
         // 2. Streaming FFmpeg decode + 3D Causal VAE encode.
         emit_progress(
@@ -666,7 +669,7 @@ impl RestorePipeline {
         // 5. 3D Causal VAE streaming decode -> Streaming FFmpeg encode.
         self.vae
             .ensure_decoder_variant(&self.model_dir, &params.decoder)?;
-        self.vae.set_use_metal_kernels(use_vae_kernels);
+        self.vae.set_opt_flags(vae_opt);
         let allow_step2 = resolve_decode_step2(params.opt_profile);
 
         let mut writer = StreamingVideoWriter::open(
@@ -858,14 +861,26 @@ fn dit_opt_flags_for_profile(profile: OptProfile) -> DitOptFlags {
     }
 }
 
-fn resolve_vae_metal_kernels(profile: OptProfile) -> bool {
-    let default = profile != OptProfile::Baseline;
-    env_bool_override("RUMLX_RESTORE_T1_VAE_KERNELS", default)
+fn resolve_vae_opt_flags(profile: OptProfile) -> VaeOptFlags {
+    // Custom fused VAE GroupNorm/Upsample kernels reverted as default on Apple M5 Max
+    // (slower than MLX built-ins), while strictly-lossless `conv3d -> conv2d` temporal-tap
+    // decomposition eliminates MLX's explicit 3D im2col buffer.
+    let use_vae_kernels = env_bool_override("RUMLX_RESTORE_T1_VAE_KERNELS", false);
+    let conv3d_via_conv2d = env_bool_override(
+        "RUMLX_RESTORE_T1_CONV2D_DECOMP",
+        !matches!(profile, OptProfile::Baseline),
+    );
+    VaeOptFlags {
+        fused_groupnorm_silu_pad: use_vae_kernels,
+        fused_upsample_shuffle_pad: use_vae_kernels,
+        conv3d_via_conv2d,
+    }
 }
 
-fn resolve_decode_step2(profile: OptProfile) -> bool {
-    let default = profile != OptProfile::Baseline;
-    env_bool_override("RUMLX_RESTORE_T1_DECODE_STEP2", default)
+fn resolve_decode_step2(_profile: OptProfile) -> bool {
+    // Reverted as default on Apple M5 Max: decode_latent_step=2 regressed 720p vae_dec
+    // from 58.89s to 88.16s and spiked peak Metal memory from 57.16 GiB to 92.34 GiB.
+    env_bool_override("RUMLX_RESTORE_T1_DECODE_STEP2", false)
 }
 
 /// Resolves a `--noise-dump` / `--noise-load` path: if it is a directory (or lacks a `.safetensors`
