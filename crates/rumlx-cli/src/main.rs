@@ -15,6 +15,12 @@ use rumlx_core::{
 use rumlx_ctl::{Supervisor, SupervisorConfig, serve_control_plane};
 use rumlx_image::ImageFactory;
 use rumlx_llm::LlmFactory;
+use rumlx_mlx::MlxGpuExecutor;
+use rumlx_restore::{
+    BlockResidency, DEFAULT_DECODER_FILENAME, OptProfile, PrecisionMode, ResolutionMode,
+    RestoreEffectiveParams, RestoreFactory, RestoreJobParams, RestorePipeline, StepCacheMode,
+    normalize_decoder_filename, resolve_cli_output_path,
+};
 use rumlx_tts::TtsFactory;
 use rumlx_video::VideoFactory;
 use serde_json::{Value, json};
@@ -101,6 +107,8 @@ enum Commands {
     Serve(ServeArgs),
     /// Run a single OS-isolated modality worker process (usually self-exec'd by `rumlx serve`)
     Worker(WorkerArgs),
+    /// Restore / upscale a local video using Topaz-StarLightPrecise (SLP26)
+    Restore(RestoreArgs),
     /// Discover local models and inspect capabilities & hardware memory compatibility
     Models(ModelsArgs),
     /// Print Apple Silicon chip, Metal 4 NAX, Mach memory, wired cap, and embedded metallib digests
@@ -132,7 +140,7 @@ struct ServeArgs {
 
 #[derive(Debug, Args)]
 struct WorkerArgs {
-    /// Modality kind: llm | image | tts | asr | video
+    /// Modality kind: llm | image | tts | asr | video | restore
     #[arg(long)]
     kind: ModelKind,
 
@@ -186,6 +194,101 @@ struct WorkerArgs {
 }
 
 #[derive(Debug, Args)]
+struct RestoreArgs {
+    /// Input local video path
+    #[arg(short = 'i', long = "input")]
+    input: PathBuf,
+
+    /// Explicit output video path (defaults to same-directory `<stem>_slp.mp4`)
+    #[arg(short = 'o', long = "output")]
+    output: Option<PathBuf>,
+
+    /// Allow overwriting an existing output file (never overwrites the input video)
+    #[arg(long, default_value_t = false)]
+    overwrite: bool,
+
+    /// Path to the `Topaz-StarLightPrecise` model directory (auto-discovered if omitted)
+    #[arg(long)]
+    model: Option<PathBuf>,
+
+    /// Target vertical resolution strategy: auto | 480 | 720
+    #[arg(long, default_value = "auto")]
+    resolution: ResolutionMode,
+
+    /// 3D Causal VAE decoder checkpoint (`default` | `m05` | `m10` | `*.safetensors`)
+    #[arg(long, alias = "vae-variant", default_value = DEFAULT_DECODER_FILENAME)]
+    decoder: String,
+
+    /// Number of flow-matching diffusion steps
+    #[arg(long, default_value_t = 50)]
+    steps: usize,
+
+    /// Classifier-Free Guidance scale
+    #[arg(long, default_value_t = 7.5)]
+    cfg_scale: f32,
+
+    /// Opt-in CFG negative-branch delta caching (tradeoff: faster, slightly approximate)
+    #[arg(long, default_value_t = false)]
+    cfg_cache: bool,
+
+    /// Deterministic base PRNG seed (reset per temporal chunk)
+    #[arg(long, default_value_t = 42)]
+    seed: u64,
+
+    /// Latent condition noise augmentation scale (`[0.0, 1.0]`)
+    #[arg(long, default_value_t = 0.25)]
+    noise_scale: f32,
+
+    /// Broadcast single-frame noise across all latent frames in each chunk
+    #[arg(long, default_value_t = false)]
+    shared_noise: bool,
+
+    /// Temporal latent chunk length for NaDiT diffusion
+    #[arg(long, default_value_t = 9)]
+    chunk_size: usize,
+
+    /// Overlap frames between adjacent temporal latent chunks
+    #[arg(long, default_value_t = 3)]
+    overlap: usize,
+
+    /// Temporal frame slice size for streaming 3D Causal VAE encode/decode
+    #[arg(long, default_value_t = 4)]
+    vae_split_size: usize,
+
+    /// Runtime optimization tier profile: baseline | tier1 | tier2
+    #[arg(long, default_value = "baseline")]
+    opt_profile: OptProfile,
+
+    /// Tier 2 algorithmic step cache: off | fb | taylor | tea | mag | vel
+    #[arg(long, default_value = "off")]
+    step_cache: StepCacheMode,
+
+    /// NaDiT weight precision mode: bf16 | q8_mixed
+    #[arg(long, alias = "weight-quant", default_value = "bf16")]
+    precision: PrecisionMode,
+
+    /// NaDiT 32-block residency policy: resident | streaming (auto by host RAM if omitted)
+    #[arg(long)]
+    block_residency: Option<BlockResidency>,
+
+    /// Optional color-fix post-processing mode (reserved, default: none)
+    #[arg(long, default_value = "none")]
+    color_fix: String,
+
+    /// Dump per-chunk `(base_noise, aug_noise)` tensors to a `.safetensors` file or directory
+    #[arg(long, alias = "noise-dump-dir")]
+    noise_dump: Option<PathBuf>,
+
+    /// Load pre-dumped per-chunk `(base_noise, aug_noise)` tensors from a `.safetensors` file or directory
+    #[arg(long, alias = "noise-load-dir")]
+    noise_load: Option<PathBuf>,
+
+    /// Write structured stage timings & geometry metrics JSON to this path
+    #[arg(long)]
+    stage_metrics: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
 struct ModelsArgs {
     /// Model root directory to scan (repeatable)
     #[arg(long = "models-dir")]
@@ -215,6 +318,7 @@ async fn main() -> anyhow::Result<()> {
     match cli.command {
         Commands::Serve(args) => cmd_serve(args).await,
         Commands::Worker(args) => cmd_worker(args).await,
+        Commands::Restore(args) => cmd_restore(args),
         Commands::Models(args) => cmd_models(args),
         Commands::Doctor(args) => cmd_doctor(args),
     }
@@ -275,6 +379,7 @@ fn build_real_factories() -> Vec<Arc<dyn ModelFactory>> {
         Arc::new(TtsFactory::new()),
         Arc::new(AsrFactory::new()),
         Arc::new(VideoFactory::new()),
+        Arc::new(RestoreFactory),
     ]
 }
 
@@ -469,7 +574,17 @@ async fn cmd_worker(args: WorkerArgs) -> anyhow::Result<()> {
             .await
         }
         ModelKind::Restore => {
-            anyhow::bail!("restore worker not yet wired")
+            rumlx_restore::run_worker(
+                entry,
+                effective_params,
+                args.host,
+                args.port,
+                args.memory_cap_bytes,
+                args.metal_wired_cap_bytes,
+                data_dir,
+                shutdown_rx,
+            )
+            .await
         }
     }
 }
@@ -585,6 +700,182 @@ fn load_or_synthesize_entry(
         disk_bytes: 0,
         default_params: json!({}),
     })
+}
+
+fn cmd_restore(args: RestoreArgs) -> anyhow::Result<()> {
+    let model_dir = match args.model {
+        Some(dir) => dir,
+        None => {
+            let discovered = discover_models(&[PathBuf::from(DEFAULT_MODELS_DIR)])?;
+            discovered
+                .into_iter()
+                .find(|entry| entry.kind == ModelKind::Restore)
+                .map(|entry| entry.path)
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "no Topaz-StarLightPrecise restore model found under `{DEFAULT_MODELS_DIR}`; pass `--model <DIR>`"
+                    )
+                })?
+        }
+    };
+
+    let output_path = resolve_cli_output_path(&args.input, args.output.as_deref(), args.overwrite)
+        .context("failed to resolve restore output path")?;
+
+    let decoder = normalize_decoder_filename(&args.decoder).context("invalid --decoder value")?;
+
+    if !args.color_fix.eq_ignore_ascii_case("none") && !args.color_fix.trim().is_empty() {
+        tracing::warn!(
+            color_fix = %args.color_fix,
+            "color-fix post-processing is reserved in baseline SLP26; proceeding with faithful VAE output"
+        );
+    }
+
+    let executor = MlxGpuExecutor::spawn_with_init(None, None)
+        .context("failed to initialize embedded MLX GPU executor")?;
+    let hw = executor
+        .run(rumlx_mlx::probe_hardware_profile)
+        .unwrap_or_else(|_| probe_hardware_profile());
+    let block_residency = args
+        .block_residency
+        .unwrap_or_else(|| BlockResidency::for_total_ram(hw.total_ram_bytes));
+
+    let effective = RestoreEffectiveParams {
+        block_residency,
+        precision: args.precision,
+        resolution_mode: args.resolution,
+        decoder: decoder.clone(),
+        step_cache_mode: args.step_cache,
+        steps: args.steps,
+        cfg_scale: args.cfg_scale,
+        cfg_cache: args.cfg_cache,
+        noise_scale: args.noise_scale,
+        seed: args.seed,
+        shared_noise: args.shared_noise,
+        chunk_size: args.chunk_size,
+        overlap: args.overlap,
+        vae_split_size: args.vae_split_size,
+    };
+    effective
+        .validate()
+        .context("invalid restore startup parameters")?;
+
+    let job_params = RestoreJobParams {
+        resolution_mode: args.resolution,
+        decoder,
+        steps: args.steps,
+        cfg_scale: args.cfg_scale,
+        cfg_cache: args.cfg_cache,
+        noise_scale: args.noise_scale,
+        seed: args.seed,
+        shared_noise: args.shared_noise,
+        chunk_size: args.chunk_size,
+        overlap: args.overlap,
+        vae_split_size: args.vae_split_size,
+        opt_profile: args.opt_profile,
+        step_cache_mode: args.step_cache,
+        noise_dump: args.noise_dump,
+        noise_load: args.noise_load,
+    };
+    job_params
+        .validate()
+        .context("invalid restore job parameters")?;
+
+    let input_path = args.input.clone();
+    let out_for_run = output_path.clone();
+    let overwrite = args.overwrite;
+    let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+    tracing::info!(
+        model_dir = %model_dir.display(),
+        input = %input_path.display(),
+        output = %out_for_run.display(),
+        resolution = %job_params.resolution_mode,
+        decoder = %job_params.decoder,
+        steps = job_params.steps,
+        cfg_scale = job_params.cfg_scale,
+        opt_profile = %job_params.opt_profile,
+        block_residency = %effective.block_residency,
+        precision = %effective.effective_precision(),
+        "starting rumlx restore"
+    );
+
+    let run_result = executor
+        .run(move || {
+            let mut pipeline = RestorePipeline::new(&model_dir, effective)
+                .map_err(|e| rumlx_mlx::MlxError::InvalidArg(e.to_string()))?;
+            let res = pipeline
+                .run_file(
+                    &input_path,
+                    &out_for_run,
+                    overwrite,
+                    &job_params,
+                    cancel.as_ref(),
+                    |prog| {
+                        tracing::info!(
+                            stage = %prog.stage,
+                            step = prog.step,
+                            total_steps = prog.total_steps,
+                            pct = (prog.fraction * 100.0).round() as u32,
+                            message = prog.message.as_deref().unwrap_or(""),
+                            "restore progress"
+                        );
+                    },
+                )
+                .map_err(|e| rumlx_mlx::MlxError::InvalidArg(e.to_string()))?;
+            Ok(res)
+        })
+        .context("restore pipeline execution failed")?;
+
+    let t = &run_result.timings;
+    println!("Restored video: {}", run_result.output_path.display());
+    println!(
+        "Geometry:       {}x{} ({} frames) -> {}x{} (padded {}x{}x{})",
+        run_result.geometry.orig_w,
+        run_result.geometry.orig_h,
+        run_result.geometry.orig_frames,
+        run_result.geometry.scaled_w,
+        run_result.geometry.target_h,
+        run_result.geometry.padded_frames,
+        run_result.geometry.target_h,
+        run_result.geometry.padded_w,
+    );
+    println!(
+        "Stage timings:  decode={:.2}s  vae_enc={:.2}s  nadit={:.2}s  vae_dec={:.2}s  encode={:.2}s  total={:.2}s",
+        t.decode_ms / 1000.0,
+        t.vae_encode_ms / 1000.0,
+        t.dit_ms / 1000.0,
+        t.vae_decode_ms / 1000.0,
+        t.encode_ms / 1000.0,
+        t.total_ms / 1000.0,
+    );
+    println!(
+        "Memory / Cache: peak={:.2} GiB  cache_hits={}/{}",
+        t.peak_memory_bytes as f64 / GIB as f64,
+        t.cache_hit_steps,
+        t.total_diffusion_steps,
+    );
+
+    if let Some(metrics_path) = args.stage_metrics {
+        if let Some(parent) = metrics_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).with_context(|| {
+                format!(
+                    "failed to create parent directory for stage metrics `{}`",
+                    metrics_path.display()
+                )
+            })?;
+        }
+        let body = serde_json::to_string_pretty(&run_result)
+            .context("failed to serialize stage metrics JSON")?;
+        std::fs::write(&metrics_path, body).with_context(|| {
+            format!("failed to write stage metrics `{}`", metrics_path.display())
+        })?;
+        println!("Stage metrics:  {}", metrics_path.display());
+    }
+
+    Ok(())
 }
 
 fn cmd_models(args: ModelsArgs) -> anyhow::Result<()> {
@@ -752,7 +1043,11 @@ fn cmd_doctor(args: DoctorArgs) -> anyhow::Result<()> {
     println!("Metal GPU            : {gpu_name} (Apple GPU Gen {arch_gen})");
     println!(
         "Metal 4 NAX          : {}",
-        if has_nax { "ENABLED ✓" } else { "not available (MPS FP16 fallback)" }
+        if has_nax {
+            "ENABLED ✓"
+        } else {
+            "not available (MPS FP16 fallback)"
+        }
     );
     println!(
         "Unified RAM (Mach)   : {:.2} GiB total | {:.2} GiB effective available | {:.2} GiB safety margin",
@@ -915,5 +1210,164 @@ mod tests {
         assert_eq!(ea.id, "modela");
         assert_eq!(eb.id, "modelb");
         assert_ne!(ea.path, eb.path);
+    }
+
+    #[test]
+    fn test_cli_parses_restore_subcommand_defaults_and_flags() {
+        let cli = Cli::try_parse_from([
+            "rumlx",
+            "restore",
+            "-i",
+            "/tmp/a.mp4",
+            "--resolution",
+            "720",
+            "--opt-profile",
+            "baseline",
+            "--stage-metrics",
+            "/tmp/m.json",
+        ])
+        .expect("restore CLI subcommand should parse");
+
+        match cli.command {
+            Commands::Restore(args) => {
+                assert_eq!(args.input, PathBuf::from("/tmp/a.mp4"));
+                assert_eq!(args.resolution, ResolutionMode::P720);
+                assert_eq!(args.opt_profile, OptProfile::Baseline);
+                assert_eq!(args.steps, 50);
+                assert!((args.cfg_scale - 7.5).abs() < 1e-6);
+                assert!(!args.cfg_cache);
+                assert_eq!(args.seed, 42);
+                assert!((args.noise_scale - 0.25).abs() < 1e-6);
+                assert!(!args.shared_noise);
+                assert_eq!(args.chunk_size, 9);
+                assert_eq!(args.overlap, 3);
+                assert_eq!(args.vae_split_size, 4);
+                assert_eq!(args.step_cache, StepCacheMode::Off);
+                assert_eq!(args.precision, PrecisionMode::Bf16);
+                assert_eq!(args.stage_metrics, Some(PathBuf::from("/tmp/m.json")));
+            }
+            other => panic!("expected Restore command, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_cli_parses_worker_kind_restore() {
+        let cli = Cli::try_parse_from([
+            "rumlx",
+            "worker",
+            "--kind",
+            "restore",
+            "--model-dir",
+            "/tmp/Topaz-StarLightPrecise",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "9006",
+            "--memory-cap-bytes",
+            "12884901888",
+            "--metal-wired-cap-bytes",
+            "11274289152",
+        ])
+        .expect("worker CLI must accept --kind restore");
+
+        match cli.command {
+            Commands::Worker(args) => {
+                assert_eq!(args.kind, ModelKind::Restore);
+                assert_eq!(args.host, "127.0.0.1");
+                assert_eq!(args.port, 9006);
+            }
+            other => panic!("expected Worker command, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_mock_worker_restore_handles_job_lifecycle() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("demo.mp4");
+        std::fs::write(&input, b"mock-video").unwrap();
+
+        let entry = ModelEntry {
+            id: "Topaz-StarLightPrecise".to_string(),
+            name: "Topaz StarLightPrecise".to_string(),
+            path: dir.path().to_path_buf(),
+            kind: ModelKind::Restore,
+            arch: ArchitectureId::TopazStarLightPrecise,
+            capabilities: ModelCapabilities {
+                video_restore: true,
+                ..Default::default()
+            },
+            disk_bytes: 0,
+            default_params: json!({}),
+        };
+
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let data_dir = dir.path().to_path_buf();
+        let server = tokio::spawn(async move {
+            mock_worker::run_mock_worker(
+                ModelKind::Restore,
+                entry,
+                json!({}),
+                "127.0.0.1".to_string(),
+                port,
+                0,
+                0,
+                data_dir,
+                shutdown_rx,
+            )
+            .await
+        });
+
+        let client = reqwest::Client::new();
+        let health_url = format!("http://127.0.0.1:{port}/health");
+        let mut ready = false;
+        for _ in 0..40 {
+            if let Ok(resp) = client.get(&health_url).send().await
+                && resp.status().is_success()
+            {
+                ready = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(ready, "mock restore worker failed to start");
+
+        let jobs_url = format!("http://127.0.0.1:{port}/v1/restore/jobs");
+        let resp = client
+            .post(&jobs_url)
+            .json(&json!({ "input_path": input.to_string_lossy() }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::ACCEPTED);
+        let created: Value = resp.json().await.unwrap();
+        let job_id = created["job_id"].as_str().unwrap().to_string();
+
+        let poll_url = format!("http://127.0.0.1:{port}/v1/restore/jobs/{job_id}");
+        let mut completed = false;
+        for _ in 0..50 {
+            let poll: Value = client
+                .get(&poll_url)
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            if poll["status"] == "completed" {
+                completed = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(completed, "mock restore job should reach completed status");
+
+        let _ = shutdown_tx.send(true);
+        let _ = tokio::time::timeout(Duration::from_secs(2), server).await;
     }
 }

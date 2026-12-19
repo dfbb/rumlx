@@ -27,6 +27,7 @@ rumlx-image.workspace = true
 rumlx-llm.workspace = true
 rumlx-metal.workspace = true
 rumlx-mlx.workspace = true
+rumlx-restore.workspace = true
 rumlx-server.workspace = true
 rumlx-tts.workspace = true
 rumlx-video.workspace = true
