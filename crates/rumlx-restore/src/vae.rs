@@ -477,15 +477,25 @@ pub fn framewise_norm_silu(norm: &GroupNorm3D, x: &MlxArray) -> Result<MlxArray,
 
 /// Hookable helper for `GroupNorm -> SiLU -> InflatedCausalConv3d`.
 ///
-/// Phase B Task 12 (`T1-5`) can dispatch `ndhwc_groupnorm_silu_causal_pad_bf16` +
-/// [`InflatedCausalConv3d::forward_prepadded`] when `opt.fused_groupnorm_silu_pad` is enabled.
+/// Dispatches `crate::kernels::ndhwc_groupnorm_silu_causal_pad_bf16` when
+/// `opt.fused_groupnorm_silu_pad` is enabled on `BFloat16` activations.
 pub fn framewise_norm_silu_causal_conv(
     norm: &GroupNorm3D,
     conv: &mut InflatedCausalConv3d,
     x: &MlxArray,
-    _opt: VaeOptFlags,
+    opt: VaeOptFlags,
 ) -> Result<MlxArray, VaeError> {
-    let act = framewise_norm_silu(norm, x)?;
+    let act = if opt.fused_groupnorm_silu_pad && x.dtype() == Dtype::BFloat16 {
+        crate::kernels::ndhwc_groupnorm_silu_causal_pad_bf16(
+            x,
+            &norm.weight,
+            &norm.bias,
+            norm.num_groups,
+            norm.eps,
+        )?
+    } else {
+        framewise_norm_silu(norm, x)?
+    };
     conv.forward(&act)
 }
 
@@ -1298,7 +1308,7 @@ impl Upsample3D {
     pub fn forward_with_opt(
         &mut self,
         x: &MlxArray,
-        _opt: VaeOptFlags,
+        opt: VaeOptFlags,
     ) -> Result<MlxArray, VaeError> {
         if x.ndim() != 5 {
             return Err(VaeError::InvalidInput(format!(
@@ -1318,34 +1328,36 @@ impl Upsample3D {
         }
         let c = cf / factor;
 
-        let drop_f1 = self.temporal && (!self.streaming || !self.stream_started);
+        let is_first_chunk = !self.streaming || !self.stream_started;
+        let drop_f1 = self.temporal && is_first_chunk;
         if self.streaming {
             self.stream_started = true;
         }
 
-        // Phase B Task 12 (`T1-5`) hook: when `opt.fused_upsample_shuffle_pad` is implemented,
-        // dispatch `ndhwc_upsample3d_shuffle_causal_pad_bf16` + `self.conv.forward_prepadded`.
-
-        // Exact NDHWC pixel shuffle matching `videomod_mac_slp26.py:879`:
-        // channel index `(((ih2 * 2 + iw2) * z) + iz) * c + ic` -> `(t*z + iz, h*2 + ih2, w*2 + iw2, ic)`.
-        let tz = checked_prod_i32(&[t, z], "Upsample3D T*z")?;
-        let h2 = checked_prod_i32(&[h, 2], "Upsample3D H*2")?;
-        let w2 = checked_prod_i32(&[w, 2], "Upsample3D W*2")?;
-        let shuffled = up
-            .reshape(&[b, t, h, w, 2, 2, z, c])?
-            .transpose_axes(&[0, 1, 6, 2, 4, 3, 5, 7])?
-            .reshape(&[b, tz, h2, w2, c])?;
-
-        let shuffled = if drop_f1 {
-            if tz <= 2 {
-                shuffled.slice_axis(1, 0, 1)?
-            } else {
-                let f0 = shuffled.slice_axis(1, 0, 1)?;
-                let rest = shuffled.slice_axis(1, 2, tz)?;
-                ops::concatenate(&[&f0, &rest], 1)?
-            }
+        let shuffled = if opt.fused_upsample_shuffle_pad && up.dtype() == Dtype::BFloat16 {
+            crate::kernels::ndhwc_upsample3d_shuffle_bf16(&up, !self.temporal, is_first_chunk)?
         } else {
-            shuffled
+            // Exact NDHWC pixel shuffle matching `videomod_mac_slp26.py:879`:
+            // channel index `(((ih2 * 2 + iw2) * z) + iz) * c + ic` -> `(t*z + iz, h*2 + ih2, w*2 + iw2, ic)`.
+            let tz = checked_prod_i32(&[t, z], "Upsample3D T*z")?;
+            let h2 = checked_prod_i32(&[h, 2], "Upsample3D H*2")?;
+            let w2 = checked_prod_i32(&[w, 2], "Upsample3D W*2")?;
+            let shuffled = up
+                .reshape(&[b, t, h, w, 2, 2, z, c])?
+                .transpose_axes(&[0, 1, 6, 2, 4, 3, 5, 7])?
+                .reshape(&[b, tz, h2, w2, c])?;
+
+            if drop_f1 {
+                if tz <= 2 {
+                    shuffled.slice_axis(1, 0, 1)?
+                } else {
+                    let f0 = shuffled.slice_axis(1, 0, 1)?;
+                    let rest = shuffled.slice_axis(1, 2, tz)?;
+                    ops::concatenate(&[&f0, &rest], 1)?
+                }
+            } else {
+                shuffled
+            }
         };
 
         self.conv.forward(&shuffled)
@@ -1748,6 +1760,7 @@ pub struct VideoAutoencoder3D {
     pub scaling_factor: f32,
     pub shifting_factor: f32,
     opt_flags: VaeOptFlags,
+    use_metal_kernels: bool,
 }
 
 impl VideoAutoencoder3D {
@@ -1768,6 +1781,7 @@ impl VideoAutoencoder3D {
             scaling_factor,
             shifting_factor,
             opt_flags: VaeOptFlags::default(),
+            use_metal_kernels: false,
         }
     }
 
@@ -1813,12 +1827,42 @@ impl VideoAutoencoder3D {
 
     pub fn set_opt_flags(&mut self, flags: VaeOptFlags) {
         self.opt_flags = flags;
+        self.use_metal_kernels = flags.fused_groupnorm_silu_pad || flags.fused_upsample_shuffle_pad;
         if let Some(enc) = &mut self.encoder {
             enc.set_opt_flags(flags);
         }
         if let Some(dec) = &mut self.decoder {
             dec.set_opt_flags(flags);
         }
+    }
+
+    /// Returns whether Tier 1 (`T1-5`) fused `NDHWC` Metal VAE kernels are enabled.
+    pub fn use_metal_kernels(&self) -> bool {
+        self.use_metal_kernels
+    }
+
+    /// Enables or disables Tier 1 (`T1-5`) fused `NDHWC` Metal VAE kernels
+    /// (`GroupNorm+SiLU`, `Upsample3D` shuffle, and `RGB24` + finite flag conversion).
+    pub fn set_use_metal_kernels(&mut self, enabled: bool) {
+        self.use_metal_kernels = enabled;
+        let flags = VaeOptFlags {
+            fused_groupnorm_silu_pad: enabled,
+            fused_upsample_shuffle_pad: enabled,
+        };
+        self.opt_flags = flags;
+        if let Some(enc) = &mut self.encoder {
+            enc.set_opt_flags(flags);
+        }
+        if let Some(dec) = &mut self.decoder {
+            dec.set_opt_flags(flags);
+        }
+    }
+
+    /// Converts a decoded `NDHWC` RGB chunk to packed `rgb24` bytes and an `all_finite` flag,
+    /// dispatching through [`crate::kernels::ndhwc_to_rgb24_finite_bf16`] when
+    /// `self.use_metal_kernels` is enabled.
+    pub fn ndhwc_to_rgb24_bytes(&self, x: &MlxArray) -> Result<(Vec<u8>, bool), VaeError> {
+        ndhwc_to_rgb24_opt(x, self.use_metal_kernels)
     }
 
     /// Non-streaming single-pass encode of `[B, T, H, W, 3]` into scaled `[B, T_lat, H/8, W/8, 16]`.
@@ -1993,6 +2037,52 @@ impl VideoAutoencoder3D {
         z: &MlxArray,
         split_size: usize,
         allow_step2: bool,
+        on_chunk_rgb: F,
+        on_progress: P,
+    ) -> Result<(), VaeError>
+    where
+        F: FnMut(MlxArray) -> Result<(), VaeError>,
+        P: FnMut(usize, usize),
+    {
+        let decode_latent_step = if allow_step2 { Some(2) } else { None };
+        self.decode_sliced_with_step_and_progress(
+            z,
+            split_size,
+            decode_latent_step,
+            on_chunk_rgb,
+            on_progress,
+        )
+    }
+
+    /// Decodes scaled latents `z` (`[B, T_lat, Z_H, Z_W, 16]`) with an explicit optional
+    /// `decode_latent_step` (`T1-2`: `Some(2)` enables step=2 when within the 2 GiB activation
+    /// guard; `Some(1)` forces step=1; `None` uses the conservative baseline step).
+    pub fn decode_sliced_with_step<F>(
+        &mut self,
+        z: &MlxArray,
+        split_size: usize,
+        decode_latent_step: Option<usize>,
+        on_chunk_rgb: F,
+    ) -> Result<(), VaeError>
+    where
+        F: FnMut(MlxArray) -> Result<(), VaeError>,
+    {
+        self.decode_sliced_with_step_and_progress(
+            z,
+            split_size,
+            decode_latent_step,
+            on_chunk_rgb,
+            |_, _| {},
+        )
+    }
+
+    /// Like [`Self::decode_sliced_with_step`], reporting `(completed_slices, total_slices)` after
+    /// each slice, with per-slice `eval` and [`safe_clear_cache`].
+    pub fn decode_sliced_with_step_and_progress<F, P>(
+        &mut self,
+        z: &MlxArray,
+        split_size: usize,
+        decode_latent_step: Option<usize>,
         mut on_chunk_rgb: F,
         mut on_progress: P,
     ) -> Result<(), VaeError>
@@ -2011,8 +2101,16 @@ impl VideoAutoencoder3D {
         let z_t = shape[1] as usize;
         let z_h = shape[2] as usize;
         let z_w = shape[3] as usize;
-        let (latent_step, first_step) =
-            effective_decode_latent_step(split_size, z_h, z_w, allow_step2);
+        let (latent_step, first_step) = match decode_latent_step {
+            None => effective_decode_latent_step(split_size, z_h, z_w, false),
+            Some(0) => {
+                return Err(VaeError::InvalidInput(
+                    "decode_latent_step must be >= 1".into(),
+                ));
+            }
+            Some(1) => (1, 2),
+            Some(_) => effective_decode_latent_step(split_size, z_h, z_w, true),
+        };
 
         let scaling = self.scaling_factor;
         let shifting = self.shifting_factor;
@@ -2114,6 +2212,29 @@ pub fn ndhwc_to_rgb24(x: &MlxArray) -> Result<(Vec<u8>, bool), VaeError> {
     let all_finite = finite_flag.item_bool()?;
     let bytes = bytes_arr.to_vec_u8()?;
     Ok((bytes, all_finite))
+}
+
+/// Like [`ndhwc_to_rgb24`], optionally dispatching through the fused `T1-5` Metal kernel
+/// [`crate::kernels::ndhwc_to_rgb24_finite_bf16`] when `use_metal_kernels` is `true` and
+/// `x.dtype() == Dtype::BFloat16`.
+pub fn ndhwc_to_rgb24_opt(
+    x: &MlxArray,
+    use_metal_kernels: bool,
+) -> Result<(Vec<u8>, bool), VaeError> {
+    if use_metal_kernels && x.dtype() == Dtype::BFloat16 {
+        if x.ndim() != 5 || x.dim(4) != 3 {
+            return Err(VaeError::InvalidInput(format!(
+                "ndhwc_to_rgb24_opt expects 5D NDHWC [B, T, H, W, 3], got shape {:?}",
+                x.shape()
+            )));
+        }
+        let (bytes_arr, non_finite_flag) = crate::kernels::ndhwc_to_rgb24_finite_bf16(x)?;
+        array::eval(&[&bytes_arr, &non_finite_flag])?;
+        let all_finite = !non_finite_flag.item_bool()?;
+        let bytes = bytes_arr.to_vec_u8()?;
+        return Ok((bytes, all_finite));
+    }
+    ndhwc_to_rgb24(x)
 }
 
 fn apply_encode_scale(
