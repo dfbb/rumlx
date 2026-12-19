@@ -430,8 +430,9 @@ fn test_dit_rejects_missing_key_and_ignores_stale_manifest() {
             block0_shared_qkv: false,
             batched_cfg_vid_gemm: false,
             fused_mlp_gu: false,
+            bucketed_window_sdpa: false,
             use_metal_kernels: false,
-            use_static_caches: false,
+            cache_txt_in: false,
         }
     );
 

@@ -2,11 +2,13 @@
 
 pub mod config;
 pub mod dit;
+pub mod kernels;
 pub mod media;
 pub mod pipeline;
 pub mod pt_loader;
 pub mod schedule;
 pub mod server;
+pub mod step_cache;
 pub mod vae;
 
 pub use config::{

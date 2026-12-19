@@ -31,7 +31,8 @@ use crate::schedule::{
     latent_condition_noise, load_noise_safetensors, sample_chunk_noises_bf16, temporal_chunks,
     timestep_transform, uniform_trailing_timesteps,
 };
-use crate::vae::{VAE_LATENT_CHANNELS, VaeError, VideoAutoencoder3D, ndhwc_to_rgb24};
+use crate::step_cache::build_step_cache;
+use crate::vae::{VAE_LATENT_CHANNELS, VaeError, VideoAutoencoder3D, ndhwc_to_rgb24_opt};
 
 /// Default precomputed positive text embedding filename inside the SLP26 model directory.
 pub const POS_EMB_FILENAME: &str = "pos_emb.pt";
@@ -346,6 +347,9 @@ impl RestorePipeline {
         )?;
         check_cancelled(cancel)?;
 
+        let use_vae_kernels = resolve_vae_metal_kernels(params.opt_profile);
+        self.vae.set_use_metal_kernels(use_vae_kernels);
+
         // 2. Streaming FFmpeg decode + 3D Causal VAE encode.
         emit_progress(
             &mut on_progress,
@@ -467,9 +471,13 @@ impl RestorePipeline {
         let timesteps =
             uniform_trailing_timesteps(DEFAULT_NUM_TRAIN_TIMESTEPS as usize, params.steps);
         let dit_opt = dit_opt_flags_for_profile(params.opt_profile);
+        let mut step_cache = build_step_cache(params.step_cache_mode);
 
+        // VelocityGuard strictly enforces full CFG on every computed step (`cfg_cache = false`).
+        let effective_cfg_cache =
+            params.cfg_cache && params.step_cache_mode != StepCacheMode::VelocityGuard;
         let skip_both: HashSet<usize> = HashSet::new();
-        let cfg_skip_steps = if params.cfg_cache {
+        let cfg_skip_steps = if effective_cfg_cache {
             cfg_cache_skip_steps(params.steps, &skip_both)
         } else {
             HashSet::new()
@@ -489,6 +497,9 @@ impl RestorePipeline {
 
         for (chunk_idx, &(c_start, c_end)) in chunks.iter().enumerate() {
             check_cancelled(cancel)?;
+            if let Some(cache) = step_cache.as_deref_mut() {
+                cache.on_chunk_start(chunk_idx);
+            }
             let c_len = c_end - c_start;
             let cond_chunk = cond_full.slice_axis(0, c_start as i32, c_end as i32)?;
             let chunk_shape_i32 = [
@@ -537,13 +548,13 @@ impl RestorePipeline {
                 };
 
                 let model_input = ops::concatenate(&[&z, &cond_noisy, &cond_mask], 3)?;
-                let use_cfg_cache = params.cfg_cache
+                let use_cfg_cache = effective_cfg_cache
                     && cfg_skip_steps.contains(&step_idx)
                     && cached_cfg_delta.is_some();
                 let compute_negative =
                     (params.cfg_scale - 1.0).abs() > f32::EPSILON && !use_cfg_cache;
 
-                let (pred_pos, pred_neg_opt) = self.dit.forward_cfg_step(
+                let (pred_pos, pred_neg_opt, step_cache_hit) = self.dit.forward_cfg_step_cached(
                     &model_input,
                     t_trans,
                     (c_len, z_h, z_w),
@@ -551,12 +562,20 @@ impl RestorePipeline {
                     &self.neg_txt,
                     compute_negative,
                     &dit_opt,
+                    step_idx,
+                    timesteps.len(),
+                    step_cache.as_deref_mut(),
                 )?;
+                if step_cache_hit {
+                    cache_hit_steps += 1;
+                }
 
                 let velocity = if (params.cfg_scale - 1.0).abs() <= f32::EPSILON {
                     pred_pos.clone()
                 } else if use_cfg_cache {
-                    cache_hit_steps += 1;
+                    if !step_cache_hit {
+                        cache_hit_steps += 1;
+                    }
                     let delta = cached_cfg_delta
                         .as_ref()
                         .expect("cached_cfg_delta verified Some");
@@ -565,7 +584,7 @@ impl RestorePipeline {
                     let pred_neg = pred_neg_opt
                         .as_ref()
                         .expect("pred_neg computed when compute_negative == true");
-                    if params.cfg_cache {
+                    if effective_cfg_cache {
                         cached_cfg_delta = Some(pred_pos.sub(pred_neg)?);
                     }
                     cfg_combine(pred_neg, &pred_pos, params.cfg_scale)?
@@ -647,7 +666,8 @@ impl RestorePipeline {
         // 5. 3D Causal VAE streaming decode -> Streaming FFmpeg encode.
         self.vae
             .ensure_decoder_variant(&self.model_dir, &params.decoder)?;
-        let allow_step2 = params.opt_profile != OptProfile::Baseline;
+        self.vae.set_use_metal_kernels(use_vae_kernels);
+        let allow_step2 = resolve_decode_step2(params.opt_profile);
 
         let mut writer = StreamingVideoWriter::open(
             &self.ffmpeg_bins,
@@ -676,7 +696,7 @@ impl RestorePipeline {
                 let slice_idx = decoded_slice_idx;
                 decoded_slice_idx += 1;
 
-                let (rgb_bytes, all_finite) = ndhwc_to_rgb24(&rgb_chunk)?;
+                let (rgb_bytes, all_finite) = ndhwc_to_rgb24_opt(&rgb_chunk, use_vae_kernels)?;
                 if !all_finite {
                     decode_abort_err =
                         Some(PipelineError::NonFiniteDecodedPixels { slice: slice_idx });
@@ -802,15 +822,50 @@ fn emit_progress(
     });
 }
 
+fn env_bool_override(name: &str, default: bool) -> bool {
+    match std::env::var(name).ok().as_deref().map(str::trim) {
+        Some("1") => true,
+        Some("0") => false,
+        _ => default,
+    }
+}
+
 fn dit_opt_flags_for_profile(profile: OptProfile) -> DitOptFlags {
-    match profile {
+    let base = match profile {
         OptProfile::Baseline => DitOptFlags::default(),
         OptProfile::Tier1 | OptProfile::Tier2 => DitOptFlags {
             block0_shared_qkv: true,
-            use_static_caches: true,
-            ..DitOptFlags::default()
+            batched_cfg_vid_gemm: true,
+            fused_mlp_gu: true,
+            bucketed_window_sdpa: true,
+            use_metal_kernels: true,
+            cache_txt_in: true,
         },
+    };
+    DitOptFlags {
+        block0_shared_qkv: env_bool_override("RUMLX_RESTORE_T1_BLOCK0_QKV", base.block0_shared_qkv),
+        batched_cfg_vid_gemm: env_bool_override(
+            "RUMLX_RESTORE_T1_BATCH_CFG",
+            base.batched_cfg_vid_gemm,
+        ),
+        fused_mlp_gu: env_bool_override("RUMLX_RESTORE_T1_FUSED_MLP", base.fused_mlp_gu),
+        bucketed_window_sdpa: env_bool_override(
+            "RUMLX_RESTORE_T1_BUCKET_SDPA",
+            base.bucketed_window_sdpa,
+        ),
+        use_metal_kernels: env_bool_override("RUMLX_RESTORE_T1_KERNELS", base.use_metal_kernels),
+        cache_txt_in: base.cache_txt_in,
     }
+}
+
+fn resolve_vae_metal_kernels(profile: OptProfile) -> bool {
+    let default = profile != OptProfile::Baseline;
+    env_bool_override("RUMLX_RESTORE_T1_VAE_KERNELS", default)
+}
+
+fn resolve_decode_step2(profile: OptProfile) -> bool {
+    let default = profile != OptProfile::Baseline;
+    env_bool_override("RUMLX_RESTORE_T1_DECODE_STEP2", default)
 }
 
 /// Resolves a `--noise-dump` / `--noise-load` path: if it is a directory (or lacks a `.safetensors`
