@@ -5,7 +5,6 @@
 //!   (`nax_skinny_qmm`, `m5_gather_qmm_nax`, `oq_a8_nax`), strictly gated by
 //!   [`has_nax_jit_consecutive`].
 
-use std::cell::Cell;
 use std::os::raw::c_int;
 
 use crate::array::{Dtype, MlxArray, default_gpu_stream};
@@ -13,40 +12,61 @@ use crate::error::{MlxError, check_status, clear_last_error};
 use crate::metallib::{ensure_all_metallibs_loaded, has_nax_jit_consecutive};
 use crate::runtime::has_metal4_nax;
 
-thread_local! {
-    static DFLASH_SELECT_FUSED_COUNT: Cell<u64> = const { Cell::new(0) };
-    static DFLASH_BLOCK_ATTN_COUNT: Cell<u64> = const { Cell::new(0) };
-    static TOPK_INDICES_COUNT: Cell<u64> = const { Cell::new(0) };
+/// RAII const-generic multi-output FFI invocation helper: ensures metallibs are loaded,
+/// allocates `N` empty raw `mlx_array` handles, clears thread-local error state, invokes `f`,
+/// and frees all `N` handles automatically on error.
+#[inline]
+fn invoke_prim<const N: usize>(
+    name: &'static str,
+    f: impl FnOnce(&mut [mlx_sys::mlx_array; N], mlx_sys::mlx_stream) -> c_int,
+) -> Result<[MlxArray; N], MlxError> {
+    let _ = ensure_all_metallibs_loaded()?;
+    let mut outs: [mlx_sys::mlx_array; N] = std::array::from_fn(|_| MlxArray::new_empty_raw());
+    clear_last_error();
+    let rc = f(&mut outs, default_gpu_stream());
+    if let Err(e) = check_status(rc, name) {
+        for raw in outs {
+            unsafe { mlx_sys::mlx_array_free(raw) };
+        }
+        return Err(e);
+    }
+    Ok(outs.map(|raw| unsafe { MlxArray::from_raw(raw) }))
 }
 
-/// Resets the thread-local dispatch counter for [`topk_indices_prim`].
-pub fn reset_topk_indices_dispatch_count() {
-    TOPK_INDICES_COUNT.with(|c| c.set(0));
+/// RAII variable-arity FFI invocation helper: ensures metallibs are loaded,
+/// allocates `count` empty raw `mlx_array` handles, clears thread-local error state,
+/// invokes `f`, and frees all handles automatically on error.
+#[inline]
+fn invoke_prim_vec(
+    name: &'static str,
+    count: usize,
+    f: impl FnOnce(&mut [mlx_sys::mlx_array], mlx_sys::mlx_stream) -> c_int,
+) -> Result<Vec<MlxArray>, MlxError> {
+    let _ = ensure_all_metallibs_loaded()?;
+    let mut outs: Vec<mlx_sys::mlx_array> =
+        (0..count).map(|_| MlxArray::new_empty_raw()).collect();
+    clear_last_error();
+    let rc = f(&mut outs, default_gpu_stream());
+    if let Err(e) = check_status(rc, name) {
+        for raw in outs {
+            unsafe { mlx_sys::mlx_array_free(raw) };
+        }
+        return Err(e);
+    }
+    Ok(outs
+        .into_iter()
+        .map(|raw| unsafe { MlxArray::from_raw(raw) })
+        .collect())
 }
 
-/// Returns how many times the Metal 3.2 `rumlx_topk_indices` primitive fired.
-pub fn topk_indices_dispatch_count() -> u64 {
-    TOPK_INDICES_COUNT.with(Cell::get)
-}
-
-/// Resets the thread-local dispatch counter for [`dflash2_select_prim`].
-pub fn reset_dflash_select_fused_dispatch_count() {
-    DFLASH_SELECT_FUSED_COUNT.with(|c| c.set(0));
-}
-
-/// Returns how many times the fused Metal 3.2 `rumlx_dflash2_select` primitive fired.
-pub fn dflash_select_fused_dispatch_count() -> u64 {
-    DFLASH_SELECT_FUSED_COUNT.with(Cell::get)
-}
-
-/// Resets the thread-local dispatch counter for [`dflash_block_attention_prim`].
-pub fn reset_dflash_block_attention_dispatch_count() {
-    DFLASH_BLOCK_ATTN_COUNT.with(|c| c.set(0));
-}
-
-/// Returns how many times the zero-copy ring `rumlx_dflash_block_attention` primitive fired.
-pub fn dflash_block_attention_dispatch_count() -> u64 {
-    DFLASH_BLOCK_ATTN_COUNT.with(Cell::get)
+/// RAII single-output FFI invocation helper backed by [`invoke_prim`].
+#[inline]
+fn invoke_prim1(
+    name: &'static str,
+    f: impl FnOnce(&mut mlx_sys::mlx_array, mlx_sys::mlx_stream) -> c_int,
+) -> Result<MlxArray, MlxError> {
+    let [out] = invoke_prim::<1>(name, |outs, s| f(&mut outs[0], s))?;
+    Ok(out)
 }
 
 /// Smoke-test custom `RumlxMetalPrimitive`: computes elementwise `a + b` (F32).
@@ -68,16 +88,9 @@ pub fn smoke_add_explicit(
         ));
     }
 
-    let mut res = MlxArray::new_empty_raw();
-    clear_last_error();
-    let rc = unsafe {
-        mlx_sys::rumlx_prim_smoke_add(&mut res, a.raw(), b.raw(), use_nax, default_gpu_stream())
-    };
-    if let Err(e) = check_status(rc, "rumlx_prim_smoke_add") {
-        unsafe { mlx_sys::mlx_array_free(res) };
-        return Err(e);
-    }
-    Ok(unsafe { MlxArray::from_raw(res) })
+    invoke_prim1("rumlx_prim_smoke_add", |res, s| unsafe {
+        mlx_sys::rumlx_prim_smoke_add(res, a.raw(), b.raw(), use_nax, s)
+    })
 }
 
 /// Metal 3.2 `msg` verify QMM (`N >= 16384`, `M in 2..=8`, 4/5/6/8-bit affine).
@@ -89,26 +102,18 @@ pub fn verify_msg(
     group_size: i32,
     bits: i32,
 ) -> Result<MlxArray, MlxError> {
-    let _ = ensure_all_metallibs_loaded()?;
-    let mut res = MlxArray::new_empty_raw();
-    clear_last_error();
-    let rc = unsafe {
+    invoke_prim1("rumlx_prim_verify_msg", |res, s| unsafe {
         mlx_sys::rumlx_prim_verify_msg(
-            &mut res,
+            res,
             x.raw(),
             w.raw(),
             scales.raw(),
             biases.raw(),
             group_size as c_int,
             bits as c_int,
-            default_gpu_stream(),
+            s,
         )
-    };
-    if let Err(e) = check_status(rc, "rumlx_prim_verify_msg") {
-        unsafe { mlx_sys::mlx_array_free(res) };
-        return Err(e);
-    }
-    Ok(unsafe { MlxArray::from_raw(res) })
+    })
 }
 
 /// Metal 3.2 `sg8` verify QMM (`M in 1..=16`, 2/3/4/5/6/8-bit affine).
@@ -120,26 +125,18 @@ pub fn verify_sg8(
     group_size: i32,
     bits: i32,
 ) -> Result<MlxArray, MlxError> {
-    let _ = ensure_all_metallibs_loaded()?;
-    let mut res = MlxArray::new_empty_raw();
-    clear_last_error();
-    let rc = unsafe {
+    invoke_prim1("rumlx_prim_verify_sg8", |res, s| unsafe {
         mlx_sys::rumlx_prim_verify_sg8(
-            &mut res,
+            res,
             x.raw(),
             w.raw(),
             scales.raw(),
             biases.raw(),
             group_size as c_int,
             bits as c_int,
-            default_gpu_stream(),
+            s,
         )
-    };
-    if let Err(e) = check_status(rc, "rumlx_prim_verify_sg8") {
-        unsafe { mlx_sys::mlx_array_free(res) };
-        return Err(e);
-    }
-    Ok(unsafe { MlxArray::from_raw(res) })
+    })
 }
 
 /// Metal 3.2 `vk_swiglu_sg8` fused gate+up+SwiGLU `128+q` single-launch MLP.
@@ -155,12 +152,9 @@ pub fn verify_swiglu_sg8(
     group_size: i32,
     bits: i32,
 ) -> Result<MlxArray, MlxError> {
-    let _ = ensure_all_metallibs_loaded()?;
-    let mut res = MlxArray::new_empty_raw();
-    clear_last_error();
-    let rc = unsafe {
+    invoke_prim1("rumlx_prim_verify_swiglu_sg8", |res, s| unsafe {
         mlx_sys::rumlx_prim_verify_swiglu_sg8(
-            &mut res,
+            res,
             x.raw(),
             wg.raw(),
             sg.raw(),
@@ -170,14 +164,9 @@ pub fn verify_swiglu_sg8(
             bu.raw(),
             group_size as c_int,
             bits as c_int,
-            default_gpu_stream(),
+            s,
         )
-    };
-    if let Err(e) = check_status(rc, "rumlx_prim_verify_swiglu_sg8") {
-        unsafe { mlx_sys::mlx_array_free(res) };
-        return Err(e);
-    }
-    Ok(unsafe { MlxArray::from_raw(res) })
+    })
 }
 
 /// Metal 3.2 `vk_group_sg8` 2/3/4-way grouped multi-projection single launch
@@ -193,17 +182,12 @@ pub fn verify_group_sg8(
             "verify_group_sg8 expects 2..=4 projections, got {count}"
         )));
     }
-    let _ = ensure_all_metallibs_loaded()?;
-
-    let mut raw_outs: Vec<mlx_sys::mlx_array> =
-        (0..count).map(|_| MlxArray::new_empty_raw()).collect();
     let ws: Vec<mlx_sys::mlx_array> = projections.iter().map(|p| p.0.raw()).collect();
     let ss: Vec<mlx_sys::mlx_array> = projections.iter().map(|p| p.1.raw()).collect();
     let bs: Vec<mlx_sys::mlx_array> = projections.iter().map(|p| p.2.raw()).collect();
     let bits: Vec<c_int> = projections.iter().map(|p| p.3 as c_int).collect();
 
-    clear_last_error();
-    let rc = unsafe {
+    invoke_prim_vec("rumlx_prim_verify_group_sg8", count, |raw_outs, s| unsafe {
         mlx_sys::rumlx_prim_verify_group_sg8(
             raw_outs.as_mut_ptr(),
             count as c_int,
@@ -213,19 +197,9 @@ pub fn verify_group_sg8(
             bs.as_ptr(),
             bits.as_ptr(),
             group_size as c_int,
-            default_gpu_stream(),
+            s,
         )
-    };
-    if let Err(e) = check_status(rc, "rumlx_prim_verify_group_sg8") {
-        for raw in raw_outs {
-            unsafe { mlx_sys::mlx_array_free(raw) };
-        }
-        return Err(e);
-    }
-    Ok(raw_outs
-        .into_iter()
-        .map(|raw| unsafe { MlxArray::from_raw(raw) })
-        .collect())
+    })
 }
 
 /// Metal 3.2 `row_exact_qmv` single or 2/3/4-way grouped bit-exact M=1
@@ -243,16 +217,11 @@ pub fn row_exact_qmv(
             "row_exact_qmv expects 1..=4 projections, got {count}"
         )));
     }
-    let _ = ensure_all_metallibs_loaded()?;
-
-    let mut raw_outs: Vec<mlx_sys::mlx_array> =
-        (0..count).map(|_| MlxArray::new_empty_raw()).collect();
     let ws: Vec<mlx_sys::mlx_array> = projections.iter().map(|p| p.0.raw()).collect();
     let ss: Vec<mlx_sys::mlx_array> = projections.iter().map(|p| p.1.raw()).collect();
     let bs: Vec<mlx_sys::mlx_array> = projections.iter().map(|p| p.2.raw()).collect();
 
-    clear_last_error();
-    let rc = unsafe {
+    invoke_prim_vec("rumlx_prim_row_exact_qmv", count, |raw_outs, s| unsafe {
         mlx_sys::rumlx_prim_row_exact_qmv(
             raw_outs.as_mut_ptr(),
             count as c_int,
@@ -263,19 +232,9 @@ pub fn row_exact_qmv(
             group_size as c_int,
             bits as c_int,
             fast_layout,
-            default_gpu_stream(),
+            s,
         )
-    };
-    if let Err(e) = check_status(rc, "rumlx_prim_row_exact_qmv") {
-        for raw in raw_outs {
-            unsafe { mlx_sys::mlx_array_free(raw) };
-        }
-        return Err(e);
-    }
-    Ok(raw_outs
-        .into_iter()
-        .map(|raw| unsafe { MlxArray::from_raw(raw) })
-        .collect())
+    })
 }
 
 /// Metal 3.2 Stage-A INT8 activation quantizer for `oq_a8_nax`.
@@ -284,37 +243,18 @@ pub fn oq_a8_quantize(
     act_mode: i32,
     v8_permute: bool,
 ) -> Result<(MlxArray, MlxArray, MlxArray), MlxError> {
-    let _ = ensure_all_metallibs_loaded()?;
-    let mut qa = MlxArray::new_empty_raw();
-    let mut sa = MlxArray::new_empty_raw();
-    let mut ra = MlxArray::new_empty_raw();
-    clear_last_error();
-    let rc = unsafe {
+    let [qa, sa, ra] = invoke_prim::<3>("rumlx_prim_oq_a8_quantize", |outs, s| unsafe {
         mlx_sys::rumlx_prim_oq_a8_quantize(
-            &mut qa,
-            &mut sa,
-            &mut ra,
+            &mut outs[0],
+            &mut outs[1],
+            &mut outs[2],
             x.raw(),
             act_mode as c_int,
             v8_permute,
-            default_gpu_stream(),
+            s,
         )
-    };
-    if let Err(e) = check_status(rc, "rumlx_prim_oq_a8_quantize") {
-        unsafe {
-            mlx_sys::mlx_array_free(qa);
-            mlx_sys::mlx_array_free(sa);
-            mlx_sys::mlx_array_free(ra);
-        }
-        return Err(e);
-    }
-    Ok(unsafe {
-        (
-            MlxArray::from_raw(qa),
-            MlxArray::from_raw(sa),
-            MlxArray::from_raw(ra),
-        )
-    })
+    })?;
+    Ok((qa, sa, ra))
 }
 
 /// Metal 4.0 NAX runtime-JIT `nax_skinny_qmm` (`M in 1..=48`, 4/5/6/8-bit GS64/GS128).
@@ -331,25 +271,18 @@ pub fn nax_skinny_qmm(
             "nax_skinny_qmm requested while Metal 4 NAX JIT is unavailable or disabled".into(),
         ));
     }
-    let mut res = MlxArray::new_empty_raw();
-    clear_last_error();
-    let rc = unsafe {
+    invoke_prim1("rumlx_prim_nax_skinny_qmm", |res, s| unsafe {
         mlx_sys::rumlx_prim_nax_skinny_qmm(
-            &mut res,
+            res,
             x.raw(),
             w.raw(),
             scales.raw(),
             biases.raw(),
             group_size as c_int,
             bits as c_int,
-            default_gpu_stream(),
+            s,
         )
-    };
-    if let Err(e) = check_status(rc, "rumlx_prim_nax_skinny_qmm") {
-        unsafe { mlx_sys::mlx_array_free(res) };
-        return Err(e);
-    }
-    Ok(unsafe { MlxArray::from_raw(res) })
+    })
 }
 
 /// Metal 4.0 NAX runtime-JIT `oq_a8_nax` INT8-activation GEMM (AF4/5/6/8G64).
@@ -369,11 +302,9 @@ pub fn oq_a8_nax_qmm(
             "oq_a8_nax_qmm requested while Metal 4 NAX JIT is unavailable or disabled".into(),
         ));
     }
-    let mut res = MlxArray::new_empty_raw();
-    clear_last_error();
-    let rc = unsafe {
+    invoke_prim1("rumlx_prim_oq_a8_nax_qmm", |res, s| unsafe {
         mlx_sys::rumlx_prim_oq_a8_nax_qmm(
-            &mut res,
+            res,
             qa.raw(),
             sa.raw(),
             ra.raw(),
@@ -382,14 +313,9 @@ pub fn oq_a8_nax_qmm(
             biases.raw(),
             bits as c_int,
             act_mode as c_int,
-            default_gpu_stream(),
+            s,
         )
-    };
-    if let Err(e) = check_status(rc, "rumlx_prim_oq_a8_nax_qmm") {
-        unsafe { mlx_sys::mlx_array_free(res) };
-        return Err(e);
-    }
-    Ok(unsafe { MlxArray::from_raw(res) })
+    })
 }
 
 /// Metal 4.0 NAX runtime-JIT `m5_gather_qmm_nax` segmented single-expert MoE
@@ -417,11 +343,9 @@ pub fn m5_gather_qmm_nax(
             "m5_gather_qmm_nax requested while Metal 4 NAX JIT is unavailable or disabled".into(),
         ));
     }
-    let mut res = MlxArray::new_empty_raw();
-    clear_last_error();
-    let rc = unsafe {
+    invoke_prim1("rumlx_prim_m5_gather_qmm_nax", |res, s| unsafe {
         mlx_sys::rumlx_prim_m5_gather_qmm_nax(
-            &mut res,
+            res,
             x.raw(),
             w_view.raw(),
             scales_view.raw(),
@@ -435,14 +359,9 @@ pub fn m5_gather_qmm_nax(
             bits as c_int,
             epi as c_int,
             use_row_map,
-            default_gpu_stream(),
+            s,
         )
-    };
-    if let Err(e) = check_status(rc, "rumlx_prim_m5_gather_qmm_nax") {
-        unsafe { mlx_sys::mlx_array_free(res) };
-        return Err(e);
-    }
-    Ok(unsafe { MlxArray::from_raw(res) })
+    })
 }
 
 /// Flags for [`gdn_step_fused_prim`].
@@ -490,92 +409,52 @@ pub fn gdn_step_fused_prim(
     rms_norm_eps: f32,
     flags: u32,
 ) -> Result<GdnStepFusedOutputs, MlxError> {
-    let _ = ensure_all_metallibs_loaded()?;
     let deferred = (flags & GDN_FUSED_FLAG_DEFERRED) != 0;
-
-    let mut out_gated = MlxArray::new_empty_raw();
-    let mut out_state = MlxArray::new_empty_raw();
-    let mut out_conv_state = MlxArray::new_empty_raw();
-    let mut out_step_k = MlxArray::new_empty_raw();
-    let mut out_step_v = MlxArray::new_empty_raw();
-    let mut out_step_decay = MlxArray::new_empty_raw();
-    let mut out_step_beta = MlxArray::new_empty_raw();
-
-    clear_last_error();
-    let rc = unsafe {
-        mlx_sys::rumlx_prim_gdn_step_fused(
-            &mut out_gated,
-            &mut out_state,
-            &mut out_conv_state,
-            &mut out_step_k,
-            &mut out_step_v,
-            &mut out_step_decay,
-            &mut out_step_beta,
-            qkv.raw(),
-            z.raw(),
-            a.raw(),
-            b.raw(),
-            conv_w.raw(),
-            conv_state_in.raw(),
-            a_scale.raw(),
-            dt_bias.raw(),
-            norm_w.raw(),
-            state_in.raw(),
-            tree_parent.raw(),
-            tree_ancestors.raw(),
-            prev_k.raw(),
-            prev_v.raw(),
-            prev_decay.raw(),
-            prev_beta.raw(),
-            num_k_heads as c_int,
-            num_v_heads as c_int,
-            key_head_dim as c_int,
-            value_head_dim as c_int,
-            keep_steps as c_int,
-            rms_norm_eps,
-            flags,
-            default_gpu_stream(),
-        )
-    };
-    if let Err(e) = check_status(rc, "rumlx_prim_gdn_step_fused") {
-        unsafe {
-            mlx_sys::mlx_array_free(out_gated);
-            mlx_sys::mlx_array_free(out_state);
-            mlx_sys::mlx_array_free(out_conv_state);
-            mlx_sys::mlx_array_free(out_step_k);
-            mlx_sys::mlx_array_free(out_step_v);
-            mlx_sys::mlx_array_free(out_step_decay);
-            mlx_sys::mlx_array_free(out_step_beta);
-        }
-        return Err(e);
-    }
-
-    if !deferred {
-        unsafe {
-            mlx_sys::mlx_array_free(out_step_k);
-            mlx_sys::mlx_array_free(out_step_v);
-            mlx_sys::mlx_array_free(out_step_decay);
-            mlx_sys::mlx_array_free(out_step_beta);
-        }
-        return Ok(GdnStepFusedOutputs {
-            gated_out: unsafe { MlxArray::from_raw(out_gated) },
-            state_out: unsafe { MlxArray::from_raw(out_state) },
-            conv_state_out: unsafe { MlxArray::from_raw(out_conv_state) },
-            step_k: None,
-            step_v: None,
-            step_decay: None,
-            step_beta: None,
-        });
-    }
+    let [gated_out, state_out, conv_state_out, step_k, step_v, step_decay, step_beta] =
+        invoke_prim::<7>("rumlx_prim_gdn_step_fused", |outs, s| unsafe {
+            mlx_sys::rumlx_prim_gdn_step_fused(
+                &mut outs[0],
+                &mut outs[1],
+                &mut outs[2],
+                &mut outs[3],
+                &mut outs[4],
+                &mut outs[5],
+                &mut outs[6],
+                qkv.raw(),
+                z.raw(),
+                a.raw(),
+                b.raw(),
+                conv_w.raw(),
+                conv_state_in.raw(),
+                a_scale.raw(),
+                dt_bias.raw(),
+                norm_w.raw(),
+                state_in.raw(),
+                tree_parent.raw(),
+                tree_ancestors.raw(),
+                prev_k.raw(),
+                prev_v.raw(),
+                prev_decay.raw(),
+                prev_beta.raw(),
+                num_k_heads as c_int,
+                num_v_heads as c_int,
+                key_head_dim as c_int,
+                value_head_dim as c_int,
+                keep_steps as c_int,
+                rms_norm_eps,
+                flags,
+                s,
+            )
+        })?;
 
     Ok(GdnStepFusedOutputs {
-        gated_out: unsafe { MlxArray::from_raw(out_gated) },
-        state_out: unsafe { MlxArray::from_raw(out_state) },
-        conv_state_out: unsafe { MlxArray::from_raw(out_conv_state) },
-        step_k: Some(unsafe { MlxArray::from_raw(out_step_k) }),
-        step_v: Some(unsafe { MlxArray::from_raw(out_step_v) }),
-        step_decay: Some(unsafe { MlxArray::from_raw(out_step_decay) }),
-        step_beta: Some(unsafe { MlxArray::from_raw(out_step_beta) }),
+        gated_out,
+        state_out,
+        conv_state_out,
+        step_k: deferred.then_some(step_k),
+        step_v: deferred.then_some(step_v),
+        step_decay: deferred.then_some(step_decay),
+        step_beta: deferred.then_some(step_beta),
     })
 }
 
@@ -601,18 +480,12 @@ pub fn qsa_prep_qk_mrope_prim(
     rms_norm_eps: f32,
     flags: u32,
 ) -> Result<(MlxArray, MlxArray, Option<MlxArray>), MlxError> {
-    let _ = ensure_all_metallibs_loaded()?;
     let has_gate = (flags & QSA_PREP_FLAG_HAS_GATE) != 0;
-    let mut out_q = MlxArray::new_empty_raw();
-    let mut out_k = MlxArray::new_empty_raw();
-    let mut out_gate = MlxArray::new_empty_raw();
-
-    clear_last_error();
-    let rc = unsafe {
+    let [q, k, gate] = invoke_prim::<3>("rumlx_prim_qsa_prep_qk_mrope", |outs, s| unsafe {
         mlx_sys::rumlx_prim_qsa_prep_qk_mrope(
-            &mut out_q,
-            &mut out_k,
-            &mut out_gate,
+            &mut outs[0],
+            &mut outs[1],
+            &mut outs[2],
             q_proj.raw(),
             k_proj.raw(),
             q_norm_w.raw(),
@@ -627,27 +500,10 @@ pub fn qsa_prep_qk_mrope_prim(
             rotary_dim as c_int,
             rms_norm_eps,
             flags,
-            default_gpu_stream(),
+            s,
         )
-    };
-    if let Err(e) = check_status(rc, "rumlx_prim_qsa_prep_qk_mrope") {
-        unsafe {
-            mlx_sys::mlx_array_free(out_q);
-            mlx_sys::mlx_array_free(out_k);
-            mlx_sys::mlx_array_free(out_gate);
-        }
-        return Err(e);
-    }
-
-    let q = unsafe { MlxArray::from_raw(out_q) };
-    let k = unsafe { MlxArray::from_raw(out_k) };
-    let gate = if has_gate {
-        Some(unsafe { MlxArray::from_raw(out_gate) })
-    } else {
-        unsafe { mlx_sys::mlx_array_free(out_gate) };
-        None
-    };
-    Ok((q, k, gate))
+    })?;
+    Ok((q, k, has_gate.then_some(gate)))
 }
 
 /// Metal 3.2 zero-copy QSA verify SDPA primitive with inline causal or `VerifyTree` ancestors mask.
@@ -660,12 +516,9 @@ pub fn qsa_verify_sdpa_prim(
     scale: f32,
     use_ancestors_mask: bool,
 ) -> Result<MlxArray, MlxError> {
-    let _ = ensure_all_metallibs_loaded()?;
-    let mut out = MlxArray::new_empty_raw();
-    clear_last_error();
-    let rc = unsafe {
+    invoke_prim1("rumlx_prim_qsa_verify_sdpa", |res, s| unsafe {
         mlx_sys::rumlx_prim_qsa_verify_sdpa(
-            &mut out,
+            res,
             queries.raw(),
             keys.raw(),
             values.raw(),
@@ -673,14 +526,9 @@ pub fn qsa_verify_sdpa_prim(
             kv_len as c_int,
             scale,
             use_ancestors_mask,
-            default_gpu_stream(),
+            s,
         )
-    };
-    if let Err(e) = check_status(rc, "rumlx_prim_qsa_verify_sdpa") {
-        unsafe { mlx_sys::mlx_array_free(out) };
-        return Err(e);
-    }
-    Ok(unsafe { MlxArray::from_raw(out) })
+    })
 }
 
 /// Metal 3.2 16-head GPU Resident PLE hash + multi-shard windowed gather & concat primitive.
@@ -752,8 +600,6 @@ pub fn ple_hash_gather_16head_prim(
         )));
     }
 
-    let _ = ensure_all_metallibs_loaded()?;
-
     let w_raws: Vec<mlx_sys::mlx_array> = shard_weights.iter().map(|a| a.raw()).collect();
     let sc_raws: Vec<mlx_sys::mlx_array> = shard_scales
         .map(|s| s.iter().map(|a| a.raw()).collect())
@@ -762,62 +608,44 @@ pub fn ple_hash_gather_16head_prim(
         .map(|b| b.iter().map(|a| a.raw()).collect())
         .unwrap_or_default();
 
-    let mut out_embeds = MlxArray::new_empty_raw();
-    let mut out_rows = MlxArray::new_empty_raw();
-    let mut out_next = MlxArray::new_empty_raw();
-
-    clear_last_error();
-    let rc = unsafe {
-        mlx_sys::rumlx_prim_ple_hash_gather_16head(
-            &mut out_embeds,
-            &mut out_rows,
-            &mut out_next,
-            prev_history.raw(),
-            input_ids.raw(),
-            layer_multipliers.raw(),
-            head_vocab_sizes.raw(),
-            head_offsets.raw(),
-            weight_scale.raw(),
-            w_raws.as_ptr(),
-            if is_quantized {
-                sc_raws.as_ptr()
-            } else {
-                std::ptr::null()
-            },
-            if is_quantized && !bi_raws.is_empty() {
-                bi_raws.as_ptr()
-            } else {
-                std::ptr::null()
-            },
-            shard_offsets.as_ptr(),
-            num_shards as c_int,
-            ngram_size as c_int,
-            heads_per_ngram as c_int,
-            head_dim as c_int,
-            ple_eos_token_id,
-            is_quantized,
-            bits as c_int,
-            group_size as c_int,
-            has_biases,
-            has_weight_scale,
-            default_gpu_stream(),
-        )
-    };
-    if let Err(e) = check_status(rc, "rumlx_prim_ple_hash_gather_16head") {
-        unsafe {
-            mlx_sys::mlx_array_free(out_embeds);
-            mlx_sys::mlx_array_free(out_rows);
-            mlx_sys::mlx_array_free(out_next);
-        }
-        return Err(e);
-    }
-    Ok(unsafe {
-        (
-            MlxArray::from_raw(out_embeds),
-            MlxArray::from_raw(out_rows),
-            MlxArray::from_raw(out_next),
-        )
-    })
+    let [embeds, rows, next] =
+        invoke_prim::<3>("rumlx_prim_ple_hash_gather_16head", |outs, s| unsafe {
+            mlx_sys::rumlx_prim_ple_hash_gather_16head(
+                &mut outs[0],
+                &mut outs[1],
+                &mut outs[2],
+                prev_history.raw(),
+                input_ids.raw(),
+                layer_multipliers.raw(),
+                head_vocab_sizes.raw(),
+                head_offsets.raw(),
+                weight_scale.raw(),
+                w_raws.as_ptr(),
+                if is_quantized {
+                    sc_raws.as_ptr()
+                } else {
+                    std::ptr::null()
+                },
+                if is_quantized && !bi_raws.is_empty() {
+                    bi_raws.as_ptr()
+                } else {
+                    std::ptr::null()
+                },
+                shard_offsets.as_ptr(),
+                num_shards as c_int,
+                ngram_size as c_int,
+                heads_per_ngram as c_int,
+                head_dim as c_int,
+                ple_eos_token_id,
+                is_quantized,
+                bits as c_int,
+                group_size as c_int,
+                has_biases,
+                has_weight_scale,
+                s,
+            )
+        })?;
+    Ok((embeds, rows, next))
 }
 
 /// Metal 3.2 single-launch fused DFlash2 left-to-right `CandidateSelector`
@@ -835,17 +663,11 @@ pub fn dflash2_select_prim(
     row_params: &MlxArray,
     uniforms: &MlxArray,
 ) -> Result<(MlxArray, MlxArray, MlxArray), MlxError> {
-    let _ = ensure_all_metallibs_loaded()?;
-    let mut out_tokens = MlxArray::new_empty_raw();
-    let mut out_logq = MlxArray::new_empty_raw();
-    let mut out_conf = MlxArray::new_empty_raw();
-
-    clear_last_error();
-    let rc = unsafe {
+    let [tokens, logq, conf] = invoke_prim::<3>("rumlx_prim_dflash2_select", |outs, s| unsafe {
         mlx_sys::rumlx_prim_dflash2_select(
-            &mut out_tokens,
-            &mut out_logq,
-            &mut out_conf,
+            &mut outs[0],
+            &mut outs[1],
+            &mut outs[2],
             cand.raw(),
             unary.raw(),
             proj.raw(),
@@ -854,25 +676,10 @@ pub fn dflash2_select_prim(
             scb.raw(),
             row_params.raw(),
             uniforms.raw(),
-            default_gpu_stream(),
+            s,
         )
-    };
-    if let Err(e) = check_status(rc, "rumlx_prim_dflash2_select") {
-        unsafe {
-            mlx_sys::mlx_array_free(out_tokens);
-            mlx_sys::mlx_array_free(out_logq);
-            mlx_sys::mlx_array_free(out_conf);
-        }
-        return Err(e);
-    }
-    DFLASH_SELECT_FUSED_COUNT.with(|c| c.set(c.get() + 1));
-    Ok(unsafe {
-        (
-            MlxArray::from_raw(out_tokens),
-            MlxArray::from_raw(out_logq),
-            MlxArray::from_raw(out_conf),
-        )
-    })
+    })?;
+    Ok((tokens, logq, conf))
 }
 
 /// Metal 3.2 zero-copy in-place ring-cache DFlash2 `block_attention`
@@ -887,12 +694,9 @@ pub fn dflash_block_attention_prim(
     mask: &MlxArray,
     scale: f32,
 ) -> Result<MlxArray, MlxError> {
-    let _ = ensure_all_metallibs_loaded()?;
-    let mut out = MlxArray::new_empty_raw();
-    clear_last_error();
-    let rc = unsafe {
+    invoke_prim1("rumlx_prim_dflash_block_attention", |res, s| unsafe {
         mlx_sys::rumlx_prim_dflash_block_attention(
-            &mut out,
+            res,
             q.raw(),
             ring_k.raw(),
             ring_v.raw(),
@@ -900,15 +704,9 @@ pub fn dflash_block_attention_prim(
             block_v.raw(),
             mask.raw(),
             scale,
-            default_gpu_stream(),
+            s,
         )
-    };
-    if let Err(e) = check_status(rc, "rumlx_prim_dflash_block_attention") {
-        unsafe { mlx_sys::mlx_array_free(out) };
-        return Err(e);
-    }
-    DFLASH_BLOCK_ATTN_COUNT.with(|c| c.set(c.get() + 1));
-    Ok(unsafe { MlxArray::from_raw(out) })
+    })
 }
 
 /// Metal 3.2 exact Top-K (`1 <= k <= min(64, V)`) over the last axis of
@@ -918,33 +716,10 @@ pub fn dflash_block_attention_prim(
 ///
 /// Returns sorted descending `(indices [..., k] Int32, values [..., k] Float32)`.
 pub fn topk_indices_prim(x: &MlxArray, k: i32) -> Result<(MlxArray, MlxArray), MlxError> {
-    let _ = ensure_all_metallibs_loaded()?;
-    let mut out_indices = MlxArray::new_empty_raw();
-    let mut out_values = MlxArray::new_empty_raw();
-    clear_last_error();
-    let rc = unsafe {
-        mlx_sys::rumlx_prim_topk_indices(
-            &mut out_indices,
-            &mut out_values,
-            x.raw(),
-            k as c_int,
-            default_gpu_stream(),
-        )
-    };
-    if let Err(e) = check_status(rc, "rumlx_prim_topk_indices") {
-        unsafe {
-            mlx_sys::mlx_array_free(out_indices);
-            mlx_sys::mlx_array_free(out_values);
-        }
-        return Err(e);
-    }
-    TOPK_INDICES_COUNT.with(|c| c.set(c.get() + 1));
-    Ok(unsafe {
-        (
-            MlxArray::from_raw(out_indices),
-            MlxArray::from_raw(out_values),
-        )
-    })
+    let [indices, values] = invoke_prim::<2>("rumlx_prim_topk_indices", |outs, s| unsafe {
+        mlx_sys::rumlx_prim_topk_indices(&mut outs[0], &mut outs[1], x.raw(), k as c_int, s)
+    })?;
+    Ok((indices, values))
 }
 
 /// Metal 3.2 GGUF native-row -> `MDGG0001` three-plane GPU repacker
@@ -961,42 +736,19 @@ pub fn gguf_repack_prim(
     fmt: u32,
     has_plane1: bool,
 ) -> Result<(MlxArray, Option<MlxArray>, MlxArray), MlxError> {
-    let _ = ensure_all_metallibs_loaded()?;
-    let mut out_p0 = MlxArray::new_empty_raw();
-    let mut out_p1 = MlxArray::new_empty_raw();
-    let mut out_meta = MlxArray::new_empty_raw();
-
-    clear_last_error();
-    let rc = unsafe {
+    let [p0, p1, meta] = invoke_prim::<3>("rumlx_prim_gguf_repack", |outs, s| unsafe {
         mlx_sys::rumlx_prim_gguf_repack(
-            &mut out_p0,
-            &mut out_p1,
-            &mut out_meta,
+            &mut outs[0],
+            &mut outs[1],
+            &mut outs[2],
             src.raw(),
             rows,
             input_size,
             fmt,
-            default_gpu_stream(),
+            s,
         )
-    };
-    if let Err(e) = check_status(rc, "rumlx_prim_gguf_repack") {
-        unsafe {
-            mlx_sys::mlx_array_free(out_p0);
-            mlx_sys::mlx_array_free(out_p1);
-            mlx_sys::mlx_array_free(out_meta);
-        }
-        return Err(e);
-    }
-
-    let p0 = unsafe { MlxArray::from_raw(out_p0) };
-    let p1 = if has_plane1 {
-        Some(unsafe { MlxArray::from_raw(out_p1) })
-    } else {
-        unsafe { mlx_sys::mlx_array_free(out_p1) };
-        None
-    };
-    let meta = unsafe { MlxArray::from_raw(out_meta) };
-    Ok((p0, p1, meta))
+    })?;
+    Ok((p0, has_plane1.then_some(p1), meta))
 }
 
 /// On-the-fly GGUF `MDGG0001` linear projection primitive (`y = x @ W^T [+ bias]`):
@@ -1025,11 +777,9 @@ pub fn gguf_linear_prim(
     }
     let p1 = plane1.unwrap_or(plane0);
     let b = bias.unwrap_or(x);
-    let mut res = MlxArray::new_empty_raw();
-    clear_last_error();
-    let rc = unsafe {
+    invoke_prim1("rumlx_prim_gguf_linear", |res, s| unsafe {
         mlx_sys::rumlx_prim_gguf_linear(
-            &mut res,
+            res,
             x.raw(),
             plane0.raw(),
             p1.raw(),
@@ -1040,14 +790,9 @@ pub fn gguf_linear_prim(
             fmt,
             bias.is_some(),
             mode as c_int,
-            default_gpu_stream(),
+            s,
         )
-    };
-    if let Err(e) = check_status(rc, "rumlx_prim_gguf_linear") {
-        unsafe { mlx_sys::mlx_array_free(res) };
-        return Err(e);
-    }
-    Ok(unsafe { MlxArray::from_raw(res) })
+    })
 }
 
 /// On-the-fly GGUF `MDGG0001` segmented 16-row single-expert MoE primitive binding
@@ -1081,11 +826,9 @@ pub fn moe_gguf_prim(
     }
     let p1 = p1_view.unwrap_or(p0_view);
     let rmap = row_map.unwrap_or(sorted_indices);
-    let mut res = MlxArray::new_empty_raw();
-    clear_last_error();
-    let rc = unsafe {
+    invoke_prim1("rumlx_prim_moe_gguf", |res, s| unsafe {
         mlx_sys::rumlx_prim_moe_gguf(
-            &mut res,
+            res,
             x.raw(),
             p0_view.raw(),
             p1.raw(),
@@ -1101,14 +844,9 @@ pub fn moe_gguf_prim(
             expert_stride_meta,
             row_map.is_some(),
             use_nax,
-            default_gpu_stream(),
+            s,
         )
-    };
-    if let Err(e) = check_status(rc, "rumlx_prim_moe_gguf") {
-        unsafe { mlx_sys::mlx_array_free(res) };
-        return Err(e);
-    }
-    Ok(unsafe { MlxArray::from_raw(res) })
+    })
 }
 
 /// Metal 3.2 on-the-fly native GGML row gather primitive (`rumlx_mlx_base.metallib`):
@@ -1124,12 +862,9 @@ pub fn gguf_embed_gather_prim(
     row_bytes: u32,
     out_dtype: i32,
 ) -> Result<MlxArray, MlxError> {
-    let _ = ensure_all_metallibs_loaded()?;
-    let mut res = MlxArray::new_empty_raw();
-    clear_last_error();
-    let rc = unsafe {
+    invoke_prim1("rumlx_prim_gguf_embed_gather", |res, s| unsafe {
         mlx_sys::rumlx_prim_gguf_embed_gather(
-            &mut res,
+            res,
             tokens.raw(),
             raw_rows.raw(),
             ggml_type,
@@ -1137,14 +872,9 @@ pub fn gguf_embed_gather_prim(
             embed_dim,
             row_bytes,
             out_dtype as c_int,
-            default_gpu_stream(),
+            s,
         )
-    };
-    if let Err(e) = check_status(rc, "rumlx_prim_gguf_embed_gather") {
-        unsafe { mlx_sys::mlx_array_free(res) };
-        return Err(e);
-    }
-    Ok(unsafe { MlxArray::from_raw(res) })
+    })
 }
 
 /// Metal 3.2 exact 4.5 bpw NVFP4 KV cache quantize/write primitive (`gqa_ratio` in `{8, 12}`):
@@ -1154,39 +884,19 @@ pub fn nvfp4_kv_write_prim(
     v_in: &MlxArray,
     gqa_ratio: i32,
 ) -> Result<(MlxArray, MlxArray, MlxArray, MlxArray), MlxError> {
-    let _ = ensure_all_metallibs_loaded()?;
-    let mut kc = MlxArray::new_empty_raw();
-    let mut ks = MlxArray::new_empty_raw();
-    let mut vc = MlxArray::new_empty_raw();
-    let mut vs = MlxArray::new_empty_raw();
-    clear_last_error();
-    let rc = unsafe {
+    let [kc, ks, vc, vs] = invoke_prim::<4>("rumlx_prim_nvfp4_kv_write", |outs, s| unsafe {
         mlx_sys::rumlx_prim_nvfp4_kv_write(
-            &mut kc,
-            &mut ks,
-            &mut vc,
-            &mut vs,
+            &mut outs[0],
+            &mut outs[1],
+            &mut outs[2],
+            &mut outs[3],
             k_in.raw(),
             v_in.raw(),
             gqa_ratio as c_int,
-            default_gpu_stream(),
+            s,
         )
-    };
-    if let Err(e) = check_status(rc, "rumlx_prim_nvfp4_kv_write") {
-        unsafe {
-            mlx_sys::mlx_array_free(kc);
-            mlx_sys::mlx_array_free(ks);
-            mlx_sys::mlx_array_free(vc);
-            mlx_sys::mlx_array_free(vs);
-        }
-        return Err(e);
-    }
-    Ok((
-        unsafe { MlxArray::from_raw(kc) },
-        unsafe { MlxArray::from_raw(ks) },
-        unsafe { MlxArray::from_raw(vc) },
-        unsafe { MlxArray::from_raw(vs) },
-    ))
+    })?;
+    Ok((kc, ks, vc, vs))
 }
 
 /// Metal 3.2 exact 4.5 bpw NVFP4 KV dense/sparse SDPA primitive (`gqa_ratio` in `{8, 12}`).
@@ -1211,11 +921,9 @@ pub fn nvfp4_kv_attend_prim(
     let tidx = token_indices.unwrap_or(&dummy_i32);
     let tcnt = token_counts.unwrap_or(&dummy_i32);
     let anc = ancestors_mask.unwrap_or(&dummy_u32);
-    let mut res = MlxArray::new_empty_raw();
-    clear_last_error();
-    let rc = unsafe {
+    invoke_prim1("rumlx_prim_nvfp4_kv_attend", |res, s| unsafe {
         mlx_sys::rumlx_prim_nvfp4_kv_attend(
-            &mut res,
+            res,
             queries.raw(),
             k_codes.raw(),
             k_scales.raw(),
@@ -1231,14 +939,9 @@ pub fn nvfp4_kv_attend_prim(
             token_indices.is_some(),
             token_counts.is_some(),
             ancestors_mask.is_some(),
-            default_gpu_stream(),
+            s,
         )
-    };
-    if let Err(e) = check_status(rc, "rumlx_prim_nvfp4_kv_attend") {
-        unsafe { mlx_sys::mlx_array_free(res) };
-        return Err(e);
-    }
-    Ok(unsafe { MlxArray::from_raw(res) })
+    })
 }
 
 /// Metal 3.2 exact 4.5 bpw NVFP4 KV speculative path commit/compaction (`gqa_ratio` in `{8, 12}`).
@@ -1251,43 +954,24 @@ pub fn nvfp4_kv_commit_prim(
     base_offset: i32,
     gqa_ratio: i32,
 ) -> Result<(MlxArray, MlxArray, MlxArray, MlxArray), MlxError> {
-    let _ = ensure_all_metallibs_loaded()?;
-    let mut out_kc = MlxArray::new_empty_raw();
-    let mut out_ks = MlxArray::new_empty_raw();
-    let mut out_vc = MlxArray::new_empty_raw();
-    let mut out_vs = MlxArray::new_empty_raw();
-    clear_last_error();
-    let rc = unsafe {
-        mlx_sys::rumlx_prim_nvfp4_kv_commit(
-            &mut out_kc,
-            &mut out_ks,
-            &mut out_vc,
-            &mut out_vs,
-            k_codes.raw(),
-            k_scales.raw(),
-            v_codes.raw(),
-            v_scales.raw(),
-            accepted_rows.raw(),
-            base_offset as c_int,
-            gqa_ratio as c_int,
-            default_gpu_stream(),
-        )
-    };
-    if let Err(e) = check_status(rc, "rumlx_prim_nvfp4_kv_commit") {
-        unsafe {
-            mlx_sys::mlx_array_free(out_kc);
-            mlx_sys::mlx_array_free(out_ks);
-            mlx_sys::mlx_array_free(out_vc);
-            mlx_sys::mlx_array_free(out_vs);
-        }
-        return Err(e);
-    }
-    Ok((
-        unsafe { MlxArray::from_raw(out_kc) },
-        unsafe { MlxArray::from_raw(out_ks) },
-        unsafe { MlxArray::from_raw(out_vc) },
-        unsafe { MlxArray::from_raw(out_vs) },
-    ))
+    let [out_kc, out_ks, out_vc, out_vs] =
+        invoke_prim::<4>("rumlx_prim_nvfp4_kv_commit", |outs, s| unsafe {
+            mlx_sys::rumlx_prim_nvfp4_kv_commit(
+                &mut outs[0],
+                &mut outs[1],
+                &mut outs[2],
+                &mut outs[3],
+                k_codes.raw(),
+                k_scales.raw(),
+                v_codes.raw(),
+                v_scales.raw(),
+                accepted_rows.raw(),
+                base_offset as c_int,
+                gqa_ratio as c_int,
+                s,
+            )
+        })?;
+    Ok((out_kc, out_ks, out_vc, out_vs))
 }
 
 /// Metal 3.2 exact 4.5 bpw NVFP4 KV dequantize helper (`0 = BF16`, `1 = FP16`, `2 = F32`).
@@ -1296,23 +980,15 @@ pub fn nvfp4_kv_dequant_prim(
     scales: &MlxArray,
     out_dtype: i32,
 ) -> Result<MlxArray, MlxError> {
-    let _ = ensure_all_metallibs_loaded()?;
-    let mut res = MlxArray::new_empty_raw();
-    clear_last_error();
-    let rc = unsafe {
+    invoke_prim1("rumlx_prim_nvfp4_kv_dequant", |res, s| unsafe {
         mlx_sys::rumlx_prim_nvfp4_kv_dequant(
-            &mut res,
+            res,
             codes.raw(),
             scales.raw(),
             out_dtype as c_int,
-            default_gpu_stream(),
+            s,
         )
-    };
-    if let Err(e) = check_status(rc, "rumlx_prim_nvfp4_kv_dequant") {
-        unsafe { mlx_sys::mlx_array_free(res) };
-        return Err(e);
-    }
-    Ok(unsafe { MlxArray::from_raw(res) })
+    })
 }
 
 // ============================================================================
@@ -1333,11 +1009,9 @@ pub fn oqh_qmv_prim(
         Some((wb, rsb)) => (wb, rsb, true),
         None => (w, rscale, false),
     };
-    let mut res = MlxArray::new_empty_raw();
-    clear_last_error();
-    let rc = unsafe {
+    invoke_prim1("rumlx_prim_oqh_qmv", |res, s| unsafe {
         mlx_sys::rumlx_prim_oqh_qmv(
-            &mut res,
+            res,
             x.raw(),
             w.raw(),
             rscale.raw(),
@@ -1345,14 +1019,9 @@ pub fn oqh_qmv_prim(
             rsb.raw(),
             bits as c_int,
             has_pair,
-            default_gpu_stream(),
+            s,
         )
-    };
-    if let Err(e) = check_status(rc, "rumlx_prim_oqh_qmv") {
-        unsafe { mlx_sys::mlx_array_free(res) };
-        return Err(e);
-    }
-    Ok(unsafe { MlxArray::from_raw(res) })
+    })
 }
 
 /// Metal 3.2 oQh v1 row-scale routed-expert gather QMV (`bits in {2, 3, 4, 5, 6, 8}`, optional pair).
@@ -1370,11 +1039,9 @@ pub fn oqh_gather_qmv_prim(
         Some((wb, rsb)) => (wb, rsb, true),
         None => (w, rscale, false),
     };
-    let mut res = MlxArray::new_empty_raw();
-    clear_last_error();
-    let rc = unsafe {
+    invoke_prim1("rumlx_prim_oqh_gather_qmv", |res, s| unsafe {
         mlx_sys::rumlx_prim_oqh_gather_qmv(
-            &mut res,
+            res,
             x.raw(),
             w.raw(),
             rscale.raw(),
@@ -1383,14 +1050,9 @@ pub fn oqh_gather_qmv_prim(
             rsb.raw(),
             bits as c_int,
             has_pair,
-            default_gpu_stream(),
+            s,
         )
-    };
-    if let Err(e) = check_status(rc, "rumlx_prim_oqh_gather_qmv") {
-        unsafe { mlx_sys::mlx_array_free(res) };
-        return Err(e);
-    }
-    Ok(unsafe { MlxArray::from_raw(res) })
+    })
 }
 
 /// Metal 3.2 oQh v1 row RMSNorm + 256-wide block FWHT (`D % 256 == 0 && D <= 8192`).
@@ -1401,32 +1063,18 @@ pub fn oqh_rmsnorm_had_prim(
     signs: &MlxArray,
     eps: f32,
 ) -> Result<(MlxArray, MlxArray), MlxError> {
-    let _ = ensure_all_metallibs_loaded()?;
-    let mut out_rot = MlxArray::new_empty_raw();
-    let mut out_plain = MlxArray::new_empty_raw();
-    clear_last_error();
-    let rc = unsafe {
+    let [out_rot, out_plain] = invoke_prim::<2>("rumlx_prim_oqh_rmsnorm_had", |outs, s| unsafe {
         mlx_sys::rumlx_prim_oqh_rmsnorm_had(
-            &mut out_rot,
-            &mut out_plain,
+            &mut outs[0],
+            &mut outs[1],
             x.raw(),
             weight.raw(),
             signs.raw(),
             eps,
-            default_gpu_stream(),
+            s,
         )
-    };
-    if let Err(e) = check_status(rc, "rumlx_prim_oqh_rmsnorm_had") {
-        unsafe {
-            mlx_sys::mlx_array_free(out_rot);
-            mlx_sys::mlx_array_free(out_plain);
-        }
-        return Err(e);
-    }
-    Ok((
-        unsafe { MlxArray::from_raw(out_rot) },
-        unsafe { MlxArray::from_raw(out_plain) },
-    ))
+    })?;
+    Ok((out_rot, out_plain))
 }
 
 /// Metal 3.2 oQh v1 producer activation / pure rotation + block FWHT (`block in {128, 256}`,
@@ -1443,11 +1091,9 @@ pub fn oqh_act_had_prim(
 ) -> Result<MlxArray, MlxError> {
     let _ = ensure_all_metallibs_loaded()?;
     let b_ref = b.unwrap_or(a);
-    let mut res = MlxArray::new_empty_raw();
-    clear_last_error();
-    let rc = unsafe {
+    invoke_prim1("rumlx_prim_oqh_act_had", |res, s| unsafe {
         mlx_sys::rumlx_prim_oqh_act_had(
-            &mut res,
+            res,
             a.raw(),
             b_ref.raw(),
             signs.raw(),
@@ -1455,14 +1101,9 @@ pub fn oqh_act_had_prim(
             mode as c_int,
             split,
             limit,
-            default_gpu_stream(),
+            s,
         )
-    };
-    if let Err(e) = check_status(rc, "rumlx_prim_oqh_act_had") {
-        unsafe { mlx_sys::mlx_array_free(res) };
-        return Err(e);
-    }
-    Ok(unsafe { MlxArray::from_raw(res) })
+    })
 }
 
 /// Metal 3.2 oQh v1 per-head 128 gated RMSNorm + block FWHT.
@@ -1478,14 +1119,10 @@ pub fn oqh_gnorm_had_prim(
     block: i32,
     gate_act: i32,
 ) -> Result<(MlxArray, MlxArray), MlxError> {
-    let _ = ensure_all_metallibs_loaded()?;
-    let mut out_rot = MlxArray::new_empty_raw();
-    let mut out_plain = MlxArray::new_empty_raw();
-    clear_last_error();
-    let rc = unsafe {
+    let [out_rot, out_plain] = invoke_prim::<2>("rumlx_prim_oqh_gnorm_had", |outs, s| unsafe {
         mlx_sys::rumlx_prim_oqh_gnorm_had(
-            &mut out_rot,
-            &mut out_plain,
+            &mut outs[0],
+            &mut outs[1],
             x.raw(),
             z.raw(),
             weight.raw(),
@@ -1493,20 +1130,10 @@ pub fn oqh_gnorm_had_prim(
             eps,
             block as c_int,
             gate_act as c_int,
-            default_gpu_stream(),
+            s,
         )
-    };
-    if let Err(e) = check_status(rc, "rumlx_prim_oqh_gnorm_had") {
-        unsafe {
-            mlx_sys::mlx_array_free(out_rot);
-            mlx_sys::mlx_array_free(out_plain);
-        }
-        return Err(e);
-    }
-    Ok((
-        unsafe { MlxArray::from_raw(out_rot) },
-        unsafe { MlxArray::from_raw(out_plain) },
-    ))
+    })?;
+    Ok((out_rot, out_plain))
 }
 
 // ============================================================================
@@ -1526,12 +1153,9 @@ pub fn trellis_dense_gemv_prim(
     k_in: i32,
     rot_in: i32,
 ) -> Result<MlxArray, MlxError> {
-    let _ = ensure_all_metallibs_loaded()?;
-    let mut res = MlxArray::new_empty_raw();
-    clear_last_error();
-    let rc = unsafe {
+    invoke_prim1("rumlx_prim_trellis_dense_gemv", |res, s| unsafe {
         mlx_sys::rumlx_prim_trellis_dense_gemv(
-            &mut res,
+            res,
             words.raw(),
             x.raw(),
             isign.raw(),
@@ -1541,14 +1165,9 @@ pub fn trellis_dense_gemv_prim(
             n_out as c_int,
             k_in as c_int,
             rot_in as c_int,
-            default_gpu_stream(),
+            s,
         )
-    };
-    if let Err(e) = check_status(rc, "rumlx_prim_trellis_dense_gemv") {
-        unsafe { mlx_sys::mlx_array_free(res) };
-        return Err(e);
-    }
-    Ok(unsafe { MlxArray::from_raw(res) })
+    })
 }
 
 /// Metal 3.2 FITQ 16x16 Trellis prefill input rotation (`x [M, K] bf16 -> (xr [pad_m, K] fp16, xsum [pad_m, K/XG] f32)`).
@@ -1558,32 +1177,18 @@ pub fn trellis_rotate_prim(
     rot_in: i32,
     pad_m: i32,
 ) -> Result<(MlxArray, MlxArray), MlxError> {
-    let _ = ensure_all_metallibs_loaded()?;
-    let mut out_xr = MlxArray::new_empty_raw();
-    let mut out_xsum = MlxArray::new_empty_raw();
-    clear_last_error();
-    let rc = unsafe {
+    let [out_xr, out_xsum] = invoke_prim::<2>("rumlx_prim_trellis_rotate", |outs, s| unsafe {
         mlx_sys::rumlx_prim_trellis_rotate(
-            &mut out_xr,
-            &mut out_xsum,
+            &mut outs[0],
+            &mut outs[1],
             x.raw(),
             isign.raw(),
             rot_in as c_int,
             pad_m as c_int,
-            default_gpu_stream(),
+            s,
         )
-    };
-    if let Err(e) = check_status(rc, "rumlx_prim_trellis_rotate") {
-        unsafe {
-            mlx_sys::mlx_array_free(out_xr);
-            mlx_sys::mlx_array_free(out_xsum);
-        }
-        return Err(e);
-    }
-    Ok((
-        unsafe { MlxArray::from_raw(out_xr) },
-        unsafe { MlxArray::from_raw(out_xsum) },
-    ))
+    })?;
+    Ok((out_xr, out_xsum))
 }
 
 /// FITQ 16x16 Trellis dense prefill GEMM (`use_nax = true` runs Metal 4.0 NAX runtime JIT on M5+;
@@ -1609,11 +1214,9 @@ pub fn trellis_dense_gemm_prim(
                 .into(),
         ));
     }
-    let mut res = MlxArray::new_empty_raw();
-    clear_last_error();
-    let rc = unsafe {
+    invoke_prim1("rumlx_prim_trellis_dense_gemm", |res, s| unsafe {
         mlx_sys::rumlx_prim_trellis_dense_gemm(
-            &mut res,
+            res,
             words.raw(),
             xr.raw(),
             xsum.raw(),
@@ -1625,14 +1228,9 @@ pub fn trellis_dense_gemm_prim(
             k_in as c_int,
             rot_in as c_int,
             use_nax,
-            default_gpu_stream(),
+            s,
         )
-    };
-    if let Err(e) = check_status(rc, "rumlx_prim_trellis_dense_gemm") {
-        unsafe { mlx_sys::mlx_array_free(res) };
-        return Err(e);
-    }
-    Ok(unsafe { MlxArray::from_raw(res) })
+    })
 }
 
 /// Metal 3.2 FITQ 16x16 Trellis dense weight dequantize (`expand` + `unrotate` -> `[N, K]` BF16).
@@ -1647,12 +1245,9 @@ pub fn trellis_dequant_prim(
     k_in: i32,
     rot_in: i32,
 ) -> Result<MlxArray, MlxError> {
-    let _ = ensure_all_metallibs_loaded()?;
-    let mut res = MlxArray::new_empty_raw();
-    clear_last_error();
-    let rc = unsafe {
+    invoke_prim1("rumlx_prim_trellis_dequant", |res, s| unsafe {
         mlx_sys::rumlx_prim_trellis_dequant(
-            &mut res,
+            res,
             words.raw(),
             rs.raw(),
             isign.raw(),
@@ -1661,14 +1256,9 @@ pub fn trellis_dequant_prim(
             n_out as c_int,
             k_in as c_int,
             rot_in as c_int,
-            default_gpu_stream(),
+            s,
         )
-    };
-    if let Err(e) = check_status(rc, "rumlx_prim_trellis_dequant") {
-        unsafe { mlx_sys::mlx_array_free(res) };
-        return Err(e);
-    }
-    Ok(unsafe { MlxArray::from_raw(res) })
+    })
 }
 
 /// Metal 3.2 FITQ 16x16 Trellis MoE decode gate+up (`M <= 64`, 1-expert view `w_view1`).
@@ -1690,12 +1280,9 @@ pub fn trellis_moe_decode_gu_prim(
     top_k: i32,
     has_shared: bool,
 ) -> Result<MlxArray, MlxError> {
-    let _ = ensure_all_metallibs_loaded()?;
-    let mut res = MlxArray::new_empty_raw();
-    clear_last_error();
-    let rc = unsafe {
+    invoke_prim1("rumlx_prim_trellis_moe_decode_gu", |res, s| unsafe {
         mlx_sys::rumlx_prim_trellis_moe_decode_gu(
-            &mut res,
+            res,
             w_view1.raw(),
             rs.raw(),
             os.raw(),
@@ -1711,14 +1298,9 @@ pub fn trellis_moe_decode_gu_prim(
             num_experts as c_int,
             top_k as c_int,
             has_shared,
-            default_gpu_stream(),
+            s,
         )
-    };
-    if let Err(e) = check_status(rc, "rumlx_prim_trellis_moe_decode_gu") {
-        unsafe { mlx_sys::mlx_array_free(res) };
-        return Err(e);
-    }
-    Ok(unsafe { MlxArray::from_raw(res) })
+    })
 }
 
 /// Metal 3.2 FITQ 16x16 Trellis MoE decode down (`M <= 64`, 1-expert view `w_view1`).
@@ -1748,11 +1330,9 @@ pub fn trellis_moe_decode_dn_prim(
 ) -> Result<MlxArray, MlxError> {
     let _ = ensure_all_metallibs_loaded()?;
     let res_ref = residual.unwrap_or(scores);
-    let mut res = MlxArray::new_empty_raw();
-    clear_last_error();
-    let rc = unsafe {
+    invoke_prim1("rumlx_prim_trellis_moe_decode_dn", |res, s| unsafe {
         mlx_sys::rumlx_prim_trellis_moe_decode_dn(
-            &mut res,
+            res,
             w_view1.raw(),
             rs.raw(),
             os.raw(),
@@ -1775,14 +1355,9 @@ pub fn trellis_moe_decode_dn_prim(
             act_p0,
             act_p1,
             out_dtype as c_int,
-            default_gpu_stream(),
+            s,
         )
-    };
-    if let Err(e) = check_status(rc, "rumlx_prim_trellis_moe_decode_dn") {
-        unsafe { mlx_sys::mlx_array_free(res) };
-        return Err(e);
-    }
-    Ok(unsafe { MlxArray::from_raw(res) })
+    })
 }
 
 /// Metal 3.2 FITQ 16x16 Trellis MoE prefill tile plan.
@@ -1794,34 +1369,20 @@ pub fn trellis_moe_plan_prim(
     p_rows: i32,
     tmax: i32,
 ) -> Result<(MlxArray, MlxArray), MlxError> {
-    let _ = ensure_all_metallibs_loaded()?;
-    let mut out_tiles = MlxArray::new_empty_raw();
-    let mut out_inv = MlxArray::new_empty_raw();
-    clear_last_error();
-    let rc = unsafe {
+    let [out_tiles, out_inv] = invoke_prim::<2>("rumlx_prim_trellis_moe_plan", |outs, s| unsafe {
         mlx_sys::rumlx_prim_trellis_moe_plan(
-            &mut out_tiles,
-            &mut out_inv,
+            &mut outs[0],
+            &mut outs[1],
             order.raw(),
             flat.raw(),
             num_experts as c_int,
             bm as c_int,
             p_rows as c_int,
             tmax as c_int,
-            default_gpu_stream(),
+            s,
         )
-    };
-    if let Err(e) = check_status(rc, "rumlx_prim_trellis_moe_plan") {
-        unsafe {
-            mlx_sys::mlx_array_free(out_tiles);
-            mlx_sys::mlx_array_free(out_inv);
-        }
-        return Err(e);
-    }
-    Ok((
-        unsafe { MlxArray::from_raw(out_tiles) },
-        unsafe { MlxArray::from_raw(out_inv) },
-    ))
+    })?;
+    Ok((out_tiles, out_inv))
 }
 
 /// Metal 3.2 FITQ 16x16 Trellis MoE prefill activation + per-expert input rotation.
@@ -1840,40 +1401,27 @@ pub fn trellis_moe_act_rotate_prim(
     act_p0: f32,
     act_p1: f32,
 ) -> Result<(MlxArray, MlxArray), MlxError> {
-    let _ = ensure_all_metallibs_loaded()?;
-    let mut out_hr = MlxArray::new_empty_raw();
-    let mut out_hs = MlxArray::new_empty_raw();
-    clear_last_error();
-    let rc = unsafe {
-        mlx_sys::rumlx_prim_trellis_moe_act_rotate(
-            &mut out_hr,
-            &mut out_hs,
-            gu.raw(),
-            order.raw(),
-            flat.raw(),
-            isx.raw(),
-            p_rows as c_int,
-            inter as c_int,
-            rot_dn as c_int,
-            num_experts as c_int,
-            has_shared,
-            act_kind as c_int,
-            act_p0,
-            act_p1,
-            default_gpu_stream(),
-        )
-    };
-    if let Err(e) = check_status(rc, "rumlx_prim_trellis_moe_act_rotate") {
-        unsafe {
-            mlx_sys::mlx_array_free(out_hr);
-            mlx_sys::mlx_array_free(out_hs);
-        }
-        return Err(e);
-    }
-    Ok((
-        unsafe { MlxArray::from_raw(out_hr) },
-        unsafe { MlxArray::from_raw(out_hs) },
-    ))
+    let [out_hr, out_hs] =
+        invoke_prim::<2>("rumlx_prim_trellis_moe_act_rotate", |outs, s| unsafe {
+            mlx_sys::rumlx_prim_trellis_moe_act_rotate(
+                &mut outs[0],
+                &mut outs[1],
+                gu.raw(),
+                order.raw(),
+                flat.raw(),
+                isx.raw(),
+                p_rows as c_int,
+                inter as c_int,
+                rot_dn as c_int,
+                num_experts as c_int,
+                has_shared,
+                act_kind as c_int,
+                act_p0,
+                act_p1,
+                s,
+            )
+        })?;
+    Ok((out_hr, out_hs))
 }
 
 /// FITQ 16x16 Trellis MoE prefill gather GEMM (NAX M5+ or Metal 3.2 SIMD fallback).
@@ -1911,11 +1459,9 @@ pub fn trellis_moe_gemm_prim(
                 .into(),
         ));
     }
-    let mut res = MlxArray::new_empty_raw();
-    clear_last_error();
-    let rc = unsafe {
+    invoke_prim1("rumlx_prim_trellis_moe_gemm", |res, s| unsafe {
         mlx_sys::rumlx_prim_trellis_moe_gemm(
-            &mut res,
+            res,
             w_view1.raw(),
             wsh.raw(),
             x.raw(),
@@ -1940,14 +1486,9 @@ pub fn trellis_moe_gemm_prim(
             bm as c_int,
             p_rows as c_int,
             use_nax,
-            default_gpu_stream(),
+            s,
         )
-    };
-    if let Err(e) = check_status(rc, "rumlx_prim_trellis_moe_gemm") {
-        unsafe { mlx_sys::mlx_array_free(res) };
-        return Err(e);
-    }
-    Ok(unsafe { MlxArray::from_raw(res) })
+    })
 }
 
 /// Metal 3.2 FITQ 16x16 Trellis MoE prefill combine (`residual + sum_k contrib[inv[t, k]]`).
@@ -1963,11 +1504,9 @@ pub fn trellis_moe_combine_prim(
 ) -> Result<MlxArray, MlxError> {
     let _ = ensure_all_metallibs_loaded()?;
     let res_ref = residual.unwrap_or(contrib);
-    let mut res = MlxArray::new_empty_raw();
-    clear_last_error();
-    let rc = unsafe {
+    invoke_prim1("rumlx_prim_trellis_moe_combine", |res, s| unsafe {
         mlx_sys::rumlx_prim_trellis_moe_combine(
-            &mut res,
+            res,
             res_ref.raw(),
             contrib.raw(),
             inv.raw(),
@@ -1976,14 +1515,9 @@ pub fn trellis_moe_combine_prim(
             topk1 as c_int,
             residual.is_some(),
             out_dtype as c_int,
-            default_gpu_stream(),
+            s,
         )
-    };
-    if let Err(e) = check_status(rc, "rumlx_prim_trellis_moe_combine") {
-        unsafe { mlx_sys::mlx_array_free(res) };
-        return Err(e);
-    }
-    Ok(unsafe { MlxArray::from_raw(res) })
+    })
 }
 
 // ============================================================================
@@ -2027,13 +1561,10 @@ pub fn inkling2_short_conv(
         None => st_ref,
     };
 
-    let mut out = MlxArray::new_empty_raw();
-    let mut xp = MlxArray::new_empty_raw();
-    clear_last_error();
-    let rc = unsafe {
+    let [out, xp] = invoke_prim::<2>("rumlx_prim_inkling2_short_conv", |outs, s| unsafe {
         mlx_sys::rumlx_prim_inkling2_short_conv(
-            &mut out,
-            &mut xp,
+            &mut outs[0],
+            &mut outs[1],
             x_ref.raw(),
             w.raw(),
             st_ref.raw(),
@@ -2041,17 +1572,10 @@ pub fn inkling2_short_conv(
             scale,
             residual.is_some(),
             out_f32,
-            default_gpu_stream(),
+            s,
         )
-    };
-    if let Err(e) = check_status(rc, "rumlx_prim_inkling2_short_conv") {
-        unsafe {
-            mlx_sys::mlx_array_free(out);
-            mlx_sys::mlx_array_free(xp);
-        }
-        return Err(e);
-    }
-    Ok(unsafe { (MlxArray::from_raw(out), MlxArray::from_raw(xp)) })
+    })?;
+    Ok((out, xp))
 }
 
 /// Metal 3.2 Inkling-2 full-attention K/V dynamic causal short convolution
@@ -2090,13 +1614,10 @@ pub fn inkling2_dynamic_conv(
         &st_cast
     };
 
-    let mut out = MlxArray::new_empty_raw();
-    let mut xp = MlxArray::new_empty_raw();
-    clear_last_error();
-    let rc = unsafe {
+    let [out, xp] = invoke_prim::<2>("rumlx_prim_inkling2_dynamic_conv", |outs, s| unsafe {
         mlx_sys::rumlx_prim_inkling2_dynamic_conv(
-            &mut out,
-            &mut xp,
+            &mut outs[0],
+            &mut outs[1],
             x.raw(),
             dyn_ref.raw(),
             sw_ref.raw(),
@@ -2104,17 +1625,10 @@ pub fn inkling2_dynamic_conv(
             heads as c_int,
             scale,
             out_f32,
-            default_gpu_stream(),
+            s,
         )
-    };
-    if let Err(e) = check_status(rc, "rumlx_prim_inkling2_dynamic_conv") {
-        unsafe {
-            mlx_sys::mlx_array_free(out);
-            mlx_sys::mlx_array_free(xp);
-        }
-        return Err(e);
-    }
-    Ok(unsafe { (MlxArray::from_raw(out), MlxArray::from_raw(xp)) })
+    })?;
+    Ok((out, xp))
 }
 
 /// Metal 3.2 Inkling-2 fused Q/R scale + L2 clip, K L2 clip, V weightless unit-RMS,
@@ -2180,49 +1694,29 @@ pub fn inkling2_qkv_post(
         None => v_ref,
     };
 
-    let mut out_q = MlxArray::new_empty_raw();
-    let mut out_k = MlxArray::new_empty_raw();
-    let mut out_v = MlxArray::new_empty_raw();
-    let mut out_r = MlxArray::new_empty_raw();
-    clear_last_error();
-    let rc = unsafe {
-        mlx_sys::rumlx_prim_inkling2_qkv_post(
-            &mut out_q,
-            &mut out_k,
-            &mut out_v,
-            &mut out_r,
-            q.raw(),
-            k_ref.raw(),
-            v_ref.raw(),
-            r_ref.raw(),
-            qs_ref.raw(),
-            rs_ref.raw(),
-            tau_ref.raw(),
-            n_heads as c_int,
-            n_kv_heads as c_int,
-            qk_clip,
-            r_clip,
-            tau.is_some(),
-            default_gpu_stream(),
-        )
-    };
-    if let Err(e) = check_status(rc, "rumlx_prim_inkling2_qkv_post") {
-        unsafe {
-            mlx_sys::mlx_array_free(out_q);
-            mlx_sys::mlx_array_free(out_k);
-            mlx_sys::mlx_array_free(out_v);
-            mlx_sys::mlx_array_free(out_r);
-        }
-        return Err(e);
-    }
-    Ok(unsafe {
-        (
-            MlxArray::from_raw(out_q),
-            MlxArray::from_raw(out_k),
-            MlxArray::from_raw(out_v),
-            MlxArray::from_raw(out_r),
-        )
-    })
+    let [out_q, out_k, out_v, out_r] =
+        invoke_prim::<4>("rumlx_prim_inkling2_qkv_post", |outs, s| unsafe {
+            mlx_sys::rumlx_prim_inkling2_qkv_post(
+                &mut outs[0],
+                &mut outs[1],
+                &mut outs[2],
+                &mut outs[3],
+                q.raw(),
+                k_ref.raw(),
+                v_ref.raw(),
+                r_ref.raw(),
+                qs_ref.raw(),
+                rs_ref.raw(),
+                tau_ref.raw(),
+                n_heads as c_int,
+                n_kv_heads as c_int,
+                qk_clip,
+                r_clip,
+                tau.is_some(),
+                s,
+            )
+        })?;
+    Ok((out_q, out_k, out_v, out_r))
 }
 
 /// Metal 3.2 Inkling-2 No-RoPE GQA attention with `rel_extent` backward-distance
@@ -2269,11 +1763,9 @@ pub fn inkling2_banded_sink_attn(
         &sink_cast
     };
 
-    let mut out = MlxArray::new_empty_raw();
-    clear_last_error();
-    let rc = unsafe {
+    invoke_prim1("rumlx_prim_inkling2_banded_sink_attn", |res, s| unsafe {
         mlx_sys::rumlx_prim_inkling2_banded_sink_attn(
-            &mut out,
+            res,
             q.raw(),
             k_ref.raw(),
             v_ref.raw(),
@@ -2281,14 +1773,9 @@ pub fn inkling2_banded_sink_attn(
             sink_ref.raw(),
             scale,
             window as c_int,
-            default_gpu_stream(),
+            s,
         )
-    };
-    if let Err(e) = check_status(rc, "rumlx_prim_inkling2_banded_sink_attn") {
-        unsafe { mlx_sys::mlx_array_free(out) };
-        return Err(e);
-    }
-    Ok(unsafe { MlxArray::from_raw(out) })
+    })
 }
 
 /// Metal 3.2 Inkling-2 FP32 unbiased sigmoid MoE router:
@@ -2316,28 +1803,19 @@ pub fn inkling2_route_topk(
         &bias_cast
     };
 
-    let mut out_inds = MlxArray::new_empty_raw();
-    let mut out_weights = MlxArray::new_empty_raw();
-    clear_last_error();
-    let rc = unsafe {
-        mlx_sys::rumlx_prim_inkling2_route_topk(
-            &mut out_inds,
-            &mut out_weights,
-            log_ref.raw(),
-            bias_ref.raw(),
-            top_k as c_int,
-            route_scale,
-            default_gpu_stream(),
-        )
-    };
-    if let Err(e) = check_status(rc, "rumlx_prim_inkling2_route_topk") {
-        unsafe {
-            mlx_sys::mlx_array_free(out_inds);
-            mlx_sys::mlx_array_free(out_weights);
-        }
-        return Err(e);
-    }
-    Ok(unsafe { (MlxArray::from_raw(out_inds), MlxArray::from_raw(out_weights)) })
+    let [out_inds, out_weights] =
+        invoke_prim::<2>("rumlx_prim_inkling2_route_topk", |outs, s| unsafe {
+            mlx_sys::rumlx_prim_inkling2_route_topk(
+                &mut outs[0],
+                &mut outs[1],
+                log_ref.raw(),
+                bias_ref.raw(),
+                top_k as c_int,
+                route_scale,
+                s,
+            )
+        })?;
+    Ok((out_inds, out_weights))
 }
 
 /// Metal 3.2 Inkling-2 interleaved (Safetensors `w13`) or split-half (GGUF
@@ -2372,11 +1850,9 @@ pub fn inkling2_situ_interleaved(
         _ => w13_out,
     };
 
-    let mut out = MlxArray::new_empty_raw();
-    clear_last_error();
-    let rc = unsafe {
+    invoke_prim1("rumlx_prim_inkling2_situ_interleaved", |res, s| unsafe {
         mlx_sys::rumlx_prim_inkling2_situ_interleaved(
-            &mut out,
+            res,
             w13_out.raw(),
             gs_ref.raw(),
             inds_ref.raw(),
@@ -2384,14 +1860,9 @@ pub fn inkling2_situ_interleaved(
             ucap,
             has_gs,
             is_interleaved,
-            default_gpu_stream(),
+            s,
         )
-    };
-    if let Err(e) = check_status(rc, "rumlx_prim_inkling2_situ_interleaved") {
-        unsafe { mlx_sys::mlx_array_free(out) };
-        return Err(e);
-    }
-    Ok(unsafe { MlxArray::from_raw(out) })
+    })
 }
 
 fn inkling2_float_dtype_code(dt: Dtype) -> Result<c_int, MlxError> {
@@ -2442,47 +1913,33 @@ pub fn inkling2_attn_res_fused(
     let b4 = blocks.get(4).unwrap_or(query);
     let b5 = blocks.get(5).unwrap_or(query);
 
-    let mut out = MlxArray::new_empty_raw();
-    let mut out_f32 = MlxArray::new_empty_raw();
-    let mut out_pn = MlxArray::new_empty_raw();
-    clear_last_error();
-    let rc = unsafe {
-        mlx_sys::rumlx_prim_inkling2_attn_res_fused(
-            &mut out,
-            &mut out_f32,
-            &mut out_pn,
-            partial.raw(),
-            query.raw(),
-            nw_ref.raw(),
-            b0.raw(),
-            b1.raw(),
-            b2.raw(),
-            b3.raw(),
-            b4.raw(),
-            b5.raw(),
-            blocks.len() as c_int,
-            scale,
-            unit_eps,
-            norm_eps,
-            norm_w.is_some(),
-            dt_code,
-            want_f32,
-            want_pn,
-            skip_partial_norm,
-            default_gpu_stream(),
-        )
-    };
-    if let Err(e) = check_status(rc, "rumlx_prim_inkling2_attn_res_fused") {
-        unsafe {
-            mlx_sys::mlx_array_free(out);
-            mlx_sys::mlx_array_free(out_f32);
-            mlx_sys::mlx_array_free(out_pn);
-        }
-        return Err(e);
-    }
-    let a_out = unsafe { MlxArray::from_raw(out) };
-    let a_f32 = unsafe { MlxArray::from_raw(out_f32) };
-    let a_pn = unsafe { MlxArray::from_raw(out_pn) };
+    let [a_out, a_f32, a_pn] =
+        invoke_prim::<3>("rumlx_prim_inkling2_attn_res_fused", |outs, s| unsafe {
+            mlx_sys::rumlx_prim_inkling2_attn_res_fused(
+                &mut outs[0],
+                &mut outs[1],
+                &mut outs[2],
+                partial.raw(),
+                query.raw(),
+                nw_ref.raw(),
+                b0.raw(),
+                b1.raw(),
+                b2.raw(),
+                b3.raw(),
+                b4.raw(),
+                b5.raw(),
+                blocks.len() as c_int,
+                scale,
+                unit_eps,
+                norm_eps,
+                norm_w.is_some(),
+                dt_code,
+                want_f32,
+                want_pn,
+                skip_partial_norm,
+                s,
+            )
+        })?;
     Ok((
         a_out,
         (norm_w.is_some() && want_f32).then_some(a_f32),
@@ -2509,13 +1966,10 @@ pub fn inkling2_loop_mix(
 ) -> Result<(MlxArray, Option<MlxArray>), MlxError> {
     let _ = ensure_all_metallibs_loaded()?;
     let dt_code = inkling2_float_dtype_code(out_dtype)?;
-    let mut out = MlxArray::new_empty_raw();
-    let mut out_f32 = MlxArray::new_empty_raw();
-    clear_last_error();
-    let rc = unsafe {
+    let [a_out, a_f32] = invoke_prim::<2>("rumlx_prim_inkling2_loop_mix", |outs, s| unsafe {
         mlx_sys::rumlx_prim_inkling2_loop_mix(
-            &mut out,
-            &mut out_f32,
+            &mut outs[0],
+            &mut outs[1],
             mixed.raw(),
             messages.raw(),
             down_t_bf16.raw(),
@@ -2527,18 +1981,9 @@ pub fn inkling2_loop_mix(
             norm_eps,
             dt_code,
             want_f32,
-            default_gpu_stream(),
+            s,
         )
-    };
-    if let Err(e) = check_status(rc, "rumlx_prim_inkling2_loop_mix") {
-        unsafe {
-            mlx_sys::mlx_array_free(out);
-            mlx_sys::mlx_array_free(out_f32);
-        }
-        return Err(e);
-    }
-    let a_out = unsafe { MlxArray::from_raw(out) };
-    let a_f32 = unsafe { MlxArray::from_raw(out_f32) };
+    })?;
     Ok((a_out, want_f32.then_some(a_f32)))
 }
 
@@ -2555,21 +2000,14 @@ pub fn inkling2_output_gate(
         gate_cast = gate.astype(attended.dtype())?;
         &gate_cast
     };
-    let mut out = MlxArray::new_empty_raw();
-    clear_last_error();
-    let rc = unsafe {
+    invoke_prim1("rumlx_prim_inkling2_output_gate", |res, s| unsafe {
         mlx_sys::rumlx_prim_inkling2_output_gate(
-            &mut out,
+            res,
             attended.raw(),
             gate_ref.raw(),
-            default_gpu_stream(),
+            s,
         )
-    };
-    if let Err(e) = check_status(rc, "rumlx_prim_inkling2_output_gate") {
-        unsafe { mlx_sys::mlx_array_free(out) };
-        return Err(e);
-    }
-    Ok(unsafe { MlxArray::from_raw(out) })
+    })
 }
 
 /// Metal 3.2 Inkling-2 row-exact FP32 MoE router GEMV (`x[N,H] @ w^T[H,E]`).
@@ -2582,21 +2020,14 @@ pub fn inkling2_router_gemv(x_f32: &MlxArray, w_f32: &MlxArray) -> Result<MlxArr
         x_cast = x_f32.astype(Dtype::Float32)?;
         &x_cast
     };
-    let mut out = MlxArray::new_empty_raw();
-    clear_last_error();
-    let rc = unsafe {
+    invoke_prim1("rumlx_prim_inkling2_router_gemv", |res, s| unsafe {
         mlx_sys::rumlx_prim_inkling2_router_gemv(
-            &mut out,
+            res,
             x_ref.raw(),
             w_f32.raw(),
-            default_gpu_stream(),
+            s,
         )
-    };
-    if let Err(e) = check_status(rc, "rumlx_prim_inkling2_router_gemv") {
-        unsafe { mlx_sys::mlx_array_free(out) };
-        return Err(e);
-    }
-    Ok(unsafe { MlxArray::from_raw(out) })
+    })
 }
 
 /// Metal 3.2 Inkling-2 fused MoE weighted sum + optional NVFP4 scale + causal
@@ -2625,13 +2056,10 @@ pub fn inkling2_moe_short_conv(
     };
     let gs_ref = gscale.unwrap_or(state);
     let inds_ref = inds.unwrap_or(state);
-    let mut out = MlxArray::new_empty_raw();
-    let mut xp = MlxArray::new_empty_raw();
-    clear_last_error();
-    let rc = unsafe {
+    let [out, xp] = invoke_prim::<2>("rumlx_prim_inkling2_moe_short_conv", |outs, s| unsafe {
         mlx_sys::rumlx_prim_inkling2_moe_short_conv(
-            &mut out,
-            &mut xp,
+            &mut outs[0],
+            &mut outs[1],
             z.raw(),
             weights.raw(),
             gs_ref.raw(),
@@ -2643,17 +2071,10 @@ pub fn inkling2_moe_short_conv(
             l as c_int,
             conv_scale,
             has_gs,
-            default_gpu_stream(),
+            s,
         )
-    };
-    if let Err(e) = check_status(rc, "rumlx_prim_inkling2_moe_short_conv") {
-        unsafe {
-            mlx_sys::mlx_array_free(out);
-            mlx_sys::mlx_array_free(xp);
-        }
-        return Err(e);
-    }
-    Ok(unsafe { (MlxArray::from_raw(out), MlxArray::from_raw(xp)) })
+    })?;
+    Ok((out, xp))
 }
 
 /// Metal 3.2 Inkling-2 expert-grouped NVFP4 (`bits=4`) / MXFP8 (`bits=8`) MoE GEMV +
@@ -2678,11 +2099,9 @@ pub fn inkling2_fp_experts(
 ) -> Result<MlxArray, MlxError> {
     let _ = ensure_all_metallibs_loaded()?;
     let gs_ref = gscale.unwrap_or(rhs);
-    let mut out = MlxArray::new_empty_raw();
-    clear_last_error();
-    let rc = unsafe {
+    invoke_prim1("rumlx_prim_inkling2_fp_experts", |res, s| unsafe {
         mlx_sys::rumlx_prim_inkling2_fp_experts(
-            &mut out,
+            res,
             x.raw(),
             w_view1.raw(),
             scales_view1.raw(),
@@ -2698,14 +2117,9 @@ pub fn inkling2_fp_experts(
             apply_scale_in_out,
             gcap,
             ucap,
-            default_gpu_stream(),
+            s,
         )
-    };
-    if let Err(e) = check_status(rc, "rumlx_prim_inkling2_fp_experts") {
-        unsafe { mlx_sys::mlx_array_free(out) };
-        return Err(e);
-    }
-    Ok(unsafe { MlxArray::from_raw(out) })
+    })
 }
 
 /// Metal 3.2 Gemma 4 fused MoE router Top-K + softmax over kept logits +
@@ -2725,27 +2139,18 @@ pub fn gemma4_moe_router_topk(
         &scale_cast
     };
 
-    let mut out_inds = MlxArray::new_empty_raw();
-    let mut out_weights = MlxArray::new_empty_raw();
-    clear_last_error();
-    let rc = unsafe {
-        mlx_sys::rumlx_prim_gemma4_moe_router_topk(
-            &mut out_inds,
-            &mut out_weights,
-            scores.raw(),
-            scale_ref.raw(),
-            top_k as c_int,
-            default_gpu_stream(),
-        )
-    };
-    if let Err(e) = check_status(rc, "rumlx_prim_gemma4_moe_router_topk") {
-        unsafe {
-            mlx_sys::mlx_array_free(out_inds);
-            mlx_sys::mlx_array_free(out_weights);
-        }
-        return Err(e);
-    }
-    Ok(unsafe { (MlxArray::from_raw(out_inds), MlxArray::from_raw(out_weights)) })
+    let [out_inds, out_weights] =
+        invoke_prim::<2>("rumlx_prim_gemma4_moe_router_topk", |outs, s| unsafe {
+            mlx_sys::rumlx_prim_gemma4_moe_router_topk(
+                &mut outs[0],
+                &mut outs[1],
+                scores.raw(),
+                scale_ref.raw(),
+                top_k as c_int,
+                s,
+            )
+        })?;
+    Ok((out_inds, out_weights))
 }
 
 /// Metal 3.2 Gemma 4 fused MoE weighted expert combine
@@ -2760,36 +2165,21 @@ pub fn gemma4_moe_combine(routed: &MlxArray, weights: &MlxArray) -> Result<MlxAr
         &w_cast
     };
 
-    let mut out = MlxArray::new_empty_raw();
-    clear_last_error();
-    let rc = unsafe {
+    invoke_prim1("rumlx_prim_gemma4_moe_combine", |res, s| unsafe {
         mlx_sys::rumlx_prim_gemma4_moe_combine(
-            &mut out,
+            res,
             routed.raw(),
             w_ref.raw(),
-            default_gpu_stream(),
+            s,
         )
-    };
-    if let Err(e) = check_status(rc, "rumlx_prim_gemma4_moe_combine") {
-        unsafe { mlx_sys::mlx_array_free(out) };
-        return Err(e);
-    }
-    Ok(unsafe { MlxArray::from_raw(out) })
+    })
 }
 
 /// Metal 3.2 Gemma 4 fused logit softcap `tanh(x / softcap) * softcap`.
 pub fn gemma4_logit_softcap(x: &MlxArray, softcap: f32) -> Result<MlxArray, MlxError> {
-    let _ = ensure_all_metallibs_loaded()?;
-    let mut out = MlxArray::new_empty_raw();
-    clear_last_error();
-    let rc = unsafe {
-        mlx_sys::rumlx_prim_gemma4_logit_softcap(&mut out, x.raw(), softcap, default_gpu_stream())
-    };
-    if let Err(e) = check_status(rc, "rumlx_prim_gemma4_logit_softcap") {
-        unsafe { mlx_sys::mlx_array_free(out) };
-        return Err(e);
-    }
-    Ok(unsafe { MlxArray::from_raw(out) })
+    invoke_prim1("rumlx_prim_gemma4_logit_softcap", |res, s| unsafe {
+        mlx_sys::rumlx_prim_gemma4_logit_softcap(res, x.raw(), softcap, s)
+    })
 }
 
 /// Metal 3.2 Gemma 4 fused GeGLU `gelu_approx(gate) * up`.
@@ -2803,14 +2193,142 @@ pub fn gemma4_geglu(gate: &MlxArray, up: &MlxArray) -> Result<MlxArray, MlxError
         &up_cast
     };
 
-    let mut out = MlxArray::new_empty_raw();
-    clear_last_error();
-    let rc = unsafe {
-        mlx_sys::rumlx_prim_gemma4_geglu(&mut out, gate.raw(), up_ref.raw(), default_gpu_stream())
-    };
-    if let Err(e) = check_status(rc, "rumlx_prim_gemma4_geglu") {
-        unsafe { mlx_sys::mlx_array_free(out) };
-        return Err(e);
+    invoke_prim1("rumlx_prim_gemma4_geglu", |res, s| unsafe {
+        mlx_sys::rumlx_prim_gemma4_geglu(res, gate.raw(), up_ref.raw(), s)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::array::eval;
+    use crate::metallib::init_embedded_mlx_runtime;
+
+    #[test]
+    fn test_primitive_boundary_guards() {
+        init_embedded_mlx_runtime(None, None).expect("init embedded MLX runtime");
+
+        // 1. Non-whitelisted Q4_K (fmt=2) must be rejected by C++ INT8 Prefill (mode=3)
+        let x4 = MlxArray::zeros(&[4, 256], Dtype::BFloat16).unwrap();
+        let p0 = MlxArray::zeros(&[1, 8, 64, 16], Dtype::UInt8).unwrap();
+        let meta = MlxArray::zeros(&[1, 1, 64, 16], Dtype::UInt8).unwrap();
+        assert!(
+            gguf_linear_prim(&x4, &p0, None, &meta, None, 64, 256, 2, 3).is_err(),
+            "non-whitelisted Q4_K must be rejected by C++ INT8 Prefill guard"
+        );
+
+        // 2. NVFP4 KV attend / commit guards & OOB row zero-fill
+        let q = MlxArray::zeros(&[1, 8, 3, 128], Dtype::BFloat16).unwrap();
+        let k = MlxArray::ones(&[1, 1, 8, 128], Dtype::BFloat16).unwrap();
+        let v = MlxArray::ones(&[1, 1, 8, 128], Dtype::BFloat16).unwrap();
+        let (kc, ks, vc, vs) = nvfp4_kv_write_prim(&k, &v, 8).unwrap();
+        eval(&[&kc, &ks, &vc, &vs]).unwrap();
+
+        let bad_tidx = MlxArray::zeros(&[1, 3, 3], Dtype::Float32).unwrap();
+        assert!(
+            nvfp4_kv_attend_prim(
+                &q, &kc, &ks, &vc, &vs, Some(&bad_tidx), None, None, 8, 8, 0.088, false
+            )
+            .is_err(),
+            "non-int32 token_indices must be rejected"
+        );
+        let bad_anc = MlxArray::zeros(&[1], Dtype::UInt32).unwrap();
+        assert!(
+            nvfp4_kv_attend_prim(
+                &q, &kc, &ks, &vc, &vs, None, None, Some(&bad_anc), 8, 8, 0.088, true
+            )
+            .is_err(),
+            "undersized ancestors_mask (< S) must be rejected"
+        );
+        let bad_acc_dt = MlxArray::zeros(&[2], Dtype::Float32).unwrap();
+        assert!(
+            nvfp4_kv_commit_prim(&kc, &ks, &vc, &vs, &bad_acc_dt, 2, 8).is_err(),
+            "non-int32 accepted_rows must be rejected"
+        );
+        let overflow_acc = MlxArray::from_slice_i32(&[0, 1, 2, 3], &[4]).unwrap();
+        assert!(
+            nvfp4_kv_commit_prim(&kc, &ks, &vc, &vs, &overflow_acc, 6, 8).is_err(),
+            "base_offset + n_accepted > T_cap must be rejected"
+        );
+        let oob_acc = MlxArray::from_slice_i32(&[-10, 999], &[2]).unwrap();
+        let (okc, oks, ovc, ovs) = nvfp4_kv_commit_prim(&kc, &ks, &vc, &vs, &oob_acc, 4, 8).unwrap();
+        eval(&[&okc, &oks, &ovc, &ovs]).unwrap();
+        let kc_bytes = okc.to_vec_u8().unwrap();
+        assert!(kc_bytes[4 * 64..6 * 64].iter().all(|&b| b == 0));
+
+        // 3. GdnStepFused guards: Dk > 128, Dk % 32 != 0, Hk == 0, Hv % Hk != 0
+        let dummy_f32 = MlxArray::zeros(&[1, 1], Dtype::Float32).unwrap();
+        let dummy_i32 = MlxArray::zeros(&[1], Dtype::Int32).unwrap();
+        let dummy_u32 = MlxArray::zeros(&[1], Dtype::UInt32).unwrap();
+        let qkv_big = MlxArray::zeros(&[1, 2, 1024], Dtype::BFloat16).unwrap();
+        for (hk, hv, dk, dv, label) in [
+            (1, 2, 160, 64, "Dk > 128"),
+            (1, 2, 48, 64, "Dk % 32 != 0"),
+            (0, 2, 64, 64, "Hk == 0"),
+            (3, 4, 64, 64, "Hv % Hk != 0"),
+        ] {
+            assert!(
+                gdn_step_fused_prim(
+                    &qkv_big, &dummy_f32, &dummy_f32, &dummy_f32, &dummy_f32, &dummy_f32,
+                    &dummy_f32, &dummy_f32, &dummy_f32, &dummy_f32, &dummy_i32, &dummy_u32,
+                    &dummy_f32, &dummy_f32, &dummy_f32, &dummy_f32, hk, hv, dk, dv, 0, 1e-6, 0,
+                )
+                .is_err(),
+                "gdn_step_fused_prim must reject {label}"
+            );
+        }
+
+        // 4. QsaPrepQkMrope guards: D > 512, Hkv == 0
+        let qp = MlxArray::zeros(&[1, 2, 576], Dtype::BFloat16).unwrap();
+        let kp = MlxArray::zeros(&[1, 2, 576], Dtype::BFloat16).unwrap();
+        let nw = MlxArray::ones(&[576], Dtype::Float32).unwrap();
+        let pos = MlxArray::zeros(&[1, 2], Dtype::Int32).unwrap();
+        let f1 = MlxArray::zeros(&[1], Dtype::Float32).unwrap();
+        assert!(
+            qsa_prep_qk_mrope_prim(
+                &qp, &kp, &nw, &nw, &pos, &f1, &f1, &f1, 1, 1, 576, 64, 1e-6, 0
+            )
+            .is_err(),
+            "qsa_prep_qk_mrope_prim must reject D > 512"
+        );
+        assert!(
+            qsa_prep_qk_mrope_prim(
+                &qp, &kp, &nw, &nw, &pos, &f1, &f1, &f1, 1, 0, 64, 64, 1e-6, 0
+            )
+            .is_err(),
+            "qsa_prep_qk_mrope_prim must reject Hkv == 0"
+        );
+
+        // 5. QsaVerifySdpa guards + negative stride rejection
+        let anc = MlxArray::zeros(&[2], Dtype::UInt32).unwrap();
+        for (hq, hkv, d, k_len, kv_len, label) in [
+            (4, 2, 16, 8, 8, "D < 32"),
+            (4, 2, 288, 8, 8, "D > 256"),
+            (4, 2, 48, 8, 8, "D % 32 != 0"),
+            (5, 2, 64, 8, 8, "Hq % Hkv != 0"),
+            (4, 2, 64, 8, 9, "kv_len > k.shape(2)"),
+        ] {
+            let q = MlxArray::zeros(&[1, hq, 2, d], Dtype::BFloat16).unwrap();
+            let k = MlxArray::zeros(&[1, hkv, k_len, d], Dtype::BFloat16).unwrap();
+            let v = MlxArray::zeros(&[1, hkv, k_len, d], Dtype::BFloat16).unwrap();
+            assert!(
+                qsa_verify_sdpa_prim(&q, &k, &v, &anc, kv_len, 0.125, false).is_err(),
+                "qsa_verify_sdpa_prim must reject {label}"
+            );
+        }
+        let q = MlxArray::zeros(&[1, 4, 2, 64], Dtype::BFloat16).unwrap();
+        let k_base = MlxArray::zeros(&[1, 2, 8, 64], Dtype::BFloat16).unwrap();
+        let v_base = MlxArray::zeros(&[1, 2, 8, 64], Dtype::BFloat16).unwrap();
+        eval(&[&q, &k_base, &v_base, &anc]).unwrap();
+        let k_neg = k_base
+            .slice(&[0, 0, 7, 0], &[1, 2, -9, 64], &[1, 1, -1, 1])
+            .unwrap();
+        eval(&[&k_neg]).unwrap();
+        let neg_res = qsa_verify_sdpa_prim(&q, &k_neg, &v_base, &anc, 8, 0.125, false);
+        let neg_failed = match neg_res {
+            Err(_) => true,
+            Ok(out) => eval(&[&out]).is_err(),
+        };
+        assert!(neg_failed, "qsa_verify_sdpa_prim must reject negative strides on k");
     }
-    Ok(unsafe { MlxArray::from_raw(out) })
 }

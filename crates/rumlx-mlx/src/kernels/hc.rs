@@ -13,14 +13,13 @@
 
 use std::sync::OnceLock;
 
-use crate::array::{Dtype, MlxArray};
+use crate::array::{Dtype, MlxArray, QuantMode};
 use crate::error::MlxError;
 use crate::fast::{MetalKernel, TemplateArg};
 use crate::kernels::moe::{QMV_AFFINE_HEADER, qmv_fast_layout};
+use crate::kernels::verify_qmm::QuantLinearView;
 use crate::metallib::metal_is_available;
-use crate::nn::linear::QuantizedLinear;
 use crate::ops;
-use crate::quant::QuantMode;
 
 // ============================================================================
 // 1. Deferred Residual Write + Grouped Per-Stream RMSNorm
@@ -723,9 +722,9 @@ pub type HcQuantDecodeOutput = (MlxArray, Option<MlxArray>, Option<MlxArray>);
 pub fn fused_hc_quantized_decode(
     hyper_input: &MlxArray,
     hc_norm_weight: &MlxArray,
-    down_proj: &QuantizedLinear,
-    up_proj: &QuantizedLinear,
-    inject_proj: Option<&QuantizedLinear>,
+    down_proj: QuantLinearView<'_>,
+    up_proj: QuantLinearView<'_>,
+    inject_proj: Option<QuantLinearView<'_>>,
     eps: f32,
     zero_centered: bool,
     pending_block_out: Option<&MlxArray>,
@@ -747,7 +746,7 @@ pub fn fused_hc_quantized_decode(
     let h = k / 4;
     let r = down_proj.out_features();
 
-    let fmt_ok = |ql: &QuantizedLinear| -> bool {
+    let fmt_ok = |ql: QuantLinearView<'_>| -> bool {
         ql.mode == QuantMode::Affine
             && matches!(ql.bits, 4 | 5 | 6 | 8)
             && matches!(ql.group_size, 32 | 64)
@@ -790,7 +789,7 @@ pub fn fused_hc_quantized_decode(
             1i32,
             inj.weight.clone(),
             inj.scales.clone(),
-            inj.biases.as_ref().unwrap().clone(),
+            inj.biases.unwrap().clone(),
             inj.bits,
             inj.group_size,
         ),
@@ -798,7 +797,7 @@ pub fn fused_hc_quantized_decode(
             0i32,
             down_proj.weight.clone(),
             down_proj.scales.clone(),
-            down_proj.biases.as_ref().unwrap().clone(),
+            down_proj.biases.unwrap().clone(),
             down_proj.bits,
             down_proj.group_size,
         ),
@@ -808,9 +807,9 @@ pub fn fused_hc_quantized_decode(
     let d_outs = down_kernel.apply(
         &[
             &xn,
-            &down_proj.weight,
-            &down_proj.scales,
-            down_proj.biases.as_ref().unwrap(),
+            down_proj.weight,
+            down_proj.scales,
+            down_proj.biases.unwrap(),
             &inj_w,
             &inj_s,
             &inj_b,
@@ -847,9 +846,9 @@ pub fn fused_hc_quantized_decode(
         &[
             &xn,
             act,
-            &up_proj.weight,
-            &up_proj.scales,
-            up_proj.biases.as_ref().unwrap(),
+            up_proj.weight,
+            up_proj.scales,
+            up_proj.biases.unwrap(),
         ],
         &[&[b, l, h]],
         &[dtype],

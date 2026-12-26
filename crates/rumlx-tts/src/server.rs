@@ -5,8 +5,9 @@
 //! - Voice cloning requires paired `ref_audio` AND non-empty `ref_text` (JSON base64 or multipart).
 //! - Any request providing `ref_audio` without a non-empty `ref_text` immediately returns HTTP `400 Bad Request`.
 
+use std::collections::HashSet;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -20,17 +21,20 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use bytes::Bytes;
 use futures_util::StreamExt;
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use rumlx_audio_io::{AudioIoError, WavStreamHeader, encode_pcm16_chunk, encode_wav_pcm16};
 use rumlx_core::{
     AdmissionError, CoreError, GIB, HardwareProfile, MIB, MemoryBudget, ModelEntry, ModelFactory,
     ModelKind, ProgressSnapshot, TraceRegistry, safety_margin_bytes,
 };
-use rumlx_mlx::{MlxGpuExecutor, init_embedded_mlx_runtime, set_wired_limit};
-use rumlx_server::{WorkerServerState, build_base_router, serve_worker};
+use rumlx_mlx::{MlxGpuExecutor, bootstrap_mlx_worker};
+use rumlx_server::{
+    ActiveSlotGuard, WorkerLaunchConfig, WorkerServerState, build_base_router,
+    openai_error_response, serve_worker,
+};
 use serde::Deserialize;
-use serde_json::{Value, json};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
+use serde_json::Value;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio_stream::wrappers::UnboundedReceiverStream;
 
 use crate::chunking::{validate_speaker_tag, validate_text};
@@ -42,9 +46,8 @@ use crate::config::{
 };
 use crate::model::{
     FishDrama3Model, ReferenceAudioInput, SynthesisOptions, SynthesisStats,
-    decode_reference_audio_bounded,
+    decode_reference_audio_bounded, resolve_voice_cache_key,
 };
-use crate::voice_cache::compute_voice_cache_key;
 
 /// `ModelFactory` implementation for TTS checkpoints (`fish-audio-drama-3-4bit`).
 ///
@@ -175,6 +178,15 @@ pub struct ValidatedSpeechRequest {
     pub format: AudioResponseFormat,
 }
 
+/// Complete synthesis input handed to [`TtsBackend::synthesize_with_permit`], carrying optional
+/// pre-decoded mono reference PCM buffers and precomputed `(canonical_speaker_tag, voice_cache_key)`.
+#[derive(Debug, Clone)]
+pub struct SynthesisInput {
+    pub req: ValidatedSpeechRequest,
+    pub decoded_refs: Option<Vec<Vec<f32>>>,
+    pub resolved_voice: Option<(String, String)>,
+}
+
 /// Pluggable synthesis backend allowing both real GPU `FishDrama3Model` execution and mock HTTP tests.
 pub trait TtsBackend: Send + Sync + 'static {
     fn sample_rate(&self) -> u32;
@@ -197,12 +209,12 @@ pub trait TtsBackend: Send + Sync + 'static {
     /// the underlying GPU task finishes (including streaming responses and client disconnects).
     fn synthesize_with_permit(
         &self,
-        req: ValidatedSpeechRequest,
+        input: SynthesisInput,
         server_state: Arc<WorkerServerState>,
         chunk_tx: mpsc::UnboundedSender<Result<Vec<f32>, TtsError>>,
         permit: OwnedSemaphorePermit,
     ) -> tokio::task::JoinHandle<Result<SynthesisStats, TtsError>> {
-        let inner = self.synthesize(req, server_state, chunk_tx);
+        let inner = self.synthesize(input.req, server_state, chunk_tx);
         tokio::spawn(async move {
             let _permit = permit;
             match inner.await {
@@ -213,42 +225,31 @@ pub trait TtsBackend: Send + Sync + 'static {
             }
         })
     }
-
-    /// Executes synthesis with optional pre-decoded mono reference audio buffers (avoiding
-    /// double decoding between HTTP limit validation and backend DAC encoding).
-    fn synthesize_with_permit_and_decoded_refs(
-        &self,
-        req: ValidatedSpeechRequest,
-        _decoded_refs: Option<Vec<Vec<f32>>>,
-        server_state: Arc<WorkerServerState>,
-        chunk_tx: mpsc::UnboundedSender<Result<Vec<f32>, TtsError>>,
-        permit: OwnedSemaphorePermit,
-    ) -> tokio::task::JoinHandle<Result<SynthesisStats, TtsError>> {
-        self.synthesize_with_permit(req, server_state, chunk_tx, permit)
-    }
 }
 
 /// Production MLX GPU backend wrapping [`FishDrama3Model`] on a single-thread [`MlxGpuExecutor`].
 pub struct FishDrama3Backend {
     executor: Arc<MlxGpuExecutor>,
     model: Arc<Mutex<FishDrama3Model>>,
+    cached_voice_keys: Arc<RwLock<HashSet<String>>>,
     sample_rate: u32,
 }
 
 impl FishDrama3Backend {
     pub fn new(executor: Arc<MlxGpuExecutor>, model: FishDrama3Model) -> Self {
         let sample_rate = model.sample_rate();
+        let cached_voice_keys = model.cached_voice_keys_index();
         Self {
             executor,
             model: Arc::new(Mutex::new(model)),
+            cached_voice_keys,
             sample_rate,
         }
     }
 
     fn synthesize_inner(
         &self,
-        req: ValidatedSpeechRequest,
-        decoded_refs: Option<Vec<Vec<f32>>>,
+        input: SynthesisInput,
         server_state: Arc<WorkerServerState>,
         chunk_tx: mpsc::UnboundedSender<Result<Vec<f32>, TtsError>>,
         permit: Option<OwnedSemaphorePermit>,
@@ -257,11 +258,8 @@ impl FishDrama3Backend {
         let model = Arc::clone(&self.model);
 
         tokio::task::spawn_blocking(move || {
-            let _permit = permit;
             server_state.reset_cancel();
-            server_state.update_stats(|s| {
-                s.requests_active = s.requests_active.saturating_add(1);
-            });
+            let _active_guard = ActiveSlotGuard::acquire(Arc::clone(&server_state), permit, true);
             server_state.set_progress(ProgressSnapshot::in_progress(
                 "prefill",
                 0,
@@ -274,9 +272,10 @@ impl FishDrama3Backend {
             let outcome: Result<SynthesisStats, TtsError> = executor
                 .run(move || {
                     let mut guard = model.lock();
-                    let res = guard.synthesize_streaming_with_decoded_refs(
-                        &req.options,
-                        decoded_refs,
+                    let res = guard.synthesize_streaming_with_resolved_voice(
+                        &input.req.options,
+                        input.decoded_refs,
+                        input.resolved_voice,
                         Some(state_for_gpu.trace.as_ref()),
                         Some(state_for_gpu.cancel_flag.as_ref()),
                         |step, total, stage| {
@@ -298,11 +297,9 @@ impl FishDrama3Backend {
                 .map_err(TtsError::Mlx)
                 .and_then(|inner| inner);
 
-            server_state.set_progress(ProgressSnapshot::idle());
             match &outcome {
                 Ok(stats) => {
                     server_state.update_stats(|s| {
-                        s.requests_active = s.requests_active.saturating_sub(1);
                         s.requests_completed = s.requests_completed.saturating_add(1);
                         s.rtf = Some(stats.rtf);
                         s.audio_speedup = Some(stats.audio_speedup);
@@ -310,9 +307,6 @@ impl FishDrama3Backend {
                     });
                 }
                 Err(err) => {
-                    server_state.update_stats(|s| {
-                        s.requests_active = s.requests_active.saturating_sub(1);
-                    });
                     let _ = chunk_tx.send(Err(TtsError::InvalidRequest(err.to_string())));
                 }
             }
@@ -328,9 +322,7 @@ impl TtsBackend for FishDrama3Backend {
     }
 
     fn has_cached_voice(&self, cache_key: &str) -> bool {
-        self.model
-            .try_lock()
-            .is_some_and(|guard| guard.voice_cache.peek(cache_key).is_some())
+        self.cached_voice_keys.read().contains(cache_key)
     }
 
     fn synthesize(
@@ -339,28 +331,22 @@ impl TtsBackend for FishDrama3Backend {
         server_state: Arc<WorkerServerState>,
         chunk_tx: mpsc::UnboundedSender<Result<Vec<f32>, TtsError>>,
     ) -> tokio::task::JoinHandle<Result<SynthesisStats, TtsError>> {
-        self.synthesize_inner(req, None, server_state, chunk_tx, None)
+        let input = SynthesisInput {
+            req,
+            decoded_refs: None,
+            resolved_voice: None,
+        };
+        self.synthesize_inner(input, server_state, chunk_tx, None)
     }
 
     fn synthesize_with_permit(
         &self,
-        req: ValidatedSpeechRequest,
+        input: SynthesisInput,
         server_state: Arc<WorkerServerState>,
         chunk_tx: mpsc::UnboundedSender<Result<Vec<f32>, TtsError>>,
         permit: OwnedSemaphorePermit,
     ) -> tokio::task::JoinHandle<Result<SynthesisStats, TtsError>> {
-        self.synthesize_inner(req, None, server_state, chunk_tx, Some(permit))
-    }
-
-    fn synthesize_with_permit_and_decoded_refs(
-        &self,
-        req: ValidatedSpeechRequest,
-        decoded_refs: Option<Vec<Vec<f32>>>,
-        server_state: Arc<WorkerServerState>,
-        chunk_tx: mpsc::UnboundedSender<Result<Vec<f32>, TtsError>>,
-        permit: OwnedSemaphorePermit,
-    ) -> tokio::task::JoinHandle<Result<SynthesisStats, TtsError>> {
-        self.synthesize_inner(req, decoded_refs, server_state, chunk_tx, Some(permit))
+        self.synthesize_inner(input, server_state, chunk_tx, Some(permit))
     }
 }
 
@@ -485,17 +471,6 @@ struct JsonSpeechPayload {
     references: Option<Vec<JsonReferencePair>>,
 }
 
-fn json_error_response(status: StatusCode, code: &str, message: impl Into<String>) -> Response {
-    let body = json!({
-        "error": {
-            "message": message.into(),
-            "type": "invalid_request_error",
-            "code": code,
-        }
-    });
-    (status, axum::Json(body)).into_response()
-}
-
 fn decode_base64_audio(raw: &str) -> Result<(Vec<u8>, Option<String>), String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -613,23 +588,23 @@ async fn parse_multipart_request(
     while let Some(field) = multipart
         .next_field()
         .await
-        .map_err(|e| json_error_response(StatusCode::BAD_REQUEST, "invalid_multipart", e.to_string()))?
+        .map_err(|e| openai_error_response(StatusCode::BAD_REQUEST, "invalid_request_error", Some("invalid_multipart"), e.to_string()))?
     {
         let name = field.name().unwrap_or_default().to_string();
         match name.as_str() {
             "input" | "text" => {
                 input = Some(field.text().await.map_err(|e| {
-                    json_error_response(StatusCode::BAD_REQUEST, "invalid_multipart", e.to_string())
+                    openai_error_response(StatusCode::BAD_REQUEST, "invalid_request_error", Some("invalid_multipart"), e.to_string())
                 })?);
             }
             "voice" | "speaker" | "speaker_tag" => {
                 voice = Some(field.text().await.map_err(|e| {
-                    json_error_response(StatusCode::BAD_REQUEST, "invalid_multipart", e.to_string())
+                    openai_error_response(StatusCode::BAD_REQUEST, "invalid_request_error", Some("invalid_multipart"), e.to_string())
                 })?);
             }
             "response_format" => {
                 response_format = Some(field.text().await.map_err(|e| {
-                    json_error_response(StatusCode::BAD_REQUEST, "invalid_multipart", e.to_string())
+                    openai_error_response(StatusCode::BAD_REQUEST, "invalid_request_error", Some("invalid_multipart"), e.to_string())
                 })?);
             }
             "stream" => {
@@ -644,7 +619,7 @@ async fn parse_multipart_request(
             }
             "instruct" => {
                 instruct = Some(field.text().await.map_err(|e| {
-                    json_error_response(StatusCode::BAD_REQUEST, "invalid_multipart", e.to_string())
+                    openai_error_response(StatusCode::BAD_REQUEST, "invalid_request_error", Some("invalid_multipart"), e.to_string())
                 })?);
             }
             "temperature" => {
@@ -670,9 +645,10 @@ async fn parse_multipart_request(
                 match s.trim().parse::<usize>() {
                     Ok(v) if v > 0 => max_frames = v,
                     _ => {
-                        return Err(json_error_response(
+                        return Err(openai_error_response(
                             StatusCode::BAD_REQUEST,
-                            "invalid_max_frames",
+                            "invalid_request_error",
+                            Some("invalid_max_frames"),
                             "max_frames/max_tokens must be a positive integer",
                         ));
                     }
@@ -683,9 +659,10 @@ async fn parse_multipart_request(
                 match s.trim().parse::<usize>() {
                     Ok(v) if v > 0 => decode_frames = v,
                     _ => {
-                        return Err(json_error_response(
+                        return Err(openai_error_response(
                             StatusCode::BAD_REQUEST,
-                            "invalid_decode_frames",
+                            "invalid_request_error",
+                            Some("invalid_decode_frames"),
                             "decode_frames must be a positive integer",
                         ));
                     }
@@ -709,13 +686,13 @@ async fn parse_multipart_request(
                     .and_then(|f| Path::new(f).extension().and_then(|e| e.to_str()))
                     .map(|e| e.to_ascii_lowercase());
                 let data = field.bytes().await.map_err(|e| {
-                    json_error_response(StatusCode::BAD_REQUEST, "invalid_multipart", e.to_string())
+                    openai_error_response(StatusCode::BAD_REQUEST, "invalid_request_error", Some("invalid_multipart"), e.to_string())
                 })?;
                 audios.push((data.to_vec(), ext));
             }
             "ref_text" | "ref_text[]" => {
                 let t = field.text().await.map_err(|e| {
-                    json_error_response(StatusCode::BAD_REQUEST, "invalid_multipart", e.to_string())
+                    openai_error_response(StatusCode::BAD_REQUEST, "invalid_request_error", Some("invalid_multipart"), e.to_string())
                 })?;
                 texts.push(t);
             }
@@ -751,9 +728,10 @@ fn parse_json_request(
     admitted_max_frames: usize,
 ) -> Result<ValidatedSpeechRequest, Response> {
     let payload: JsonSpeechPayload = serde_json::from_slice(body_bytes).map_err(|e| {
-        json_error_response(
+        openai_error_response(
             StatusCode::BAD_REQUEST,
-            "invalid_json",
+            "invalid_request_error",
+            Some("invalid_json"),
             format!("invalid JSON body: {e}"),
         )
     })?;
@@ -765,7 +743,12 @@ fn parse_json_request(
         for pair in ref_pairs {
             if let Some(a) = pair.ref_audio {
                 let decoded = decode_base64_audio(&a).map_err(|msg| {
-                    json_error_response(StatusCode::BAD_REQUEST, "invalid_ref_audio", msg)
+                    openai_error_response(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_request_error",
+                        Some("invalid_ref_audio"),
+                        msg,
+                    )
                 })?;
                 audios.push(decoded);
             }
@@ -778,7 +761,12 @@ fn parse_json_request(
     if let Some(ref_audio) = payload.ref_audio {
         for raw in ref_audio.into_vec() {
             let decoded = decode_base64_audio(&raw).map_err(|msg| {
-                json_error_response(StatusCode::BAD_REQUEST, "invalid_ref_audio", msg)
+                openai_error_response(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request_error",
+                    Some("invalid_ref_audio"),
+                    msg,
+                )
             })?;
             audios.push(decoded);
         }
@@ -789,16 +777,18 @@ fn parse_json_request(
     }
 
     if payload.max_tokens == Some(0) {
-        return Err(json_error_response(
+        return Err(openai_error_response(
             StatusCode::BAD_REQUEST,
-            "invalid_max_frames",
+            "invalid_request_error",
+            Some("invalid_max_frames"),
             "max_frames/max_tokens must be a positive integer",
         ));
     }
     if payload.decode_frames == Some(0) {
-        return Err(json_error_response(
+        return Err(openai_error_response(
             StatusCode::BAD_REQUEST,
-            "invalid_decode_frames",
+            "invalid_request_error",
+            Some("invalid_decode_frames"),
             "decode_frames must be a positive integer",
         ));
     }
@@ -856,25 +846,28 @@ fn finalize_request(
     if let Some(sp) = speed
         && (sp - 1.0).abs() > 1e-3
     {
-        return Err(json_error_response(
+        return Err(openai_error_response(
             StatusCode::BAD_REQUEST,
-            "unsupported_speed",
+            "invalid_request_error",
+            Some("unsupported_speed"),
             "Fish Audio Drama 3 does not support speed control (speed must be 1.0)",
         ));
     }
 
     if instruct.as_deref().is_some_and(|s| !s.trim().is_empty()) {
-        return Err(json_error_response(
+        return Err(openai_error_response(
             StatusCode::BAD_REQUEST,
-            "unsupported_instruct",
+            "invalid_request_error",
+            Some("unsupported_instruct"),
             "Fish Audio Drama 3 takes delivery cues inline (e.g. [whispers]), not instruct",
         ));
     }
 
     if decode_frames == 0 || decode_frames > admitted_decode_frames {
-        return Err(json_error_response(
+        return Err(openai_error_response(
             StatusCode::BAD_REQUEST,
-            "decode_frames_exceeded",
+            "invalid_request_error",
+            Some("decode_frames_exceeded"),
             format!(
                 "requested decode_frames ({decode_frames}) exceeds admitted limit ({admitted_decode_frames})"
             ),
@@ -882,9 +875,10 @@ fn finalize_request(
     }
 
     if max_frames == 0 || max_frames > admitted_max_frames {
-        return Err(json_error_response(
+        return Err(openai_error_response(
             StatusCode::BAD_REQUEST,
-            "max_frames_exceeded",
+            "invalid_request_error",
+            Some("max_frames_exceeded"),
             format!(
                 "requested max_frames ({max_frames}) exceeds admitted limit ({admitted_max_frames})"
             ),
@@ -892,18 +886,36 @@ fn finalize_request(
     }
 
     let text = input.unwrap_or_default();
-    validate_text(&text, "input")
-        .map_err(|e| json_error_response(StatusCode::BAD_REQUEST, "invalid_input", e.to_string()))?;
-
-    let canonical_speaker = validate_speaker_tag(voice.as_deref()).map_err(|e| {
-        json_error_response(StatusCode::BAD_REQUEST, "invalid_speaker_tag", e.to_string())
+    validate_text(&text, "input").map_err(|e| {
+        openai_error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            Some("invalid_input"),
+            e.to_string(),
+        )
     })?;
 
-    let format = AudioResponseFormat::parse(response_format.as_deref())
-        .map_err(|msg| json_error_response(StatusCode::BAD_REQUEST, "invalid_format", msg))?;
+    let canonical_speaker = validate_speaker_tag(voice.as_deref()).map_err(|e| {
+        openai_error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            Some("invalid_speaker_tag"),
+            e.to_string(),
+        )
+    })?;
 
-    let references = validate_and_pair_references(audios, texts)
-        .map_err(|(status, code, msg)| json_error_response(status, code, msg))?;
+    let format = AudioResponseFormat::parse(response_format.as_deref()).map_err(|msg| {
+        openai_error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            Some("invalid_format"),
+            msg,
+        )
+    })?;
+
+    let references = validate_and_pair_references(audios, texts).map_err(|(status, code, msg)| {
+        openai_error_response(status, "invalid_request_error", Some(code), msg)
+    })?;
 
     Ok(ValidatedSpeechRequest {
         options: SynthesisOptions {
@@ -927,9 +939,10 @@ async fn speech_handler(State(state): State<Arc<TtsRouterState>>, req: Request) 
     let permit = match Arc::clone(&state.in_flight_limiter).try_acquire_owned() {
         Ok(permit) => permit,
         Err(_) => {
-            return json_error_response(
+            return openai_error_response(
                 StatusCode::TOO_MANY_REQUESTS,
-                "server_busy",
+                "invalid_request_error",
+                Some("server_busy"),
                 format!(
                     "TTS worker is at maximum in-flight capacity ({}); retry later",
                     state.max_in_flight
@@ -950,9 +963,10 @@ async fn speech_handler(State(state): State<Arc<TtsRouterState>>, req: Request) 
             match <Multipart as axum::extract::FromRequest<_>>::from_request(req, &state).await {
                 Ok(m) => m,
                 Err(err) => {
-                    return json_error_response(
+                    return openai_error_response(
                         StatusCode::BAD_REQUEST,
-                        "invalid_multipart",
+                        "invalid_request_error",
+                        Some("invalid_multipart"),
                         err.to_string(),
                     );
                 }
@@ -974,9 +988,10 @@ async fn speech_handler(State(state): State<Arc<TtsRouterState>>, req: Request) 
         {
             Ok(b) => b,
             Err(err) => {
-                return json_error_response(
+                return openai_error_response(
                     StatusCode::BAD_REQUEST,
-                    "body_read_error",
+                    "invalid_request_error",
+                    Some("body_read_error"),
                     err.to_string(),
                 );
             }
@@ -998,22 +1013,25 @@ async fn speech_handler(State(state): State<Arc<TtsRouterState>>, req: Request) 
     // - On voice-cache hit: skip symphonia decoding completely (zero decode overhead).
     // - On miss: decode + resample ONCE via `decode_reference_audio_bounded`, enforcing the
     //   combined duration cap AND reusing the resulting PCM buffers directly in the backend.
-    let (validated, predecoded_refs) = if !validated.options.references.is_empty() {
-        let speaker_tag = validated
-            .options
-            .speaker_tag
-            .as_deref()
-            .unwrap_or("<|speaker:0|>");
-        let key_refs: Vec<(&[u8], &str)> = validated
-            .options
-            .references
-            .iter()
-            .map(|r| (r.audio_bytes.as_slice(), r.ref_text.as_str()))
-            .collect();
-        let cache_key = compute_voice_cache_key(&key_refs, speaker_tag);
+    let (validated, predecoded_refs, resolved_voice) = if !validated.options.references.is_empty() {
+        let (canonical_speaker, cache_key) = match resolve_voice_cache_key(
+            &validated.options.references,
+            validated.options.speaker_tag.as_deref(),
+        ) {
+            Ok(pair) => pair,
+            Err(err) => {
+                return openai_error_response(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request_error",
+                    Some("invalid_speaker_tag"),
+                    err.to_string(),
+                );
+            }
+        };
+        let resolved_voice = Some((canonical_speaker, cache_key.clone()));
 
         if state.backend.has_cached_voice(&cache_key) {
-            (validated, None)
+            (validated, None, resolved_voice)
         } else {
             let max_ref_samples = state.max_ref_audio_samples;
             match tokio::task::spawn_blocking(move || {
@@ -1022,45 +1040,51 @@ async fn speech_handler(State(state): State<Arc<TtsRouterState>>, req: Request) 
                     sample_rate,
                     max_ref_samples,
                 )?;
-                Ok::<_, AudioIoError>((validated, Some(pcm)))
+                Ok::<_, AudioIoError>((validated, Some(pcm), resolved_voice))
             })
             .await
             {
-                Ok(Ok(pair)) => pair,
+                Ok(Ok(triple)) => triple,
                 Ok(Err(err @ AudioIoError::DurationLimitExceeded { .. })) => {
-                    return json_error_response(
+                    return openai_error_response(
                         StatusCode::BAD_REQUEST,
-                        "ref_audio_too_long",
+                        "invalid_request_error",
+                        Some("ref_audio_too_long"),
                         err.to_string(),
                     );
                 }
                 Ok(Err(err)) => {
-                    return json_error_response(
+                    return openai_error_response(
                         StatusCode::BAD_REQUEST,
-                        "invalid_ref_audio",
+                        "invalid_request_error",
+                        Some("invalid_ref_audio"),
                         err.to_string(),
                     );
                 }
                 Err(join_err) => {
-                    return json_error_response(
+                    return openai_error_response(
                         StatusCode::INTERNAL_SERVER_ERROR,
-                        "ref_audio_validation_failed",
+                        "invalid_request_error",
+                        Some("ref_audio_validation_failed"),
                         join_err.to_string(),
                     );
                 }
             }
         }
     } else {
-        (validated, None)
+        (validated, None, None)
     };
 
     let format = validated.format;
     let is_streaming = validated.options.stream;
 
     let (chunk_tx, mut chunk_rx) = mpsc::unbounded_channel::<Result<Vec<f32>, TtsError>>();
-    let job = state.backend.synthesize_with_permit_and_decoded_refs(
-        validated,
-        predecoded_refs,
+    let job = state.backend.synthesize_with_permit(
+        SynthesisInput {
+            req: validated,
+            decoded_refs: predecoded_refs,
+            resolved_voice,
+        },
         Arc::clone(&state.server_state),
         chunk_tx,
         permit,
@@ -1117,40 +1141,50 @@ async fn speech_handler(State(state): State<Arc<TtsRouterState>>, req: Request) 
     let stats = match job.await {
         Ok(Ok(stats)) => stats,
         Ok(Err(TtsError::Cancelled)) => {
-            return json_error_response(
+            return openai_error_response(
                 StatusCode::REQUEST_TIMEOUT,
-                "cancelled",
+                "invalid_request_error",
+                Some("cancelled"),
                 "TTS synthesis cancelled",
             );
         }
         Ok(Err(TtsError::InvalidRequest(msg))) => {
-            return json_error_response(StatusCode::BAD_REQUEST, "invalid_request", msg);
+            return openai_error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                Some("invalid_request"),
+                msg,
+            );
         }
         Ok(Err(TtsError::AudioIo(err @ AudioIoError::DurationLimitExceeded { .. }))) => {
-            return json_error_response(
+            return openai_error_response(
                 StatusCode::BAD_REQUEST,
-                "ref_audio_too_long",
+                "invalid_request_error",
+                Some("ref_audio_too_long"),
                 err.to_string(),
             );
         }
         Ok(Err(TtsError::AudioIo(err))) => {
-            return json_error_response(
+            return openai_error_response(
                 StatusCode::BAD_REQUEST,
-                "invalid_ref_audio",
+                "invalid_request_error",
+                Some("invalid_ref_audio"),
                 err.to_string(),
             );
         }
         Ok(Err(err)) => {
-            return json_error_response(
+            return openai_error_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                "synthesis_failed",
+                "invalid_request_error",
+                Some("synthesis_failed"),
                 err.to_string(),
             );
         }
         Err(join_err) => {
-            return json_error_response(
+            return openai_error_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                "worker_panic",
+                "invalid_request_error",
+                Some("worker_panic"),
                 join_err.to_string(),
             );
         }
@@ -1184,29 +1218,15 @@ async fn speech_handler(State(state): State<Arc<TtsRouterState>>, req: Request) 
 /// Initializes the embedded MLX runtime with `memory_cap_bytes` first, loads
 /// `FishDrama3Model` onto a dedicated single-thread GPU executor, builds the
 /// merged Axum router, and serves until shutdown.
-#[allow(clippy::too_many_arguments)]
-pub async fn run_worker(
-    entry: ModelEntry,
-    effective_params: Value,
-    host: String,
-    port: u16,
-    memory_cap_bytes: u64,
-    metal_wired_cap_bytes: u64,
-    _data_dir: PathBuf,
-    shutdown_rx: watch::Receiver<bool>,
-) -> anyhow::Result<()> {
-    init_embedded_mlx_runtime(Some(memory_cap_bytes), None)?;
-    if metal_wired_cap_bytes > 0
-        && let Err(err) = set_wired_limit(metal_wired_cap_bytes)
-    {
-        tracing::warn!(error = %err, wired_cap = metal_wired_cap_bytes, "failed to set MLX wired limit");
-    }
+pub async fn run_worker(cfg: WorkerLaunchConfig) -> anyhow::Result<()> {
+    let (_metallib_path, _hw) =
+        bootstrap_mlx_worker(cfg.memory_cap_bytes, cfg.metal_wired_cap_bytes)?;
 
-    let runtime_params = TtsRuntimeParams::from_json(&effective_params);
+    let runtime_params = TtsRuntimeParams::from_json(&cfg.effective_params);
     let executor = Arc::new(MlxGpuExecutor::spawn());
 
-    let model_id = entry.id.clone();
-    let model_path = entry.path.clone();
+    let model_id = cfg.entry.id.clone();
+    let model_path = cfg.entry.path.clone();
     let load_params = runtime_params.clone();
     tracing::info!(
         model_id = %model_id,
@@ -1226,12 +1246,12 @@ pub async fn run_worker(
         .map_err(|e| anyhow::anyhow!("failed to load Fish Audio Drama 3 model: {e}"))?;
 
     let trace = Arc::new(TraceRegistry::new(model.graph_spec().clone()));
-    let server_state = Arc::new(WorkerServerState::new(entry, trace));
+    let server_state = Arc::new(WorkerServerState::new(cfg.entry, trace));
     let backend: Arc<dyn TtsBackend> = Arc::new(FishDrama3Backend::new(executor, model));
     let router_state = Arc::new(TtsRouterState::new(server_state, backend, runtime_params));
     let router = build_tts_router(router_state);
 
-    serve_worker(&host, port, router, shutdown_rx).await?;
+    serve_worker(&cfg.host, cfg.port, router, cfg.shutdown_rx).await?;
     Ok(())
 }
 
@@ -1287,5 +1307,38 @@ impl TtsBackend for MockTtsBackend {
                 audio_speedup: 10.0,
             })
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::FishDrama3Config;
+    use crate::voice_cache::CachedVoice;
+    use rumlx_mlx::init_embedded_mlx_runtime;
+
+    #[test]
+    fn test_has_cached_voice_succeeds_while_model_mutex_is_held() {
+        init_embedded_mlx_runtime(None, None).expect("embedded MLX runtime init");
+        let cfg = FishDrama3Config::tiny_for_test();
+        let mut model =
+            FishDrama3Model::new_synthetic("fish-drama3-cache-lock-test", cfg).unwrap();
+        let cache_key = "cached-voice-key-under-lock".to_string();
+        model.put_cached_voice(
+            cache_key.clone(),
+            CachedVoice {
+                references: Vec::new(),
+                prefix: None,
+            },
+        );
+        let executor = Arc::new(MlxGpuExecutor::spawn());
+        let backend = FishDrama3Backend::new(executor, model);
+
+        let _held = backend.model.lock();
+        assert!(
+            backend.has_cached_voice(&cache_key),
+            "cached-voice lookup must not false-miss via try_lock() while model mutex is busy"
+        );
+        assert!(!backend.has_cached_voice("missing-key"));
     }
 }

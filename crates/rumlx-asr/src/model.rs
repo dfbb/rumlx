@@ -12,8 +12,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use rumlx_audio_io::{
-    AudioIoError, CohereMelExtractor, decode_audio_bytes_mono_bounded_for_target,
-    decode_audio_vec_mono_bounded_for_target, into_resampled_mono,
+    AudioIoError, CohereMelExtractor, decode_to_mono_resampled_bounded,
+    decode_vec_to_mono_resampled_bounded, raw_sample_cap_for_target,
 };
 use rumlx_core::{ModelGraphSpec, TraceRegistry};
 use rumlx_mlx::{
@@ -245,15 +245,14 @@ pub fn decode_and_resample_asr_audio(
     target_sample_rate: u32,
     max_mono_samples: usize,
 ) -> Result<Vec<f32>, AsrError> {
-    let max_raw_samples = max_mono_samples.saturating_mul(3);
-    let (mono, source_sr) = decode_audio_bytes_mono_bounded_for_target(
+    let max_raw_samples = raw_sample_cap_for_target(max_mono_samples);
+    Ok(decode_to_mono_resampled_bounded(
         audio_bytes,
         hint_ext,
         target_sample_rate,
         max_mono_samples,
         max_raw_samples,
-    )?;
-    Ok(into_resampled_mono(mono, source_sr, target_sample_rate)?)
+    )?)
 }
 
 /// Owned-buffer counterpart of [`decode_and_resample_asr_audio`] avoiding a duplicate copy of the
@@ -264,15 +263,12 @@ pub fn decode_and_resample_asr_audio_owned(
     target_sample_rate: u32,
     max_mono_samples: usize,
 ) -> Result<Vec<f32>, AsrError> {
-    let max_raw_samples = max_mono_samples.saturating_mul(3);
-    let (mono, source_sr) = decode_audio_vec_mono_bounded_for_target(
+    Ok(decode_vec_to_mono_resampled_bounded(
         audio_bytes,
         hint_ext,
         target_sample_rate,
         max_mono_samples,
-        max_raw_samples,
-    )?;
-    Ok(into_resampled_mono(mono, source_sr, target_sample_rate)?)
+    )?)
 }
 
 /// Chooses a safe multi-chunk decoder batch size (`B = 1..=8`, capped to `4` with word timestamps)
@@ -294,6 +290,187 @@ pub fn resolve_decode_batch_size(
     let max_by_workspace = (usable / per_slot_bytes).max(1) as usize;
     let cap = if word_timestamps { 4 } else { 8 };
     num_chunks.min(cap).min(max_by_workspace).max(1)
+}
+
+/// Runs single-chunk greedy autoregressive decoding (`B = 1`) using prefill last-row LM head
+/// and asynchronous `async_eval` pipelining with EOS check every `sync_interval` steps
+/// (default `16`). Passing `sync_interval <= 1` executes synchronous token-by-token decoding.
+#[allow(clippy::too_many_arguments)]
+trait GreedyDecodeDriver {
+    fn step_logits(&mut self, input_ids: &MlxArray) -> Result<MlxArray, AsrError>;
+    fn collect_self_kv_eval<'a>(&'a self, out: &mut Vec<&'a MlxArray>);
+    fn kv_array_count(&self) -> usize;
+}
+
+struct SingleGreedyDriver<'a> {
+    decoder: &'a CohereDecoder,
+    memory: &'a MlxArray,
+    encoder_attn_mask: Option<&'a MlxArray>,
+    cache: &'a mut DecoderCache,
+    trace: Option<(&'a TraceRegistry, &'a AsrGraphNodes)>,
+}
+
+impl GreedyDecodeDriver for SingleGreedyDriver<'_> {
+    fn step_logits(&mut self, input_ids: &MlxArray) -> Result<MlxArray, AsrError> {
+        self.decoder.forward_last_logits(
+            input_ids,
+            Some(self.memory),
+            self.encoder_attn_mask,
+            self.cache,
+            self.trace,
+        )
+    }
+
+    fn collect_self_kv_eval<'a>(&'a self, out: &mut Vec<&'a MlxArray>) {
+        self.cache.collect_self_kv_eval_arrays(out);
+    }
+
+    fn kv_array_count(&self) -> usize {
+        self.cache.layers.len() * 2
+    }
+}
+
+struct BatchGreedyDriver<'a> {
+    decoder: &'a CohereDecoder,
+    batch_memory: &'a MlxArray,
+    batch_encoder_attn_mask: Option<&'a MlxArray>,
+    batch_cache: &'a mut BatchDecoderCache,
+    trace: Option<(&'a TraceRegistry, &'a AsrGraphNodes)>,
+}
+
+impl GreedyDecodeDriver for BatchGreedyDriver<'_> {
+    fn step_logits(&mut self, input_ids: &MlxArray) -> Result<MlxArray, AsrError> {
+        self.decoder.forward_last_logits_batch(
+            input_ids,
+            Some(self.batch_memory),
+            self.batch_encoder_attn_mask,
+            self.batch_cache,
+            self.trace,
+        )
+    }
+
+    fn collect_self_kv_eval<'a>(&'a self, out: &mut Vec<&'a MlxArray>) {
+        self.batch_cache.collect_self_kv_eval_arrays(out);
+    }
+
+    fn kv_array_count(&self) -> usize {
+        self.batch_cache.layers.len() * 2
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_async_greedy_loop<D: GreedyDecodeDriver>(
+    driver: &mut D,
+    prompt_ids: &MlxArray,
+    batch_size: usize,
+    eos_token_id: u32,
+    budget: usize,
+    sync_interval: usize,
+    sync_eos_before_step: bool,
+    cancel: Option<&AtomicBool>,
+) -> Result<Vec<Vec<u32>>, AsrError> {
+    let eos_i32 = eos_token_id as i32;
+    let eos_scalar = MlxArray::from_i32(eos_i32);
+    let effective_sync = sync_interval.max(1);
+
+    let prefill_logits = driver.step_logits(prompt_ids)?; // [B, 1, V]
+    let mut current_tokens =
+        ops::argmax_axis(&prefill_logits.squeeze_axis(1)?, -1, false)?.astype(Dtype::Int32)?; // [B]
+    let mut finished = ops::equal(&current_tokens, &eos_scalar)?; // [B] bool
+
+    let mut token_steps: Vec<MlxArray> = Vec::with_capacity(budget.min(256));
+    token_steps.push(current_tokens.clone());
+
+    if budget == 1 {
+        let vals = current_tokens.to_vec_i32()?;
+        return Ok(vals
+            .into_iter()
+            .map(|t| {
+                let u = t as u32;
+                if u == eos_token_id {
+                    Vec::new()
+                } else {
+                    vec![u]
+                }
+            })
+            .collect());
+    }
+
+    {
+        let mut to_async: Vec<&MlxArray> = Vec::with_capacity(2 + driver.kv_array_count());
+        to_async.push(&current_tokens);
+        to_async.push(&finished);
+        driver.collect_self_kv_eval(&mut to_async);
+        async_eval(&to_async)?;
+    }
+
+    for step in 1..budget {
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Err(AsrError::Cancelled);
+        }
+
+        if sync_eos_before_step && effective_sync == 1 {
+            if ops::all(&finished, false)?.item_bool()? {
+                break;
+            }
+            let feed = ops::where_cond(&finished, &eos_scalar, &current_tokens)?
+                .reshape(&[batch_size as i32, 1])?;
+            let logits = driver.step_logits(&feed)?;
+            current_tokens =
+                ops::argmax_axis(&logits.squeeze_axis(1)?, -1, false)?.astype(Dtype::Int32)?;
+            finished = ops::logical_or(&finished, &ops::equal(&current_tokens, &eos_scalar)?)?;
+            token_steps.push(current_tokens.clone());
+            continue;
+        }
+
+        let pending_eos_check = if step % effective_sync == 0 {
+            Some(ops::all(&finished, false)?)
+        } else {
+            None
+        };
+
+        let feed = ops::where_cond(&finished, &eos_scalar, &current_tokens)?
+            .reshape(&[batch_size as i32, 1])?;
+        let logits = driver.step_logits(&feed)?;
+        current_tokens =
+            ops::argmax_axis(&logits.squeeze_axis(1)?, -1, false)?.astype(Dtype::Int32)?;
+        finished = ops::logical_or(&finished, &ops::equal(&current_tokens, &eos_scalar)?)?;
+        token_steps.push(current_tokens.clone());
+
+        {
+            let mut to_async: Vec<&MlxArray> = Vec::with_capacity(2 + driver.kv_array_count());
+            to_async.push(&current_tokens);
+            to_async.push(&finished);
+            driver.collect_self_kv_eval(&mut to_async);
+            async_eval(&to_async)?;
+        }
+
+        if let Some(eos_all) = pending_eos_check
+            && eos_all.item_bool()?
+        {
+            break;
+        }
+    }
+
+    let num_steps = token_steps.len();
+    let step_refs: Vec<&MlxArray> = token_steps.iter().collect();
+    let stacked = ops::stack(&step_refs, 1)?; // [B, num_steps]
+    let all_tokens = stacked.to_vec_i32()?;
+
+    let mut per_row = Vec::with_capacity(batch_size);
+    for b in 0..batch_size {
+        let row = &all_tokens[b * num_steps..(b + 1) * num_steps];
+        let mut seq = Vec::new();
+        for &tok in row {
+            let tid = tok as u32;
+            if tid == eos_token_id {
+                break;
+            }
+            seq.push(tid);
+        }
+        per_row.push(seq);
+    }
+    Ok(per_row)
 }
 
 /// Runs single-chunk greedy autoregressive decoding (`B = 1`) using prefill last-row LM head
@@ -343,98 +520,29 @@ pub fn greedy_decode_single(
         return Ok(tokens);
     }
 
-    // Asynchronous double-buffered 16-step pipeline.
     if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
         return Err(AsrError::Cancelled);
     }
-    let eos_i32 = eos_token_id as i32;
-    let eos_scalar = MlxArray::from_i32(eos_i32);
-
-    let prefill_logits = decoder.forward_last_logits(
-        &prompt_ids,
-        Some(memory),
+    let mut driver = SingleGreedyDriver {
+        decoder,
+        memory,
         encoder_attn_mask,
         cache,
         trace,
-    )?;
-    let mut current_tokens =
-        ops::argmax_axis(&prefill_logits.squeeze_axis(1)?, -1, false)?.astype(Dtype::Int32)?; // [1]
-    let mut finished = ops::equal(&current_tokens, &eos_scalar)?; // [1] bool
-
-    let mut token_steps: Vec<MlxArray> = Vec::with_capacity(budget.min(256));
-    token_steps.push(current_tokens.clone());
-
-    if budget == 1 {
-        let tok = current_tokens.item_i32()? as u32;
-        return Ok(if tok == eos_token_id {
-            Vec::new()
-        } else {
-            vec![tok]
-        });
-    }
-
-    // Submit prefill + first argmax asynchronously right away.
-    {
-        let mut to_async: Vec<&MlxArray> = Vec::with_capacity(2 + cache.layers.len() * 2);
-        to_async.push(&current_tokens);
-        to_async.push(&finished);
-        cache.collect_self_kv_eval_arrays(&mut to_async);
-        async_eval(&to_async)?;
-    }
-
-    for step in 1..budget {
-        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
-            return Err(AsrError::Cancelled);
-        }
-
-        // Capture EOS state from the previous step before submitting the current step so
-        // host EOS check overlaps with GPU execution of the next step!
-        let pending_eos_check = if step % sync_interval == 0 {
-            Some(ops::all(&finished, false)?)
-        } else {
-            None
-        };
-
-        let feed = ops::where_cond(&finished, &eos_scalar, &current_tokens)?.reshape(&[1, 1])?;
-        let logits = decoder.forward_last_logits(
-            &feed,
-            Some(memory),
-            encoder_attn_mask,
-            cache,
-            trace,
-        )?;
-        current_tokens =
-            ops::argmax_axis(&logits.squeeze_axis(1)?, -1, false)?.astype(Dtype::Int32)?;
-        finished = ops::logical_or(&finished, &ops::equal(&current_tokens, &eos_scalar)?)?;
-        token_steps.push(current_tokens.clone());
-
-        {
-            let mut to_async: Vec<&MlxArray> = Vec::with_capacity(2 + cache.layers.len() * 2);
-            to_async.push(&current_tokens);
-            to_async.push(&finished);
-            cache.collect_self_kv_eval_arrays(&mut to_async);
-            async_eval(&to_async)?;
-        }
-
-        if let Some(eos_all) = pending_eos_check
-            && eos_all.item_bool()?
-        {
-            break;
-        }
-    }
-
-    let step_refs: Vec<&MlxArray> = token_steps.iter().collect();
-    let stacked = ops::stack(&step_refs, 1)?; // [1, num_steps]
-    let all_tokens = stacked.to_vec_i32()?;
-    let mut out = Vec::with_capacity(all_tokens.len());
-    for tok in all_tokens {
-        let tid = tok as u32;
-        if tid == eos_token_id {
-            break;
-        }
-        out.push(tid);
-    }
-    Ok(out)
+    };
+    Ok(run_async_greedy_loop(
+        &mut driver,
+        &prompt_ids,
+        1,
+        eos_token_id,
+        budget,
+        sync_interval,
+        false,
+        cancel,
+    )?
+    .into_iter()
+    .next()
+    .unwrap_or_default())
 }
 
 /// Runs batched multi-chunk greedy autoregressive decoding (`B >= 1`) backed by
@@ -472,126 +580,23 @@ pub fn greedy_decode_batch(
     let prompt_ids =
         MlxArray::from_slice_i32(&batched_prompt, &[batch_size as i32, prompt_len as i32])?;
 
-    let eos_i32 = eos_token_id as i32;
-    let eos_scalar = MlxArray::from_i32(eos_i32);
-    let effective_sync = sync_interval.max(1);
-
-    let prefill_logits = decoder.forward_last_logits_batch(
-        &prompt_ids,
-        Some(batch_memory),
+    let mut driver = BatchGreedyDriver {
+        decoder,
+        batch_memory,
         batch_encoder_attn_mask,
         batch_cache,
         trace,
-    )?; // [B, 1, V]
-    let mut current_tokens =
-        ops::argmax_axis(&prefill_logits.squeeze_axis(1)?, -1, false)?.astype(Dtype::Int32)?; // [B]
-    let mut finished = ops::equal(&current_tokens, &eos_scalar)?; // [B] bool
-
-    let mut token_steps: Vec<MlxArray> = Vec::with_capacity(budget.min(256));
-    token_steps.push(current_tokens.clone());
-
-    if budget == 1 {
-        let vals = current_tokens.to_vec_i32()?;
-        return Ok(vals
-            .into_iter()
-            .map(|t| {
-                let u = t as u32;
-                if u == eos_token_id {
-                    Vec::new()
-                } else {
-                    vec![u]
-                }
-            })
-            .collect());
-    }
-
-    {
-        let mut to_async: Vec<&MlxArray> = Vec::with_capacity(2 + batch_cache.layers.len() * 2);
-        to_async.push(&current_tokens);
-        to_async.push(&finished);
-        batch_cache.collect_self_kv_eval_arrays(&mut to_async);
-        async_eval(&to_async)?;
-    }
-
-    for step in 1..budget {
-        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
-            return Err(AsrError::Cancelled);
-        }
-
-        if effective_sync == 1 {
-            if ops::all(&finished, false)?.item_bool()? {
-                break;
-            }
-            let feed = ops::where_cond(&finished, &eos_scalar, &current_tokens)?
-                .reshape(&[batch_size as i32, 1])?;
-            let logits = decoder.forward_last_logits_batch(
-                &feed,
-                Some(batch_memory),
-                batch_encoder_attn_mask,
-                batch_cache,
-                trace,
-            )?;
-            current_tokens =
-                ops::argmax_axis(&logits.squeeze_axis(1)?, -1, false)?.astype(Dtype::Int32)?;
-            finished = ops::logical_or(&finished, &ops::equal(&current_tokens, &eos_scalar)?)?;
-            token_steps.push(current_tokens.clone());
-            continue;
-        }
-
-        let pending_eos_check = if step % effective_sync == 0 {
-            Some(ops::all(&finished, false)?)
-        } else {
-            None
-        };
-
-        let feed = ops::where_cond(&finished, &eos_scalar, &current_tokens)?
-            .reshape(&[batch_size as i32, 1])?;
-        let logits = decoder.forward_last_logits_batch(
-            &feed,
-            Some(batch_memory),
-            batch_encoder_attn_mask,
-            batch_cache,
-            trace,
-        )?;
-        current_tokens =
-            ops::argmax_axis(&logits.squeeze_axis(1)?, -1, false)?.astype(Dtype::Int32)?;
-        finished = ops::logical_or(&finished, &ops::equal(&current_tokens, &eos_scalar)?)?;
-        token_steps.push(current_tokens.clone());
-
-        {
-            let mut to_async: Vec<&MlxArray> = Vec::with_capacity(2 + batch_cache.layers.len() * 2);
-            to_async.push(&current_tokens);
-            to_async.push(&finished);
-            batch_cache.collect_self_kv_eval_arrays(&mut to_async);
-            async_eval(&to_async)?;
-        }
-
-        if let Some(eos_all) = pending_eos_check
-            && eos_all.item_bool()?
-        {
-            break;
-        }
-    }
-
-    let num_steps = token_steps.len();
-    let step_refs: Vec<&MlxArray> = token_steps.iter().collect();
-    let stacked = ops::stack(&step_refs, 1)?; // [B, num_steps]
-    let all_tokens = stacked.to_vec_i32()?;
-
-    let mut per_row = Vec::with_capacity(batch_size);
-    for b in 0..batch_size {
-        let row = &all_tokens[b * num_steps..(b + 1) * num_steps];
-        let mut seq = Vec::new();
-        for &tok in row {
-            let tid = tok as u32;
-            if tid == eos_token_id {
-                break;
-            }
-            seq.push(tid);
-        }
-        per_row.push(seq);
-    }
-    Ok(per_row)
+    };
+    run_async_greedy_loop(
+        &mut driver,
+        &prompt_ids,
+        batch_size,
+        eos_token_id,
+        budget,
+        sync_interval,
+        true,
+        cancel,
+    )
 }
 
 /// CPU-precomputed Mel chunk produced on a background thread while the GPU processes the
@@ -631,6 +636,7 @@ pub struct CohereAsrModel {
     pub graph_spec: ModelGraphSpec,
     pub graph_nodes: AsrGraphNodes,
     pub max_audio_samples: usize,
+    pub runtime_workspace_bytes: u64,
     pub mel_frontend: GpuMelFrontend,
     cpu_mel_extractor: Arc<CohereMelExtractor>,
 }
@@ -664,6 +670,7 @@ impl CohereAsrModel {
             graph_spec,
             graph_nodes,
             max_audio_samples: DEFAULT_MAX_AUDIO_MONO_SAMPLES,
+            runtime_workspace_bytes: ASR_RUNTIME_WORKSPACE_BYTES,
             mel_frontend,
             cpu_mel_extractor,
         })
@@ -713,6 +720,11 @@ impl CohereAsrModel {
 
     pub fn with_max_audio_samples(mut self, max_audio_samples: usize) -> Self {
         self.max_audio_samples = max_audio_samples.max(1);
+        self
+    }
+
+    pub fn with_runtime_workspace_bytes(mut self, runtime_workspace_bytes: u64) -> Self {
+        self.runtime_workspace_bytes = runtime_workspace_bytes.max(1);
         self
     }
 
@@ -1032,7 +1044,7 @@ impl CohereAsrModel {
             let batch_size = resolve_decode_batch_size(
                 total_chunks,
                 opts.word_timestamps,
-                ASR_RUNTIME_WORKSPACE_BYTES,
+                self.runtime_workspace_bytes,
             );
             let batch_ranges: Vec<&[(usize, usize, usize)]> = order.chunks(batch_size).collect();
             let mut prefetched_mel: Option<Vec<CpuPrefetchedMel>> = None;

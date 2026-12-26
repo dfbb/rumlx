@@ -16,8 +16,8 @@ use rumlx_mlx::runtime::safe_clear_cache;
 use rumlx_mlx::{Dtype, MlxArray, MlxError, SafetensorsLoader, fast, ops};
 use thiserror::Error;
 
-use crate::config::{BlockResidency, PrecisionMode};
-use crate::step_cache::{CacheDecision, StepCacheController};
+use crate::config::{BlockResidency, DEFAULT_Q8_START_BLOCK, PrecisionMode};
+use crate::step_cache::{CacheDecision, ComputedStepOutputs, StepCacheController};
 
 /// Hidden width of the 3B NaDiT transformer (`dim = 2560`).
 pub const NADIT_DIM: usize = 2560;
@@ -505,7 +505,11 @@ fn apply_rope_half(
     let a = split_ab.pop().unwrap().squeeze_axis(-1)?;
 
     let (c, s) = if x.dtype() == Dtype::BFloat16 || x.dtype() == Dtype::Float32 {
-        (cos_half.clone(), sin_half.clone())
+        if cos_half.dtype() == x.dtype() {
+            (cos_half.clone(), sin_half.clone())
+        } else {
+            (cos_half.astype(x.dtype())?, sin_half.astype(x.dtype())?)
+        }
     } else {
         (cos_half.astype(x.dtype())?, sin_half.astype(x.dtype())?)
     };
@@ -649,6 +653,33 @@ impl LinearWeight {
         matches!(self, Self::AffineQ8 { .. })
     }
 
+    /// Returns the output row count (`dim 0`) of this weight matrix.
+    pub fn out_features(&self) -> i32 {
+        match self {
+            Self::Bf16(w) => w.dim(0),
+            Self::AffineQ8 { w, .. } => w.dim(0),
+        }
+    }
+
+    /// Slices rows `start..end` along output axis `0`, supporting both BF16 weights and
+    /// row-quantized MLX affine Q8 `(w, scales, biases)` bit-identically.
+    pub fn slice_rows(&self, start: i32, end: i32) -> Result<Self, DitError> {
+        let total = self.out_features();
+        if start < 0 || end < start || end > total {
+            return Err(DitError::InvalidArg(format!(
+                "LinearWeight::slice_rows({start}..{end}) out of bounds for out_features={total}"
+            )));
+        }
+        match self {
+            Self::Bf16(weight) => Ok(Self::Bf16(ops::slice_axis(weight, 0, start, end)?)),
+            Self::AffineQ8 { w, scales, biases } => Ok(Self::AffineQ8 {
+                w: ops::slice_axis(w, 0, start, end)?,
+                scales: ops::slice_axis(scales, 0, start, end)?,
+                biases: ops::slice_axis(biases, 0, start, end)?,
+            }),
+        }
+    }
+
     /// Evaluates `x @ W^T + bias` for BF16 or quantized affine Q8 weights.
     pub fn matmul(&self, x: &MlxArray, bias: Option<&MlxArray>) -> Result<MlxArray, DitError> {
         let dt = x.dtype();
@@ -707,42 +738,52 @@ impl LinearWeight {
 }
 
 /// Returns `true` when block `block_idx` should have its linear projections quantized to MLX
-/// affine Q8 (`T2-5`).
+/// affine Q8 (`T2-5`) given an explicit `start_block` (clamped `>= DEFAULT_Q8_START_BLOCK`).
 ///
 /// - Never quantizes unless `precision == PrecisionMode::Q8Mixed` AND
 ///   `residency == BlockResidency::Resident`.
-/// - Always protects sensitive Blocks `0..start_block`, where `start_block` reads
-///   `RUMLX_RESTORE_Q8_START_BLOCK` (parsed `usize`, clamped `>= 2`, default `2`).
+/// - Always protects sensitive Blocks `0..start_block`.
+pub fn should_quantize_block_from(
+    block_idx: usize,
+    precision: PrecisionMode,
+    residency: BlockResidency,
+    start_block: usize,
+) -> bool {
+    if precision != PrecisionMode::Q8Mixed || residency != BlockResidency::Resident {
+        return false;
+    }
+    block_idx >= start_block.max(DEFAULT_Q8_START_BLOCK)
+}
+
+/// Returns `true` when block `block_idx` should have its linear projections quantized to MLX
+/// affine Q8 (`T2-5`) using [`DEFAULT_Q8_START_BLOCK`].
 pub fn should_quantize_block(
     block_idx: usize,
     precision: PrecisionMode,
     residency: BlockResidency,
 ) -> bool {
-    if precision != PrecisionMode::Q8Mixed || residency != BlockResidency::Resident {
-        return false;
-    }
-    let start_block = std::env::var("RUMLX_RESTORE_Q8_START_BLOCK")
-        .ok()
-        .and_then(|v| v.trim().parse::<usize>().ok())
-        .map(|v| v.max(2))
-        .unwrap_or(2);
-    block_idx >= start_block
+    should_quantize_block_from(block_idx, precision, residency, DEFAULT_Q8_START_BLOCK)
 }
 
-struct DenseLinear {
-    weight: LinearWeight,
-    bias: Option<MlxArray>,
+/// Dense linear projection backed by [`LinearWeight`] (`Bf16` or `AffineQ8`) and optional bias.
+pub struct DenseLinear {
+    pub weight: LinearWeight,
+    pub bias: Option<MlxArray>,
 }
 
 impl DenseLinear {
-    fn from_bf16(weight: MlxArray, bias: Option<MlxArray>) -> Self {
+    pub fn new(weight: LinearWeight, bias: Option<MlxArray>) -> Self {
+        Self { weight, bias }
+    }
+
+    pub fn from_bf16(weight: MlxArray, bias: Option<MlxArray>) -> Self {
         Self {
             weight: LinearWeight::from_bf16(weight),
             bias,
         }
     }
 
-    fn forward(&self, x: &MlxArray) -> Result<MlxArray, DitError> {
+    pub fn forward(&self, x: &MlxArray) -> Result<MlxArray, DitError> {
         self.weight.matmul(x, self.bias.as_ref())
     }
 }
@@ -795,42 +836,88 @@ struct AdaParams {
     mlp_gate: MlxArray,
 }
 
-struct SwiGluWeights {
-    proj_in: DenseLinear,
-    proj_in_gate: DenseLinear,
-    proj_gu: Option<DenseLinear>,
-    proj_out: DenseLinear,
+/// Weight storage for a NaDiT SwiGLU MLP block.
+///
+/// - [`Self::Fused`] is used in [`BlockResidency::Resident`] mode: stores only the concatenated
+///   `[gate; up]` projection `proj_gu` (`[2 * hidden, dim]`), dropping separate `proj_in` and
+///   `proj_in_gate` matrices immediately after construction (`~2.77 GiB` resident savings).
+/// - [`Self::Unfused`] is used in [`BlockResidency::Streaming`] mode.
+pub enum SwiGluWeights {
+    Fused {
+        proj_gu: DenseLinear,
+        proj_out: DenseLinear,
+    },
+    Unfused {
+        proj_in: DenseLinear,
+        proj_in_gate: DenseLinear,
+        proj_out: DenseLinear,
+    },
 }
 
 impl SwiGluWeights {
-    fn forward(&self, x: &MlxArray, opt_flags: &DitOptFlags) -> Result<MlxArray, DitError> {
-        if opt_flags.fused_mlp_gu
-            && let Some(ref proj_gu) = self.proj_gu
-        {
-            let gu = proj_gu.forward(x)?;
-            let activated = if opt_flags.use_metal_kernels {
-                crate::kernels::fused_swiglu_gu_bf16(&gu)?
-            } else {
-                let mut parts = ops::split(&gu, 2, -1)?;
-                let up = parts.pop().unwrap();
-                let gate = parts.pop().unwrap();
-                ops::silu(&gate)?.mul(&up)?
-            };
-            return self.proj_out.forward(&activated);
-        }
-        let gate = self.proj_in_gate.forward(x)?;
-        let up = self.proj_in.forward(x)?;
-        let activated = ops::silu(&gate)?.mul(&up)?;
-        self.proj_out.forward(&activated)
+    pub fn forward(&self, x: &MlxArray, opt_flags: &DitOptFlags) -> Result<MlxArray, DitError> {
+        let (activated, proj_out) = match self {
+            Self::Fused { proj_gu, proj_out } => {
+                let act = if opt_flags.fused_mlp_gu {
+                    let gu = proj_gu.forward(x)?;
+                    if opt_flags.use_metal_kernels {
+                        crate::kernels::fused_swiglu_gu_bf16(&gu)?
+                    } else {
+                        unfused_swiglu_gu(&gu)?
+                    }
+                } else {
+                    let out_rows = proj_gu.weight.out_features();
+                    if out_rows <= 0 || out_rows % 2 != 0 {
+                        return Err(DitError::InvalidArg(format!(
+                            "SwiGluWeights::Fused expects positive even out_features, got {out_rows}"
+                        )));
+                    }
+                    let hidden = out_rows / 2;
+                    let gate_w = proj_gu.weight.slice_rows(0, hidden)?;
+                    let up_w = proj_gu.weight.slice_rows(hidden, out_rows)?;
+                    let (gate_b, up_b) = match &proj_gu.bias {
+                        Some(b) => (
+                            Some(ops::slice_axis(b, 0, 0, hidden)?),
+                            Some(ops::slice_axis(b, 0, hidden, out_rows)?),
+                        ),
+                        None => (None, None),
+                    };
+                    let gate = gate_w.matmul(x, gate_b.as_ref())?;
+                    let up = up_w.matmul(x, up_b.as_ref())?;
+                    swiglu_activation(&gate, &up)?
+                };
+                (act, proj_out)
+            }
+            Self::Unfused {
+                proj_in,
+                proj_in_gate,
+                proj_out,
+            } => {
+                let gate = proj_in_gate.forward(x)?;
+                let up = proj_in.forward(x)?;
+                let act = swiglu_activation(&gate, &up)?;
+                (act, proj_out)
+            }
+        };
+        proj_out.forward(&activated)
     }
 
     fn eval_weights(&self) -> Result<(), DitError> {
-        self.proj_in.weight.eval_arrays()?;
-        self.proj_in_gate.weight.eval_arrays()?;
-        if let Some(ref gu) = self.proj_gu {
-            gu.weight.eval_arrays()?;
+        match self {
+            Self::Fused { proj_gu, proj_out } => {
+                proj_gu.weight.eval_arrays()?;
+                proj_out.weight.eval_arrays()?;
+            }
+            Self::Unfused {
+                proj_in,
+                proj_in_gate,
+                proj_out,
+            } => {
+                proj_in.weight.eval_arrays()?;
+                proj_in_gate.weight.eval_arrays()?;
+                proj_out.weight.eval_arrays()?;
+            }
         }
-        self.proj_out.weight.eval_arrays()?;
         Ok(())
     }
 }
@@ -895,6 +982,55 @@ impl NaMMSRTransformerBlock {
         }
     }
 
+    fn resolve_branches_and_ada(
+        &self,
+        emb_six: &[MlxArray; 6],
+    ) -> Result<(&BranchWeights, &BranchWeights, ResolvedAda, Option<ResolvedAda>), DitError> {
+        let vb = self.vid_branch();
+        let tb = self.txt_branch();
+        let v_ada = vb.resolve_ada(emb_six)?;
+        let t_ada = match &self.branches {
+            BlockBranches::Shared { .. } => None,
+            BlockBranches::Dual { .. } => Some(tb.resolve_ada(emb_six)?),
+        };
+        Ok((vb, tb, v_ada, t_ada))
+    }
+
+    fn compute_branch_qkv(
+        branch: &BranchWeights,
+        x: &MlxArray,
+        ada: &ResolvedAda,
+        use_metal_kernels: bool,
+    ) -> Result<MlxArray, DitError> {
+        let h = rms_norm_mod_opt(x, &ada.attn_scale, &ada.attn_shift, use_metal_kernels)?;
+        branch.proj_qkv.forward(&h)
+    }
+
+    fn finish_branch_residual(
+        branch: &BranchWeights,
+        residual_in: &MlxArray,
+        attn_out: &MlxArray,
+        ada: &ResolvedAda,
+        opt_flags: &DitOptFlags,
+    ) -> Result<MlxArray, DitError> {
+        let projected = branch.proj_out.forward(attn_out)?;
+        let (after_attn, mlp_in) = res_gate_rmsnorm_ada_opt(
+            residual_in,
+            &projected,
+            &ada.attn_gate,
+            &ada.mlp_scale,
+            &ada.mlp_shift,
+            opt_flags.use_metal_kernels,
+        )?;
+        let mlp_out = branch.mlp.forward(&mlp_in, opt_flags)?;
+        res_gate_opt(
+            &after_attn,
+            &mlp_out,
+            &ada.mlp_gate,
+            opt_flags.use_metal_kernels,
+        )
+    }
+
     fn compute_vid_qkv(
         &self,
         vid: &MlxArray,
@@ -903,8 +1039,7 @@ impl NaMMSRTransformerBlock {
     ) -> Result<MlxArray, DitError> {
         let vb = self.vid_branch();
         let v_ada = vb.resolve_ada(emb_six)?;
-        let hv = rms_norm_mod_opt(vid, &v_ada.attn_scale, &v_ada.attn_shift, use_metal_kernels)?;
-        vb.proj_qkv.forward(&hv)
+        Self::compute_branch_qkv(vb, vid, &v_ada, use_metal_kernels)
     }
 
     fn eval_weights(&self) -> Result<(), DitError> {
@@ -938,34 +1073,14 @@ impl NaMMSRTransformerBlock {
         precomputed_qkv_v: Option<&MlxArray>,
         opt_flags: &DitOptFlags,
     ) -> Result<(MlxArray, MlxArray), DitError> {
-        let vb = self.vid_branch();
-        let tb = self.txt_branch();
-        let v_ada = vb.resolve_ada(emb_six)?;
-        let t_ada = match &self.branches {
-            BlockBranches::Shared { .. } => None,
-            BlockBranches::Dual { .. } => Some(tb.resolve_ada(emb_six)?),
-        };
+        let (vb, tb, v_ada, t_ada) = self.resolve_branches_and_ada(emb_six)?;
         let t_ada_ref = t_ada.as_ref().unwrap_or(&v_ada);
 
         let qkv_v = match precomputed_qkv_v {
             Some(cached) => cached.clone(),
-            None => {
-                let hv = rms_norm_mod_opt(
-                    vid,
-                    &v_ada.attn_scale,
-                    &v_ada.attn_shift,
-                    opt_flags.use_metal_kernels,
-                )?;
-                vb.proj_qkv.forward(&hv)?
-            }
+            None => Self::compute_branch_qkv(vb, vid, &v_ada, opt_flags.use_metal_kernels)?,
         };
-        let ht = rms_norm_mod_opt(
-            txt,
-            &t_ada_ref.attn_scale,
-            &t_ada_ref.attn_shift,
-            opt_flags.use_metal_kernels,
-        )?;
-        let qkv_t = tb.proj_qkv.forward(&ht)?;
+        let qkv_t = Self::compute_branch_qkv(tb, txt, t_ada_ref, opt_flags.use_metal_kernels)?;
 
         let (yv_attn, yt_attn) = run_joint_window_attention(
             &qkv_v,
@@ -978,36 +1093,8 @@ impl NaMMSRTransformerBlock {
             opt_flags,
         )?;
 
-        let yv_proj = vb.proj_out.forward(&yv_attn)?;
-        let yt_proj = tb.proj_out.forward(&yt_attn)?;
-
-        let (yv, hv2) = res_gate_rmsnorm_ada_opt(
-            vid,
-            &yv_proj,
-            &v_ada.attn_gate,
-            &v_ada.mlp_scale,
-            &v_ada.mlp_shift,
-            opt_flags.use_metal_kernels,
-        )?;
-        let (yt, ht2) = res_gate_rmsnorm_ada_opt(
-            txt,
-            &yt_proj,
-            &t_ada_ref.attn_gate,
-            &t_ada_ref.mlp_scale,
-            &t_ada_ref.mlp_shift,
-            opt_flags.use_metal_kernels,
-        )?;
-
-        let mlp_v = vb.mlp.forward(&hv2, opt_flags)?;
-        let mlp_t = tb.mlp.forward(&ht2, opt_flags)?;
-
-        let yv_out = res_gate_opt(&yv, &mlp_v, &v_ada.mlp_gate, opt_flags.use_metal_kernels)?;
-        let yt_out = res_gate_opt(
-            &yt,
-            &mlp_t,
-            &t_ada_ref.mlp_gate,
-            opt_flags.use_metal_kernels,
-        )?;
+        let yv_out = Self::finish_branch_residual(vb, vid, &yv_attn, &v_ada, opt_flags)?;
+        let yt_out = Self::finish_branch_residual(tb, txt, &yt_attn, t_ada_ref, opt_flags)?;
 
         Ok((yv_out, yt_out))
     }
@@ -1036,46 +1123,24 @@ impl NaMMSRTransformerBlock {
         let n_txt_pos = txt_pos.dim(0);
         let n_txt_neg = txt_neg.dim(0);
 
-        let vb = self.vid_branch();
-        let tb = self.txt_branch();
-        let v_ada = vb.resolve_ada(emb_six)?;
-        let t_ada = match &self.branches {
-            BlockBranches::Shared { .. } => None,
-            BlockBranches::Dual { .. } => Some(tb.resolve_ada(emb_six)?),
-        };
+        let (vb, tb, v_ada, t_ada) = self.resolve_branches_and_ada(emb_six)?;
         let t_ada_ref = t_ada.as_ref().unwrap_or(&v_ada);
 
         let vid_cat = ops::concatenate(&[vid_pos, vid_neg], 0)?;
         let (qkv_vp, qkv_vn) = if share_vid_qkv {
-            let hv = rms_norm_mod_opt(
-                vid_pos,
-                &v_ada.attn_scale,
-                &v_ada.attn_shift,
-                opt_flags.use_metal_kernels,
-            )?;
-            let shared = vb.proj_qkv.forward(&hv)?;
+            let shared = Self::compute_branch_qkv(vb, vid_pos, &v_ada, opt_flags.use_metal_kernels)?;
             (shared.clone(), shared)
         } else {
-            let hv_cat = rms_norm_mod_opt(
-                &vid_cat,
-                &v_ada.attn_scale,
-                &v_ada.attn_shift,
-                opt_flags.use_metal_kernels,
-            )?;
-            let qkv_v_cat = vb.proj_qkv.forward(&hv_cat)?;
+            let qkv_v_cat =
+                Self::compute_branch_qkv(vb, &vid_cat, &v_ada, opt_flags.use_metal_kernels)?;
             let vp = ops::slice_axis(&qkv_v_cat, 0, 0, n_vid)?;
             let vn = ops::slice_axis(&qkv_v_cat, 0, n_vid, 2 * n_vid)?;
             (vp, vn)
         };
 
         let txt_cat = ops::concatenate(&[txt_pos, txt_neg], 0)?;
-        let ht_cat = rms_norm_mod_opt(
-            &txt_cat,
-            &t_ada_ref.attn_scale,
-            &t_ada_ref.attn_shift,
-            opt_flags.use_metal_kernels,
-        )?;
-        let qkv_t_cat = tb.proj_qkv.forward(&ht_cat)?;
+        let qkv_t_cat =
+            Self::compute_branch_qkv(tb, &txt_cat, t_ada_ref, opt_flags.use_metal_kernels)?;
         let qkv_tp = ops::slice_axis(&qkv_t_cat, 0, 0, n_txt_pos)?;
         let qkv_tn = ops::slice_axis(&qkv_t_cat, 0, n_txt_pos, n_txt_pos + n_txt_neg)?;
 
@@ -1101,42 +1166,13 @@ impl NaMMSRTransformerBlock {
         )?;
 
         let yv_attn_cat = ops::concatenate(&[&yv_attn_pos, &yv_attn_neg], 0)?;
-        let yv_proj_cat = vb.proj_out.forward(&yv_attn_cat)?;
-        let (yv_cat, hv2_cat) = res_gate_rmsnorm_ada_opt(
-            &vid_cat,
-            &yv_proj_cat,
-            &v_ada.attn_gate,
-            &v_ada.mlp_scale,
-            &v_ada.mlp_shift,
-            opt_flags.use_metal_kernels,
-        )?;
-        let mlp_v_cat = vb.mlp.forward(&hv2_cat, opt_flags)?;
-        let yv_out_cat = res_gate_opt(
-            &yv_cat,
-            &mlp_v_cat,
-            &v_ada.mlp_gate,
-            opt_flags.use_metal_kernels,
-        )?;
+        let yv_out_cat = Self::finish_branch_residual(vb, &vid_cat, &yv_attn_cat, &v_ada, opt_flags)?;
         let yv_out_pos = ops::slice_axis(&yv_out_cat, 0, 0, n_vid)?;
         let yv_out_neg = ops::slice_axis(&yv_out_cat, 0, n_vid, 2 * n_vid)?;
 
         let yt_attn_cat = ops::concatenate(&[&yt_attn_pos, &yt_attn_neg], 0)?;
-        let yt_proj_cat = tb.proj_out.forward(&yt_attn_cat)?;
-        let (yt_cat, ht2_cat) = res_gate_rmsnorm_ada_opt(
-            &txt_cat,
-            &yt_proj_cat,
-            &t_ada_ref.attn_gate,
-            &t_ada_ref.mlp_scale,
-            &t_ada_ref.mlp_shift,
-            opt_flags.use_metal_kernels,
-        )?;
-        let mlp_t_cat = tb.mlp.forward(&ht2_cat, opt_flags)?;
-        let yt_out_cat = res_gate_opt(
-            &yt_cat,
-            &mlp_t_cat,
-            &t_ada_ref.mlp_gate,
-            opt_flags.use_metal_kernels,
-        )?;
+        let yt_out_cat =
+            Self::finish_branch_residual(tb, &txt_cat, &yt_attn_cat, t_ada_ref, opt_flags)?;
         let yt_out_pos = ops::slice_axis(&yt_out_cat, 0, 0, n_txt_pos)?;
         let yt_out_neg = ops::slice_axis(&yt_out_cat, 0, n_txt_pos, n_txt_pos + n_txt_neg)?;
 
@@ -1156,6 +1192,7 @@ struct CachedWindowPlan {
     inv_perm: MlxArray,
     buckets: Vec<WindowBucket>,
     bucket_inv_perm: MlxArray,
+    bucket_inv_win_perm: MlxArray,
     num_windows: usize,
 }
 
@@ -1169,10 +1206,12 @@ impl CachedWindowPlan {
         let mut inv_perm_vec = vec![-1i32; n_vid];
         let mut packed_pos = 0i32;
 
-        // Group windows by token length `n_tok` for batched bucketed SDPA (`T1-4`).
-        let mut grouped: BTreeMap<usize, Vec<Vec<i32>>> = BTreeMap::new();
+        // Group windows by token length `n_tok` for batched bucketed SDPA (`T1-4`), preserving
+        // each window's original index so text-attention reduction can reproduce exact window
+        // summation order (`0..num_windows`) bit-identically.
+        let mut grouped: BTreeMap<usize, Vec<(usize, Vec<i32>)>> = BTreeMap::new();
 
-        for slice in slices {
+        for (orig_w, slice) in slices.into_iter().enumerate() {
             let len = slice.indices.len();
             for &tok_id in &slice.indices {
                 inv_perm_vec[tok_id as usize] = packed_pos;
@@ -1181,7 +1220,7 @@ impl CachedWindowPlan {
             let idx_arr = MlxArray::from_slice_i32(&slice.indices, &[len as i32])?;
             window_indices.push(idx_arr);
             window_lens.push(len as i32);
-            grouped.entry(len).or_default().push(slice.indices);
+            grouped.entry(len).or_default().push((orig_w, slice.indices));
         }
 
         if packed_pos as usize != n_vid || inv_perm_vec.iter().any(|&p| p < 0) {
@@ -1193,11 +1232,15 @@ impl CachedWindowPlan {
 
         let mut buckets = Vec::with_capacity(grouped.len());
         let mut bucket_inv_perm_vec = vec![-1i32; n_vid];
+        let mut bucket_inv_win_perm_vec = vec![-1i32; num_windows];
         let mut bucket_pos = 0i32;
+        let mut bucket_win_pos = 0i32;
         for (n_tok, win_list) in grouped {
             let b_win = win_list.len();
             let mut flat = Vec::with_capacity(b_win * n_tok);
-            for ids in win_list {
+            for (orig_w, ids) in win_list {
+                bucket_inv_win_perm_vec[orig_w] = bucket_win_pos;
+                bucket_win_pos += 1;
                 for &tok_id in &ids {
                     bucket_inv_perm_vec[tok_id as usize] = bucket_pos;
                     bucket_pos += 1;
@@ -1211,12 +1254,18 @@ impl CachedWindowPlan {
                 indices,
             });
         }
-        if bucket_pos as usize != n_vid || bucket_inv_perm_vec.iter().any(|&p| p < 0) {
+        if bucket_pos as usize != n_vid
+            || bucket_inv_perm_vec.iter().any(|&p| p < 0)
+            || bucket_win_pos as usize != num_windows
+            || bucket_inv_win_perm_vec.iter().any(|&p| p < 0)
+        {
             return Err(DitError::InvalidArg(format!(
                 "bucketed window plan({shape:?}, {method:?}) did not form an exact partition of {n_vid} tokens"
             )));
         }
         let bucket_inv_perm = MlxArray::from_slice_i32(&bucket_inv_perm_vec, &[n_vid as i32])?;
+        let bucket_inv_win_perm =
+            MlxArray::from_slice_i32(&bucket_inv_win_perm_vec, &[num_windows as i32])?;
 
         Ok(Self {
             window_indices,
@@ -1224,6 +1273,7 @@ impl CachedWindowPlan {
             inv_perm,
             buckets,
             bucket_inv_perm,
+            bucket_inv_win_perm,
             num_windows,
         })
     }
@@ -1261,6 +1311,17 @@ impl NaDiT3B {
         residency: BlockResidency,
         precision: PrecisionMode,
     ) -> Result<Self, DitError> {
+        Self::load_with_q8_start(model_dir, residency, precision, DEFAULT_Q8_START_BLOCK)
+    }
+
+    /// Like [`Self::load`], protecting Blocks `0..q8_start_block` (clamped `>= DEFAULT_Q8_START_BLOCK`)
+    /// from affine Q8 quantization.
+    pub fn load_with_q8_start(
+        model_dir: &Path,
+        residency: BlockResidency,
+        precision: PrecisionMode,
+        q8_start_block: usize,
+    ) -> Result<Self, DitError> {
         let nadit_root = resolve_nadit_root(model_dir);
         let io = load_io_components(&nadit_root)?;
 
@@ -1268,7 +1329,8 @@ impl NaDiT3B {
             BlockResidency::Resident => {
                 let mut blocks = Vec::with_capacity(NADIT_NUM_BLOCKS);
                 for idx in 0..NADIT_NUM_BLOCKS {
-                    let quantize_q8 = should_quantize_block(idx, precision, residency);
+                    let quantize_q8 =
+                        should_quantize_block_from(idx, precision, residency, q8_start_block);
                     let blk = load_dit_block(&nadit_root, idx, quantize_q8, true)?;
                     blk.eval_weights()?;
                     blocks.push(blk);
@@ -1546,12 +1608,14 @@ impl NaDiT3B {
             };
             cache.record_computed(
                 step_idx,
-                &delta0_pos,
-                delta0_neg.as_ref(),
-                &residual_pos,
-                residual_neg.as_ref(),
-                &pred_pos,
-                pred_neg.as_ref(),
+                &ComputedStepOutputs {
+                    delta0_pos: &delta0_pos,
+                    delta0_neg: delta0_neg.as_ref(),
+                    residual_pos: &residual_pos,
+                    residual_neg: residual_neg.as_ref(),
+                    vel_pos: &pred_pos,
+                    vel_neg: pred_neg.as_ref(),
+                },
             )?;
         }
 
@@ -1669,10 +1733,55 @@ fn ensure_bf16(arr: &MlxArray) -> Result<MlxArray, DitError> {
 }
 
 #[inline]
-fn rms_norm_mod(x: &MlxArray, scale: &MlxArray, shift: &MlxArray) -> Result<MlxArray, DitError> {
-    // MLX `fast::rms_norm` accumulates variance in FP32 and outputs `x.dtype()` (BF16).
+fn swiglu_activation(gate: &MlxArray, up: &MlxArray) -> Result<MlxArray, DitError> {
+    Ok(ops::silu(gate)?.mul(up)?)
+}
+
+/// Unfused MLX counterpart of [`crate::kernels::fused_swiglu_gu_bf16`]: splits `[N, 2*H]`
+/// into `[gate, up]` and computes native BF16 `silu(gate) * up` matching `slp26.py`.
+pub fn unfused_swiglu_gu(gu: &MlxArray) -> Result<MlxArray, DitError> {
+    let mut parts = ops::split(gu, 2, -1)?;
+    let up = parts.pop().unwrap();
+    let gate = parts.pop().unwrap();
+    swiglu_activation(&gate, &up)
+}
+
+/// Unfused MLX counterpart of [`crate::kernels::fused_rmsnorm_ada_2560_bf16`]: computes
+/// `rms_norm(x, eps = 1e-5) * scale + shift` with FP32 RMS variance and native BF16 I/O.
+#[inline]
+pub fn unfused_rms_norm_mod(
+    x: &MlxArray,
+    scale: &MlxArray,
+    shift: &MlxArray,
+) -> Result<MlxArray, DitError> {
     let normed = fast::rms_norm(x, None, NADIT_RMS_NORM_EPS)?;
     Ok(normed.mul(scale)?.add(shift)?)
+}
+
+/// Unfused MLX counterpart of [`crate::kernels::fused_res_gate_bf16`]: computes native BF16
+/// `x + gate * proj` matching `slp26.py`.
+#[inline]
+pub fn unfused_res_gate(
+    x: &MlxArray,
+    proj: &MlxArray,
+    gate: &MlxArray,
+) -> Result<MlxArray, DitError> {
+    Ok(x.add(&gate.mul(proj)?)?)
+}
+
+/// Unfused MLX counterpart of [`crate::kernels::fused_res_gate_rmsnorm_ada_2560_bf16`]:
+/// computes `y = x + attn_gate * proj` and `h2 = rms_norm(y) * mlp_scale + mlp_shift`.
+#[inline]
+pub fn unfused_res_gate_rmsnorm_ada(
+    x: &MlxArray,
+    proj: &MlxArray,
+    attn_gate: &MlxArray,
+    mlp_scale: &MlxArray,
+    mlp_shift: &MlxArray,
+) -> Result<(MlxArray, MlxArray), DitError> {
+    let y = unfused_res_gate(x, proj, attn_gate)?;
+    let h2 = unfused_rms_norm_mod(&y, mlp_scale, mlp_shift)?;
+    Ok((y, h2))
 }
 
 #[inline]
@@ -1687,7 +1796,7 @@ fn rms_norm_mod_opt(
             x, scale, shift,
         )?)
     } else {
-        rms_norm_mod(x, scale, shift)
+        unfused_rms_norm_mod(x, scale, shift)
     }
 }
 
@@ -1705,9 +1814,7 @@ fn res_gate_rmsnorm_ada_opt(
             x, proj, attn_gate, mlp_scale, mlp_shift,
         )?)
     } else {
-        let y = x.add(&attn_gate.mul(proj)?)?;
-        let h2 = rms_norm_mod(&y, mlp_scale, mlp_shift)?;
-        Ok((y, h2))
+        unfused_res_gate_rmsnorm_ada(x, proj, attn_gate, mlp_scale, mlp_shift)
     }
 }
 
@@ -1721,7 +1828,7 @@ fn res_gate_opt(
     if use_metal_kernels {
         Ok(crate::kernels::fused_res_gate_bf16(y, mlp_out, mlp_gate)?)
     } else {
-        Ok(y.add(&mlp_gate.mul(mlp_out)?)?)
+        unfused_res_gate(y, mlp_out, mlp_gate)
     }
 }
 
@@ -1778,6 +1885,68 @@ fn run_joint_window_attention(
     Ok((yv_attn, yt_attn))
 }
 
+/// Unfused MLX counterpart of [`crate::kernels::fused_qkv_qknorm_rope_pack_joint_sdpa_bf16`]:
+/// splits `qkv_v`, applies FP32 QK-RMSNorm + FP32 3D `mm_rope` with a single BF16 cast, gathers
+/// bucket window tokens, and concatenates `[qt, kt, vt]`.
+#[allow(clippy::too_many_arguments)]
+pub fn unfused_qkv_qknorm_rope_pack_joint_sdpa(
+    qkv_v: &MlxArray,
+    norm_q: &MlxArray,
+    norm_k: &MlxArray,
+    vid_shape: (usize, usize, usize),
+    qt: &MlxArray,
+    kt: &MlxArray,
+    vt: &MlxArray,
+    bucket_indices: &MlxArray,
+    b_win: usize,
+    n_tok: usize,
+    rope_cache: &mut RopeCache,
+) -> Result<(MlxArray, MlxArray, MlxArray), DitError> {
+    let n_vid = qkv_v.dim(0);
+    let n_txt = qt.dim(1);
+    let heads_i32 = NADIT_HEADS as i32;
+    let head_dim_i32 = NADIT_HEAD_DIM as i32;
+    let b_i32 = b_win as i32;
+    let t_i32 = n_tok as i32;
+
+    let (qv, kv, vv) = split_qkv_to_heads(qkv_v, n_vid, heads_i32, head_dim_i32)?;
+    let qv = rms_norm_affine(&qv, norm_q)?;
+    let kv = rms_norm_affine(&kv, norm_k)?;
+    let (qv, kv) = rope_cache.apply_mm_rope(&qv, &kv, vid_shape, n_txt as usize)?;
+
+    let qv_b = ops::take_axis(&qv, bucket_indices, 1)?
+        .reshape(&[heads_i32, b_i32, t_i32, head_dim_i32])?
+        .swapaxes(0, 1)?;
+    let kv_b = ops::take_axis(&kv, bucket_indices, 1)?
+        .reshape(&[heads_i32, b_i32, t_i32, head_dim_i32])?
+        .swapaxes(0, 1)?;
+    let vv_b = ops::take_axis(&vv, bucket_indices, 1)?
+        .reshape(&[heads_i32, b_i32, t_i32, head_dim_i32])?
+        .swapaxes(0, 1)?;
+
+    let txt_b_shape = [b_i32, heads_i32, n_txt, head_dim_i32];
+    let qt_b = ops::broadcast_to(&qt.expand_dims(0)?, &txt_b_shape)?;
+    let kt_b = ops::broadcast_to(&kt.expand_dims(0)?, &txt_b_shape)?;
+    let vt_b = ops::broadcast_to(&vt.expand_dims(0)?, &txt_b_shape)?;
+
+    let q_pack = ops::concatenate(&[&qv_b, &qt_b], 2)?;
+    let k_pack = ops::concatenate(&[&kv_b, &kt_b], 2)?;
+    let v_pack = ops::concatenate(&[&vv_b, &vt_b], 2)?;
+    Ok((q_pack, k_pack, v_pack))
+}
+
+/// Unfused MLX counterpart of [`crate::kernels::unpack_sdpa_all_vid_bf16`].
+pub fn unfused_unpack_sdpa_all_vid(
+    packed_vid: &MlxArray,
+    inv_tok_perm: &MlxArray,
+    n_vid: usize,
+) -> Result<MlxArray, DitError> {
+    let outs_v = ops::take_axis(packed_vid, inv_tok_perm, 1)?;
+    Ok(outs_v
+        .swapaxes(0, 1)?
+        .reshape(&[n_vid as i32, NADIT_DIM as i32])?)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn windowed_joint_attention_bucketed_metal(
     qkv_v: &MlxArray,
@@ -1798,7 +1967,7 @@ fn windowed_joint_attention_bucketed_metal(
     let scale = 1.0 / (NADIT_HEAD_DIM as f32).sqrt();
 
     let mut vid_parts = Vec::with_capacity(plan.buckets.len());
-    let mut txt_acc_f32: Option<MlxArray> = None;
+    let mut txt_parts = Vec::with_capacity(plan.buckets.len());
 
     for bucket in &plan.buckets {
         let (q_pack, k_pack, v_pack) = crate::kernels::fused_qkv_qknorm_rope_pack_joint_sdpa_bf16(
@@ -1828,12 +1997,8 @@ fn windowed_joint_attention_bucketed_metal(
         vid_parts.push(a_v);
 
         let a_t = ops::slice_axis(&attn, 2, bucket.n_tok as i32, (bucket.n_tok + n_txt) as i32)?
-            .astype(Dtype::Float32)?
-            .sum_axis(0, false)?;
-        txt_acc_f32 = Some(match txt_acc_f32 {
-            None => a_t,
-            Some(prev) => prev.add(&a_t)?,
-        });
+            .astype(Dtype::Float32)?;
+        txt_parts.push(a_t);
     }
 
     let vid_refs: Vec<&MlxArray> = vid_parts.iter().collect();
@@ -1841,7 +2006,7 @@ fn windowed_joint_attention_bucketed_metal(
     let yv_attn =
         crate::kernels::unpack_sdpa_all_vid_bf16(&packed_vid, &plan.bucket_inv_perm, n_vid)?;
 
-    let outs_t = finalize_bucketed_text_attn(txt_acc_f32, plan.num_windows, qt)?;
+    let outs_t = finalize_bucketed_text_attn(&txt_parts, &plan.bucket_inv_win_perm, plan.num_windows, qt)?;
     let yt_attn = outs_t.swapaxes(0, 1)?.reshape(&[n_txt as i32, dim_i32])?;
     Ok((yv_attn, yt_attn))
 }
@@ -1867,7 +2032,7 @@ fn windowed_joint_attention_bucketed_mlx(
     let vt_exp = vt.expand_dims(0)?;
 
     let mut vid_parts = Vec::with_capacity(plan.buckets.len());
-    let mut txt_acc_f32: Option<MlxArray> = None;
+    let mut txt_parts = Vec::with_capacity(plan.buckets.len());
 
     for bucket in &plan.buckets {
         let b_i32 = bucket.b_win as i32;
@@ -1899,44 +2064,45 @@ fn windowed_joint_attention_bucketed_mlx(
             .reshape(&[heads_i32, b_i32 * t_i32, head_dim_i32])?;
         vid_parts.push(a_v);
 
-        let a_t = ops::slice_axis(&attn, 2, t_i32, t_i32 + n_txt)?
-            .astype(Dtype::Float32)?
-            .sum_axis(0, false)?;
-        txt_acc_f32 = Some(match txt_acc_f32 {
-            None => a_t,
-            Some(prev) => prev.add(&a_t)?,
-        });
+        let a_t = ops::slice_axis(&attn, 2, t_i32, t_i32 + n_txt)?.astype(Dtype::Float32)?;
+        txt_parts.push(a_t);
     }
 
     let vid_refs: Vec<&MlxArray> = vid_parts.iter().collect();
     let packed_vid = ops::concatenate(&vid_refs, 1)?;
-    let outs_v = ops::take_axis(&packed_vid, &plan.bucket_inv_perm, 1)?;
-    let yv_attn = outs_v.swapaxes(0, 1)?.reshape(&[n_vid, dim_i32])?;
+    let yv_attn = unfused_unpack_sdpa_all_vid(&packed_vid, &plan.bucket_inv_perm, n_vid as usize)?;
 
-    let outs_t = finalize_bucketed_text_attn(txt_acc_f32, plan.num_windows, qt)?;
+    let outs_t = finalize_bucketed_text_attn(&txt_parts, &plan.bucket_inv_win_perm, plan.num_windows, qt)?;
     let yt_attn = outs_t.swapaxes(0, 1)?.reshape(&[n_txt, dim_i32])?;
     Ok((yv_attn, yt_attn))
 }
 
 fn finalize_bucketed_text_attn(
-    txt_acc_f32: Option<MlxArray>,
+    txt_parts: &[MlxArray],
+    bucket_inv_win_perm: &MlxArray,
     num_windows: usize,
     qt: &MlxArray,
 ) -> Result<MlxArray, DitError> {
-    match txt_acc_f32 {
-        Some(acc) => {
-            let avg_f32 = if num_windows > 1 {
-                acc.div(&MlxArray::from_f32(num_windows as f32))?
-            } else {
-                acc
-            };
-            if qt.dtype() == Dtype::Float32 {
-                Ok(avg_f32)
-            } else {
-                Ok(avg_f32.astype(qt.dtype())?)
-            }
-        }
-        None => Ok(MlxArray::zeros(&qt.shape(), qt.dtype())?),
+    if txt_parts.is_empty() || num_windows == 0 {
+        return Ok(MlxArray::zeros(&qt.shape(), qt.dtype())?);
+    }
+    let refs: Vec<&MlxArray> = txt_parts.iter().collect();
+    let all_bucketed = ops::concatenate(&refs, 0)?; // [num_windows, H, N_txt, D] FP32
+    let ordered = ops::take_axis(&all_bucketed, bucket_inv_win_perm, 0)?;
+    let mut acc = ops::slice_axis(&ordered, 0, 0, 1)?.squeeze_axis(0)?;
+    for w in 1..num_windows {
+        let wi = ops::slice_axis(&ordered, 0, w as i32, (w + 1) as i32)?.squeeze_axis(0)?;
+        acc = acc.add(&wi)?;
+    }
+    let avg_f32 = if num_windows > 1 {
+        acc.div(&MlxArray::from_f32(num_windows as f32))?
+    } else {
+        acc
+    };
+    if qt.dtype() == Dtype::Float32 {
+        Ok(avg_f32)
+    } else {
+        Ok(avg_f32.astype(qt.dtype())?)
     }
 }
 
@@ -2284,14 +2450,35 @@ fn load_branch_weights(
     let mlp_gate_w = load_bf16_tensor(loader, &format!("mlp.{branch}.proj_in_gate.weight"))?;
     let mlp_out_w = load_bf16_tensor(loader, &format!("mlp.{branch}.proj_out.weight"))?;
 
-    let proj_gu = if build_fused_gu {
+    let mlp = if build_fused_gu {
         let gu_bf16 = ops::concatenate(&[&mlp_gate_w, &mlp_in_w], 0)?;
-        Some(DenseLinear {
-            weight: build_linear_weight(gu_bf16, quantize_q8)?,
-            bias: None,
-        })
+        drop(mlp_in_w);
+        drop(mlp_gate_w);
+        SwiGluWeights::Fused {
+            proj_gu: DenseLinear {
+                weight: build_linear_weight(gu_bf16, quantize_q8)?,
+                bias: None,
+            },
+            proj_out: DenseLinear {
+                weight: build_linear_weight(mlp_out_w, quantize_q8)?,
+                bias: None,
+            },
+        }
     } else {
-        None
+        SwiGluWeights::Unfused {
+            proj_in: DenseLinear {
+                weight: build_linear_weight(mlp_in_w, quantize_q8)?,
+                bias: None,
+            },
+            proj_in_gate: DenseLinear {
+                weight: build_linear_weight(mlp_gate_w, quantize_q8)?,
+                bias: None,
+            },
+            proj_out: DenseLinear {
+                weight: build_linear_weight(mlp_out_w, quantize_q8)?,
+                bias: None,
+            },
+        }
     };
 
     Ok(BranchWeights {
@@ -2313,21 +2500,7 @@ fn load_branch_weights(
             weight: build_linear_weight(proj_out_w, quantize_q8)?,
             bias: Some(proj_out_b),
         },
-        mlp: SwiGluWeights {
-            proj_in: DenseLinear {
-                weight: build_linear_weight(mlp_in_w, quantize_q8)?,
-                bias: None,
-            },
-            proj_in_gate: DenseLinear {
-                weight: build_linear_weight(mlp_gate_w, quantize_q8)?,
-                bias: None,
-            },
-            proj_gu,
-            proj_out: DenseLinear {
-                weight: build_linear_weight(mlp_out_w, quantize_q8)?,
-                bias: None,
-            },
-        },
+        mlp,
     })
 }
 
@@ -2394,6 +2567,8 @@ pub fn run_synthetic_block_cfg_ab(
     let mlp_in_w = make_bf16(&[mlp_hidden, dim], 11, 0.02)?;
     let mlp_gate_w = make_bf16(&[mlp_hidden, dim], 12, 0.02)?;
     let mlp_gu_w = ops::concatenate(&[&mlp_gate_w, &mlp_in_w], 0)?;
+    drop(mlp_in_w);
+    drop(mlp_gate_w);
 
     let branch = BranchWeights {
         ada: AdaParams {
@@ -2411,10 +2586,8 @@ pub fn run_synthetic_block_cfg_ab(
             make_bf16(&[dim, dim], 10, 0.02)?,
             Some(make_bf16(&[dim], 14, 0.01)?),
         ),
-        mlp: SwiGluWeights {
-            proj_in: DenseLinear::from_bf16(mlp_in_w, None),
-            proj_in_gate: DenseLinear::from_bf16(mlp_gate_w, None),
-            proj_gu: Some(DenseLinear::from_bf16(mlp_gu_w, None)),
+        mlp: SwiGluWeights::Fused {
+            proj_gu: DenseLinear::from_bf16(mlp_gu_w, None),
             proj_out: DenseLinear::from_bf16(make_bf16(&[dim, mlp_hidden], 13, 0.02)?, None),
         },
     };
@@ -2440,7 +2613,7 @@ pub fn run_synthetic_block_cfg_ab(
         make_bf16(&[dim], 206, 0.2)?,
     ];
 
-    let plan = CachedWindowPlan::build(vid_shape, WindowMethod::Win720p)?;
+    let plan = CachedWindowPlan::build(vid_shape, WindowMethod::Swin720p)?;
     let mut rope_base = RopeCache::new();
     let base_flags = DitOptFlags::default();
     let (base_vp, base_tp) = block.forward_joint(

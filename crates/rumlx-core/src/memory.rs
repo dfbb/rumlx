@@ -1,3 +1,5 @@
+use std::fs::File;
+
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -5,6 +7,25 @@ use crate::model_kind::ModelKind;
 
 pub const MIB: u64 = 1024 * 1024;
 pub const GIB: u64 = 1024 * 1024 * 1024;
+
+/// Advisory hint on macOS disabling XNU Unified Buffer Cache (UBC) page retention for `file`.
+///
+/// Prevents streaming multi-gigabyte model shards from polluting the OS page cache and
+/// evicting resident GPU/Metal weights during repeated inference runs.
+pub fn set_fd_nocache(file: &File) {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::io::AsRawFd;
+        // SAFETY: `file.as_raw_fd()` is a valid open file descriptor and `F_NOCACHE` takes an int flag.
+        unsafe {
+            let _ = libc::fcntl(file.as_raw_fd(), libc::F_NOCACHE, 1 as libc::c_int);
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = file;
+    }
+}
 
 /// Static hardware profile probed at control-plane or worker startup.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

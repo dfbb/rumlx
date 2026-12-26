@@ -6,32 +6,33 @@ use std::sync::Arc;
 
 use half::{bf16, f16};
 use rumlx_metal::{
-    AvMp4Writer, BASE_METALLIB_BYTES, Conv2dConfig, DEFAULT_HADAMARD_SEED, FragmentLayout,
-    GateResAdalnConfig, GemmEpilogue, GemmOutputDtype, HadamardInputDtype, HadamardQuantMode,
-    LoraTensorPatch, MetalBuffer, MetalBufferPool, MetalContext, NAX_METALLIB_BYTES,
-    PurgeableState, SafetensorsIndex, SsdBlockStreamer, StorageMode, StreamerConfig,
-    VsaAttentionDtype,
-    VsaScratch, VsaTilePlan, W8A8NaxTile, audio_add_scaled_f32, audio_alias_free_snake_f32,
-    audio_causal_conv1d_im2col_f32, audio_clip_f32, audio_conv_transpose1d_col2im_f32,
-    audio_snake_beta_f32, base_metallib_sha256, bf16_vae_ops, cast_f32_to_bf16,
+    AvMp4Writer, BASE_METALLIB_BYTES, BufferSlice, Conv2dConfig, DEFAULT_HADAMARD_SEED,
+    FragmentLayout, GateResAdalnConfig, GemmEpilogue, GemmOutputDtype, HadamardInputDtype,
+    HadamardQuantMode, LoraTensorPatch, MetalBuffer, MetalBufferPool, MetalContext, MetalError,
+    NAX_METALLIB_BYTES, PurgeableState, SafetensorsIndex, SsdBlockStreamer, StorageMode,
+    StreamerConfig, VsaAttentionDtype, VsaScratch, VsaTilePlan, W8A8NaxTile,
+    audio_add_scaled_f32, audio_alias_free_snake_f32, audio_causal_conv1d_im2col_f32,
+    audio_clip_f32, audio_conv_transpose1d_col2im_f32, audio_snake_beta_f32, base_metallib_sha256,
+    bf16_vae_ops, cast_bf16_to_f16_offset, cast_f32_to_bf16, cast_f32_to_f16_offset,
     causal_gqa_attention_bf16, causal_gqa_attention_f16, fc1_swiglu_hadamard_q8_nax,
     fc1_swiglu_int8, flash_attention_dense_bf16, flash_attention_dense_f16,
     flash_attention_dense_f32, flash_attention_dense_m31, flash_attention_dense_qk8,
     fwht_256_inplace, gate_residual_adaln_hadamard_q8, gated_residual_bf16, gated_residual_f16,
     gated_residual_f32, gelu_approx_bf16, gelu_approx_f16, gelu_approx_f32, gemm_bf16_nax_typed,
-    gemm_fp16_mps, gemm_fp16_to_f32_mps, gemm_w4a8_nax, gemm_w4a8_nax_typed, gemm_w8a8_nax,
-    gemm_w8a8_nax_splitk, gemm_w8a8_nax_with_tile, hadamard_quantize_weights_i8_gpu,
-    hadamard_rotate_quant_i8, hadamard_rotate_weights_bf16_i8, hadamard_rotate_weights_i4,
-    hadamard_rotate_weights_i8, hadamard_sign, layernorm_silu_bf16, layernorm_silu_f16,
-    layernorm_silu_f32, nax_metallib_sha256, probe_metal_device, probe_mp4,
-    qkv_int8_split_qknorm_rope, qkv_split_rope_vit, quantize_qk_int8, quantize_weights_i4_gpu,
-    recommended_split_k, rgb_f32_to_nv12_buf, rms_norm_f16, rms_norm_f32_to_bf16,
-    rms_norm_f32_to_f16, rope_f16, rope_f32, swiglu_f16, swiglu_f32_to_bf16, swiglu_f32_to_f16,
-    swiglu_split_bf16, swiglu_split_f16, swiglu_split_f32_to_bf16, swiglu_split_f32_to_f16,
-    video_blend_tile_f32, video_temporal_crossfade_f32, video_unpatchify_bf16,
-    video_unpatchify_f16, video_unpatchify_f32, vsa_attention_forward,
-    vsa_attention_forward_bf16, vsa_attention_forward_f16, vsa_attention_forward_head_major,
-    vsa_attention_forward_m31, vsa_attention_forward_qk8,
+    gemm_bf16_nax_typed_sliced, gemm_fp16_mps, gemm_fp16_to_f32_mps, gemm_w4a8_nax,
+    gemm_w4a8_nax_typed, gemm_w8a8_nax, gemm_w8a8_nax_splitk, gemm_w8a8_nax_with_tile,
+    hadamard_quantize_weights_i8_gpu, hadamard_rotate_quant_i8, hadamard_rotate_weights_bf16_i8,
+    hadamard_rotate_weights_i4, hadamard_rotate_weights_i8, hadamard_sign, layernorm_silu_bf16,
+    layernorm_silu_f16, layernorm_silu_f32, nax_metallib_sha256, probe_hardware_profile,
+    probe_metal_device, probe_mp4, qkv_int8_split_qknorm_rope, qkv_split_rope_vit,
+    quantize_qk_int8, quantize_weights_i4_gpu, recommended_split_k, rgb_f32_to_nv12_buf,
+    rms_norm_f16, rms_norm_f32_to_bf16, rms_norm_f32_to_f16, rope_f16, rope_f32, swiglu_f16,
+    swiglu_f32_to_bf16, swiglu_f32_to_f16, swiglu_split_bf16, swiglu_split_f16,
+    swiglu_split_f32_to_bf16, swiglu_split_f32_to_f16, video_blend_tile_f32,
+    video_temporal_crossfade_f32, video_unpatchify_bf16, video_unpatchify_f16,
+    video_unpatchify_f32, vsa_attention_forward, vsa_attention_forward_bf16,
+    vsa_attention_forward_f16, vsa_attention_forward_head_major, vsa_attention_forward_m31,
+    vsa_attention_forward_qk8,
 };
 
 const GIB: u64 = 1024 * 1024 * 1024;
@@ -3612,5 +3613,223 @@ fn test_r2_av_mp4_writer_dual_track_failure_does_not_hang_or_sigill() {
     assert!(
         elapsed.as_secs() < 15,
         "dual-track failure must fail fast instead of hanging 60s (took {elapsed:?})"
+    );
+}
+
+#[test]
+fn test_sliced_bf16_nax_gemm_and_offset_casts() {
+    let ctx = MetalContext::new().expect("MetalContext::new");
+    let mut stream = ctx.new_stream().expect("new_stream");
+    let mut rng = Rng::new(0x511C_ED01);
+
+    // 1. Byte-offset cast_bf16_to_f16_offset and cast_f32_to_f16_offset
+    let count = 313usize;
+    let bf16_pad = 128usize; // 256 bytes
+    let f32_pad = 64usize; // 256 bytes
+    let mut bf16_src = vec![bf16::from_f32(-99.0); bf16_pad];
+    let bf16_vals: Vec<bf16> = (0..count).map(|_| bf16::from_f32(rng.next_f32() * 3.0)).collect();
+    bf16_src.extend_from_slice(&bf16_vals);
+    let bf16_buf = ctx.buffer_from_slice(&bf16_src).expect("upload bf16_src");
+    let bf16_out = ctx.alloc_shared(count * 2).expect("alloc bf16_out");
+    cast_bf16_to_f16_offset(
+        &mut stream,
+        BufferSlice::offset(&bf16_buf, bf16_pad * 2),
+        &bf16_out,
+        count,
+    )
+    .expect("cast_bf16_to_f16_offset");
+
+    let mut f32_src = vec![-77.0f32; f32_pad];
+    let f32_vals: Vec<f32> = (0..count).map(|_| rng.next_f32() * 3.0).collect();
+    f32_src.extend_from_slice(&f32_vals);
+    let f32_buf = ctx.buffer_from_slice(&f32_src).expect("upload f32_src");
+    let f32_out = ctx.alloc_shared(count * 2).expect("alloc f32_out");
+    cast_f32_to_f16_offset(
+        &mut stream,
+        BufferSlice::offset(&f32_buf, f32_pad * 4),
+        &f32_out,
+        count,
+    )
+    .expect("cast_f32_to_f16_offset");
+    stream.sync().expect("sync offset casts");
+
+    for (i, (&got, &src)) in bf16_out
+        .as_slice::<f16>()
+        .unwrap()
+        .iter()
+        .zip(bf16_vals.iter())
+        .enumerate()
+    {
+        assert_eq!(
+            got.to_bits(),
+            f16::from_f32(src.to_f32()).to_bits(),
+            "cast_bf16_to_f16_offset mismatch at {i}"
+        );
+    }
+    for (i, (&got, &src)) in f32_out
+        .as_slice::<f16>()
+        .unwrap()
+        .iter()
+        .zip(f32_vals.iter())
+        .enumerate()
+    {
+        assert_eq!(
+            got.to_bits(),
+            f16::from_f32(src).to_bits(),
+            "cast_f32_to_f16_offset mismatch at {i}"
+        );
+    }
+
+    // Out-of-bounds offset rejection for both offset casts
+    let bf16_oob = cast_bf16_to_f16_offset(
+        &mut stream,
+        BufferSlice::offset(&bf16_buf, bf16_buf.capacity_bytes()),
+        &bf16_out,
+        count,
+    );
+    assert!(matches!(bf16_oob, Err(MetalError::Buffer(_))));
+    let f32_oob = cast_f32_to_f16_offset(
+        &mut stream,
+        BufferSlice::offset(&f32_buf, f32_buf.capacity_bytes()),
+        &f32_out,
+        count,
+    );
+    assert!(matches!(f32_oob, Err(MetalError::Buffer(_))));
+
+    // 2. Byte-offset gemm_bf16_nax_typed_sliced
+    if ctx.has_metal4_nax() && ctx.has_nax_library() {
+        let (m, n, k) = (64usize, 128usize, 256usize);
+        let a_pad = 128usize; // 256 bytes
+        let w_pad = 256usize; // 512 bytes
+        let a_vals: Vec<bf16> = (0..m * k)
+            .map(|_| bf16::from_f32(rng.next_f32() * 0.125))
+            .collect();
+        let w_vals: Vec<bf16> = (0..n * k)
+            .map(|_| bf16::from_f32(rng.next_f32() * 0.125))
+            .collect();
+        let mut a_packed = vec![bf16::from_f32(42.0); a_pad];
+        a_packed.extend_from_slice(&a_vals);
+        let mut w_packed = vec![bf16::from_f32(-42.0); w_pad];
+        w_packed.extend_from_slice(&w_vals);
+
+        let a_standalone = ctx.buffer_from_slice(&a_vals).unwrap();
+        let w_standalone = ctx.buffer_from_slice(&w_vals).unwrap();
+        let a_packed_buf = ctx.buffer_from_slice(&a_packed).unwrap();
+        let w_packed_buf = ctx.buffer_from_slice(&w_packed).unwrap();
+        let out_ref = ctx.alloc_shared(m * n * 4).unwrap();
+        let out_sliced = ctx.alloc_shared(m * n * 4).unwrap();
+        let epi = GemmEpilogue::default();
+
+        gemm_bf16_nax_typed(
+            &mut stream,
+            &a_standalone,
+            &w_standalone,
+            &out_ref,
+            GemmOutputDtype::F32,
+            m,
+            n,
+            k,
+            &epi,
+        )
+        .expect("gemm_bf16_nax_typed");
+        gemm_bf16_nax_typed_sliced(
+            &mut stream,
+            BufferSlice::offset(&a_packed_buf, a_pad * 2),
+            BufferSlice::offset(&w_packed_buf, w_pad * 2),
+            &out_sliced,
+            GemmOutputDtype::F32,
+            m,
+            n,
+            k,
+            &epi,
+        )
+        .expect("gemm_bf16_nax_typed_sliced");
+        stream.sync().expect("sync sliced BF16 NAX GEMM");
+
+        let ref_s = out_ref.as_slice::<f32>().unwrap();
+        let got_s = out_sliced.as_slice::<f32>().unwrap();
+        for (i, (&g, &r)) in got_s.iter().zip(ref_s.iter()).enumerate() {
+            assert_eq!(
+                g.to_bits(),
+                r.to_bits(),
+                "sliced BF16 NAX GEMM diverged from whole-buffer path at {i}: got {g}, ref {r}"
+            );
+        }
+
+        let gemm_oob = gemm_bf16_nax_typed_sliced(
+            &mut stream,
+            BufferSlice::whole(&a_standalone),
+            BufferSlice::offset(&w_packed_buf, w_packed_buf.capacity_bytes()),
+            &out_sliced,
+            GemmOutputDtype::F32,
+            m,
+            n,
+            k,
+            &epi,
+        );
+        assert!(matches!(gemm_oob, Err(MetalError::Buffer(_))));
+    }
+}
+
+#[test]
+fn test_force_disable_nax_env_overrides_probes() {
+    if std::env::var("RUMLX_FORCE_DISABLE_NAX").as_deref() == Ok("1") {
+        let info = probe_metal_device().expect("probe_metal_device failed");
+        assert!(
+            !info.has_metal4_nax,
+            "RUMLX_FORCE_DISABLE_NAX=1 must force has_metal4_nax=false"
+        );
+        assert_eq!(
+            info.fragment_layout,
+            FragmentLayout::Unknown,
+            "RUMLX_FORCE_DISABLE_NAX=1 must clear fragment_layout"
+        );
+        let profile = probe_hardware_profile();
+        assert!(
+            !profile.has_metal4_nax,
+            "probe_hardware_profile must respect RUMLX_FORCE_DISABLE_NAX=1"
+        );
+        let ctx = MetalContext::new().expect("MetalContext::new failed");
+        assert!(!ctx.has_metal4_nax());
+        assert!(!ctx.has_nax_library());
+        let mut stream = ctx.new_stream().expect("new_stream failed");
+        let a = ctx
+            .buffer_from_slice(&vec![bf16::from_f32(1.0); 16 * 16])
+            .unwrap();
+        let w = ctx
+            .buffer_from_slice(&vec![bf16::from_f32(1.0); 16 * 16])
+            .unwrap();
+        let out = ctx.alloc_shared(16 * 16 * 4).unwrap();
+        let err = gemm_bf16_nax_typed_sliced(
+            &mut stream,
+            BufferSlice::whole(&a),
+            BufferSlice::whole(&w),
+            &out,
+            GemmOutputDtype::F32,
+            16,
+            16,
+            16,
+            &GemmEpilogue::default(),
+        );
+        assert!(
+            matches!(err, Err(MetalError::NaxUnsupported(_))),
+            "expected NaxUnsupported under RUMLX_FORCE_DISABLE_NAX=1, got {err:?}"
+        );
+        return;
+    }
+
+    // Run in an isolated child process so parallel tests never race on process env mutation.
+    let status = Command::new(std::env::current_exe().expect("current_exe"))
+        .env("RUMLX_FORCE_DISABLE_NAX", "1")
+        .args([
+            "--exact",
+            "test_force_disable_nax_env_overrides_probes",
+            "--nocapture",
+        ])
+        .status()
+        .expect("spawn RUMLX_FORCE_DISABLE_NAX child test");
+    assert!(
+        status.success(),
+        "RUMLX_FORCE_DISABLE_NAX=1 child probe failed: {status}"
     );
 }

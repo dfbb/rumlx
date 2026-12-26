@@ -1,27 +1,168 @@
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 
-use rumlx_mlx::{
-    BatchKvCache, CompileMode, CompiledFn, DeltaNetCache, Dtype, GatedDeltaNetConfig,
-    GatedDeltaNetLayer, GdnStepOptions, GpuSamplingConfig, KvCache, Linear, MaybeQuantizedLinear,
-    MlxArray, MoeLayer, OutputGateAct, QmmDispatchMode, QuantMode, QuantizedKvCache,
-    QuantizedLinear, RmsNorm, RmsNormConfig, RmsNormGated, RotatingKvCache, SafetensorsLoader,
-    SharedMlp, StaticPrefixKvCache, SwitchGlu, SwitchLinear, VerifyQmmKernelKind, VerifyTree,
-    active_memory, apply_min_p, apply_presence_frequency_penalty, apply_repetition_penalty,
-    apply_top_k, apply_top_p, cache_memory, clear_compile_cache, disable_compile, enable_compile,
-    eval, eval_with_retry, fast, fused_gdn_decode, fused_gdn_prefill_pipelined,
+use rumlx_mlx::kernels::{
+    GpuSamplingConfig, PleShardedTableView, VerifyTree, apply_min_p,
+    apply_presence_frequency_penalty, apply_repetition_penalty, apply_top_k, apply_top_p,
+    dflash2_select, dflash_block_attention, fused_gdn_decode, fused_gdn_prefill_pipelined,
     fused_hc_grouped_norm_inject, fused_hc_post_combine, fused_hc_pre_mix,
     fused_hc_quantized_decode, fused_qk_norm_rope, fused_qk_norm_rope_ex, fused_residual_rmsnorm,
-    fused_snake1d, fused_swiglu, fused_topk_logprobs, gated_delta_recurrence_ops,
-    gdn_step_fused_dispatch_count, gpu_sample, gpu_sample_with_density, has_metal4_nax,
-    init_embedded_mlx_runtime, ladder_capacity, make_one_expert_view, moe_weighted_sum_tiled, ops,
-    peak_memory, qsa_indexer_score_topk, quantized_kv_sparse_sdpa_with_visible,
-    recommended_safe_wired_limit, reset_gdn_step_fused_dispatch_count,
-    reset_verify_qmm_dispatch_stats, rht_rotate_forward, rht_rotate_inverse, rht_sign_vector,
-    router_gemv, router_gemv_topk, router_softmax_topk, safe_clear_cache, safe_clear_cache_on,
-    set_chunk_memory_limit, set_compile_mode, sparse_gqa_attention, synchronize_default_gpu_stream,
-    verify_qmm_dispatch_count, verify_qmm_last_dispatched_kernel, with_qmm_dispatch_mode,
+    fused_snake1d, fused_swiglu, fused_topk_logprobs, gated_delta_recurrence_ops, gpu_sample,
+    gpu_sample_with_density, make_one_expert_view, moe_weighted_sum_tiled, qsa_indexer_score_topk,
+    quantized_kv_sparse_sdpa_with_visible, rht_rotate_forward, rht_rotate_inverse, rht_sign_vector,
+    router_gemv, router_gemv_topk, router_softmax_topk, sparse_gqa_attention, topk_indices,
 };
+use rumlx_mlx::telemetry::{
+    DispatchProbe, KernelId, QmmDispatchMode, QmmKernel as VerifyQmmKernelKind,
+    with_qmm_dispatch_mode,
+};
+use rumlx_mlx::{
+    BatchKvCache, CompileMode, CompiledFn, DeltaNetCache, Dtype, GatedDeltaNetConfig,
+    GatedDeltaNetLayer, GdnStepOptions, KvCache, Linear, MaybeQuantizedLinear, MlxArray, MoeLayer,
+    OutputGateAct, QuantMode, QuantizedKvCache, QuantizedLinear, RmsNorm, RmsNormConfig,
+    RmsNormGated, RotatingKvCache, SafetensorsLoader, SharedMlp, StaticPrefixKvCache, SwitchGlu,
+    SwitchLinear, active_memory, cache_memory, clear_compile_cache, disable_compile,
+    enable_compile, eval, eval_with_retry, fast, has_metal4_nax, init_embedded_mlx_runtime,
+    ladder_capacity, ops, peak_memory, recommended_safe_wired_limit, safe_clear_cache,
+    safe_clear_cache_on, set_chunk_memory_limit, set_compile_mode, synchronize_default_gpu_stream,
+};
+
+struct TestTelemetry {
+    probe: Option<DispatchProbe>,
+    counts: [u64; KernelId::COUNT],
+    last_qmm: Option<VerifyQmmKernelKind>,
+}
+
+impl TestTelemetry {
+    const fn new() -> Self {
+        Self {
+            probe: None,
+            counts: [0; KernelId::COUNT],
+            last_qmm: None,
+        }
+    }
+
+    fn flush(&mut self) {
+        if let Some(p) = self.probe.take() {
+            let r = p.finish();
+            for raw in 0..KernelId::COUNT {
+                if let Some(k) = KernelId::from_u8(raw as u8) {
+                    self.counts[raw] += r.count(k);
+                }
+            }
+            if let Some(q) = r.last_qmm() {
+                self.last_qmm = Some(q);
+            }
+        }
+        self.probe = Some(DispatchProbe::start());
+    }
+}
+
+thread_local! {
+    static TEST_TEL: RefCell<TestTelemetry> = const { RefCell::new(TestTelemetry::new()) };
+}
+
+fn reset_verify_qmm_dispatch_stats() {
+    TEST_TEL.with(|t| {
+        let mut st = t.borrow_mut();
+        st.flush();
+        for slot in &mut st.counts[..VerifyQmmKernelKind::COUNT] {
+            *slot = 0;
+        }
+        st.last_qmm = None;
+    });
+}
+
+fn verify_qmm_last_dispatched_kernel() -> Option<VerifyQmmKernelKind> {
+    TEST_TEL.with(|t| {
+        let mut st = t.borrow_mut();
+        st.flush();
+        st.last_qmm
+    })
+}
+
+fn verify_qmm_dispatch_count(kind: VerifyQmmKernelKind) -> u64 {
+    TEST_TEL.with(|t| {
+        let mut st = t.borrow_mut();
+        st.flush();
+        st.counts[KernelId::from(kind).index()]
+    })
+}
+
+fn reset_gdn_step_fused_dispatch_count() {
+    TEST_TEL.with(|t| {
+        let mut st = t.borrow_mut();
+        st.flush();
+        st.counts[KernelId::GdnStepFused.index()] = 0;
+    });
+}
+
+fn gdn_step_fused_dispatch_count() -> u64 {
+    TEST_TEL.with(|t| {
+        let mut st = t.borrow_mut();
+        st.flush();
+        st.counts[KernelId::GdnStepFused.index()]
+    })
+}
+
+fn reset_topk_indices_dispatch_count() {
+    TEST_TEL.with(|t| {
+        let mut st = t.borrow_mut();
+        st.flush();
+        st.counts[KernelId::TopkIndices.index()] = 0;
+    });
+}
+
+fn topk_indices_dispatch_count() -> u64 {
+    TEST_TEL.with(|t| {
+        let mut st = t.borrow_mut();
+        st.flush();
+        st.counts[KernelId::TopkIndices.index()]
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ple_hash_gather_call(
+    prev_history: &MlxArray,
+    input_ids: &MlxArray,
+    layer_multipliers: &MlxArray,
+    head_vocab_sizes: &MlxArray,
+    head_offsets: &MlxArray,
+    weight_scale: &MlxArray,
+    shard_weights: &[&MlxArray],
+    shard_scales: Option<&[&MlxArray]>,
+    shard_biases: Option<&[&MlxArray]>,
+    shard_offsets: &[i64],
+    ngram_size: i32,
+    heads_per_ngram: i32,
+    head_dim: i32,
+    ple_eos_token_id: i64,
+    bits: i32,
+    group_size: i32,
+    has_biases: bool,
+    has_weight_scale: bool,
+) -> Result<(MlxArray, MlxArray, MlxArray), rumlx_mlx::MlxError> {
+    let view = PleShardedTableView {
+        layer_multipliers,
+        head_vocab_sizes,
+        head_offsets,
+        weight_scale,
+        shard_weights,
+        shard_scales,
+        shard_biases,
+        shard_offsets,
+        ngram_size,
+        heads_per_ngram,
+        head_dim,
+        ple_eos_token_id,
+        bits,
+        group_size,
+        has_biases,
+        has_weight_scale,
+    };
+    rumlx_mlx::kernels::ple_hash_gather_16head(&view, prev_history, input_ids)
+}
 
 static MLX_OPT_TEST_LOCK: Mutex<()> = Mutex::new(());
 
@@ -1335,9 +1476,9 @@ fn test_hc_fused_kernels() {
         let res = fused_hc_quantized_decode(
             &hyper,
             &norm_w,
-            &down_q,
-            &up_q,
-            if with_inject { Some(&inj_q) } else { None },
+            (&down_q).into(),
+            (&up_q).into(),
+            if with_inject { Some((&inj_q).into()) } else { None },
             1e-6,
             true,
             Some(&pending_b),
@@ -1935,9 +2076,9 @@ fn test_r2_qsa_radix_zero_init_runtime_nmax_and_hc_barrier() {
         let (_mixed, beta_opt, _updated_opt) = fused_hc_quantized_decode(
             &hyper,
             &norm_w,
-            &down_q,
-            &up_q,
-            Some(&inj_q),
+            (&down_q).into(),
+            (&up_q).into(),
+            Some((&inj_q).into()),
             1e-6,
             true,
             None,
@@ -2165,7 +2306,7 @@ fn test_verify_qmm_msg_sg8_nax_skinny_and_grouped_row_exact_parity() {
                     );
                     // Always directly verify Metal 3.2 `verify_sg8` kernel correctness even on M5 NAX.
                     if m == 4 && n == 2048 {
-                        let sg8_direct = rumlx_mlx::primitives::verify_sg8(
+                        let sg8_direct = rumlx_mlx::kernels::verify_sg8(
                             &x,
                             &ql.weight,
                             &ql.scales,
@@ -2405,7 +2546,7 @@ fn test_verify_qmm_msg_sg8_nax_skinny_and_grouped_row_exact_parity() {
             MaybeQuantizedLinear::Quantized(q8),
         ) = (&l_q4, &l_q5, &l_q8)
         {
-            let direct_grp = rumlx_mlx::primitives::verify_group_sg8(
+            let direct_grp = rumlx_mlx::kernels::verify_group_sg8(
                 &x4,
                 &[
                     (&q4.weight, &q4.scales, q4.biases.as_ref().unwrap(), q4.bits),
@@ -2458,7 +2599,7 @@ fn test_verify_qmm_msg_sg8_nax_skinny_and_grouped_row_exact_parity() {
         if let (MaybeQuantizedLinear::Quantized(gq), MaybeQuantizedLinear::Quantized(uq)) =
             (&gate_m, &up_m)
         {
-            let sw_direct = rumlx_mlx::primitives::verify_swiglu_sg8(
+            let sw_direct = rumlx_mlx::kernels::verify_swiglu_sg8(
                 &x4,
                 &gq.weight,
                 &gq.scales,
@@ -3631,8 +3772,6 @@ fn test_carbon_p1_1_oq6e_real_shapes_8bit_sg8_nax_skinny_shared_mlp_af6g64() {
 
 #[test]
 fn test_carbon_p1_2_and_4_ple_non_contiguous_shards_and_no_bias_guards() {
-    use rumlx_mlx::primitives;
-
     let _guard = init_test_mlx();
     let mut rng = DetRng::new(20261216);
 
@@ -3680,7 +3819,7 @@ fn test_carbon_p1_2_and_4_ple_non_contiguous_shards_and_no_bias_guards() {
     let dc_refs: Vec<&MlxArray> = dense_contig.iter().collect();
     let dnc_refs: Vec<&MlxArray> = dense_non_contig.iter().collect();
 
-    let (emb_ref, rows_ref, next_ref) = primitives::ple_hash_gather_16head_prim(
+    let (emb_ref, rows_ref, next_ref) = ple_hash_gather_call(
         &prev_hist,
         &input_ids,
         &mults,
@@ -3701,7 +3840,7 @@ fn test_carbon_p1_2_and_4_ple_non_contiguous_shards_and_no_bias_guards() {
         true,
     )
     .unwrap();
-    let (emb_nc, rows_nc, next_nc) = primitives::ple_hash_gather_16head_prim(
+    let (emb_nc, rows_nc, next_nc) = ple_hash_gather_call(
         &prev_hist,
         &input_ids,
         &mults,
@@ -3775,7 +3914,7 @@ fn test_carbon_p1_2_and_4_ple_non_contiguous_shards_and_no_bias_guards() {
     let qbnc_r: Vec<&MlxArray> = qb_nc.iter().collect();
 
     // Non-contiguous quantized WITH biases
-    let (qemb_ref, _, _) = primitives::ple_hash_gather_16head_prim(
+    let (qemb_ref, _, _) = ple_hash_gather_call(
         &prev_hist,
         &input_ids,
         &mults,
@@ -3796,7 +3935,7 @@ fn test_carbon_p1_2_and_4_ple_non_contiguous_shards_and_no_bias_guards() {
         true,
     )
     .unwrap();
-    let (qemb_nc, _, _) = primitives::ple_hash_gather_16head_prim(
+    let (qemb_nc, _, _) = ple_hash_gather_call(
         &prev_hist,
         &input_ids,
         &mults,
@@ -3825,7 +3964,7 @@ fn test_carbon_p1_2_and_4_ple_non_contiguous_shards_and_no_bias_guards() {
     );
 
     // Issue 4: Quantized with `has_biases = false` AND `shard_biases = None` (formerly SIGSEGV at 0x8!)
-    let (qemb_nobias_none, _, _) = primitives::ple_hash_gather_16head_prim(
+    let (qemb_nobias_none, _, _) = ple_hash_gather_call(
         &prev_hist,
         &input_ids,
         &mults,
@@ -3846,7 +3985,7 @@ fn test_carbon_p1_2_and_4_ple_non_contiguous_shards_and_no_bias_guards() {
         false,
     )
     .unwrap();
-    let (qemb_nobias_some, _, _) = primitives::ple_hash_gather_16head_prim(
+    let (qemb_nobias_some, _, _) = ple_hash_gather_call(
         &prev_hist,
         &input_ids,
         &mults,
@@ -3876,7 +4015,7 @@ fn test_carbon_p1_2_and_4_ple_non_contiguous_shards_and_no_bias_guards() {
 
     // Issue 4: Short slices & inconsistent `has_biases` MUST return Err cleanly (never OOB/SIGSEGV).
     assert!(
-        primitives::ple_hash_gather_16head_prim(
+        ple_hash_gather_call(
             &prev_hist,
             &input_ids,
             &mults,
@@ -3900,7 +4039,7 @@ fn test_carbon_p1_2_and_4_ple_non_contiguous_shards_and_no_bias_guards() {
         "short shard_scales slice must be rejected"
     );
     assert!(
-        primitives::ple_hash_gather_16head_prim(
+        ple_hash_gather_call(
             &prev_hist,
             &input_ids,
             &mults,
@@ -3924,7 +4063,7 @@ fn test_carbon_p1_2_and_4_ple_non_contiguous_shards_and_no_bias_guards() {
         "has_biases=true with shard_biases=None must be rejected"
     );
     assert!(
-        primitives::ple_hash_gather_16head_prim(
+        ple_hash_gather_call(
             &prev_hist,
             &input_ids,
             &mults,
@@ -3948,7 +4087,7 @@ fn test_carbon_p1_2_and_4_ple_non_contiguous_shards_and_no_bias_guards() {
         "has_biases=true with short shard_biases slice must be rejected"
     );
     assert!(
-        primitives::ple_hash_gather_16head_prim(
+        ple_hash_gather_call(
             &prev_hist,
             &input_ids,
             &mults,
@@ -4150,7 +4289,7 @@ fn test_carbon_p1_5_concurrent_metallib_runtime_init_stress() {
 
 #[test]
 fn test_carbon_p1_6_dflash2_greedy_logq_and_cpp_ffi_boundary_guards() {
-    use rumlx_mlx::primitives;
+    use rumlx_mlx::kernels as primitives;
 
     let _guard = init_test_mlx();
     let nax_on = has_metal4_nax();
@@ -4190,7 +4329,7 @@ fn test_carbon_p1_6_dflash2_greedy_logq_and_cpp_ffi_boundary_guards() {
                 .unwrap();
         let uniforms = MlxArray::zeros(&[b, p], Dtype::Float32).unwrap();
 
-        let (tokens, logq, conf) = primitives::dflash2_select_prim(
+        let (tokens, logq, conf) = dflash2_select(
             &cand,
             &unary,
             &proj,
@@ -4353,90 +4492,8 @@ fn test_carbon_p1_6_dflash2_greedy_logq_and_cpp_ffi_boundary_guards() {
         );
     }
 
-    // GdnStepFused guards: Dk > 128, Dk % 32 != 0, Hk == 0, Hv % Hk != 0
-    {
-        let dummy_f32 = MlxArray::zeros(&[1, 1], Dtype::Float32).unwrap();
-        let dummy_i32 = MlxArray::zeros(&[1], Dtype::Int32).unwrap();
-        let dummy_u32 = MlxArray::zeros(&[1], Dtype::UInt32).unwrap();
-        let qkv_big = MlxArray::zeros(&[1, 2, 1024], Dtype::BFloat16).unwrap();
-        for (hk, hv, dk, dv, label) in [
-            (1, 2, 160, 64, "Dk > 128"),
-            (1, 2, 48, 64, "Dk % 32 != 0"),
-            (0, 2, 64, 64, "Hk == 0"),
-            (3, 4, 64, 64, "Hv % Hk != 0"),
-        ] {
-            assert!(
-                primitives::gdn_step_fused_prim(
-                    &qkv_big, &dummy_f32, &dummy_f32, &dummy_f32, &dummy_f32, &dummy_f32,
-                    &dummy_f32, &dummy_f32, &dummy_f32, &dummy_f32, &dummy_i32, &dummy_u32,
-                    &dummy_f32, &dummy_f32, &dummy_f32, &dummy_f32, hk, hv, dk, dv, 0, 1e-6, 0,
-                )
-                .is_err(),
-                "gdn_step_fused_prim must reject {label}"
-            );
-        }
-    }
-
-    // QsaPrepQkMrope guards: D > 512, Hkv == 0
-    {
-        let qp = MlxArray::zeros(&[1, 2, 576], Dtype::BFloat16).unwrap();
-        let kp = MlxArray::zeros(&[1, 2, 576], Dtype::BFloat16).unwrap();
-        let nw = MlxArray::ones(&[576], Dtype::Float32).unwrap();
-        let pos = MlxArray::zeros(&[1, 2], Dtype::Int32).unwrap();
-        let f1 = MlxArray::zeros(&[1], Dtype::Float32).unwrap();
-        assert!(
-            primitives::qsa_prep_qk_mrope_prim(
-                &qp, &kp, &nw, &nw, &pos, &f1, &f1, &f1, 1, 1, 576, 64, 1e-6, 0
-            )
-            .is_err(),
-            "qsa_prep_qk_mrope_prim must reject D > 512"
-        );
-        assert!(
-            primitives::qsa_prep_qk_mrope_prim(
-                &qp, &kp, &nw, &nw, &pos, &f1, &f1, &f1, 1, 0, 64, 64, 1e-6, 0
-            )
-            .is_err(),
-            "qsa_prep_qk_mrope_prim must reject Hkv == 0"
-        );
-    }
-
-    // QsaVerifySdpa guards: D < 32, D > 256, D % 32 != 0, Hq % Hkv != 0, kv_len > k.shape(2), negative strides
-    {
-        let anc = MlxArray::zeros(&[2], Dtype::UInt32).unwrap();
-        for (hq, hkv, d, k_len, kv_len, label) in [
-            (4, 2, 16, 8, 8, "D < 32"),
-            (4, 2, 288, 8, 8, "D > 256"),
-            (4, 2, 48, 8, 8, "D % 32 != 0"),
-            (5, 2, 64, 8, 8, "Hq % Hkv != 0"),
-            (4, 2, 64, 8, 9, "kv_len > k.shape(2)"),
-        ] {
-            let q = MlxArray::zeros(&[1, hq, 2, d], Dtype::BFloat16).unwrap();
-            let k = MlxArray::zeros(&[1, hkv, k_len, d], Dtype::BFloat16).unwrap();
-            let v = MlxArray::zeros(&[1, hkv, k_len, d], Dtype::BFloat16).unwrap();
-            assert!(
-                primitives::qsa_verify_sdpa_prim(&q, &k, &v, &anc, kv_len, 0.125, false).is_err(),
-                "qsa_verify_sdpa_prim must reject {label}"
-            );
-        }
-        // Negative stride on keys along sequence axis 2
-        let q = MlxArray::zeros(&[1, 4, 2, 64], Dtype::BFloat16).unwrap();
-        let k_base = MlxArray::zeros(&[1, 2, 8, 64], Dtype::BFloat16).unwrap();
-        let v_base = MlxArray::zeros(&[1, 2, 8, 64], Dtype::BFloat16).unwrap();
-        eval(&[&q, &k_base, &v_base, &anc]).unwrap();
-        let k_neg = k_base
-            .slice(&[0, 0, 7, 0], &[1, 2, -9, 64], &[1, 1, -1, 1])
-            .unwrap();
-        eval(&[&k_neg]).unwrap();
-        let neg_res = primitives::qsa_verify_sdpa_prim(&q, &k_neg, &v_base, &anc, 8, 0.125, false);
-        let neg_failed = match neg_res {
-            Err(_) => true,
-            Ok(out) => eval(&[&out]).is_err(),
-        };
-        assert!(
-            neg_failed,
-            "qsa_verify_sdpa_prim must reject negative strides on k"
-        );
-    }
+    // GdnStepFused / QsaPrepQkMrope / QsaVerifySdpa primitive-level boundary guards live
+    // inside `rumlx_mlx::primitives::tests::test_primitive_boundary_guards`.
 
     // PleHashGather16Head guards: ngram_size < 2 or > 8
     {
@@ -4447,7 +4504,7 @@ fn test_carbon_p1_6_dflash2_greedy_logq_and_cpp_ffi_boundary_guards() {
         let shard = MlxArray::zeros(&[8, 16], Dtype::BFloat16).unwrap();
         for bad_ng in [1i32, 9] {
             assert!(
-                primitives::ple_hash_gather_16head_prim(
+                ple_hash_gather_call(
                     &prev,
                     &ids,
                     &z64,
@@ -4484,14 +4541,14 @@ fn test_carbon_p1_6_dflash2_greedy_logq_and_cpp_ffi_boundary_guards() {
         let rk_f32 = MlxArray::zeros(&[1, 2, 8, 32], Dtype::Float32).unwrap();
         let mask_bad = MlxArray::ones(&[1, 1, 4, 10], Dtype::Bool).unwrap();
         assert!(
-            primitives::dflash_block_attention_prim(
+            dflash_block_attention(
                 &q, &rk_f32, &rv_ok, &pk_ok, &pv_ok, &mask_ok, 0.125
             )
             .is_err(),
             "dflash_block_attention_prim must reject rk dtype != q.dtype"
         );
         assert!(
-            primitives::dflash_block_attention_prim(
+            dflash_block_attention(
                 &q, &rk_ok, &rv_ok, &pk_ok, &pv_ok, &mask_bad, 0.125
             )
             .is_err(),
@@ -4502,7 +4559,7 @@ fn test_carbon_p1_6_dflash2_greedy_logq_and_cpp_ffi_boundary_guards() {
             .slice(&[0, 0, 7, 0], &[1, 2, -9, 32], &[1, 1, -1, 1])
             .unwrap();
         eval(&[&rk_neg]).unwrap();
-        let neg_res = primitives::dflash_block_attention_prim(
+        let neg_res = dflash_block_attention(
             &q, &rk_neg, &rv_ok, &pk_ok, &pv_ok, &mask_ok, 0.125,
         );
         let neg_failed = match neg_res {
@@ -4518,10 +4575,6 @@ fn test_carbon_p1_6_dflash2_greedy_logq_and_cpp_ffi_boundary_guards() {
 
 #[test]
 fn test_rumlx_topk_indices_exact_parity_and_dispatch() {
-    use rumlx_mlx::{
-        reset_topk_indices_dispatch_count, topk_indices_dispatch_count, topk_indices_prim,
-    };
-
     let _guard = init_test_mlx();
     ops::random_seed(20261220).unwrap();
 
@@ -4564,7 +4617,7 @@ fn test_rumlx_topk_indices_exact_parity_and_dispatch() {
         eval(&[&x]).unwrap();
 
         reset_topk_indices_dispatch_count();
-        let (got_idx, got_val) = topk_indices_prim(&x, k).unwrap();
+        let (got_idx, got_val) = topk_indices(&x, k).unwrap();
         eval(&[&got_idx, &got_val]).unwrap();
         assert_eq!(
             topk_indices_dispatch_count(),
@@ -4606,15 +4659,15 @@ fn test_rumlx_topk_indices_exact_parity_and_dispatch() {
     adv[2000] = 5000.0; // tie with 100 -> 100 must win before 2000
     adv[3000] = f32::NAN;
     let x_adv = MlxArray::from_slice_f32(&adv, &[1, 4096]).unwrap();
-    let (gi, gv) = topk_indices_prim(&x_adv, 64).unwrap();
+    let (gi, gv) = topk_indices(&x_adv, 64).unwrap();
     eval(&[&gi, &gv]).unwrap();
     let (ref_i, ref_v) = cpu_topk(&adv, 64);
     assert_eq!(gi.to_vec_i32().unwrap(), ref_i);
     assert_eq!(gv.to_vec_f32().unwrap(), ref_v);
 
     // 3. Invalid k rejected cleanly
-    assert!(topk_indices_prim(&x_adv, 0).is_err());
-    assert!(topk_indices_prim(&x_adv, 65).is_err());
+    assert!(topk_indices(&x_adv, 0).is_err());
+    assert!(topk_indices(&x_adv, 65).is_err());
 }
 
 #[test]

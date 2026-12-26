@@ -33,10 +33,62 @@ use crate::gguf_tables::{
     KFP4VALUES, KIQ1SGRID, KIQ2SGRID, KIQ2XSGRID, KIQ2XXSGRID, KIQ3SGRID, KIQ3XXSGRID,
     KIQ4NLVALUES,
 };
+use crate::kernels::gguf::{
+    GgufExpertsView, GgufLinearView, GgufOneExpertView, GgufRawEmbedView, gguf_repack,
+};
 use crate::kernels::make_one_expert_view;
 use crate::ops;
-use crate::primitives::gguf_repack_prim;
-use crate::quant::set_fd_nocache;
+use rumlx_core::set_fd_nocache;
+
+impl<'a> From<&'a GgufLinear> for GgufLinearView<'a> {
+    #[inline]
+    fn from(g: &'a GgufLinear) -> Self {
+        Self {
+            plane0: &g.plane0,
+            plane1: g.plane1.as_ref(),
+            meta: &g.meta,
+            bias: g.bias.as_ref(),
+            fmt_id: g.fmt.id(),
+            int8_prefill_whitelisted: g.fmt.is_int8_prefill_whitelisted(),
+            in_features: g.in_features,
+            out_features: g.out_features,
+        }
+    }
+}
+
+impl<'a> From<&'a GgufExperts> for GgufExpertsView<'a> {
+    #[inline]
+    fn from(g: &'a GgufExperts) -> Self {
+        Self {
+            one_expert_views: GgufOneExpertView {
+                plane0_view: &g.one_expert_views.plane0_view,
+                plane1_view: g.one_expert_views.plane1_view.as_ref(),
+                meta_view: &g.one_expert_views.meta_view,
+                expert_stride_p0: g.one_expert_views.expert_stride_p0,
+                expert_stride_p1: g.one_expert_views.expert_stride_p1,
+                expert_stride_meta: g.one_expert_views.expert_stride_meta,
+            },
+            expert_scales: g.expert_scales.as_ref(),
+            fmt_id: g.fmt.id(),
+            num_experts: g.num_experts,
+            in_features: g.in_features,
+            out_features: g.out_features,
+        }
+    }
+}
+
+impl<'a> From<&'a GgufRawEmbedTable> for GgufRawEmbedView<'a> {
+    #[inline]
+    fn from(t: &'a GgufRawEmbedTable) -> Self {
+        Self {
+            raw_rows: &t.raw_rows,
+            ggml_type: t.ggml_type as u32,
+            vocab_size: t.vocab_size,
+            embed_dim: t.embed_dim,
+            row_bytes: t.row_bytes,
+        }
+    }
+}
 
 /// Hard upper bound on total live staging bytes (host staging + GPU staging `MlxArray`)
 /// during `F_NOCACHE` chunked weight streaming: **32 MiB**.
@@ -1824,7 +1876,7 @@ where
         stats.peak_gpu_bytes = stats.peak_gpu_bytes.max(live_gpu);
         stats.peak_total_bytes = stats.peak_total_bytes.max(live_host + live_gpu);
 
-        let (p0, p1, meta) = gguf_repack_prim(
+        let (p0, p1, meta) = gguf_repack(
             &gpu_staging,
             chunk_rows as u32,
             in_features as u32,

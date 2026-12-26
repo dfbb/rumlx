@@ -6,21 +6,22 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
+use crate::config::DEFAULT_TEXT_MAX_CONTEXT;
 use crate::gguf_meta::{GgufMetadataIndex, GgufTensorClass, classify_tensor};
 use crate::memory::GIB;
 use crate::model_kind::{ArchitectureId, CoreError, ModelCapabilities, ModelKind};
 
 /// Maximum single-machine layer ceiling for `deepseek_v41` Flash checkpoints.
-const DEEPSEEK_V41_FLASH_MAX_LAYERS: u64 = 40;
+pub const DEEPSEEK_V41_FLASH_MAX_LAYERS: u64 = 40;
 /// Maximum single-machine hidden size ceiling for `deepseek_v41` Flash checkpoints.
-const DEEPSEEK_V41_FLASH_MAX_HIDDEN_SIZE: u64 = 5120;
+pub const DEEPSEEK_V41_FLASH_MAX_HIDDEN_SIZE: u64 = 5120;
 /// Maximum non-Engram quantized resident on-disk weight ceiling for `deepseek_v41` Flash (320 GiB).
-const DEEPSEEK_V41_FLASH_MAX_DISK_BYTES: u64 = 320 * GIB;
+pub const DEEPSEEK_V41_FLASH_MAX_DISK_BYTES: u64 = 320 * GIB;
 /// Maximum unquantized BF16 footprint ceiling for single-machine `deepseek_v41` Flash (180 GiB).
-const DEEPSEEK_V41_FLASH_MAX_UNQUANTIZED_BYTES: u64 = 180 * GIB;
+pub const DEEPSEEK_V41_FLASH_MAX_UNQUANTIZED_BYTES: u64 = 180 * GIB;
 /// Maximum estimated MoE parameter count for single-machine `deepseek_v41` Flash (`560B`,
 /// admitting real 40L×5120×384E×2304 = 543.6B Flash while rejecting >560B flagship).
-const DEEPSEEK_V41_FLASH_MAX_MOE_PARAMS: u128 = 560_000_000_000;
+pub const DEEPSEEK_V41_FLASH_MAX_MOE_PARAMS: u128 = 560_000_000_000;
 
 /// Discovered local model directory metadata.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -576,7 +577,9 @@ fn inspect_model_dir_shallow(dir: &Path) -> Result<ModelInspection, CoreError> {
                 ..Default::default()
             },
             disk_bytes,
-            default_params: topaz_slp_default_params(),
+            default_params: crate::config::arch_default_params(
+                &ArchitectureId::TopazStarLightPrecise,
+            ),
         }));
     }
 
@@ -695,7 +698,7 @@ fn entry_from_gguf_index(path: &Path, index: &GgufMetadataIndex) -> ModelInspect
             json!(if has_ssd_streaming_ple { "ssd" } else { "auto" }),
         );
     }
-    params.insert("max_context".into(), json!(32768));
+    params.insert("max_context".into(), json!(DEFAULT_TEXT_MAX_CONTEXT));
     params.insert("enable_mtp".into(), json!(has_mtp));
     params.insert("kv_cache_bits".into(), Value::Null);
     params.insert("is_gguf".into(), json!(true));
@@ -1003,7 +1006,7 @@ fn classify_config_json(
         let mut params = Map::new();
         params.insert("language_only".into(), json!(false));
         params.insert("ple_mode".into(), json!("auto"));
-        params.insert("max_context".into(), json!(32768));
+        params.insert("max_context".into(), json!(DEFAULT_TEXT_MAX_CONTEXT));
         params.insert("enable_mtp".into(), json!(true));
         params.insert("kv_cache_bits".into(), Value::Null);
         extract_quantization_metadata(cfg, &mut params);
@@ -1045,7 +1048,7 @@ fn classify_config_json(
             .is_some_and(|n| n > 0);
         let mut params = Map::new();
         params.insert("language_only".into(), json!(false));
-        params.insert("max_context".into(), json!(32768));
+        params.insert("max_context".into(), json!(DEFAULT_TEXT_MAX_CONTEXT));
         params.insert("enable_mtp".into(), json!(has_mtp));
         params.insert("kv_cache_bits".into(), Value::Null);
         extract_quantization_metadata(cfg, &mut params);
@@ -1071,7 +1074,7 @@ fn classify_config_json(
             || dir.join("mtp.safetensors").is_file();
         let mut params = Map::new();
         params.insert("language_only".into(), json!(false));
-        params.insert("max_context".into(), json!(32768));
+        params.insert("max_context".into(), json!(DEFAULT_TEXT_MAX_CONTEXT));
         params.insert("enable_mtp".into(), json!(has_dspark));
         params.insert("has_dspark".into(), json!(has_dspark));
         params.insert("kv_cache_bits".into(), Value::Null);
@@ -1098,7 +1101,7 @@ fn classify_config_json(
             || dir.join("mtp.safetensors").is_file();
         let mut params = Map::new();
         params.insert("language_only".into(), json!(false));
-        params.insert("max_context".into(), json!(32768));
+        params.insert("max_context".into(), json!(DEFAULT_TEXT_MAX_CONTEXT));
         params.insert("enable_mtp".into(), json!(has_mtp));
         params.insert("kv_cache_bits".into(), Value::Null);
         extract_quantization_metadata(cfg, &mut params);
@@ -1122,7 +1125,7 @@ fn classify_config_json(
     {
         let mut params = Map::new();
         params.insert("language_only".into(), json!(true));
-        params.insert("max_context".into(), json!(32768));
+        params.insert("max_context".into(), json!(DEFAULT_TEXT_MAX_CONTEXT));
         params.insert("enable_mtp".into(), json!(false));
         params.insert("kv_cache_bits".into(), Value::Null);
         params.insert(
@@ -1150,7 +1153,7 @@ fn classify_config_json(
     {
         let mut params = Map::new();
         params.insert("language_only".into(), json!(false));
-        params.insert("max_context".into(), json!(32768));
+        params.insert("max_context".into(), json!(DEFAULT_TEXT_MAX_CONTEXT));
         params.insert("enable_mtp".into(), json!(false));
         params.insert("kv_cache_bits".into(), Value::Null);
         extract_quantization_metadata(cfg, &mut params);
@@ -1182,7 +1185,7 @@ fn classify_config_json(
             .is_some_and(|n| n > 0);
         let mut params = Map::new();
         params.insert("language_only".into(), json!(false));
-        params.insert("max_context".into(), json!(32768));
+        params.insert("max_context".into(), json!(DEFAULT_TEXT_MAX_CONTEXT));
         params.insert("enable_mtp".into(), json!(has_dspark));
         params.insert("kv_cache_bits".into(), Value::Null);
         params.insert("engram_mode".into(), json!("auto"));
@@ -1257,7 +1260,7 @@ fn classify_config_json(
 
     Err(DiscoveryRejection::Unrecognized {
         reason: format!(
-            "unsupported model_type `{tag}`; rumlx supports only the 7 modern single-machine LLM families and 4 multimodal engines"
+            "unsupported model_type `{tag}`; rumlx supports only the 7 modern single-machine LLM families and 5 multimodal engines"
         ),
     })
 }
@@ -1644,24 +1647,6 @@ fn is_topaz_slp_dir(dir: &Path) -> bool {
     ANCHORS.iter().all(|rel| dir.join(rel).is_file())
 }
 
-fn topaz_slp_default_params() -> Value {
-    json!({
-        "block_residency": "resident",
-        "precision": "bf16",
-        "resolution_mode": "auto",
-        "decoder": "vae_decoder_bf16.safetensors",
-        "step_cache_mode": "tea_cache",
-        "steps": 50,
-        "cfg_scale": 7.5,
-        "cfg_cache": false,
-        "noise_scale": 0.25,
-        "seed": 42,
-        "shared_noise": false,
-        "chunk_size": 9,
-        "overlap": 3,
-        "vae_split_size": 4,
-    })
-}
 
 fn read_json_optional(path: &Path) -> Option<Value> {
     let bytes = fs::read(path).ok()?;

@@ -18,12 +18,15 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::{Json, Router};
 use base64::Engine as _;
-use rumlx_core::{HardwareProfile, ModelEntry, ProgressSnapshot, TraceRegistry};
-use rumlx_metal::{MetalContext, probe_metal_device};
-use rumlx_server::{WorkerServerState, build_base_router, serve_worker};
+use rumlx_core::TraceRegistry;
+use rumlx_metal::{MetalContext, probe_hardware_profile};
+use rumlx_server::{
+    ActiveSlotGuard, WorkerLaunchConfig, WorkerServerState, build_base_router,
+    openai_error_response, serve_worker,
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard, watch};
+use tokio::sync::Mutex as AsyncMutex;
 
 use crate::config::{
     DitComputePrecision, DitModelConfig, DitResidencyPolicy, FASTH3_DEFAULT_VSA_SPARSITY,
@@ -222,24 +225,6 @@ impl VideoRouterState {
     }
 }
 
-/// RAII guard moved INTO the `spawn_blocking` closure so that:
-/// 1. Dropping/cancelling the HTTP handler future on client disconnect NEVER releases `generation_lock`
-///    while the GPU inference thread is still executing (Astra-Sys #3).
-/// 2. `requests_active` and progress state are always cleaned up on normal return, error, or panic.
-struct ActiveGenerationGuard {
-    _lock_guard: OwnedMutexGuard<()>,
-    base: Arc<WorkerServerState>,
-}
-
-impl Drop for ActiveGenerationGuard {
-    fn drop(&mut self) {
-        self.base.update_stats(|s| {
-            s.requests_active = s.requests_active.saturating_sub(1);
-        });
-        self.base.set_progress(ProgressSnapshot::idle());
-    }
-}
-
 /// Builds the complete `rumlx-video` HTTP [`axum::Router`], merging `POST /v1/videos/generations`
 /// with [`rumlx_server::build_base_router`] (`/health`, `/v1/models`, `/api/stats`, `/api/progress`,
 /// `/api/cancel`, `/api/graph`, `/api/trace`, `/api/trace/stream`, `/api/trace/reset`).
@@ -252,18 +237,14 @@ pub fn build_video_router(state: Arc<VideoRouterState>) -> Router {
 }
 
 fn error_response(status: StatusCode, code: &str, message: impl Into<String>) -> Response {
-    let msg = message.into();
-    (
-        status,
-        Json(json!({
-            "error": {
-                "message": msg,
-                "type": "invalid_request_error",
-                "code": code,
-            }
-        })),
-    )
-        .into_response()
+    let error_type = if status == StatusCode::TOO_MANY_REQUESTS {
+        "rate_limit_error"
+    } else if status.is_server_error() {
+        "server_error"
+    } else {
+        "invalid_request_error"
+    };
+    openai_error_response(status, error_type, Some(code), message)
 }
 
 async fn videos_generations_handler(
@@ -377,13 +358,7 @@ async fn videos_generations_handler(
     };
 
     state.base.reset_cancel();
-    state.base.update_stats(|s| {
-        s.requests_active = s.requests_active.saturating_add(1);
-    });
-    let active_guard = ActiveGenerationGuard {
-        _lock_guard: owned_guard,
-        base: Arc::clone(&state.base),
-    };
+    let active_guard = ActiveSlotGuard::acquire(Arc::clone(&state.base), owned_guard, true);
 
     let seed = req.seed.unwrap_or_else(|| {
         SystemTime::now()
@@ -533,38 +508,18 @@ fn format_generation_response(
 /// Initializes [`MetalContext`], builds the static FastH3 `ModelGraphSpec` + `TraceRegistry`,
 /// precomputes 4-step modulation tables & loads the video pipeline according to the resolved
 /// hardware tier, and serves HTTP until `shutdown_rx` or SIGTERM/SIGINT triggers graceful exit.
-#[allow(clippy::too_many_arguments)]
-pub async fn run_worker(
-    entry: ModelEntry,
-    effective_params: Value,
-    host: String,
-    port: u16,
-    memory_cap_bytes: u64,
-    metal_wired_cap_bytes: u64,
-    data_dir: PathBuf,
-    shutdown_rx: watch::Receiver<bool>,
-) -> anyhow::Result<()> {
-    let device_info = probe_metal_device()?;
-    let total_ram_bytes = rumlx_core::read_total_ram_bytes()
-        .unwrap_or_else(|_| memory_cap_bytes.max(16 * rumlx_core::GIB));
-    let chip_name = {
-        let c = rumlx_core::read_chip_name();
-        if c == "Unknown" || c.is_empty() {
-            device_info.name.clone()
-        } else {
-            c
-        }
-    };
-    let hw = HardwareProfile {
-        chip_name,
-        total_ram_bytes,
-        metal_wired_limit_bytes: if device_info.recommended_max_working_set_size > 0 {
-            device_info.recommended_max_working_set_size
-        } else {
-            metal_wired_cap_bytes
-        },
-        has_metal4_nax: device_info.has_metal4_nax,
-    };
+pub async fn run_worker(cfg: WorkerLaunchConfig) -> anyhow::Result<()> {
+    let WorkerLaunchConfig {
+        entry,
+        effective_params,
+        host,
+        port,
+        memory_cap_bytes,
+        metal_wired_cap_bytes,
+        data_dir,
+        shutdown_rx,
+    } = cfg;
+    let hw = probe_hardware_profile();
 
     tracing::info!(
         model_id = %entry.id,

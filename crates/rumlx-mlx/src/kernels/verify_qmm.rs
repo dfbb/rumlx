@@ -1,9 +1,6 @@
 //! Unified verify-shape & M5 NAX quantized matrix multiplication dispatch:
-//! - [`QmmDispatchMode`] + RAII guard [`with_qmm_dispatch_mode`]
-//! - Thread-local kernel hit probe ([`VerifyQmmKernelKind`],
-//!   [`verify_qmm_last_dispatched_kernel`], [`verify_qmm_dispatch_count`])
-//! - Automatic dispatch for [`QuantizedLinear::forward`] across:
-//!   - `msg` (`N >= 16384`, `M in 2..=8` & 2-tile `9..=16`, 4/5/6/8-bit affine)
+//! - Automatic dispatch for [`quantized_linear_forward_dispatched`] across:
+//!   - `msg` (`N >= 16384`, `M in 2..=4`, 4/5/6/8-bit affine)
 //!   - `sg8` (`M in 2..=8` & 2-tile `9..=16`, 2/3/4/5/6/8-bit affine, `N % 8 == 0`)
 //!   - `row_exact_qmv` (`VerifyRowExact` bit-exact M=1 `qmv_fast`/`qmv` arithmetic)
 //!   - `nax_skinny_qmm` (M5/M6 `M in 9..=48`, 4/5/6/8-bit GS64/GS128, `N >= 32`, `N % 32 == 0`)
@@ -12,118 +9,76 @@
 //!   mixed Dense/Quantized splitting) and [`swiglu_mlp_forward_dispatched`]
 //!   (`vk_swiglu_sg8`).
 //! - M5 NAX segmented MoE helper [`m5_gather_qmm_nax_dispatch`].
+//! - Zero-copy views [`QuantLinearView`], [`DenseLinearView`], and [`LinearProject`]
+//!   keeping Tier 2 `kernels` decoupled from Tier 3 `nn::linear`.
 
-use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
-
-use crate::array::{Dtype, MlxArray};
+use crate::array::{Dtype, MlxArray, QuantMode};
 use crate::error::MlxError;
 use crate::kernels::elementwise::fused_swiglu;
 use crate::metallib::has_nax_jit_consecutive;
-use crate::nn::linear::{MaybeQuantizedLinear, QuantizedLinear};
 use crate::ops;
 use crate::primitives;
-use crate::quant::QuantMode;
+use crate::telemetry::{QmmDispatchMode, QmmKernel, current_qmm_dispatch_mode, record_qmm};
 
 /// NVFP4 tensor-level scale normalization divisor (`F8E4M3_MAX * F4E2M1_MAX = 448 * 6`).
 const NVFP4_GLOBAL_SCALE_DIVISOR: f32 = 2688.0;
 
-/// Thread-local dispatch policy for quantized matrix multiplications.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum QmmDispatchMode {
-    /// Standard decode & prefill dispatch (enables `oq_a8_nax` on M5/M6 `M >= 128`).
-    #[default]
-    Normal,
-    /// Speculative verification fast-path dispatch (`msg`, `sg8`, `vk_group_sg8`,
-    /// `vk_swiglu_sg8`, `nax_skinny_qmm`, `oq_a8_nax`).
-    VerifyFast,
-    /// Row-exact speculative verification (`row_exact_qmv`), guaranteeing every row
-    /// matches `M=1` serial decode `quantized_matmul` bit-for-bit.
-    VerifyRowExact,
+/// Zero-copy borrowed view of a dense linear layer (`y = x @ weight^T [+ bias]`).
+#[derive(Debug, Clone, Copy)]
+pub struct DenseLinearView<'a> {
+    pub weight: &'a MlxArray,
+    pub bias: Option<&'a MlxArray>,
 }
 
-/// Identifies the concrete kernel path actually taken by a QMM / MoE dispatch.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum VerifyQmmKernelKind {
-    StockQuantizedMatmul,
-    Msg,
-    Sg8,
-    VkGroupSg8,
-    VkSwigluSg8,
-    RowExactQmv,
-    RowExactQmvGroup,
-    NaxSkinnyQmm,
-    OqA8Nax,
-    M5GatherQmmNax,
-    M5GatherQmmNaxSwiglu,
-    MoeInlineRouterGateUp,
-    MoeRoutedDecodeVerify,
-}
+impl DenseLinearView<'_> {
+    #[inline]
+    pub fn out_features(&self) -> i32 {
+        self.weight.dim(0)
+    }
 
-#[derive(Default)]
-struct DispatchStats {
-    last: Option<VerifyQmmKernelKind>,
-    counts: HashMap<VerifyQmmKernelKind, u64>,
-}
-
-thread_local! {
-    static QMM_DISPATCH_MODE: Cell<QmmDispatchMode> = const { Cell::new(QmmDispatchMode::Normal) };
-    static QMM_DISPATCH_STATS: RefCell<DispatchStats> = RefCell::new(DispatchStats::default());
-}
-
-struct ModeResetGuard {
-    prev: QmmDispatchMode,
-}
-
-impl Drop for ModeResetGuard {
-    fn drop(&mut self) {
-        QMM_DISPATCH_MODE.with(|c| c.set(self.prev));
+    #[inline]
+    pub fn in_features(&self) -> i32 {
+        self.weight.dim(1)
     }
 }
 
-/// Returns the active thread-local [`QmmDispatchMode`].
-#[inline]
-pub fn current_qmm_dispatch_mode() -> QmmDispatchMode {
-    QMM_DISPATCH_MODE.with(Cell::get)
+/// Zero-copy borrowed view of a quantized linear layer, keeping Tier 2 `kernels`
+/// decoupled from Tier 3 `nn::linear::QuantizedLinear`.
+#[derive(Debug, Clone, Copy)]
+pub struct QuantLinearView<'a> {
+    pub weight: &'a MlxArray,
+    pub scales: &'a MlxArray,
+    pub biases: Option<&'a MlxArray>,
+    pub bias: Option<&'a MlxArray>,
+    pub global_scale: Option<&'a MlxArray>,
+    pub group_size: i32,
+    pub bits: i32,
+    pub mode: QuantMode,
 }
 
-/// Runs `f` with the thread-local [`QmmDispatchMode`] armed to `mode`, restoring
-/// the previous mode via RAII even on panic or early `?` return.
-pub fn with_qmm_dispatch_mode<F, R>(mode: QmmDispatchMode, f: F) -> R
-where
-    F: FnOnce() -> R,
-{
-    let prev = QMM_DISPATCH_MODE.with(|c| c.replace(mode));
-    let _guard = ModeResetGuard { prev };
-    f()
+impl QuantLinearView<'_> {
+    #[inline]
+    pub fn out_features(&self) -> i32 {
+        self.weight.dim(0)
+    }
+
+    #[inline]
+    pub fn in_features(&self) -> i32 {
+        self.scales.dim(1) * self.group_size
+    }
 }
 
-/// Resets the thread-local kernel dispatch statistics and last-dispatched probe.
-pub fn reset_verify_qmm_dispatch_stats() {
-    QMM_DISPATCH_STATS.with(|s| {
-        let mut st = s.borrow_mut();
-        st.last = None;
-        st.counts.clear();
-    });
-}
+/// Polymorphic projection seam implemented by Tier 3 linear carriers
+/// (`Linear`, `QuantizedLinear`, `GgufLinear`, `OqhLinear`, `TrellisLinear`,
+/// `MaybeQuantizedLinear`) so Tier 2 kernels never import `crate::nn`.
+pub trait LinearProject {
+    fn as_quant_view(&self) -> Option<QuantLinearView<'_>>;
 
-/// Returns the most recently dispatched QMM/MoE kernel kind on this thread.
-pub fn verify_qmm_last_dispatched_kernel() -> Option<VerifyQmmKernelKind> {
-    QMM_DISPATCH_STATS.with(|s| s.borrow().last)
-}
+    fn as_dense_view(&self) -> Option<DenseLinearView<'_>> {
+        None
+    }
 
-/// Returns the number of times `kind` was dispatched on this thread since reset.
-pub fn verify_qmm_dispatch_count(kind: VerifyQmmKernelKind) -> u64 {
-    QMM_DISPATCH_STATS.with(|s| s.borrow().counts.get(&kind).copied().unwrap_or(0))
-}
-
-#[inline]
-pub(crate) fn record_dispatched_kernel(kind: VerifyQmmKernelKind) {
-    QMM_DISPATCH_STATS.with(|s| {
-        let mut st = s.borrow_mut();
-        st.last = Some(kind);
-        *st.counts.entry(kind).or_insert(0) += 1;
-    });
+    fn project(&self, x: &MlxArray) -> Result<MlxArray, MlxError>;
 }
 
 /// Exact MLX v0.32.5 `qmv_fast` K-alignment predicate (`quantized.cpp:151,487`):
@@ -146,13 +101,13 @@ pub fn mlx_qmv_fast_layout(k: i32, n: i32) -> bool {
 }
 
 fn affine_common_eligible<'a>(
-    ql: &'a QuantizedLinear,
+    ql: QuantLinearView<'a>,
     x: &MlxArray,
 ) -> Option<(i32, i32, i32, &'a MlxArray)> {
     if ql.mode != QuantMode::Affine || ql.global_scale.is_some() {
         return None;
     }
-    let biases = ql.biases.as_ref()?;
+    let biases = ql.biases?;
     let dtype = x.dtype();
     if !matches!(dtype, Dtype::BFloat16 | Dtype::Float16)
         || x.ndim() < 2
@@ -213,20 +168,23 @@ fn apply_linear_bias(out: MlxArray, bias: Option<&MlxArray>) -> Result<MlxArray,
     }
 }
 
-fn stock_quantized_linear_raw(ql: &QuantizedLinear, x: &MlxArray) -> Result<MlxArray, MlxError> {
-    record_dispatched_kernel(VerifyQmmKernelKind::StockQuantizedMatmul);
+fn stock_quantized_linear_raw(
+    ql: QuantLinearView<'_>,
+    x: &MlxArray,
+) -> Result<MlxArray, MlxError> {
+    record_qmm(QmmKernel::StockQuantizedMatmul);
     let raw_out = ops::quantized_matmul(
         x,
-        &ql.weight,
-        &ql.scales,
-        ql.biases.as_ref(),
+        ql.weight,
+        ql.scales,
+        ql.biases,
         true,
         Some(ql.group_size),
         Some(ql.bits),
         ql.mode.as_str(),
     )?;
     if ql.mode == QuantMode::Nvfp4
-        && let Some(gs) = &ql.global_scale
+        && let Some(gs) = ql.global_scale
     {
         let scale = gs
             .astype(Dtype::Float32)?
@@ -256,7 +214,7 @@ fn nax_skinny_eligible(bits: i32, group_size: i32, m: i32, n: i32, k: i32) -> bo
 }
 
 fn oq_a8_nax_linear_raw(
-    ql: &QuantizedLinear,
+    ql: QuantLinearView<'_>,
     biases: &MlxArray,
     x: &MlxArray,
 ) -> Result<MlxArray, MlxError> {
@@ -272,12 +230,12 @@ fn oq_a8_nax_linear_raw(
             biases.transpose()?.contiguous()?,
         )
     };
-    record_dispatched_kernel(VerifyQmmKernelKind::OqA8Nax);
+    record_qmm(QmmKernel::OqA8Nax);
     primitives::oq_a8_nax_qmm(
         &qa,
         &sa,
         &ra,
-        &ql.weight,
+        ql.weight,
         &scales_for_kernel,
         &biases_for_kernel,
         ql.bits,
@@ -285,11 +243,12 @@ fn oq_a8_nax_linear_raw(
     )
 }
 
-/// Automatic dispatch entry point for [`QuantizedLinear::forward`].
-pub fn quantized_linear_forward_dispatched(
-    ql: &QuantizedLinear,
+/// Automatic dispatch entry point for quantized linear projections.
+pub fn quantized_linear_forward_dispatched<'a>(
+    ql: impl Into<QuantLinearView<'a>>,
     x: &MlxArray,
 ) -> Result<MlxArray, MlxError> {
+    let ql = ql.into();
     let mode = current_qmm_dispatch_mode();
 
     if let Some((m, n, k, biases)) = affine_common_eligible(ql, x) {
@@ -300,17 +259,16 @@ pub fn quantized_linear_forward_dispatched(
             QmmDispatchMode::VerifyRowExact => {
                 if (2..=16).contains(&m) && row_exact_eligible(ql.bits, ql.group_size, k, n) {
                     let fast = mlx_qmv_fast_layout_for_bits(k, ql.bits);
-                    record_dispatched_kernel(VerifyQmmKernelKind::RowExactQmv);
+                    record_qmm(QmmKernel::RowExactQmv);
                     let mut outs = primitives::row_exact_qmv(
                         x,
-                        &[(&ql.weight, &ql.scales, biases)],
+                        &[(ql.weight, ql.scales, biases)],
                         ql.group_size,
                         ql.bits,
                         fast,
                     )?;
-                    return apply_linear_bias(outs.pop().unwrap(), ql.bias.as_ref());
+                    return apply_linear_bias(outs.pop().unwrap(), ql.bias);
                 } else if m > 1 {
-                    // Fallback row-by-row 1-row stock QMM so row-exactness is preserved even outside kernel envelope.
                     let lead = x.shape()[..x.ndim() - 1].to_vec();
                     let flat = x.reshape(&[m, k])?;
                     let mut rows = Vec::with_capacity(m as usize);
@@ -322,85 +280,76 @@ pub fn quantized_linear_forward_dispatched(
                     let mut out_shape = lead;
                     out_shape.push(n);
                     let y = ops::concatenate(&row_refs, 0)?.reshape(&out_shape)?;
-                    return apply_linear_bias(y, ql.bias.as_ref());
+                    return apply_linear_bias(y, ql.bias);
                 }
             }
             QmmDispatchMode::VerifyFast => {
-                // 1. Large-vocab lm_head `msg` kernel: strictly M in 2..=4 (`M>=5` is slower
-                //    than stock MLX v0.32.5 NAX QMM by 1.35-2.43x), N >= 16384, 4/5/6/8-bit affine.
                 if n >= 16384
                     && (2..=4).contains(&m)
                     && matches!(ql.bits, 4 | 5 | 6 | 8)
                     && k % 8 == 0
                 {
-                    record_dispatched_kernel(VerifyQmmKernelKind::Msg);
+                    record_qmm(QmmKernel::Msg);
                     let y = primitives::verify_msg(
                         x,
-                        &ql.weight,
-                        &ql.scales,
+                        ql.weight,
+                        ql.scales,
                         biases,
                         ql.group_size,
                         ql.bits,
                     )?;
-                    return apply_linear_bias(y, ql.bias.as_ref());
+                    return apply_linear_bias(y, ql.bias);
                 }
 
-                // 2. Narrow-batch `sg8` (M1–M4 / non-NAX ONLY!):
-                //    On M5/M6 Metal 4 NAX, MLX v0.32.5 stock `quantized_matmul` runs hardware NAX
-                //    and beats Metal 3.2 `sg8` by 1.3-1.75x while avoiding 4-bit BF16 cancellation.
                 if !has_metal4
                     && (2..=8).contains(&m)
                     && matches!(ql.bits, 2..=6 | 8)
                     && n >= 8
                     && n % 8 == 0
                 {
-                    record_dispatched_kernel(VerifyQmmKernelKind::Sg8);
+                    record_qmm(QmmKernel::Sg8);
                     let y = primitives::verify_sg8(
                         x,
-                        &ql.weight,
-                        &ql.scales,
+                        ql.weight,
+                        ql.scales,
                         biases,
                         ql.group_size,
                         ql.bits,
                     )?;
-                    return apply_linear_bias(y, ql.bias.as_ref());
+                    return apply_linear_bias(y, ql.bias);
                 }
 
-                // 3. M5/M6 NAX skinny QMM: M in 9..=48, bits 4/5/6/8 GS64/GS128, N >= 32, N % 32 == 0
                 if has_nax && nax_skinny_eligible(ql.bits, ql.group_size, m, n, k) {
-                    record_dispatched_kernel(VerifyQmmKernelKind::NaxSkinnyQmm);
+                    record_qmm(QmmKernel::NaxSkinnyQmm);
                     let y = primitives::nax_skinny_qmm(
                         x,
-                        &ql.weight,
-                        &ql.scales,
+                        ql.weight,
+                        ql.scales,
                         biases,
                         ql.group_size,
                         ql.bits,
                     )?;
-                    return apply_linear_bias(y, ql.bias.as_ref());
+                    return apply_linear_bias(y, ql.bias);
                 }
 
-                // 4. M1–M4 / NAX-disabled 2-tile `sg8` for M in 9..=16
-                //    (splits into 2 zero-copy 8-row dispatches inside eval_gpu).
                 if !has_metal4
                     && (9..=16).contains(&m)
                     && matches!(ql.bits, 2..=6 | 8)
                     && n >= 8
                     && n % 8 == 0
                 {
-                    record_dispatched_kernel(VerifyQmmKernelKind::Sg8);
+                    record_qmm(QmmKernel::Sg8);
                     let y = primitives::verify_sg8(
                         x,
-                        &ql.weight,
-                        &ql.scales,
+                        ql.weight,
+                        ql.scales,
                         biases,
                         ql.group_size,
                         ql.bits,
                     )?;
-                    return apply_linear_bias(y, ql.bias.as_ref());
+                    return apply_linear_bias(y, ql.bias);
                 }
 
-                // 5. M5/M6 NAX INT8-activation Prefill whitelist: M >= 128, AF4/5/6/8G64
                 if has_nax
                     && m >= 128
                     && matches!(ql.bits, 4 | 5 | 6 | 8)
@@ -409,11 +358,10 @@ pub fn quantized_linear_forward_dispatched(
                     && n % 64 == 0
                 {
                     let y = oq_a8_nax_linear_raw(ql, biases, x)?;
-                    return apply_linear_bias(y, ql.bias.as_ref());
+                    return apply_linear_bias(y, ql.bias);
                 }
             }
             QmmDispatchMode::Normal => {
-                // M5/M6 NAX INT8-activation Prefill whitelist: M >= 128, AF4/5/6/8G64
                 if has_nax
                     && m >= 128
                     && matches!(ql.bits, 4 | 5 | 6 | 8)
@@ -422,32 +370,26 @@ pub fn quantized_linear_forward_dispatched(
                     && n % 64 == 0
                 {
                     let y = oq_a8_nax_linear_raw(ql, biases, x)?;
-                    return apply_linear_bias(y, ql.bias.as_ref());
+                    return apply_linear_bias(y, ql.bias);
                 }
             }
         }
     }
 
     let raw = stock_quantized_linear_raw(ql, x)?;
-    apply_linear_bias(raw, ql.bias.as_ref())
+    apply_linear_bias(raw, ql.bias)
 }
 
 /// Carrier-safe multi-projection forward sharing input `x`.
-///
-/// Inspects each layer's carrier (`Dense` vs `Quantized`, quantization bits/GS/bias),
-/// fuses compatible quantized subsets into single-launch `row_exact_qmv` (in
-/// `VerifyRowExact`) or `vk_group_sg8` (in `VerifyFast`, supporting mixed 2..=6-bit
-/// projections with shared GS), and safely projects remaining / mixed carriers
-/// independently while preserving exact output ordering.
 pub fn grouped_linear_forward(
-    layers: &[&MaybeQuantizedLinear],
+    layers: &[&dyn LinearProject],
     x: &MlxArray,
 ) -> Result<Vec<MlxArray>, MlxError> {
     if layers.is_empty() {
         return Ok(Vec::new());
     }
     if layers.len() == 1 {
-        return Ok(vec![layers[0].forward(x)?]);
+        return Ok(vec![layers[0].project(x)?]);
     }
 
     let mode = current_qmm_dispatch_mode();
@@ -464,10 +406,9 @@ pub fn grouped_linear_forward(
 
         match mode {
             QmmDispatchMode::VerifyRowExact if (2..=16).contains(&m) => {
-                // Bucket compatible bias-free affine quantized layers by (bits, gs, fast_layout).
                 let mut buckets: Vec<((i32, i32, bool), Vec<usize>)> = Vec::new();
                 for (idx, layer) in layers.iter().enumerate() {
-                    if let MaybeQuantizedLinear::Quantized(ql) = layer
+                    if let Some(ql) = layer.as_quant_view()
                         && ql.bias.is_none()
                         && let Some((_, n, lk, _)) = affine_common_eligible(ql, x)
                         && lk == k
@@ -491,11 +432,11 @@ pub fn grouped_linear_forward(
                         }
                         let mut parts = Vec::with_capacity(chunk.len());
                         for &i in chunk {
-                            if let MaybeQuantizedLinear::Quantized(ql) = layers[i] {
-                                parts.push((&ql.weight, &ql.scales, ql.biases.as_ref().unwrap()));
+                            if let Some(ql) = layers[i].as_quant_view() {
+                                parts.push((ql.weight, ql.scales, ql.biases.unwrap()));
                             }
                         }
-                        record_dispatched_kernel(VerifyQmmKernelKind::RowExactQmvGroup);
+                        record_qmm(QmmKernel::RowExactQmvGroup);
                         let outs = primitives::row_exact_qmv(x, &parts, gs, bits, fast)?;
                         for (&i, out) in chunk.iter().zip(outs) {
                             results[i] = Some(out);
@@ -504,14 +445,9 @@ pub fn grouped_linear_forward(
                 }
             }
             QmmDispatchMode::VerifyFast if (2..=16).contains(&m) && !crate::runtime::has_metal4_nax() => {
-                // M1–M4 / non-NAX ONLY: bucket compatible bias-free affine quantized layers
-                // ({2,3,4,5,6,8}-bit) by shared GS into `vk_group_sg8`.
-                // On M5/M6 Metal 4 NAX, skip `vk_group_sg8` so layers run native hardware NAX QMM
-                // (or load-time concatenated single `QuantizedLinear`), avoiding the 1.49-1.75x
-                // regression and 4-bit BF16 cancellation.
                 let mut buckets: Vec<(i32, Vec<usize>)> = Vec::new();
                 for (idx, layer) in layers.iter().enumerate() {
-                    if let MaybeQuantizedLinear::Quantized(ql) = layer
+                    if let Some(ql) = layer.as_quant_view()
                         && ql.bias.is_none()
                         && matches!(ql.bits, 2..=6 | 8)
                         && let Some((_, n, lk, _)) = affine_common_eligible(ql, x)
@@ -537,16 +473,11 @@ pub fn grouped_linear_forward(
                         }
                         let mut parts = Vec::with_capacity(chunk.len());
                         for &i in chunk {
-                            if let MaybeQuantizedLinear::Quantized(ql) = layers[i] {
-                                parts.push((
-                                    &ql.weight,
-                                    &ql.scales,
-                                    ql.biases.as_ref().unwrap(),
-                                    ql.bits,
-                                ));
+                            if let Some(ql) = layers[i].as_quant_view() {
+                                parts.push((ql.weight, ql.scales, ql.biases.unwrap(), ql.bits));
                             }
                         }
-                        record_dispatched_kernel(VerifyQmmKernelKind::VkGroupSg8);
+                        record_qmm(QmmKernel::VkGroupSg8);
                         let outs = primitives::verify_group_sg8(x, &parts, gs)?;
                         for (&i, out) in chunk.iter().zip(outs) {
                             results[i] = Some(out);
@@ -558,30 +489,25 @@ pub fn grouped_linear_forward(
         }
     }
 
-    // Independently project any remaining layers (Dense, mixed carriers, singletons, etc.).
     let mut final_outs = Vec::with_capacity(layers.len());
     for (idx, slot) in results.into_iter().enumerate() {
         match slot {
             Some(y) => final_outs.push(y),
-            None => final_outs.push(layers[idx].forward(x)?),
+            None => final_outs.push(layers[idx].project(x)?),
         }
     }
     Ok(final_outs)
 }
 
-/// Fused SwiGLU MLP projection `silu(gate(x)) * up(x)` using 1-launch `vk_swiglu_sg8`
-/// in `VerifyFast` (`M in 2..=8`, plus 2-tile `M in 9..=16` when not using `nax_skinny_qmm`)
-/// when `gate` and `up` share compatible affine quantization (`bits in {2,3,4,5,6,8}`),
-/// or `grouped_forward` + `fused_swiglu` otherwise.
+/// Fused SwiGLU MLP projection `silu(gate(x)) * up(x)`.
 pub fn swiglu_mlp_forward_dispatched(
-    gate: &MaybeQuantizedLinear,
-    up: &MaybeQuantizedLinear,
+    gate: &dyn LinearProject,
+    up: &dyn LinearProject,
     x: &MlxArray,
 ) -> Result<MlxArray, MlxError> {
     if current_qmm_dispatch_mode() == QmmDispatchMode::VerifyFast
         && !crate::runtime::has_metal4_nax()
-        && let (MaybeQuantizedLinear::Quantized(gq), MaybeQuantizedLinear::Quantized(uq)) =
-            (gate, up)
+        && let (Some(gq), Some(uq)) = (gate.as_quant_view(), up.as_quant_view())
         && gq.bias.is_none()
         && uq.bias.is_none()
         && gq.bits == uq.bits
@@ -596,14 +522,14 @@ pub fn swiglu_mlp_forward_dispatched(
         && gn % 8 == 0
         && (2..=16).contains(&m)
     {
-        record_dispatched_kernel(VerifyQmmKernelKind::VkSwigluSg8);
+        record_qmm(QmmKernel::VkSwigluSg8);
         return primitives::verify_swiglu_sg8(
             x,
-            &gq.weight,
-            &gq.scales,
+            gq.weight,
+            gq.scales,
             gb,
-            &uq.weight,
-            &uq.scales,
+            uq.weight,
+            uq.scales,
             ub,
             gq.group_size,
             gq.bits,
@@ -675,10 +601,10 @@ pub fn m5_gather_qmm_nax_dispatch(
         None => (false, idx_u32.clone()),
     };
 
-    record_dispatched_kernel(if epi != 0 {
-        VerifyQmmKernelKind::M5GatherQmmNaxSwiglu
+    record_qmm(if epi != 0 {
+        QmmKernel::M5GatherQmmNaxSwiglu
     } else {
-        VerifyQmmKernelKind::M5GatherQmmNax
+        QmmKernel::M5GatherQmmNax
     });
 
     let out = primitives::m5_gather_qmm_nax(

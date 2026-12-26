@@ -18,13 +18,13 @@ use std::sync::Arc;
 
 use rumlx_core::{ArchitectureId, GraphEdge, GraphNode, ModelGraphSpec, TraceRegistry};
 use rumlx_mlx::fast;
-use rumlx_mlx::kernels::GpuSamplingConfig;
+use rumlx_mlx::kernels::{GpuSamplingConfig, inkling2 as models};
 use rumlx_mlx::nn::{
     Embedding, Linear, MaybeQuantizedEmbedding, MaybeQuantizedLinear, QuantizedEmbedding,
     QuantizedLinear, RmsNorm, RmsNormConfig, SwitchLinear,
 };
 use rumlx_mlx::{
-    Dtype, MlxArray, MlxError, QuantMode, SafetensorsLoader, eval, ops, primitives,
+    Dtype, MlxArray, MlxError, QuantMode, SafetensorsLoader, eval, ops,
 };
 use serde::Deserialize;
 
@@ -758,7 +758,7 @@ impl InklingSmallShortConv {
             Some(s) => s.astype(Dtype::Float32)?,
             None => MlxArray::zeros(&[b, k - 1, c], Dtype::Float32)?,
         };
-        primitives::inkling2_short_conv(x, &self.weight, &st, residual, 1.0, false)
+        models::inkling2_short_conv(x, &self.weight, &st, residual, 1.0, false)
     }
 }
 

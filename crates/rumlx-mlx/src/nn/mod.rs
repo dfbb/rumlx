@@ -20,6 +20,6 @@ pub use linear::{
 pub use moe::{
     GgufSwitchLinear, MoeLayer, MoeOffloadBudgetPlan, MoeOutput, OffloadExpertSource,
     OffloadSwitchLinear, OffloadSwitchLinearStats, OneExpertQuantViews, SharedMlp, SwitchGlu,
-    SwitchLinear, simulate_moe_offload_budget,
+    SwitchLinear, TrellisMoE, simulate_moe_offload_budget,
 };
 pub use norm::{LayerNorm, OutputGateAct, RmsNorm, RmsNormConfig, RmsNormGated};

@@ -31,10 +31,10 @@ use rumlx_mlx::metallib::metal_is_available;
 use rumlx_mlx::nn::{
     KvCache, MaybeQuantizedEmbedding, MaybeQuantizedLinear, RmsNorm, RmsNormConfig, SwitchLinear,
 };
-use rumlx_mlx::primitives::{
+use rumlx_mlx::kernels::gemma4::{
     gemma4_geglu, gemma4_logit_softcap, gemma4_moe_combine, gemma4_moe_router_topk,
 };
-use rumlx_mlx::{Dtype, MlxArray, MlxError, SafetensorsLoader, fast, ops};
+use rumlx_mlx::{Dtype, MlxArray, MlxError, SafetensorsLoader, eval, fast, ops};
 use serde_json::Value;
 
 use crate::config::{EosTokenId, LlmEffectiveParams};
@@ -46,7 +46,8 @@ use crate::speculative::gemma4_assistant::{
 use crate::tokenizer::{GEMMA4_DEFAULT_EOS_ID, GEMMA4_DEFAULT_TURN_END_ID, Gemma4ChatAdapter};
 use crate::traits::{
     GenericDraftOutput, HiddenTap, HiddenTapKind, LlmCache, LlmForwardOutput,
-    LlmModel, LlmModelInfo, ModelChatAdapter, SpeculativeCapability, SpeculativeDraftState,
+    LlmModel, LlmModelInfo, ModelChatAdapter, PrefixSnapshot, SpeculativeCapability,
+    SpeculativeDraftState,
 };
 
 // ============================================================================
@@ -582,6 +583,26 @@ impl Gemma4SlidingRingCache {
         self.pre_verify_snap = None;
     }
 
+    /// Deep-copies the backing ring buffers and cursor metadata into an isolated snapshot,
+    /// clearing any transient speculative verify backup.
+    pub fn deep_copy(&self) -> Result<Self, MlxError> {
+        Ok(Self {
+            max_size: self.max_size,
+            keys: match &self.keys {
+                Some(k) => Some(k.deep_copy()?),
+                None => None,
+            },
+            values: match &self.values {
+                Some(v) => Some(v.deep_copy()?),
+                None => None,
+            },
+            write_ptr: self.write_ptr,
+            is_wrapped: self.is_wrapped,
+            offset: self.offset,
+            pre_verify_snap: None,
+        })
+    }
+
     pub fn write_ptr(&self) -> usize {
         self.write_ptr
     }
@@ -831,6 +852,28 @@ impl Gemma4LayerCache {
     }
 }
 
+/// Deep-copied Gemma 4 hybrid sliding-ring + full-attention snapshot captured at a prompt boundary.
+#[derive(Debug)]
+pub struct Gemma4PrefixSnapshot {
+    pub slots: Vec<Gemma4LayerCache>,
+    pub token_count: usize,
+    pub estimated_bytes: u64,
+}
+
+impl PrefixSnapshot for Gemma4PrefixSnapshot {
+    fn token_count(&self) -> usize {
+        self.token_count
+    }
+
+    fn estimated_bytes(&self) -> u64 {
+        self.estimated_bytes
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
 /// Per-request Gemma 4 KV cache allocating slots ONLY for the `first_kv_shared` non-shared
 /// backbone layers (`num_hidden_layers` when `num_kv_shared_layers == 0`, or strictly fewer
 /// for E2B/E4B donor-sharing checkpoints).
@@ -936,6 +979,11 @@ impl LlmCache for Gemma4Cache {
 
     fn set_max_context(&mut self, max_context: usize) {
         self.max_context = Some(max_context);
+        for s in &mut self.slots {
+            if let Gemma4LayerCache::Full(kv) = s {
+                kv.set_max_capacity(Some(max_context));
+            }
+        }
     }
 
     fn reset(&mut self) {
@@ -949,6 +997,76 @@ impl LlmCache for Gemma4Cache {
         for s in &self.slots {
             s.collect_eval_arrays(out);
         }
+    }
+
+    fn capture_prefix_snapshot(&self) -> Result<Option<Box<dyn PrefixSnapshot>>, MlxError> {
+        let token_count = self.token_pos();
+        if self.slots.is_empty() || token_count == 0 {
+            return Ok(None);
+        }
+        // Refuse to snapshot mid-speculative verify before ring rollback/commit completes.
+        for slot in &self.slots {
+            if let Gemma4LayerCache::Sliding(s) = slot
+                && s.pre_verify_snap.is_some()
+            {
+                return Ok(None);
+            }
+        }
+        let mut slots = Vec::with_capacity(self.slots.len());
+        for slot in &self.slots {
+            match slot {
+                Gemma4LayerCache::Sliding(s) => {
+                    slots.push(Gemma4LayerCache::Sliding(s.deep_copy()?));
+                }
+                Gemma4LayerCache::Full(f) => {
+                    slots.push(Gemma4LayerCache::Full(f.deep_copy()?));
+                }
+            }
+        }
+        let mut eval_refs = Vec::new();
+        for slot in &slots {
+            slot.collect_eval_arrays(&mut eval_refs);
+        }
+        let mut estimated_bytes = 0u64;
+        if !eval_refs.is_empty() {
+            eval(&eval_refs)?;
+            for arr in &eval_refs {
+                estimated_bytes = estimated_bytes.saturating_add(arr.nbytes() as u64);
+            }
+        }
+        Ok(Some(Box::new(Gemma4PrefixSnapshot {
+            slots,
+            token_count,
+            estimated_bytes,
+        })))
+    }
+
+    fn restore_prefix_snapshot(&mut self, snapshot: &dyn PrefixSnapshot) -> Result<bool, MlxError> {
+        let Some(snap) = snapshot.as_any().downcast_ref::<Gemma4PrefixSnapshot>() else {
+            return Ok(false);
+        };
+        if snap.slots.len() != self.slots.len() {
+            return Ok(false);
+        }
+        let mut restored = Vec::with_capacity(snap.slots.len());
+        for (src, dst) in snap.slots.iter().zip(self.slots.iter()) {
+            match (src, dst) {
+                (Gemma4LayerCache::Sliding(s), Gemma4LayerCache::Sliding(d))
+                    if s.max_size == d.max_size =>
+                {
+                    restored.push(Gemma4LayerCache::Sliding(s.deep_copy()?));
+                }
+                (Gemma4LayerCache::Full(f), Gemma4LayerCache::Full(_)) => {
+                    let mut copy = f.deep_copy()?;
+                    copy.set_max_capacity(self.max_context);
+                    restored.push(Gemma4LayerCache::Full(copy));
+                }
+                _ => return Ok(false),
+            }
+        }
+        self.slots = restored;
+        self.latest_shared_kv = self.shared_kv_bank();
+        Ok(true)
     }
 
     fn as_any(&self) -> &dyn Any {

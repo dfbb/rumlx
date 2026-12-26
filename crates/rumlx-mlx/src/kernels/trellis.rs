@@ -6,10 +6,9 @@
 //! Row scale `tq_rscale` ALREADY includes FITQ `UNIT[code]` — NEVER multiply by
 //! `UNIT[code]` again.
 
-use std::sync::atomic::{AtomicU64, Ordering};
-
 use crate::array::{Dtype, MlxArray};
 use crate::error::MlxError;
+use crate::telemetry::{KernelId, record_dispatch};
 use crate::primitives::{
     trellis_dense_gemm_prim, trellis_dense_gemv_prim, trellis_dequant_prim,
     trellis_moe_act_rotate_prim, trellis_moe_combine_prim, trellis_moe_decode_dn_prim,
@@ -29,25 +28,6 @@ pub const TRELLIS_MOE_DECODE_ROWS: i32 = 64;
 const SYAV_K: [u32; 4] = [0x229C_08B7, 0x1721_C301, 0x1CBE_79B1, 0xEF93_FDED];
 const STEP_K0: [u32; 4] = [0xA4B0_A0D3, 0x56A3_8BFB, 0x67BC_822D, 0xED74_4423];
 const STEP_K1: [u32; 4] = [0xCA26_0199, 0xE0A3_BAE7, 0x3054_1CA5, 0x6764_AA37];
-
-static TRELLIS_NAX_DISPATCH_COUNT: AtomicU64 = AtomicU64::new(0);
-static TRELLIS_SIMD_DISPATCH_COUNT: AtomicU64 = AtomicU64::new(0);
-
-/// Returns the number of Metal 4 NAX Trellis GEMM dispatches since last reset.
-pub fn trellis_nax_dispatch_count() -> u64 {
-    TRELLIS_NAX_DISPATCH_COUNT.load(Ordering::Relaxed)
-}
-
-/// Returns the number of Metal 3.2 SIMD Trellis GEMM dispatches since last reset.
-pub fn trellis_simd_dispatch_count() -> u64 {
-    TRELLIS_SIMD_DISPATCH_COUNT.load(Ordering::Relaxed)
-}
-
-/// Resets Trellis NAX/SIMD dispatch telemetry counters.
-pub fn reset_trellis_dispatch_counts() {
-    TRELLIS_NAX_DISPATCH_COUNT.store(0, Ordering::Relaxed);
-    TRELLIS_SIMD_DISPATCH_COUNT.store(0, Ordering::Relaxed);
-}
 
 /// Computes the FITQ input Hadamard block width `rot_in = min(K & -K, 4096)`.
 #[inline]
@@ -522,9 +502,9 @@ pub fn trellis_dense_gemm(
 ) -> Result<MlxArray, MlxError> {
     let use_nax = has_metal4_nax();
     if use_nax {
-        TRELLIS_NAX_DISPATCH_COUNT.fetch_add(1, Ordering::Relaxed);
+        record_dispatch(KernelId::TrellisNax);
     } else {
-        TRELLIS_SIMD_DISPATCH_COUNT.fetch_add(1, Ordering::Relaxed);
+        record_dispatch(KernelId::TrellisSimd);
     }
     trellis_dense_gemm_prim(
         words,
@@ -725,9 +705,9 @@ pub fn trellis_moe_gemm(
 ) -> Result<MlxArray, MlxError> {
     let use_nax = has_metal4_nax();
     if use_nax {
-        TRELLIS_NAX_DISPATCH_COUNT.fetch_add(1, Ordering::Relaxed);
+        record_dispatch(KernelId::TrellisNax);
     } else {
-        TRELLIS_SIMD_DISPATCH_COUNT.fetch_add(1, Ordering::Relaxed);
+        record_dispatch(KernelId::TrellisSimd);
     }
     trellis_moe_gemm_prim(
         w_view1,

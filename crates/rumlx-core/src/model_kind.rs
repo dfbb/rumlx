@@ -62,6 +62,107 @@ impl ModelKind {
             ModelKind::Restore => "restore",
         }
     }
+
+    /// Canonical fallback architecture associated with this modality (used for synthetic
+    /// descriptors and mock workers when a directory has no explicit manifest).
+    pub const fn default_arch(&self) -> ArchitectureId {
+        match self {
+            ModelKind::Llm => ArchitectureId::Qwen4Moe,
+            ModelKind::Image => ArchitectureId::QwenImage21,
+            ModelKind::Tts => ArchitectureId::FishDrama3,
+            ModelKind::Asr => ArchitectureId::CohereAsrV2,
+            ModelKind::Video => ArchitectureId::MiniMaxH3Fast,
+            ModelKind::Restore => ArchitectureId::TopazStarLightPrecise,
+        }
+    }
+
+    /// Baseline capabilities advertised for this modality when synthesized.
+    pub fn default_capabilities(&self) -> ModelCapabilities {
+        match self {
+            ModelKind::Llm => ModelCapabilities {
+                chat: true,
+                vision_input: true,
+                ..Default::default()
+            },
+            ModelKind::Image => ModelCapabilities {
+                txt2img: true,
+                img2img: true,
+                ..Default::default()
+            },
+            ModelKind::Tts => ModelCapabilities {
+                tts: true,
+                voice_clone_requires_ref_text: true,
+                ..Default::default()
+            },
+            ModelKind::Asr => ModelCapabilities {
+                asr: true,
+                word_timestamps: true,
+                ..Default::default()
+            },
+            ModelKind::Video => ModelCapabilities {
+                t2av: true,
+                fl2va: true,
+                ref2va: true,
+                ..Default::default()
+            },
+            ModelKind::Restore => ModelCapabilities {
+                video_restore: true,
+                ..Default::default()
+            },
+        }
+    }
+
+    /// Primary HTTP inference route path served by this modality worker.
+    pub const fn primary_endpoint(&self) -> &'static str {
+        match self {
+            ModelKind::Llm => "/v1/chat/completions",
+            ModelKind::Image => "/v1/images/generations",
+            ModelKind::Tts => "/v1/audio/speech",
+            ModelKind::Asr => "/v1/audio/transcriptions",
+            ModelKind::Video => "/v1/videos/generations",
+            ModelKind::Restore => "/v1/restore/jobs",
+        }
+    }
+
+    /// Returns `true` if this modality is strictly local loopback-only (never LAN-accessible).
+    pub const fn is_local_only(&self) -> bool {
+        matches!(self, ModelKind::Restore)
+    }
+
+    /// Returns the complete canonical [`ModalityMetadata`] descriptor for this modality.
+    pub fn metadata(&self) -> ModalityMetadata {
+        let (label, badge) = match self {
+            ModelKind::Llm => ("LLM", "LLM"),
+            ModelKind::Image => ("Image", "IMG"),
+            ModelKind::Tts => ("TTS", "TTS"),
+            ModelKind::Asr => ("ASR", "ASR"),
+            ModelKind::Video => ("Video", "VID"),
+            ModelKind::Restore => ("Restore", "SLP"),
+        };
+        ModalityMetadata {
+            kind: *self,
+            label,
+            badge,
+            port_offset: self.port_offset(),
+            default_port: self.default_port(),
+            default_arch: self.default_arch(),
+            primary_endpoint: self.primary_endpoint(),
+            local_only: self.is_local_only(),
+        }
+    }
+}
+
+/// Canonical per-modality metadata exported by `rumlx-core` to the Control Plane, CLI, and Web UI.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ModalityMetadata {
+    pub kind: ModelKind,
+    pub label: &'static str,
+    pub badge: &'static str,
+    pub port_offset: u16,
+    pub default_port: u16,
+    pub default_arch: ArchitectureId,
+    pub primary_endpoint: &'static str,
+    pub local_only: bool,
 }
 
 impl fmt::Display for ModelKind {

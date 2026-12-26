@@ -4,7 +4,7 @@
 //!
 //! All mathematical formulas strictly mirror `dfbb/videomod@a8d541a` (`videomod_mac_slp26.py`).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::Path;
 
@@ -279,14 +279,217 @@ pub fn temporal_weights(length: usize, left_overlap: usize, right_overlap: usize
     weights
 }
 
+/// Streaming `O(chunk_size)` FP32 cosine-ramp temporal blender for overlapping 4D `THWC` chunks.
+///
+/// Shared by [`blend_temporal_chunks`] and `RestorePipeline` so offline tests and live streaming
+/// execution traverse the exact same overlap weighting, accumulation, and eviction logic.
+pub struct RollingTemporalBlender {
+    total_t: usize,
+    chunks: Vec<(usize, usize)>,
+    chunks_pushed: usize,
+    blend_start: usize,
+    finalized_count: usize,
+    acc: VecDeque<MlxArray>,
+    wsum: VecDeque<f32>,
+    out_dtype: Option<Dtype>,
+    frame_spatial: Option<(i32, i32, i32)>,
+}
+
+impl RollingTemporalBlender {
+    /// Creates a new rolling blender for `total_t` latent frames partitioned into ordered spans.
+    pub fn new(total_t: usize, chunks: Vec<(usize, usize)>) -> Result<Self, ScheduleError> {
+        if chunks.is_empty() {
+            return Err(ScheduleError::InvalidArg(
+                "RollingTemporalBlender requires at least one chunk".into(),
+            ));
+        }
+        if total_t == 0 {
+            return Err(ScheduleError::InvalidArg(
+                "RollingTemporalBlender requires total_t > 0".into(),
+            ));
+        }
+        let mut prev_start = 0usize;
+        for (idx, &(start, end)) in chunks.iter().enumerate() {
+            if start >= end || end > total_t {
+                return Err(ScheduleError::InvalidArg(format!(
+                    "invalid chunk {idx} span ({start}, {end}) for total_t={total_t}"
+                )));
+            }
+            if idx > 0 && start < prev_start {
+                return Err(ScheduleError::InvalidArg(format!(
+                    "chunks must be ordered by start index (chunk {idx} start {start} < prev {prev_start})"
+                )));
+            }
+            prev_start = start;
+        }
+        Ok(Self {
+            total_t,
+            chunks,
+            chunks_pushed: 0,
+            blend_start: 0,
+            finalized_count: 0,
+            acc: VecDeque::new(),
+            wsum: VecDeque::new(),
+            out_dtype: None,
+            frame_spatial: None,
+        })
+    }
+
+    /// Accumulates `chunk_thwc` for `chunk_idx` using cosine-ramp overlap weights and drains
+    /// every finalized `[1, H, W, C]` frame that no subsequent chunk can modify.
+    pub fn push_chunk(
+        &mut self,
+        chunk_idx: usize,
+        chunk_thwc: &MlxArray,
+    ) -> Result<Vec<MlxArray>, ScheduleError> {
+        if chunk_idx != self.chunks_pushed || chunk_idx >= self.chunks.len() {
+            return Err(ScheduleError::InvalidArg(format!(
+                "out-of-sequence chunk_idx {chunk_idx} (expected {}, total {})",
+                self.chunks_pushed,
+                self.chunks.len()
+            )));
+        }
+        let (c_start, c_end) = self.chunks[chunk_idx];
+        let c_len = c_end - c_start;
+        let shape = chunk_thwc.shape();
+        if shape.len() != 4 {
+            return Err(ScheduleError::ShapeMismatch(format!(
+                "RollingTemporalBlender expects 4D THWC tensors, got shape {shape:?}"
+            )));
+        }
+        let (h, w, c) = match self.frame_spatial {
+            Some(spatial) => spatial,
+            None => {
+                let spatial = (shape[1], shape[2], shape[3]);
+                self.frame_spatial = Some(spatial);
+                self.out_dtype = Some(chunk_thwc.dtype());
+                spatial
+            }
+        };
+        let expected_shape = [c_len as i32, h, w, c];
+        if shape.as_slice() != expected_shape.as_slice() {
+            return Err(ScheduleError::ShapeMismatch(format!(
+                "chunk {chunk_idx} shape {shape:?} does not match expected {expected_shape:?}"
+            )));
+        }
+        let out_dtype = self.out_dtype.expect("out_dtype initialized with spatial");
+
+        let left_overlap = if chunk_idx > 0 {
+            self.chunks[chunk_idx - 1].1.saturating_sub(c_start)
+        } else {
+            0
+        };
+        let right_overlap = if chunk_idx + 1 < self.chunks.len() {
+            c_end.saturating_sub(self.chunks[chunk_idx + 1].0)
+        } else {
+            0
+        };
+        let weights = temporal_weights(c_len, left_overlap, right_overlap);
+
+        for (local_i, &weight) in weights.iter().enumerate() {
+            let t = c_start + local_i;
+            let offset = t.checked_sub(self.blend_start).ok_or_else(|| {
+                ScheduleError::InvalidArg(format!(
+                    "rolling blend index underflow: t={t}, blend_start={}",
+                    self.blend_start
+                ))
+            })?;
+            let frame = chunk_thwc.slice_axis(0, local_i as i32, (local_i + 1) as i32)?;
+            let frame_f32 = to_f32(&frame)?;
+            let weighted = frame_f32.mul(&MlxArray::from_f32(weight))?;
+
+            if offset < self.acc.len() {
+                self.acc[offset] = self.acc[offset].add(&weighted)?;
+                self.wsum[offset] += weight;
+            } else if offset == self.acc.len() {
+                self.acc.push_back(weighted);
+                self.wsum.push_back(weight);
+            } else {
+                return Err(ScheduleError::InvalidArg(format!(
+                    "non-contiguous rolling blend offset {offset} (len={})",
+                    self.acc.len()
+                )));
+            }
+        }
+
+        let is_last_chunk = chunk_idx + 1 == self.chunks.len();
+        let finalized_end = if is_last_chunk {
+            self.total_t
+        } else {
+            self.chunks[chunk_idx + 1].0
+        };
+        let finalize_count = finalized_end.saturating_sub(self.blend_start);
+        let mut finalized = Vec::with_capacity(finalize_count);
+        for _ in 0..finalize_count {
+            let acc = self.acc.pop_front().ok_or_else(|| {
+                ScheduleError::InvalidArg("rolling blend accumulator underflow".into())
+            })?;
+            let wsum = self.wsum.pop_front().ok_or_else(|| {
+                ScheduleError::InvalidArg("rolling blend weight underflow".into())
+            })?;
+            let denom = MlxArray::from_f32(wsum.max(f32::EPSILON));
+            let frame = cast_from_f32(&acc.div(&denom)?, out_dtype)?.contiguous()?;
+            finalized.push(frame);
+        }
+        self.blend_start = finalized_end;
+        self.chunks_pushed += 1;
+        self.finalized_count += finalized.len();
+        Ok(finalized)
+    }
+
+    /// Evaluates any unfinalized overlap accumulator tensors so upstream chunk tensors can be freed.
+    pub fn eval_pending(&self) -> Result<(), ScheduleError> {
+        if !self.acc.is_empty() {
+            let refs: Vec<&MlxArray> = self.acc.iter().collect();
+            rumlx_mlx::eval(&refs)?;
+        }
+        Ok(())
+    }
+
+    /// Returns the number of unfinalized overlap frames currently held in the rolling window.
+    pub fn pending_len(&self) -> usize {
+        self.acc.len()
+    }
+
+    /// Returns `true` when no unfinalized overlap frames remain buffered.
+    pub fn is_empty(&self) -> bool {
+        self.acc.is_empty()
+    }
+
+    /// Returns the total number of finalized frames drained so far.
+    pub fn finalized_count(&self) -> usize {
+        self.finalized_count
+    }
+
+    /// Verifies all scheduled chunks were pushed and all `total_t` frames were drained.
+    pub fn finish(self) -> Result<(), ScheduleError> {
+        if self.chunks_pushed != self.chunks.len()
+            || !self.acc.is_empty()
+            || self.finalized_count != self.total_t
+        {
+            return Err(ScheduleError::InvalidArg(format!(
+                "rolling blend incomplete: chunks={}/{}, finalized={}/{}, pending={}",
+                self.chunks_pushed,
+                self.chunks.len(),
+                self.finalized_count,
+                self.total_t,
+                self.acc.len()
+            )));
+        }
+        Ok(())
+    }
+}
+
 /// Merges overlapping 4D `THWC` chunk outputs along temporal axis `0` using cosine-ramp weights
 /// (`slp26.py:1957-1985`).
 ///
 /// Left/right overlap widths are inferred directly from adjacent chunk spans `(start, end)`.
+/// Executes through [`RollingTemporalBlender`] so tests and streaming inference share one path.
 pub fn blend_temporal_chunks(
     chunks: &[(usize, usize, MlxArray)],
     total_t: usize,
 ) -> Result<MlxArray, ScheduleError> {
+    let spans: Vec<(usize, usize)> = chunks.iter().map(|(s, e, _)| (*s, *e)).collect();
     if chunks.is_empty() {
         return Err(ScheduleError::InvalidArg(
             "blend_temporal_chunks requires at least one chunk".into(),
@@ -297,76 +500,29 @@ pub fn blend_temporal_chunks(
             "blend_temporal_chunks requires total_t > 0".into(),
         ));
     }
-
     let first_shape = chunks[0].2.shape();
     if first_shape.len() != 4 {
         return Err(ScheduleError::ShapeMismatch(format!(
             "blend_temporal_chunks expects 4D THWC tensors, got shape {first_shape:?}"
         )));
     }
-    let out_dtype = chunks[0].2.dtype();
-    let h = first_shape[1];
-    let w = first_shape[2];
-    let c = first_shape[3];
-
-    for (idx, (start, end, arr)) in chunks.iter().enumerate() {
-        if start >= end || *end > total_t {
-            return Err(ScheduleError::InvalidArg(format!(
-                "invalid chunk {idx} span ({start}, {end}) for total_t={total_t}"
-            )));
-        }
-        let expected_shape = [(*end - *start) as i32, h, w, c];
-        if arr.shape().as_slice() != expected_shape.as_slice() {
-            return Err(ScheduleError::ShapeMismatch(format!(
-                "chunk {idx} shape {:?} does not match expected {expected_shape:?}",
-                arr.shape()
-            )));
-        }
-    }
-
     if chunks.len() == 1 && chunks[0].0 == 0 && chunks[0].1 == total_t {
+        if first_shape[0] as usize != total_t {
+            return Err(ScheduleError::ShapeMismatch(format!(
+                "chunk 0 shape {first_shape:?} does not match total_t={total_t}"
+            )));
+        }
         return Ok(chunks[0].2.clone());
     }
 
-    let total_t_i32 = i32::try_from(total_t)
-        .map_err(|_| ScheduleError::InvalidArg(format!("total_t {total_t} exceeds i32::MAX")))?;
-    let mut acc = MlxArray::zeros(&[total_t_i32, h, w, c], Dtype::Float32)?;
-    let mut wsum = MlxArray::zeros(&[total_t_i32, 1, 1, 1], Dtype::Float32)?;
-
-    for (idx, (start, end, arr)) in chunks.iter().enumerate() {
-        let len = end - start;
-        let left_overlap = if idx > 0 {
-            chunks[idx - 1].1.saturating_sub(*start)
-        } else {
-            0
-        };
-        let right_overlap = if idx + 1 < chunks.len() {
-            (*end).saturating_sub(chunks[idx + 1].0)
-        } else {
-            0
-        };
-
-        let weights_vec = temporal_weights(len, left_overlap, right_overlap);
-        let weights_arr = MlxArray::from_slice_f32(&weights_vec, &[len as i32, 1, 1, 1])?;
-        let arr_f32 = to_f32(arr)?;
-        let weighted = arr_f32.mul(&weights_arr)?;
-
-        let s_i32 = *start as i32;
-        let e_i32 = *end as i32;
-
-        let cur_acc = ops::slice_axis(&acc, 0, s_i32, e_i32)?;
-        let next_acc = cur_acc.add(&weighted)?;
-        acc = ops::slice_update_axis(&acc, &next_acc, 0, s_i32, e_i32)?;
-
-        let cur_w = ops::slice_axis(&wsum, 0, s_i32, e_i32)?;
-        let next_w = cur_w.add(&weights_arr)?;
-        wsum = ops::slice_update_axis(&wsum, &next_w, 0, s_i32, e_i32)?;
+    let mut blender = RollingTemporalBlender::new(total_t, spans)?;
+    let mut frames = Vec::with_capacity(total_t);
+    for (idx, (_, _, arr)) in chunks.iter().enumerate() {
+        frames.extend(blender.push_chunk(idx, arr)?);
     }
-
-    let eps = MlxArray::from_f32(f32::EPSILON);
-    let safe_wsum = ops::maximum(&wsum, &eps)?;
-    let out_f32 = acc.div(&safe_wsum)?;
-    cast_from_f32(&out_f32, out_dtype)
+    blender.finish()?;
+    let refs: Vec<&MlxArray> = frames.iter().collect();
+    Ok(ops::concatenate(&refs, 0)?)
 }
 
 /// Computes negative-branch skip indices for opt-in user parameter `--cfg-cache`
@@ -489,10 +645,24 @@ pub fn check_step_finite(arrays: &[&MlxArray]) -> Result<bool, ScheduleError> {
 }
 
 /// Serializes named noise tensors (e.g. `chunk_{i}_base`, `chunk_{i}_aug`) to a `.safetensors`
-/// file in pure Rust, supporting `BFloat16`, `Float32`, `Float16`, `Int32`, `Int64`, and `UInt8`.
+/// file in pure Rust using atomic temporary-file commit (`allow_overwrite = true`), supporting
+/// `BFloat16`, `Float32`, `Float16`, `Int32`, `Int64`, and `UInt8`.
 pub fn dump_noise_safetensors(
     path: &Path,
     tensors: &[(&str, &MlxArray)],
+) -> Result<(), ScheduleError> {
+    dump_noise_safetensors_checked(path, tensors, true)
+}
+
+/// Serializes named noise tensors (e.g. `chunk_{i}_base`, `chunk_{i}_aug`) to a `.safetensors`
+/// file atomically via [`crate::config::write_bytes_atomic`].
+///
+/// When `allow_overwrite == false`, commits exclusively without overwriting an existing file
+/// (returning `ScheduleError::Io` with `ErrorKind::AlreadyExists` on collision).
+pub fn dump_noise_safetensors_checked(
+    path: &Path,
+    tensors: &[(&str, &MlxArray)],
+    allow_overwrite: bool,
 ) -> Result<(), ScheduleError> {
     struct OwnedTensor {
         name: String,
@@ -579,12 +749,7 @@ pub fn dump_noise_safetensors(
     let serialized = safetensors::serialize(views, None)
         .map_err(|e| ScheduleError::Safetensors(format!("safetensors serialize failed: {e}")))?;
 
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)?;
-    }
-    fs::write(path, &serialized)?;
+    crate::config::write_bytes_atomic(path, &serialized, allow_overwrite)?;
     Ok(())
 }
 

@@ -1,4 +1,3 @@
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -13,12 +12,14 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use parking_lot::Mutex;
 use rand::Rng;
-use rumlx_core::{MIB, ModelEntry, ProgressSnapshot, TraceRegistry};
+use rumlx_core::{MIB, TraceRegistry};
 use rumlx_mlx::MlxGpuExecutor;
-use rumlx_server::{WorkerServerState, build_base_router, serve_worker};
+use rumlx_server::{
+    ActiveSlotGuard, WorkerServerState, build_base_router, openai_error_response, serve_worker,
+};
 use serde::Deserialize;
-use serde_json::{Value, json};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
+use serde_json::json;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tracing::{info, warn};
 
 use crate::config::{
@@ -305,44 +306,6 @@ impl FromRequestParts<ImageRouteState> for InFlightPermit {
     }
 }
 
-/// Ensures `requests_active` and progress state are always cleaned up on early exit or disconnect.
-struct ActiveRequestGuard {
-    server_state: Arc<WorkerServerState>,
-    completed: bool,
-}
-
-impl ActiveRequestGuard {
-    fn enter(server_state: Arc<WorkerServerState>) -> Self {
-        server_state.update_stats(|s| {
-            s.requests_active = s.requests_active.saturating_add(1);
-        });
-        Self {
-            server_state,
-            completed: false,
-        }
-    }
-
-    fn mark_completed(mut self) {
-        self.completed = true;
-        self.server_state.set_progress(ProgressSnapshot::idle());
-        self.server_state.update_stats(|s| {
-            s.requests_active = s.requests_active.saturating_sub(1);
-            s.requests_completed = s.requests_completed.saturating_add(1);
-        });
-    }
-}
-
-impl Drop for ActiveRequestGuard {
-    fn drop(&mut self) {
-        if !self.completed {
-            self.server_state.set_progress(ProgressSnapshot::idle());
-            self.server_state.update_stats(|s| {
-                s.requests_active = s.requests_active.saturating_sub(1);
-            });
-        }
-    }
-}
-
 /// Builds the complete `rumlx-image` Axum 0.8 worker router using `backend.admission_limits()`:
 /// - `POST /v1/images/generations` (OpenAI-compatible txt2img + `image_b64`/`image_strength` img2img)
 /// - Shared `rumlx_server::build_base_router` (`/health`, `/v1/models`, `/api/stats`, `/api/progress`,
@@ -470,11 +433,11 @@ async fn images_generations_handler(
     let base_seed = req.seed.unwrap_or_else(|| rand::rng().random::<u64>());
 
     state.server_state.reset_cancel();
-    let active_guard = ActiveRequestGuard::enter(Arc::clone(&state.server_state));
+    let mut active_permit = Some(permit);
+    let active_guard = ActiveSlotGuard::acquire(Arc::clone(&state.server_state), (), true);
 
     let mut data_items = Vec::with_capacity(count);
     let mut last_result: Option<GeneratedImageResult> = None;
-    let mut active_permit = Some(permit);
 
     for idx in 0..count {
         let Some(current_permit) = active_permit.take() else {
@@ -545,7 +508,10 @@ async fn images_generations_handler(
         }
     }
 
-    active_guard.mark_completed();
+    state.server_state.update_stats(|s| {
+        s.requests_completed = s.requests_completed.saturating_add(1);
+    });
+    drop(active_guard);
     drop(active_permit);
 
     let created = SystemTime::now()
@@ -604,41 +570,26 @@ fn decode_base64_image(raw: &str) -> Result<Vec<u8>, String> {
 }
 
 fn error_response(status: StatusCode, code: &str, message: &str) -> Response {
-    (
-        status,
-        Json(json!({
-            "error": {
-                "message": message,
-                "type": code,
-                "code": code,
-            }
-        })),
-    )
-        .into_response()
+    openai_error_response(status, code, Some(code), message)
 }
 
 /// Unified worker entry point invoked by `rumlx-cli` (`rumlx worker --kind image ...`).
 ///
 /// Initializes the embedded MLX metallib runtime as its first operation, loads
 /// `QwenImage21Pipeline` on a dedicated [`MlxGpuExecutor`], and serves HTTP until shutdown.
-#[allow(clippy::too_many_arguments)]
-pub async fn run_worker(
-    entry: ModelEntry,
-    effective_params: Value,
-    host: String,
-    port: u16,
-    memory_cap_bytes: u64,
-    metal_wired_cap_bytes: u64,
-    _data_dir: PathBuf,
-    shutdown_rx: watch::Receiver<bool>,
-) -> anyhow::Result<()> {
-    rumlx_mlx::init_embedded_mlx_runtime(Some(memory_cap_bytes), None)?;
-
-    if metal_wired_cap_bytes > 0 {
-        let _ = rumlx_mlx::set_wired_limit(metal_wired_cap_bytes);
-    }
-
-    let hw = rumlx_mlx::probe_hardware_profile()?;
+pub async fn run_worker(cfg: rumlx_server::WorkerLaunchConfig) -> anyhow::Result<()> {
+    let rumlx_server::WorkerLaunchConfig {
+        entry,
+        effective_params,
+        host,
+        port,
+        memory_cap_bytes,
+        metal_wired_cap_bytes,
+        data_dir: _,
+        shutdown_rx,
+    } = cfg;
+    let (_metallib_path, hw) =
+        rumlx_mlx::bootstrap_mlx_worker(memory_cap_bytes, metal_wired_cap_bytes)?;
     let model_cfg = QwenImage21Config::load_from_dir(&entry.path)?;
     let options = ImageRuntimeOptions::from_params(&effective_params, &hw, model_cfg.is_turbo())?;
     let budget_plan = ImageFactory::new().plan_budget(&entry, &effective_params, &hw)?;

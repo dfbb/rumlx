@@ -3,8 +3,6 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::mpsc::{self, Sender};
-use std::thread::{self, JoinHandle};
 
 use async_trait::async_trait;
 use axum::extract::{Multipart, Request, State};
@@ -12,14 +10,17 @@ use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::{Json, Router};
+use parking_lot::Mutex;
 use rumlx_audio_io::AudioIoError;
 use rumlx_core::{ModelGraphSpec, ProgressSnapshot};
-use rumlx_server::{WorkerServerState, build_base_router};
+use rumlx_mlx::MlxGpuExecutor;
+use rumlx_server::{ActiveSlotGuard, WorkerServerState, build_base_router, openai_error_response};
 use serde_json::{Value, json};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 
 use crate::config::{
-    AsrError, DEFAULT_ASR_MAX_IN_FLIGHT, DEFAULT_MAX_AUDIO_MONO_SAMPLES, DEFAULT_TRANSCRIPT_MODE,
+    ASR_RUNTIME_WORKSPACE_BYTES, AsrError, DEFAULT_ASR_MAX_IN_FLIGHT,
+    DEFAULT_MAX_AUDIO_MONO_SAMPLES, DEFAULT_TRANSCRIPT_MODE,
 };
 use crate::model::{
     CohereAsrModel, TranscribeOptions, TranscriptionOutput, validate_language,
@@ -122,97 +123,60 @@ pub trait AsrBackend: Send + Sync {
     fn defaults(&self) -> &AsrServerDefaults;
 }
 
-struct TranscribeJob {
-    audio_bytes: Vec<u8>,
-    hint_ext: Option<String>,
-    opts: TranscribeOptions,
-    base_state: Arc<WorkerServerState>,
-    reply_tx: oneshot::Sender<Result<TranscriptionOutput, AsrError>>,
-    _permit: Option<OwnedSemaphorePermit>,
-}
-
-/// Dedicated single-OS-thread MLX GPU actor owning [`CohereAsrModel`].
+/// Dedicated single-thread MLX GPU executor backend owning [`CohereAsrModel`].
 ///
 /// Guarantees every MLX tensor/stream operation runs serialized on the same OS
-/// thread so async Axum handlers never race on Metal command buffers.
+/// thread via [`MlxGpuExecutor`] so async Axum handlers never race on Metal command buffers.
 pub struct CohereAsrBackend {
-    tx: Option<Sender<TranscribeJob>>,
-    handle: Option<JoinHandle<()>>,
+    executor: MlxGpuExecutor,
+    model: Arc<Mutex<CohereAsrModel>>,
     supports_word_timestamps: bool,
     graph_spec: ModelGraphSpec,
     defaults: AsrServerDefaults,
 }
 
 impl CohereAsrBackend {
-    /// Spawns the dedicated GPU thread, loads [`CohereAsrModel`] directly on that thread,
+    /// Spawns the dedicated GPU executor, loads [`CohereAsrModel`] directly on that thread,
     /// and returns once the model weights and tokenizer are ready.
     pub fn spawn_load(
         model_dir: PathBuf,
         model_id: String,
         defaults: AsrServerDefaults,
     ) -> Result<Self, AsrError> {
-        let (tx, rx) = mpsc::channel::<TranscribeJob>();
-        let (init_tx, init_rx) = mpsc::sync_channel::<Result<(ModelGraphSpec, bool), AsrError>>(1);
+        Self::spawn_load_with_workspace(
+            model_dir,
+            model_id,
+            defaults,
+            ASR_RUNTIME_WORKSPACE_BYTES,
+        )
+    }
 
+    /// Same as [`Self::spawn_load`], propagating the admitted `runtime_workspace_bytes` budget
+    /// into [`CohereAsrModel`] so multi-chunk decoder batch sizing honors admission limits.
+    pub fn spawn_load_with_workspace(
+        model_dir: PathBuf,
+        model_id: String,
+        defaults: AsrServerDefaults,
+        runtime_workspace_bytes: u64,
+    ) -> Result<Self, AsrError> {
+        let executor = MlxGpuExecutor::spawn();
         let max_audio_samples = defaults.max_audio_samples.max(1);
-        let handle = thread::Builder::new()
-            .name("rumlx-asr-gpu".to_string())
-            .spawn(move || {
-                let model = match CohereAsrModel::load(&model_dir, &model_id) {
-                    Ok(m) => {
-                        let m = m.with_max_audio_samples(max_audio_samples);
-                        let meta = (m.graph_spec.clone(), m.supports_word_timestamps());
-                        let _ = init_tx.send(Ok(meta));
-                        m
-                    }
-                    Err(e) => {
-                        let _ = init_tx.send(Err(e));
-                        return;
-                    }
-                };
-
-                while let Ok(job) = rx.recv() {
-                    let TranscribeJob {
-                        audio_bytes,
-                        hint_ext,
-                        opts,
-                        base_state: base,
-                        reply_tx,
-                        _permit,
-                    } = job;
-                    base.reset_cancel();
-                    let progress_state = Arc::clone(&base);
-                    let progress_cb = move |done: usize, total: usize| {
-                        progress_state.set_progress(ProgressSnapshot::in_progress(
-                            "transcribing",
-                            done,
-                            total,
-                            Some(format!("chunk {done}/{total}")),
-                        ));
-                    };
-
-                    let res = model.transcribe_owned_bytes(
-                        audio_bytes,
-                        hint_ext.as_deref(),
-                        &opts,
-                        Some(base.trace.as_ref()),
-                        Some(base.cancel_flag.as_ref()),
-                        Some(&progress_cb),
-                    );
-                    base.set_progress(ProgressSnapshot::idle());
-                    let _ = reply_tx.send(res);
-                    drop(_permit);
-                }
+        let (model, graph_spec, supports_word_timestamps) = executor
+            .run(move || {
+                Ok(CohereAsrModel::load(&model_dir, &model_id).map(|m| {
+                    let m = m
+                        .with_max_audio_samples(max_audio_samples)
+                        .with_runtime_workspace_bytes(runtime_workspace_bytes);
+                    let graph_spec = m.graph_spec.clone();
+                    let supports_word_timestamps = m.supports_word_timestamps();
+                    (m, graph_spec, supports_word_timestamps)
+                }))
             })
-            .map_err(|e| AsrError::Config(format!("failed to spawn ASR GPU thread: {e}")))?;
-
-        let (graph_spec, supports_word_timestamps) = init_rx
-            .recv()
-            .map_err(|_| AsrError::Config("ASR GPU thread terminated during model load".into()))??;
+            .map_err(AsrError::Mlx)??;
 
         Ok(Self {
-            tx: Some(tx),
-            handle: Some(handle),
+            executor,
+            model: Arc::new(Mutex::new(model)),
             supports_word_timestamps,
             graph_spec,
             defaults,
@@ -222,18 +186,7 @@ impl CohereAsrBackend {
     pub fn graph_spec(&self) -> &ModelGraphSpec {
         &self.graph_spec
     }
-}
 
-impl Drop for CohereAsrBackend {
-    fn drop(&mut self) {
-        self.tx.take();
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
-        }
-    }
-}
-
-impl CohereAsrBackend {
     async fn enqueue_job(
         &self,
         audio_bytes: Vec<u8>,
@@ -242,20 +195,36 @@ impl CohereAsrBackend {
         base_state: Arc<WorkerServerState>,
         permit: Option<OwnedSemaphorePermit>,
     ) -> Result<TranscriptionOutput, AsrError> {
-        let tx = self
-            .tx
-            .as_ref()
-            .ok_or_else(|| AsrError::Config("ASR GPU backend is shut down".into()))?;
         let (reply_tx, reply_rx) = oneshot::channel();
-        tx.send(TranscribeJob {
-            audio_bytes,
-            hint_ext,
-            opts,
-            base_state,
-            reply_tx,
-            _permit: permit,
-        })
-        .map_err(|_| AsrError::Config("ASR GPU thread closed".into()))?;
+        let model = Arc::clone(&self.model);
+        let _job = self
+            .executor
+            .submit(move || {
+                let _permit = permit;
+                base_state.reset_cancel();
+                let progress_state = Arc::clone(&base_state);
+                let progress_cb = move |done: usize, total: usize| {
+                    progress_state.set_progress(ProgressSnapshot::in_progress(
+                        "transcribing",
+                        done,
+                        total,
+                        Some(format!("chunk {done}/{total}")),
+                    ));
+                };
+                let guard = model.lock();
+                let res = guard.transcribe_owned_bytes(
+                    audio_bytes,
+                    hint_ext.as_deref(),
+                    &opts,
+                    Some(base_state.trace.as_ref()),
+                    Some(base_state.cancel_flag.as_ref()),
+                    Some(&progress_cb),
+                );
+                base_state.set_progress(ProgressSnapshot::idle());
+                let _ = reply_tx.send(res);
+                Ok(())
+            })
+            .map_err(AsrError::Mlx)?;
 
         reply_rx
             .await
@@ -354,40 +323,6 @@ impl ResponseFormat {
     }
 }
 
-struct ActiveRequestGuard {
-    base: Arc<WorkerServerState>,
-}
-
-impl ActiveRequestGuard {
-    fn enter(base: Arc<WorkerServerState>) -> Self {
-        base.update_stats(|s| {
-            s.requests_active = s.requests_active.saturating_add(1);
-        });
-        Self { base }
-    }
-}
-
-impl Drop for ActiveRequestGuard {
-    fn drop(&mut self) {
-        self.base.update_stats(|s| {
-            s.requests_active = s.requests_active.saturating_sub(1);
-        });
-    }
-}
-
-fn api_error(status: StatusCode, error_type: &str, message: impl Into<String>) -> Response {
-    (
-        status,
-        Json(json!({
-            "error": {
-                "message": message.into(),
-                "type": error_type,
-            }
-        })),
-    )
-        .into_response()
-}
-
 fn parse_granularities(raw: &str, out: &mut Vec<String>) {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -427,9 +362,10 @@ async fn transcriptions_handler(
     let permit = match Arc::clone(&state.in_flight_limiter).try_acquire_owned() {
         Ok(permit) => permit,
         Err(_) => {
-            return api_error(
+            return openai_error_response(
                 StatusCode::TOO_MANY_REQUESTS,
                 "server_busy",
+                None,
                 format!(
                     "ASR worker is at maximum in-flight capacity ({}); retry later",
                     state.max_in_flight
@@ -442,9 +378,10 @@ async fn transcriptions_handler(
         match <Multipart as axum::extract::FromRequest<_>>::from_request(req, &state).await {
             Ok(m) => m,
             Err(err) => {
-                return api_error(
+                return openai_error_response(
                     StatusCode::BAD_REQUEST,
                     "invalid_request_error",
+                    None,
                     format!("invalid multipart request: {err}"),
                 );
             }
@@ -466,9 +403,10 @@ async fn transcriptions_handler(
             Ok(Some(f)) => f,
             Ok(None) => break,
             Err(err) => {
-                return api_error(
+                return openai_error_response(
                     StatusCode::BAD_REQUEST,
                     "invalid_request_error",
+                    None,
                     format!("invalid multipart payload: {err}"),
                 );
             }
@@ -486,9 +424,10 @@ async fn transcriptions_handler(
             match next.bytes().await {
                 Ok(bytes) => file_bytes = Some(bytes.to_vec()),
                 Err(err) => {
-                    return api_error(
+                    return openai_error_response(
                         StatusCode::BAD_REQUEST,
                         "invalid_request_error",
+                        None,
                         format!("failed to read audio file bytes: {err}"),
                     );
                 }
@@ -499,9 +438,10 @@ async fn transcriptions_handler(
         let text = match next.text().await {
             Ok(t) => t,
             Err(err) => {
-                return api_error(
+                return openai_error_response(
                     StatusCode::BAD_REQUEST,
                     "invalid_request_error",
+                    None,
                     format!("failed to read multipart field '{name}': {err}"),
                 );
             }
@@ -520,9 +460,10 @@ async fn transcriptions_handler(
             "max_tokens" => match text.trim().parse::<usize>() {
                 Ok(v) if v > 0 => max_tokens = v,
                 _ => {
-                    return api_error(
+                    return openai_error_response(
                         StatusCode::BAD_REQUEST,
                         "invalid_request_error",
+                        None,
                         "max_tokens must be a positive integer",
                     );
                 }
@@ -536,9 +477,10 @@ async fn transcriptions_handler(
     let audio_bytes = match file_bytes {
         Some(bytes) if !bytes.is_empty() => bytes,
         _ => {
-            return api_error(
+            return openai_error_response(
                 StatusCode::BAD_REQUEST,
                 "invalid_request_error",
+                None,
                 "missing or empty required multipart field 'file'",
             );
         }
@@ -546,7 +488,14 @@ async fn transcriptions_handler(
 
     let lang = match validate_language(language.as_deref().or(Some(defaults.language.as_str()))) {
         Ok(l) => l,
-        Err(e) => return api_error(StatusCode::BAD_REQUEST, "invalid_request_error", e.to_string()),
+        Err(e) => {
+            return openai_error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                None,
+                e.to_string(),
+            );
+        }
     };
 
     let mode = match validate_transcript_mode(
@@ -554,19 +503,34 @@ async fn transcriptions_handler(
         &defaults.transcript_mode,
     ) {
         Ok(m) => m,
-        Err(e) => return api_error(StatusCode::BAD_REQUEST, "invalid_request_error", e.to_string()),
+        Err(e) => {
+            return openai_error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                None,
+                e.to_string(),
+            );
+        }
     };
 
     let response_format = match ResponseFormat::parse(response_format_raw.as_deref().unwrap_or("json")) {
         Ok(f) => f,
-        Err(e) => return api_error(StatusCode::BAD_REQUEST, "invalid_request_error", e.to_string()),
+        Err(e) => {
+            return openai_error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                None,
+                e.to_string(),
+            );
+        }
     };
 
     for g in &granularities {
         if g != "word" && g != "segment" {
-            return api_error(
+            return openai_error_response(
                 StatusCode::BAD_REQUEST,
                 "invalid_request_error",
+                None,
                 format!("unsupported timestamp_granularity '{g}'; expected 'word' or 'segment'"),
             );
         }
@@ -578,9 +542,10 @@ async fn transcriptions_handler(
         .unwrap_or(requested_word_granularity || defaults.word_timestamps);
 
     if word_timestamps && !state.backend.supports_word_timestamps() {
-        return api_error(
+        return openai_error_response(
             StatusCode::BAD_REQUEST,
             "unsupported_capability",
+            None,
             "word timestamps are not supported by the loaded ASR checkpoint",
         );
     }
@@ -592,7 +557,7 @@ async fn transcriptions_handler(
         word_timestamps,
     };
 
-    let _active_guard = ActiveRequestGuard::enter(Arc::clone(&state.base));
+    let _active_guard = ActiveSlotGuard::acquire(Arc::clone(&state.base), (), false);
 
     let output = match state
         .backend
@@ -601,37 +566,51 @@ async fn transcriptions_handler(
     {
         Ok(out) => out,
         Err(AsrError::InvalidArg(msg)) => {
-            return api_error(StatusCode::BAD_REQUEST, "invalid_request_error", msg);
+            return openai_error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                None,
+                msg,
+            );
         }
         Err(AsrError::UnsupportedCapability(msg)) => {
-            return api_error(StatusCode::BAD_REQUEST, "unsupported_capability", msg);
+            return openai_error_response(
+                StatusCode::BAD_REQUEST,
+                "unsupported_capability",
+                None,
+                msg,
+            );
         }
         Err(AsrError::AudioIo(err @ AudioIoError::DurationLimitExceeded { .. })) => {
-            return api_error(
+            return openai_error_response(
                 StatusCode::PAYLOAD_TOO_LARGE,
                 "audio_duration_exceeded",
+                None,
                 err.to_string(),
             );
         }
         Err(AsrError::AudioIo(err)) => {
-            return api_error(
+            return openai_error_response(
                 StatusCode::BAD_REQUEST,
                 "invalid_audio_error",
+                None,
                 err.to_string(),
             );
         }
         Err(AsrError::Cancelled) => {
-            return api_error(
+            return openai_error_response(
                 StatusCode::from_u16(499).unwrap_or(StatusCode::CONFLICT),
                 "cancelled",
+                None,
                 "transcription cancelled",
             );
         }
         Err(err) => {
             tracing::error!(error = %err, "ASR transcription failed");
-            return api_error(
+            return openai_error_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "server_error",
+                None,
                 err.to_string(),
             );
         }

@@ -4,12 +4,13 @@ use half::bf16;
 use rumlx_mlx::{Dtype, MlxArray, init_embedded_mlx_runtime};
 use rumlx_restore::dit::{
     DitOptFlags, LinearWeight, NADIT_DIM, NADIT_NUM_BLOCKS, run_synthetic_block_cfg_ab,
-    should_quantize_block,
+    should_quantize_block, should_quantize_block_from,
 };
 use rumlx_restore::step_cache::{
-    CacheDecision, ErrorGuardedVelocityCache, FirstBlockCache, StepCacheController,
-    TaylorSeerCache, TeaMagCache, build_step_cache, standard_protection_window,
-    taylor_extrapolate_array, taylor_extrapolate_scalar, velocity_guard_protection_window,
+    CacheDecision, ComputedStepOutputs, ErrorGuardedVelocityCache, FirstBlockCache,
+    StepCacheController, TaylorSeerCache, TeaMagCache, build_step_cache,
+    standard_protection_window, taylor_extrapolate_array, taylor_extrapolate_scalar,
+    velocity_guard_protection_window,
 };
 use rumlx_restore::{BlockResidency, PrecisionMode, StepCacheMode};
 
@@ -186,12 +187,14 @@ fn test_step_cache_enforces_protection_windows_and_max_consec() {
                     consec = 0;
                     ctrl.record_computed(
                         step_idx,
-                        &delta_pos,
-                        Some(&delta_neg),
-                        &residual_pos,
-                        Some(&residual_neg),
-                        &vel_pos,
-                        Some(&vel_neg),
+                        &ComputedStepOutputs {
+                            delta0_pos: &delta_pos,
+                            delta0_neg: Some(&delta_neg),
+                            residual_pos: &residual_pos,
+                            residual_neg: Some(&residual_neg),
+                            vel_pos: &vel_pos,
+                            vel_neg: Some(&vel_neg),
+                        },
                     )
                     .unwrap();
                 }
@@ -250,12 +253,14 @@ fn test_step_cache_enforces_protection_windows_and_max_consec() {
         ctrl.on_chunk_start(1);
         ctrl.record_computed(
             early_end,
-            &delta_pos,
-            Some(&delta_neg),
-            &residual_pos,
-            Some(&residual_neg),
-            &vel_pos,
-            Some(&vel_neg),
+            &ComputedStepOutputs {
+                delta0_pos: &delta_pos,
+                delta0_neg: Some(&delta_neg),
+                residual_pos: &residual_pos,
+                residual_neg: Some(&residual_neg),
+                vel_pos: &vel_pos,
+                vel_neg: Some(&vel_neg),
+            },
         )
         .unwrap();
         let dec = ctrl
@@ -374,6 +379,10 @@ fn test_q8_linear_weight_accuracy_and_block01_protected() {
             "Block {block_idx} must be quantized in Q8Mixed+Resident mode"
         );
     }
+    assert!(!should_quantize_block_from(1, PrecisionMode::Q8Mixed, BlockResidency::Resident, 0));
+    assert!(should_quantize_block_from(2, PrecisionMode::Q8Mixed, BlockResidency::Resident, 0));
+    assert!(!should_quantize_block_from(4, PrecisionMode::Q8Mixed, BlockResidency::Resident, 5));
+    assert!(should_quantize_block_from(5, PrecisionMode::Q8Mixed, BlockResidency::Resident, 5));
 
     // 2. Affine Q8 (`group_size=64, bits=8`) matmul accuracy vs BF16 reference on `[2560, 2560]`
     let out_dim = NADIT_DIM;

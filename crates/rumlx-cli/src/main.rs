@@ -7,19 +7,20 @@ use anyhow::{Context, bail};
 use clap::{Args, Parser, Subcommand};
 use rumlx_asr::AsrFactory;
 use rumlx_core::{
-    ArchitectureId, GIB, HardwareProfile, ModelCapabilities, ModelEntry, ModelFactory,
-    ModelInspection, ModelKind, StateStore, discover_models, hardware_default_params,
-    inspect_model_dir_with_reason, merge_params, metal_wired_cap_bytes, read_chip_name,
-    read_memory_snapshot, read_total_ram_bytes, safety_margin_bytes,
+    GIB, ModelEntry, ModelFactory, ModelInspection, ModelKind, StateStore, arch_default_params,
+    discover_models, hardware_default_params, inspect_model_dir_with_reason, merge_params,
+    metal_wired_cap_bytes, read_chip_name, read_memory_snapshot, read_total_ram_bytes,
+    safety_margin_bytes,
 };
 use rumlx_ctl::{Supervisor, SupervisorConfig, serve_control_plane};
 use rumlx_image::ImageFactory;
 use rumlx_llm::LlmFactory;
 use rumlx_mlx::MlxGpuExecutor;
 use rumlx_restore::{
-    BlockResidency, DEFAULT_DECODER_FILENAME, OptProfile, PrecisionMode, ResolutionMode,
-    RestoreEffectiveParams, RestoreFactory, RestoreJobParams, RestorePipeline, StepCacheMode,
-    normalize_decoder_filename, resolve_cli_output_path,
+    BlockResidency, DEFAULT_DECODER_FILENAME, JobCancelState, OptProfile, PrecisionMode,
+    ResolutionMode, RestoreFactory, RestoreJobParams, RestorePipeline, RestorePolicy,
+    StepCacheMode, normalize_decoder_filename, paths_refer_to_same_file, resolve_cli_output_path,
+    write_bytes_atomic,
 };
 use rumlx_tts::TtsFactory;
 use rumlx_video::VideoFactory;
@@ -29,66 +30,8 @@ use tracing_subscriber::EnvFilter;
 
 const DEFAULT_MODELS_DIR: &str = "/Volumes/DFBBDISK/ai/local/models";
 const PARENT_DEATH_FORCE_EXIT_DELAY: std::time::Duration = std::time::Duration::from_millis(60);
-
-struct ThreadUnparkWaker(std::thread::Thread);
-
-impl std::task::Wake for ThreadUnparkWaker {
-    fn wake(self: Arc<Self>) {
-        self.0.unpark();
-    }
-
-    fn wake_by_ref(self: &Arc<Self>) {
-        self.0.unpark();
-    }
-}
-
-/// Blocks the current OS thread (independent of any Tokio runtime) until the
-/// parent-death watchdog channel observes `true` (returns `true`) or all senders
-/// drop without signalling parent death (returns `false`).
-fn wait_for_parent_death_blocking(mut rx: watch::Receiver<bool>) -> bool {
-    let waker = std::task::Waker::from(Arc::new(ThreadUnparkWaker(std::thread::current())));
-    let mut cx = std::task::Context::from_waker(&waker);
-
-    loop {
-        if *rx.borrow_and_update() {
-            return true;
-        }
-        let changed_res = {
-            let mut changed = std::pin::pin!(rx.changed());
-            loop {
-                match std::future::Future::poll(changed.as_mut(), &mut cx) {
-                    std::task::Poll::Ready(res) => break res,
-                    std::task::Poll::Pending => std::thread::park(),
-                }
-            }
-        };
-        if changed_res.is_err() {
-            return *rx.borrow();
-        }
-    }
-}
-
-/// Spawns a dedicated OS thread that monitors `parent_dead_rx` (distinct from normal
-/// `SIGTERM` graceful shutdown). Once parent death is signalled, it waits `grace_delay`
-/// (60 ms in production) and invokes `on_force_exit` (`libc::_exit(0)`) so workers
-/// blocked in model loading or synchronous GPU inference release VRAM & ports < 100 ms.
-fn spawn_parent_death_force_exit_thread<F>(
-    parent_dead_rx: watch::Receiver<bool>,
-    grace_delay: std::time::Duration,
-    on_force_exit: F,
-) -> std::io::Result<std::thread::JoinHandle<()>>
-where
-    F: FnOnce() + Send + 'static,
-{
-    std::thread::Builder::new()
-        .name("rumlx-parent-death-exit".to_string())
-        .spawn(move || {
-            if wait_for_parent_death_blocking(parent_dead_rx) {
-                std::thread::sleep(grace_delay);
-                on_force_exit();
-            }
-        })
-}
+// Exceeds `rumlx-restore`'s 4 s `wait_idle` window so ffmpeg/ffprobe children and temp MP4s reap cleanly.
+const RESTORE_PARENT_DEATH_FORCE_EXIT_DELAY: std::time::Duration = std::time::Duration::from_secs(5);
 
 #[derive(Debug, Parser)]
 #[command(
@@ -121,7 +64,7 @@ struct ServeArgs {
     #[arg(long, default_value = "0.0.0.0")]
     host: String,
 
-    /// Control-plane HTTP port (workers automatically bind port + 1..=5)
+    /// Control-plane HTTP port (workers automatically bind port + 1..=6)
     #[arg(long, default_value_t = 9000)]
     port: u16,
 
@@ -260,8 +203,9 @@ struct RestoreArgs {
     opt_profile: OptProfile,
 
     /// Tier 2 algorithmic step cache: off | fb | taylor | tea | mag | vel
-    #[arg(long, default_value = "tea_cache")]
-    step_cache: StepCacheMode,
+    /// (defaults to `tea_cache` for `tier2` and `off` for `baseline`/`tier1`)
+    #[arg(long)]
+    step_cache: Option<StepCacheMode>,
 
     /// NaDiT weight precision mode: bf16 | q8_mixed
     #[arg(long, alias = "weight-quant", default_value = "bf16")]
@@ -270,10 +214,6 @@ struct RestoreArgs {
     /// NaDiT 32-block residency policy: resident | streaming (auto by host RAM if omitted)
     #[arg(long)]
     block_residency: Option<BlockResidency>,
-
-    /// Optional color-fix post-processing mode (reserved, default: none)
-    #[arg(long, default_value = "none")]
-    color_fix: String,
 
     /// Dump per-chunk `(base_noise, aug_noise)` tensors to a `.safetensors` file or directory
     #[arg(long, alias = "noise-dump-dir")]
@@ -389,10 +329,9 @@ async fn cmd_serve(args: ServeArgs) -> anyhow::Result<()> {
     let models_dirs = resolve_models_dirs(args.models_dir);
     let data_dir = resolve_data_dir(args.data_dir);
 
-    let factories = if args.mock_workers {
-        // Keep `--mock-workers` compatible with lightweight 128 MiB mock admission budgets
-        // across all Mac RAM sizes (including simultaneous multi-worker mock tests).
-        Vec::new()
+    let factories: Vec<Arc<dyn ModelFactory>> = if args.mock_workers {
+        // Inject the lightweight 128 MiB mock factory adapter through the same ModelFactory seam.
+        vec![Arc::new(rumlx_ctl::supervisor::MockModelFactory)]
     } else {
         build_real_factories()
     };
@@ -422,39 +361,19 @@ async fn cmd_serve(args: ServeArgs) -> anyhow::Result<()> {
 async fn cmd_worker(args: WorkerArgs) -> anyhow::Result<()> {
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
-    // When supervised (`--parent-pid` or `--parent-pipe-fd`), spawn an independent OS thread
-    // watching ONLY the parent-death channel (normal SIGTERM keeps graceful shutdown).
-    if args.parent_pid.is_some() || args.parent_pipe_fd.is_some() {
-        let parent_dead_rx = shutdown_rx.clone();
-        if let Err(err) = spawn_parent_death_force_exit_thread(
-            parent_dead_rx,
-            PARENT_DEATH_FORCE_EXIT_DELAY,
-            || {
-                // SAFETY: Abnormal parent death detected; terminate immediately after the
-                // 60 ms grace window so blocked model loading / GPU inference releases VRAM
-                // and bound TCP ports within 100 ms.
-                unsafe {
-                    libc::_exit(0);
-                }
-            },
-        ) {
-            tracing::error!(error = %err, "failed to spawn parent-death force-exit thread");
-        }
-    }
-
-    // Install parent-death watchdog (kqueue EVFILT_PROC + anonymous pipe EOF) immediately.
-    rumlx_server::spawn_parent_watchdog(args.parent_pid, args.parent_pipe_fd, shutdown_tx);
-
-    // `spawn_parent_watchdog` synchronously dups `parent_pipe_fd` with FD_CLOEXEC;
-    // close the original inherited descriptor so no extra copy remains open.
-    if let Some(fd) = args.parent_pipe_fd
-        && fd >= 0
-    {
-        // SAFETY: fd was inherited for the watchdog and already duplicated.
-        unsafe {
-            libc::close(fd);
-        }
-    }
+    let force_exit_delay = if args.kind == ModelKind::Restore {
+        RESTORE_PARENT_DEATH_FORCE_EXIT_DELAY
+    } else {
+        PARENT_DEATH_FORCE_EXIT_DELAY
+    };
+    let force_exit = (args.parent_pid.is_some() || args.parent_pipe_fd.is_some())
+        .then(|| rumlx_server::ParentWatchdogExit::process_exit_after(force_exit_delay));
+    rumlx_server::spawn_parent_watchdog_owned(
+        args.parent_pid,
+        args.parent_pipe_fd,
+        shutdown_tx,
+        force_exit,
+    );
 
     let mut effective_params: Value = serde_json::from_str(&args.params_json)
         .with_context(|| format!("invalid --params-json payload: {}", args.params_json))?;
@@ -475,117 +394,45 @@ async fn cmd_worker(args: WorkerArgs) -> anyhow::Result<()> {
         args.mock,
     )?;
 
+    let launch_cfg = rumlx_server::WorkerLaunchConfig {
+        entry,
+        effective_params,
+        host: args.host,
+        port: args.port,
+        memory_cap_bytes: args.memory_cap_bytes,
+        metal_wired_cap_bytes: args.metal_wired_cap_bytes,
+        data_dir,
+        shutdown_rx,
+    };
+
     if args.mock {
         tracing::info!(
             kind = %args.kind,
-            model_id = %entry.id,
-            port = args.port,
+            model_id = %launch_cfg.entry.id,
+            port = launch_cfg.port,
             "starting rumlx mock worker"
         );
-        return mock_worker::run_mock_worker(
-            args.kind,
-            entry,
-            effective_params,
-            args.host,
-            args.port,
-            args.memory_cap_bytes,
-            args.metal_wired_cap_bytes,
-            data_dir,
-            shutdown_rx,
-        )
-        .await;
+        return mock_worker::run_mock_worker(launch_cfg).await;
     }
 
     tracing::info!(
         kind = %args.kind,
-        model_id = %entry.id,
-        model_dir = %entry.path.display(),
-        host = %args.host,
-        port = args.port,
-        memory_cap_bytes = args.memory_cap_bytes,
-        metal_wired_cap_bytes = args.metal_wired_cap_bytes,
+        model_id = %launch_cfg.entry.id,
+        model_dir = %launch_cfg.entry.path.display(),
+        host = %launch_cfg.host,
+        port = launch_cfg.port,
+        memory_cap_bytes = launch_cfg.memory_cap_bytes,
+        metal_wired_cap_bytes = launch_cfg.metal_wired_cap_bytes,
         "starting rumlx modality worker"
     );
 
     match args.kind {
-        ModelKind::Llm => {
-            rumlx_llm::run_worker(
-                entry,
-                effective_params,
-                args.host,
-                args.port,
-                args.memory_cap_bytes,
-                args.metal_wired_cap_bytes,
-                data_dir,
-                shutdown_rx,
-            )
-            .await
-        }
-        ModelKind::Image => {
-            rumlx_image::run_worker(
-                entry,
-                effective_params,
-                args.host,
-                args.port,
-                args.memory_cap_bytes,
-                args.metal_wired_cap_bytes,
-                data_dir,
-                shutdown_rx,
-            )
-            .await
-        }
-        ModelKind::Tts => {
-            rumlx_tts::run_worker(
-                entry,
-                effective_params,
-                args.host,
-                args.port,
-                args.memory_cap_bytes,
-                args.metal_wired_cap_bytes,
-                data_dir,
-                shutdown_rx,
-            )
-            .await
-        }
-        ModelKind::Asr => {
-            rumlx_asr::run_worker(
-                entry,
-                effective_params,
-                args.host,
-                args.port,
-                args.memory_cap_bytes,
-                args.metal_wired_cap_bytes,
-                data_dir,
-                shutdown_rx,
-            )
-            .await
-        }
-        ModelKind::Video => {
-            rumlx_video::run_worker(
-                entry,
-                effective_params,
-                args.host,
-                args.port,
-                args.memory_cap_bytes,
-                args.metal_wired_cap_bytes,
-                data_dir,
-                shutdown_rx,
-            )
-            .await
-        }
-        ModelKind::Restore => {
-            rumlx_restore::run_worker(
-                entry,
-                effective_params,
-                args.host,
-                args.port,
-                args.memory_cap_bytes,
-                args.metal_wired_cap_bytes,
-                data_dir,
-                shutdown_rx,
-            )
-            .await
-        }
+        ModelKind::Llm => rumlx_llm::run_worker(launch_cfg).await,
+        ModelKind::Image => rumlx_image::run_worker(launch_cfg).await,
+        ModelKind::Tts => rumlx_tts::run_worker(launch_cfg).await,
+        ModelKind::Asr => rumlx_asr::run_worker(launch_cfg).await,
+        ModelKind::Video => rumlx_video::run_worker(launch_cfg).await,
+        ModelKind::Restore => rumlx_restore::run_worker(launch_cfg).await,
     }
 }
 
@@ -639,56 +486,9 @@ fn load_or_synthesize_entry(
         .and_then(|s| s.to_str())
         .unwrap_or(kind.as_str())
         .to_string();
-    let (arch, capabilities) = match kind {
-        ModelKind::Llm => (
-            ArchitectureId::Qwen4Moe,
-            ModelCapabilities {
-                chat: true,
-                vision_input: true,
-                ..Default::default()
-            },
-        ),
-        ModelKind::Image => (
-            ArchitectureId::QwenImage21,
-            ModelCapabilities {
-                txt2img: true,
-                img2img: true,
-                ..Default::default()
-            },
-        ),
-        ModelKind::Tts => (
-            ArchitectureId::FishDrama3,
-            ModelCapabilities {
-                tts: true,
-                voice_clone_requires_ref_text: true,
-                ..Default::default()
-            },
-        ),
-        ModelKind::Asr => (
-            ArchitectureId::CohereAsrV2,
-            ModelCapabilities {
-                asr: true,
-                word_timestamps: true,
-                ..Default::default()
-            },
-        ),
-        ModelKind::Video => (
-            ArchitectureId::MiniMaxH3Fast,
-            ModelCapabilities {
-                t2av: true,
-                fl2va: false,
-                ref2va: false,
-                ..Default::default()
-            },
-        ),
-        ModelKind::Restore => (
-            ArchitectureId::TopazStarLightPrecise,
-            ModelCapabilities {
-                video_restore: true,
-                ..Default::default()
-            },
-        ),
-    };
+    let arch = kind.default_arch();
+    let capabilities = kind.default_capabilities();
+    let default_params = arch_default_params(&arch);
 
     Ok(ModelEntry {
         id: name.clone(),
@@ -698,11 +498,172 @@ fn load_or_synthesize_entry(
         arch,
         capabilities,
         disk_bytes: 0,
-        default_params: json!({}),
+        default_params,
     })
 }
 
+/// Resolves `--step-cache` according to `--opt-profile`.
+///
+/// `baseline` and `tier1` default to `StepCacheMode::Off` and reject any non-`off` step cache,
+/// while `tier2` defaults to `StepCacheMode::TeaCache` unless explicitly overridden.
+fn resolve_cli_step_cache(
+    opt_profile: OptProfile,
+    explicit: Option<StepCacheMode>,
+) -> anyhow::Result<StepCacheMode> {
+    rumlx_restore::resolve_step_cache_for_profile(opt_profile, explicit).map_err(Into::into)
+}
+
+/// Returns `true` if `candidate` aliases `protected` directly, via hard-link, or via symlink
+/// (including a dangling symlink targeting a not-yet-created `protected` output path).
+fn path_aliases_file(candidate: &Path, protected: &Path) -> bool {
+    if paths_refer_to_same_file(candidate, protected) {
+        return true;
+    }
+    if let Ok(target) = std::fs::read_link(candidate) {
+        let resolved = if target.is_absolute() {
+            target
+        } else {
+            candidate
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."))
+                .join(target)
+        };
+        if paths_refer_to_same_file(&resolved, protected) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Pre-flight validation for `--stage-metrics` and `--noise-dump` run BEFORE model loading or
+/// inference so neither auxiliary output can clobber `input`, `output`, each other, or existing
+/// files when `--overwrite` is false.
+fn validate_restore_aux_outputs(
+    input: &Path,
+    output: &Path,
+    stage_metrics: Option<&Path>,
+    noise_dump: Option<&Path>,
+    overwrite: bool,
+) -> anyhow::Result<()> {
+    if let Some(metrics_path) = stage_metrics {
+        if metrics_path.as_os_str().is_empty() {
+            bail!("--stage-metrics path must not be empty");
+        }
+        if metrics_path.is_dir() {
+            bail!(
+                "--stage-metrics path `{}` is an existing directory",
+                metrics_path.display()
+            );
+        }
+        if path_aliases_file(metrics_path, input) {
+            bail!(
+                "refusing to write --stage-metrics `{}`: refers to input video `{}`",
+                metrics_path.display(),
+                input.display()
+            );
+        }
+        if path_aliases_file(metrics_path, output) {
+            bail!(
+                "refusing to write --stage-metrics `{}`: refers to output video `{}`",
+                metrics_path.display(),
+                output.display()
+            );
+        }
+        if !overwrite && metrics_path.symlink_metadata().is_ok() {
+            bail!(
+                "--stage-metrics path `{}` already exists (pass --overwrite to replace)",
+                metrics_path.display()
+            );
+        }
+    }
+
+    if let Some(noise_dump_raw) = noise_dump {
+        if noise_dump_raw.as_os_str().is_empty() {
+            bail!("--noise-dump path must not be empty");
+        }
+        if path_aliases_file(noise_dump_raw, input) {
+            bail!(
+                "refusing to use --noise-dump `{}`: refers to input video `{}`",
+                noise_dump_raw.display(),
+                input.display()
+            );
+        }
+        if path_aliases_file(noise_dump_raw, output) {
+            bail!(
+                "refusing to use --noise-dump `{}`: refers to output video `{}`",
+                noise_dump_raw.display(),
+                output.display()
+            );
+        }
+
+        let noise_file = rumlx_restore::pipeline::resolve_noise_file_path(noise_dump_raw, true);
+        if noise_file != noise_dump_raw
+            && noise_dump_raw.symlink_metadata().is_ok()
+            && !noise_dump_raw.is_dir()
+        {
+            bail!(
+                "--noise-dump directory `{}` already exists as a non-directory file",
+                noise_dump_raw.display()
+            );
+        }
+        if noise_file.is_dir() {
+            bail!(
+                "--noise-dump target `{}` is an existing directory",
+                noise_file.display()
+            );
+        }
+        if path_aliases_file(&noise_file, input) {
+            bail!(
+                "refusing to write --noise-dump `{}`: refers to input video `{}`",
+                noise_file.display(),
+                input.display()
+            );
+        }
+        if path_aliases_file(&noise_file, output) {
+            bail!(
+                "refusing to write --noise-dump `{}`: refers to output video `{}`",
+                noise_file.display(),
+                output.display()
+            );
+        }
+        if let Some(metrics_path) = stage_metrics
+            && (path_aliases_file(metrics_path, &noise_file)
+                || path_aliases_file(&noise_file, metrics_path)
+                || path_aliases_file(metrics_path, noise_dump_raw))
+        {
+            bail!(
+                "--stage-metrics `{}` and --noise-dump `{}` refer to the same file",
+                metrics_path.display(),
+                noise_file.display()
+            );
+        }
+        if !overwrite && noise_file.symlink_metadata().is_ok() {
+            bail!(
+                "--noise-dump target `{}` already exists (pass --overwrite to replace)",
+                noise_file.display()
+            );
+        }
+    }
+
+    Ok(())
+}
+
 fn cmd_restore(args: RestoreArgs) -> anyhow::Result<()> {
+    let output_path = resolve_cli_output_path(&args.input, args.output.as_deref(), args.overwrite)
+        .context("failed to resolve restore output path")?;
+
+    validate_restore_aux_outputs(
+        &args.input,
+        &output_path,
+        args.stage_metrics.as_deref(),
+        args.noise_dump.as_deref(),
+        args.overwrite,
+    )?;
+
+    let step_cache = resolve_cli_step_cache(args.opt_profile, args.step_cache)?;
+    let decoder = normalize_decoder_filename(&args.decoder).context("invalid --decoder value")?;
+
     let model_dir = match args.model {
         Some(dir) => dir,
         None => {
@@ -719,46 +680,10 @@ fn cmd_restore(args: RestoreArgs) -> anyhow::Result<()> {
         }
     };
 
-    let output_path = resolve_cli_output_path(&args.input, args.output.as_deref(), args.overwrite)
-        .context("failed to resolve restore output path")?;
-
-    let decoder = normalize_decoder_filename(&args.decoder).context("invalid --decoder value")?;
-
-    if !args.color_fix.eq_ignore_ascii_case("none") && !args.color_fix.trim().is_empty() {
-        tracing::warn!(
-            color_fix = %args.color_fix,
-            "color-fix post-processing is reserved in baseline SLP26; proceeding with faithful VAE output"
-        );
-    }
-
-    let executor = MlxGpuExecutor::spawn_with_init(None, None)
-        .context("failed to initialize embedded MLX GPU executor")?;
-    let hw = executor
-        .run(rumlx_mlx::probe_hardware_profile)
-        .unwrap_or_else(|_| probe_hardware_profile());
+    let hw = rumlx_metal::probe_hardware_profile();
     let block_residency = args
         .block_residency
         .unwrap_or_else(|| BlockResidency::for_total_ram(hw.total_ram_bytes));
-
-    let effective = RestoreEffectiveParams {
-        block_residency,
-        precision: args.precision,
-        resolution_mode: args.resolution,
-        decoder: decoder.clone(),
-        step_cache_mode: args.step_cache,
-        steps: args.steps,
-        cfg_scale: args.cfg_scale,
-        cfg_cache: args.cfg_cache,
-        noise_scale: args.noise_scale,
-        seed: args.seed,
-        shared_noise: args.shared_noise,
-        chunk_size: args.chunk_size,
-        overlap: args.overlap,
-        vae_split_size: args.vae_split_size,
-    };
-    effective
-        .validate()
-        .context("invalid restore startup parameters")?;
 
     let job_params = RestoreJobParams {
         resolution_mode: args.resolution,
@@ -773,30 +698,34 @@ fn cmd_restore(args: RestoreArgs) -> anyhow::Result<()> {
         overlap: args.overlap,
         vae_split_size: args.vae_split_size,
         opt_profile: args.opt_profile,
-        step_cache_mode: args.step_cache,
+        step_cache_mode: step_cache,
         noise_dump: args.noise_dump,
         noise_load: args.noise_load,
     };
-    job_params
-        .validate()
+    let policy = RestorePolicy::from_job_params(&job_params, block_residency, args.precision)
         .context("invalid restore job parameters")?;
+    let effective = policy.job.to_effective(policy.block_residency, policy.precision);
+
+    let executor = MlxGpuExecutor::spawn_with_init(None, None)
+        .context("failed to initialize embedded MLX GPU executor")?;
 
     let input_path = args.input.clone();
     let out_for_run = output_path.clone();
     let overwrite = args.overwrite;
-    let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let cancel = Arc::new(JobCancelState::new());
 
     tracing::info!(
         model_dir = %model_dir.display(),
         input = %input_path.display(),
         output = %out_for_run.display(),
-        resolution = %job_params.resolution_mode,
-        decoder = %job_params.decoder,
-        steps = job_params.steps,
-        cfg_scale = job_params.cfg_scale,
-        opt_profile = %job_params.opt_profile,
-        block_residency = %effective.block_residency,
-        precision = %effective.effective_precision(),
+        resolution = %policy.job.resolution_mode,
+        decoder = %policy.job.decoder,
+        steps = policy.job.steps,
+        cfg_scale = policy.job.cfg_scale,
+        opt_profile = %policy.job.opt_profile,
+        step_cache = %policy.job.step_cache_mode,
+        block_residency = %policy.block_residency,
+        precision = %policy.effective_precision(),
         "starting rumlx restore"
     );
 
@@ -805,11 +734,11 @@ fn cmd_restore(args: RestoreArgs) -> anyhow::Result<()> {
             let mut pipeline = RestorePipeline::new(&model_dir, effective)
                 .map_err(|e| rumlx_mlx::MlxError::InvalidArg(e.to_string()))?;
             let res = pipeline
-                .run_file(
+                .run_file_with_policy(
                     &input_path,
                     &out_for_run,
+                    &policy,
                     overwrite,
-                    &job_params,
                     cancel.as_ref(),
                     |prog| {
                         tracing::info!(
@@ -857,6 +786,14 @@ fn cmd_restore(args: RestoreArgs) -> anyhow::Result<()> {
     );
 
     if let Some(metrics_path) = args.stage_metrics {
+        if path_aliases_file(&metrics_path, &args.input)
+            || path_aliases_file(&metrics_path, &run_result.output_path)
+        {
+            bail!(
+                "refusing to write --stage-metrics `{}`: aliases input or restored output video",
+                metrics_path.display()
+            );
+        }
         if let Some(parent) = metrics_path.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -869,7 +806,7 @@ fn cmd_restore(args: RestoreArgs) -> anyhow::Result<()> {
         }
         let body = serde_json::to_string_pretty(&run_result)
             .context("failed to serialize stage metrics JSON")?;
-        std::fs::write(&metrics_path, body).with_context(|| {
+        write_bytes_atomic(&metrics_path, body.as_bytes(), args.overwrite).with_context(|| {
             format!("failed to write stage metrics `{}`", metrics_path.display())
         })?;
         println!("Stage metrics:  {}", metrics_path.display());
@@ -884,7 +821,7 @@ fn cmd_models(args: ModelsArgs) -> anyhow::Result<()> {
     let store = StateStore::from_data_dir(&data_dir);
     let persisted = store.load().unwrap_or_default();
 
-    let hw = probe_hardware_profile();
+    let hw = rumlx_metal::probe_hardware_profile();
     let entries = discover_models(&models_dirs)?;
     let factories = build_real_factories();
     let estimate_for = |e: &ModelEntry, eff: &Value| {
@@ -1071,29 +1008,6 @@ fn cmd_doctor(args: DoctorArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn probe_hardware_profile() -> HardwareProfile {
-    let chip_name = read_chip_name();
-    let total_ram_bytes = read_total_ram_bytes().unwrap_or(16 * GIB);
-    match rumlx_metal::probe_metal_device() {
-        Ok(m) => HardwareProfile {
-            chip_name: if chip_name == "Unknown" {
-                m.name
-            } else {
-                chip_name
-            },
-            total_ram_bytes,
-            metal_wired_limit_bytes: m.recommended_max_working_set_size,
-            has_metal4_nax: m.has_metal4_nax,
-        },
-        Err(_) => HardwareProfile {
-            chip_name,
-            total_ram_bytes,
-            metal_wired_limit_bytes: total_ram_bytes * 3 / 4,
-            has_metal4_nax: false,
-        },
-    }
-}
-
 fn truncate(s: &str, max_chars: usize) -> String {
     if s.chars().count() <= max_chars {
         s.to_string()
@@ -1106,69 +1020,9 @@ fn truncate(s: &str, max_chars: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::mpsc;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     use super::*;
-
-    #[test]
-    fn test_parent_death_force_exit_fires_within_100ms_without_tokio() {
-        let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let (fired_tx, fired_rx) = mpsc::channel::<Instant>();
-
-        let handle = spawn_parent_death_force_exit_thread(
-            shutdown_rx,
-            PARENT_DEATH_FORCE_EXIT_DELAY,
-            move || {
-                let _ = fired_tx.send(Instant::now());
-            },
-        )
-        .expect("spawn parent-death force-exit thread");
-
-        // Must stay quiescent before parent death fires.
-        std::thread::sleep(Duration::from_millis(25));
-        assert!(fired_rx.try_recv().is_err());
-
-        // Trigger parent death on a plain OS thread (no Tokio runtime required).
-        let trigger_at = Instant::now();
-        shutdown_tx.send(true).expect("signal parent death");
-
-        assert_eq!(PARENT_DEATH_FORCE_EXIT_DELAY, Duration::from_millis(60));
-        let fired_at = fired_rx
-            .recv_timeout(Duration::from_millis(500))
-            .expect("parent-death force-exit thread must fire promptly after parent death");
-        let elapsed = fired_at.duration_since(trigger_at);
-        assert!(
-            elapsed >= Duration::from_millis(50) && elapsed <= Duration::from_millis(500),
-            "expected ~60 ms grace window (allowing OS scheduler jitter <=500 ms), got {elapsed:?}"
-        );
-
-        handle.join().expect("join force-exit thread");
-    }
-
-    #[test]
-    fn test_parent_death_force_exit_ignores_clean_channel_drop() {
-        let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let fired = Arc::new(AtomicBool::new(false));
-        let fired_clone = Arc::clone(&fired);
-
-        let handle = spawn_parent_death_force_exit_thread(
-            shutdown_rx,
-            PARENT_DEATH_FORCE_EXIT_DELAY,
-            move || {
-                fired_clone.store(true, Ordering::SeqCst);
-            },
-        )
-        .expect("spawn parent-death force-exit thread");
-
-        drop(shutdown_tx);
-        handle.join().expect("join force-exit thread");
-        assert!(
-            !fired.load(Ordering::SeqCst),
-            "force-exit callback must NOT fire unless parent death actually signalled true"
-        );
-    }
 
     #[test]
     fn test_worker_args_model_id_preserves_two_level_container_id() {
@@ -1240,7 +1094,11 @@ mod tests {
                 assert_eq!(args.chunk_size, 9);
                 assert_eq!(args.overlap, 3);
                 assert_eq!(args.vae_split_size, 4);
-                assert_eq!(args.step_cache, StepCacheMode::TeaCache);
+                assert_eq!(args.step_cache, None);
+                assert_eq!(
+                    resolve_cli_step_cache(args.opt_profile, args.step_cache).unwrap(),
+                    StepCacheMode::TeaCache
+                );
                 assert_eq!(args.precision, PrecisionMode::Bf16);
                 assert_eq!(args.stage_metrics, Some(PathBuf::from("/tmp/m.json")));
             }
@@ -1261,10 +1119,286 @@ mod tests {
         match cli_base.command {
             Commands::Restore(args) => {
                 assert_eq!(args.opt_profile, OptProfile::Baseline);
-                assert_eq!(args.step_cache, StepCacheMode::Off);
+                assert_eq!(args.step_cache, Some(StepCacheMode::Off));
+                assert_eq!(
+                    resolve_cli_step_cache(args.opt_profile, args.step_cache).unwrap(),
+                    StepCacheMode::Off
+                );
             }
             other => panic!("expected Restore command, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn test_cli_restore_opt_profile_step_cache_resolution() {
+        let parse_and_resolve = |argv: &[&str]| -> anyhow::Result<StepCacheMode> {
+            let cli = Cli::try_parse_from(argv).expect("CLI parse should succeed");
+            match cli.command {
+                Commands::Restore(args) => {
+                    resolve_cli_step_cache(args.opt_profile, args.step_cache)
+                }
+                other => panic!("expected Restore command, got {other:?}"),
+            }
+        };
+
+        // Baseline defaults to Off (never silently enables TeaCache).
+        assert_eq!(
+            parse_and_resolve(&[
+                "rumlx",
+                "restore",
+                "-i",
+                "foo.mp4",
+                "--opt-profile",
+                "baseline"
+            ])
+            .unwrap(),
+            StepCacheMode::Off
+        );
+
+        // Tier1 defaults to Off (never silently enables TeaCache).
+        assert_eq!(
+            parse_and_resolve(&[
+                "rumlx",
+                "restore",
+                "-i",
+                "foo.mp4",
+                "--opt-profile",
+                "tier1"
+            ])
+            .unwrap(),
+            StepCacheMode::Off
+        );
+
+        // Default profile (tier2) defaults to TeaCache.
+        assert_eq!(
+            parse_and_resolve(&["rumlx", "restore", "-i", "foo.mp4"]).unwrap(),
+            StepCacheMode::TeaCache
+        );
+
+        // Tier2 allows explicit step cache overrides including `off` and `mag`.
+        assert_eq!(
+            parse_and_resolve(&[
+                "rumlx",
+                "restore",
+                "-i",
+                "foo.mp4",
+                "--opt-profile",
+                "tier2",
+                "--step-cache",
+                "off",
+            ])
+            .unwrap(),
+            StepCacheMode::Off
+        );
+        assert_eq!(
+            parse_and_resolve(&[
+                "rumlx",
+                "restore",
+                "-i",
+                "foo.mp4",
+                "--opt-profile",
+                "tier2",
+                "--step-cache",
+                "mag",
+            ])
+            .unwrap(),
+            StepCacheMode::MagCache
+        );
+
+        // Baseline / tier1 reject any non-off explicit step cache.
+        assert!(
+            parse_and_resolve(&[
+                "rumlx",
+                "restore",
+                "-i",
+                "foo.mp4",
+                "--opt-profile",
+                "baseline",
+                "--step-cache",
+                "tea_cache",
+            ])
+            .is_err()
+        );
+        assert!(
+            parse_and_resolve(&[
+                "rumlx",
+                "restore",
+                "-i",
+                "foo.mp4",
+                "--opt-profile",
+                "tier1",
+                "--step-cache",
+                "tea_cache",
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn test_validate_restore_aux_outputs_blocks_collisions_and_unforced_overwrites() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("clip.mp4");
+        std::fs::write(&input, b"original-input").unwrap();
+        let output = dir.path().join("clip_slp.mp4");
+        let existing_metrics = dir.path().join("metrics.json");
+        std::fs::write(&existing_metrics, b"{}").unwrap();
+        let existing_dir = dir.path().join("metrics_dir");
+        std::fs::create_dir_all(&existing_dir).unwrap();
+
+        // 1. --stage-metrics pointing at existing directory is rejected even with --overwrite.
+        assert!(
+            validate_restore_aux_outputs(&input, &output, Some(&existing_dir), None, true).is_err()
+        );
+
+        // 2. --stage-metrics colliding directly with input or output is rejected even with --overwrite.
+        assert!(validate_restore_aux_outputs(&input, &output, Some(&input), None, true).is_err());
+        assert!(validate_restore_aux_outputs(&input, &output, Some(&output), None, true).is_err());
+
+        // 3. --stage-metrics existing file rejected without --overwrite, allowed with --overwrite.
+        assert!(
+            validate_restore_aux_outputs(&input, &output, Some(&existing_metrics), None, false)
+                .is_err()
+        );
+        assert!(
+            validate_restore_aux_outputs(&input, &output, Some(&existing_metrics), None, true)
+                .is_ok()
+        );
+
+        // 4. Symlink & hard-link collisions with input or output are rejected even with --overwrite.
+        #[cfg(unix)]
+        {
+            let input_symlink = dir.path().join("metrics_to_input.json");
+            std::os::unix::fs::symlink(&input, &input_symlink).unwrap();
+            assert!(
+                validate_restore_aux_outputs(&input, &output, Some(&input_symlink), None, true)
+                    .is_err()
+            );
+
+            let output_symlink = dir.path().join("metrics_to_output.json");
+            std::os::unix::fs::symlink(&output, &output_symlink).unwrap();
+            assert!(
+                validate_restore_aux_outputs(&input, &output, Some(&output_symlink), None, true)
+                    .is_err()
+            );
+
+            let input_hardlink = dir.path().join("metrics_hardlink.json");
+            std::fs::hard_link(&input, &input_hardlink).unwrap();
+            assert!(
+                validate_restore_aux_outputs(&input, &output, Some(&input_hardlink), None, true)
+                    .is_err()
+            );
+
+            let noise_input_symlink = dir.path().join("dump_to_input.safetensors");
+            std::os::unix::fs::symlink(&input, &noise_input_symlink).unwrap();
+            assert!(
+                validate_restore_aux_outputs(
+                    &input,
+                    &output,
+                    None,
+                    Some(&noise_input_symlink),
+                    true,
+                )
+                .is_err()
+            );
+
+            let noise_input_hardlink = dir.path().join("dump_hardlink.safetensors");
+            std::fs::hard_link(&input, &noise_input_hardlink).unwrap();
+            assert!(
+                validate_restore_aux_outputs(
+                    &input,
+                    &output,
+                    None,
+                    Some(&noise_input_hardlink),
+                    true,
+                )
+                .is_err()
+            );
+
+            // Existing output + hard-link to output must also be rejected for --noise-dump.
+            let existing_out = dir.path().join("existing_out.mp4");
+            std::fs::write(&existing_out, b"prior-output").unwrap();
+            let noise_out_hardlink = dir.path().join("dump_out_hardlink.safetensors");
+            std::fs::hard_link(&existing_out, &noise_out_hardlink).unwrap();
+            assert!(
+                validate_restore_aux_outputs(
+                    &input,
+                    &existing_out,
+                    None,
+                    Some(&noise_out_hardlink),
+                    true,
+                )
+                .is_err()
+            );
+
+            // Directory-resolved <dir>/noise.safetensors hard-linked to input must be rejected.
+            let dump_subdir = dir.path().join("dump_sub");
+            std::fs::create_dir_all(&dump_subdir).unwrap();
+            std::fs::hard_link(&input, dump_subdir.join("noise.safetensors")).unwrap();
+            assert!(
+                validate_restore_aux_outputs(&input, &output, None, Some(&dump_subdir), true)
+                    .is_err()
+            );
+        }
+
+        // 5. --noise-dump directly referencing input or output is rejected even with --overwrite.
+        assert!(validate_restore_aux_outputs(&input, &output, None, Some(&input), true).is_err());
+        assert!(validate_restore_aux_outputs(&input, &output, None, Some(&output), true).is_err());
+
+        // 6. --noise-dump existing file (via dir or explicit .safetensors) respects --overwrite.
+        let noise_dir = dir.path().join("noise_dir");
+        std::fs::create_dir_all(&noise_dir).unwrap();
+        let noise_in_dir = noise_dir.join("noise.safetensors");
+        std::fs::write(&noise_in_dir, b"existing-noise").unwrap();
+        assert!(
+            validate_restore_aux_outputs(&input, &output, None, Some(&noise_dir), false).is_err()
+        );
+        assert!(
+            validate_restore_aux_outputs(&input, &output, None, Some(&noise_dir), true).is_ok()
+        );
+
+        // 7. --stage-metrics aliasing --noise-dump (file or dir-resolved) rejected even with --overwrite.
+        assert!(
+            validate_restore_aux_outputs(
+                &input,
+                &output,
+                Some(&noise_in_dir),
+                Some(&noise_dir),
+                true,
+            )
+            .is_err()
+        );
+        let explicit_noise = dir.path().join("fresh.safetensors");
+        assert!(
+            validate_restore_aux_outputs(
+                &input,
+                &output,
+                Some(&explicit_noise),
+                Some(&explicit_noise),
+                true,
+            )
+            .is_err()
+        );
+
+        // 8. Clean disjoint fresh paths succeed without --overwrite.
+        let fresh_metrics = dir.path().join("fresh_metrics.json");
+        let fresh_noise_dir = dir.path().join("fresh_noise_dir");
+        assert!(
+            validate_restore_aux_outputs(
+                &input,
+                &output,
+                Some(&fresh_metrics),
+                Some(&fresh_noise_dir),
+                false,
+            )
+            .is_ok()
+        );
+
+        // 9. Atomic metrics write refuses to overwrite when allow_overwrite=false.
+        write_bytes_atomic(&fresh_metrics, b"{\"ok\":true}", false).unwrap();
+        assert!(write_bytes_atomic(&fresh_metrics, b"{\"ok\":false}", false).is_err());
+        assert_eq!(std::fs::read(&fresh_metrics).unwrap(), b"{\"ok\":true}");
+        write_bytes_atomic(&fresh_metrics, b"{\"ok\":2}", true).unwrap();
+        assert_eq!(std::fs::read(&fresh_metrics).unwrap(), b"{\"ok\":2}");
     }
 
     #[test]
@@ -1308,8 +1442,8 @@ mod tests {
             name: "Topaz StarLightPrecise".to_string(),
             path: dir.path().to_path_buf(),
             kind: ModelKind::Restore,
-            arch: ArchitectureId::TopazStarLightPrecise,
-            capabilities: ModelCapabilities {
+            arch: rumlx_core::ArchitectureId::TopazStarLightPrecise,
+            capabilities: rumlx_core::ModelCapabilities {
                 video_restore: true,
                 ..Default::default()
             },
@@ -1326,17 +1460,16 @@ mod tests {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let data_dir = dir.path().to_path_buf();
         let server = tokio::spawn(async move {
-            mock_worker::run_mock_worker(
-                ModelKind::Restore,
+            mock_worker::run_mock_worker(rumlx_server::WorkerLaunchConfig {
                 entry,
-                json!({}),
-                "127.0.0.1".to_string(),
+                effective_params: json!({}),
+                host: "127.0.0.1".to_string(),
                 port,
-                0,
-                0,
+                memory_cap_bytes: 0,
+                metal_wired_cap_bytes: 0,
                 data_dir,
                 shutdown_rx,
-            )
+            })
             .await
         });
 
@@ -1383,6 +1516,31 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         assert!(completed, "mock restore job should reach completed status");
+
+        // Verify mock restore worker populated full EngineStats KPIs and cleaned up requests_active.
+        let stats: Value = client
+            .get(format!("http://127.0.0.1:{port}/api/stats"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(stats["requests_active"], 0);
+        assert_eq!(stats["requests_completed"], 1);
+        assert_eq!(stats["total_clips"], 1);
+        assert!(
+            stats["sec_per_clip"].as_f64().is_some_and(|v| v > 0.0),
+            "expected positive sec_per_clip, got {stats}"
+        );
+        assert!(
+            stats["sec_per_dit_step"].as_f64().is_some_and(|v| v > 0.0),
+            "expected positive sec_per_dit_step, got {stats}"
+        );
+        assert!(
+            stats["effective_fps"].as_f64().is_some_and(|v| v > 0.0),
+            "expected positive effective_fps, got {stats}"
+        );
 
         let _ = shutdown_tx.send(true);
         let _ = tokio::time::timeout(Duration::from_secs(2), server).await;

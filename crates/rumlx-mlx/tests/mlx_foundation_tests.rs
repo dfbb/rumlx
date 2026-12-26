@@ -2,13 +2,15 @@ use std::path::Path;
 use std::sync::Mutex;
 
 use rumlx_core::{GraphNode, ModelGraphSpec, TraceRegistry};
+use rumlx_mlx::kernels::{
+    fused_gated_delta_step, fused_gated_delta_step_with_trace, gated_delta_recurrence_ops,
+};
 use rumlx_mlx::{
     ArraysCache, DeltaNetCache, Dtype, GatedDeltaNetConfig, GatedDeltaNetLayer, KvCache, Linear,
     LinearWeightKind, MaybeQuantizedLinear, MlxArray, MlxGpuExecutor, MoeLayer, OutputGateAct,
     QuantMode, QuantizedKvCache, RmsNorm, RmsNormConfig, RmsNormGated, SafetensorsLoader,
     SwitchGlu, SwitchLinear, clear_cache, current_metallib_path,
     device_recommended_max_working_set_size, embedded_metallib_sha256, eval, fast,
-    fused_gated_delta_step, fused_gated_delta_step_with_trace, gated_delta_recurrence_ops,
     init_embedded_mlx_runtime, is_nax_available, metal_is_available, ops,
 };
 
@@ -1129,7 +1131,7 @@ fn test_mlx_v0325_nvfp4_mxfp8_global_scale_and_window_sdpa() {
 
 #[test]
 fn test_mlx_nax_enabled_on_m5_with_macos15_deployment_target_and_disable_override() {
-    use rumlx_mlx::{CompiledFn, metallib, primitives, runtime};
+    use rumlx_mlx::{CompiledFn, kernels, metallib, runtime};
 
     let _guard = init_test_mlx();
 
@@ -1178,14 +1180,14 @@ fn test_mlx_nax_enabled_on_m5_with_macos15_deployment_target_and_disable_overrid
     let b_t = b.transpose().unwrap();
     let expected_t = a_t.add(&b_t).unwrap();
 
-    let base_out = primitives::smoke_add_explicit(&a_t, &b_t, false).unwrap();
+    let base_out = kernels::smoke_add_explicit(&a_t, &b_t, false).unwrap();
     assert!(
         max_abs_diff(&base_out, &expected_t) < 1e-6,
         "RumlxMetalPrimitive base smoke_add mismatch"
     );
 
     if is_m5_or_newer {
-        let nax_out = primitives::smoke_add_explicit(&a_t, &b_t, true).unwrap();
+        let nax_out = kernels::smoke_add_explicit(&a_t, &b_t, true).unwrap();
         assert!(
             max_abs_diff(&nax_out, &expected_t) < 1e-6,
             "RumlxMetalPrimitive NAX smoke_add mismatch"
@@ -1195,7 +1197,7 @@ fn test_mlx_nax_enabled_on_m5_with_macos15_deployment_target_and_disable_overrid
     // 4. CompiledFn integration (shapeless=true exercises output_shapes + is_equivalent inside mlx_compile)
     let compiled = CompiledFn::new(true, |inputs: &[MlxArray]| {
         let scaled = inputs[0].mul(&MlxArray::from_f32(2.0))?;
-        let sum = primitives::smoke_add(&scaled, &inputs[1])?;
+        let sum = kernels::smoke_add(&scaled, &inputs[1])?;
         sum.add(&MlxArray::from_f32(1.0)).map(|y| vec![y])
     })
     .unwrap();
@@ -1234,7 +1236,7 @@ fn test_mlx_nax_enabled_on_m5_with_macos15_deployment_target_and_disable_overrid
             !runtime::has_metal4_nax(),
             "RUMLX_FORCE_DISABLE_NAX=1 must force has_metal4_nax() == false"
         );
-        let fallback_out = primitives::smoke_add(&a, &b).unwrap();
+        let fallback_out = kernels::smoke_add(&a, &b).unwrap();
         assert!(
             max_abs_diff(&fallback_out, &a.add(&b).unwrap()) < 1e-6,
             "smoke_add fallback under RUMLX_FORCE_DISABLE_NAX=1 mismatch"
@@ -1250,7 +1252,7 @@ fn test_mlx_nax_enabled_on_m5_with_macos15_deployment_target_and_disable_overrid
 
 #[test]
 fn test_inkling2_situ_interleaved_unsigned_expert_bounds_guard() {
-    use rumlx_mlx::primitives;
+    use rumlx_mlx::kernels::inkling2 as models;
 
     let _guard = init_test_mlx();
     // 3 routes, I = 4 (interleaved width = 8), num_experts = 2
@@ -1266,7 +1268,7 @@ fn test_inkling2_situ_interleaved_unsigned_expert_bounds_guard() {
     let global_scale = MlxArray::from_slice_f32(&[2688.0, 2688.0], &[2]).unwrap();
     let inds_i32 = MlxArray::from_slice_i32(&[1, -1, 2], &[3]).unwrap();
 
-    let out_i32 = primitives::inkling2_situ_interleaved(
+    let out_i32 = models::inkling2_situ_interleaved(
         &w13,
         Some(&global_scale),
         Some(&inds_i32),
@@ -1290,7 +1292,7 @@ fn test_inkling2_situ_interleaved_unsigned_expert_bounds_guard() {
 
     // Also test explicit UInt32 `0xFFFFFFFF` directly.
     let inds_u32 = MlxArray::from_slice_u32(&[0, u32::MAX, 999], &[3]).unwrap();
-    let out_u32 = primitives::inkling2_situ_interleaved(
+    let out_u32 = models::inkling2_situ_interleaved(
         &w13,
         Some(&global_scale),
         Some(&inds_u32),
@@ -1362,7 +1364,7 @@ fn test_safetensors_native_fp8_e4m3_and_e8m0_loading_and_metadata() {
 
 #[test]
 fn test_gpu_sample_with_density_fallback_returns_exact_full_log_density() {
-    use rumlx_mlx::{GpuSamplingConfig, gpu_sample_with_density};
+    use rumlx_mlx::kernels::{GpuSamplingConfig, gpu_sample_with_density};
 
     let _guard = init_test_mlx();
     // Use top_k = 0 to force the general fallback path (lines 904-923) with penalties + top_p + temp.

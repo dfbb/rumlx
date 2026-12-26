@@ -2,7 +2,7 @@
 //! - `HttpRestoreJobRequest` strict `#[serde(deny_unknown_fields)]` (no `output_path` / `overwrite`)
 //! - Same-directory non-overwriting output enforcement (`_slp.mp4` -> `_slp_1.mp4`)
 //! - Single-slot concurrency mutex (`429 restore_worker_busy`)
-//! - Cancellation (`/v1/restore/jobs/{id}/cancel` and `/api/cancel`), progress & SSE events
+//! - Cancellation (`/v1/restore/jobs/{id}/cancel` and `/api/cancel`), progress polling & removed SSE stub
 //! - Direct `:9006` strict loopback guard (`403 forbidden_origin`, zero `Access-Control-Allow-Origin`)
 
 use std::path::PathBuf;
@@ -101,7 +101,7 @@ impl RestoreBackend for BlockingMockBackend {
         input_path: PathBuf,
         output_path: PathBuf,
         _params: RestoreJobParams,
-        cancel: Arc<AtomicBool>,
+        cancel_state: Arc<rumlx_restore::JobCancelState>,
         on_progress: Arc<dyn Fn(RestoreProgress) + Send + Sync>,
     ) -> Result<RestoreRunResult, PipelineError> {
         on_progress(RestoreProgress {
@@ -116,7 +116,7 @@ impl RestoreBackend for BlockingMockBackend {
 
         if self.block_next.load(Ordering::SeqCst) {
             loop {
-                if cancel.load(Ordering::Relaxed) {
+                if cancel_state.is_cancelled() {
                     return Err(PipelineError::Cancelled);
                 }
                 tokio::select! {
@@ -126,7 +126,7 @@ impl RestoreBackend for BlockingMockBackend {
             }
         }
 
-        if cancel.load(Ordering::Relaxed) {
+        if cancel_state.is_cancelled() {
             return Err(PipelineError::Cancelled);
         }
 
@@ -277,35 +277,26 @@ async fn test_server_single_slot_returns_429_when_busy() {
         .unwrap();
     let (status2, body2) = response_json(app.clone().oneshot(req2).await.unwrap()).await;
     assert_eq!(status2, StatusCode::TOO_MANY_REQUESTS);
-    assert_eq!(body2["error"], "restore_worker_busy");
+    assert_eq!(body2["error"]["code"], "restore_worker_busy");
 
-    // Verify SSE events endpoint reports progress while running.
+    // Verify polling endpoint reports running progress and the unused 1-shot SSE stub is gone.
+    let poll_running = Request::builder()
+        .method("GET")
+        .uri(format!("/v1/restore/jobs/{job1_id}"))
+        .body(Body::empty())
+        .unwrap();
+    let (st_run, b_run) = response_json(app.clone().oneshot(poll_running).await.unwrap()).await;
+    assert_eq!(st_run, StatusCode::OK);
+    assert_eq!(b_run["job_id"], job1_id);
+    assert_eq!(b_run["status"], "running");
+
     let ev_req = Request::builder()
         .method("GET")
         .uri(format!("/v1/restore/jobs/{job1_id}/events"))
         .body(Body::empty())
         .unwrap();
     let ev_resp = app.clone().oneshot(ev_req).await.unwrap();
-    assert_eq!(ev_resp.status(), StatusCode::OK);
-    assert_eq!(
-        ev_resp
-            .headers()
-            .get("content-type")
-            .and_then(|v| v.to_str().ok()),
-        Some("text/event-stream")
-    );
-    let ev_text = String::from_utf8(
-        ev_resp
-            .into_body()
-            .collect()
-            .await
-            .unwrap()
-            .to_bytes()
-            .to_vec(),
-    )
-    .unwrap();
-    assert!(ev_text.contains("event: progress"));
-    assert!(ev_text.contains(&job1_id));
+    assert_eq!(ev_resp.status(), StatusCode::NOT_FOUND);
 
     // Release job 1 and verify completion.
     block_next.store(false, Ordering::SeqCst);
@@ -463,7 +454,7 @@ async fn test_direct_9006_rejects_cross_origin_and_bad_host() {
     assert_eq!(resp.status(), reqwest::StatusCode::FORBIDDEN);
     assert!(resp.headers().get("access-control-allow-origin").is_none());
     let body: Value = resp.json().await.unwrap();
-    assert_eq!(body["error"], "forbidden_origin");
+    assert_eq!(body["error"]["code"], "forbidden_origin");
 
     // 2. Cross-origin `Origin: https://evil.example` on POST /api/cancel -> 403 forbidden_origin + no ACAO.
     let resp = client
@@ -475,7 +466,7 @@ async fn test_direct_9006_rejects_cross_origin_and_bad_host() {
     assert_eq!(resp.status(), reqwest::StatusCode::FORBIDDEN);
     assert!(resp.headers().get("access-control-allow-origin").is_none());
     let body: Value = resp.json().await.unwrap();
-    assert_eq!(body["error"], "forbidden_origin");
+    assert_eq!(body["error"]["code"], "forbidden_origin");
 
     // 3. `Sec-Fetch-Site: cross-site` -> 403 forbidden_origin + no ACAO.
     let resp = client
@@ -488,7 +479,7 @@ async fn test_direct_9006_rejects_cross_origin_and_bad_host() {
     assert_eq!(resp.status(), reqwest::StatusCode::FORBIDDEN);
     assert!(resp.headers().get("access-control-allow-origin").is_none());
     let body: Value = resp.json().await.unwrap();
-    assert_eq!(body["error"], "forbidden_origin");
+    assert_eq!(body["error"]["code"], "forbidden_origin");
 
     // 4. DNS-rebinding `Host: evil.example:<port>` over raw TCP -> 403 forbidden_origin + no ACAO.
     let mut stream = TcpStream::connect(addr).await.unwrap();

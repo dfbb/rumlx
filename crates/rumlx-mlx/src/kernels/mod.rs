@@ -1,31 +1,49 @@
 pub mod deltanet;
 pub mod elementwise;
+pub mod gemma4;
 pub mod gguf;
 pub mod hc;
+pub mod inkling2;
 pub mod moe;
 pub mod oqh;
+pub mod ple;
 pub mod qsa;
 pub mod quant_kv;
 pub mod sampling;
+pub mod speculative;
+pub use crate::telemetry;
 pub mod trellis;
 pub mod verify_qmm;
 
+pub use crate::primitives::{
+    m5_gather_qmm_nax, nax_skinny_qmm, oq_a8_nax_qmm, oq_a8_quantize, row_exact_qmv,
+    verify_group_sg8, verify_msg, verify_sg8, verify_swiglu_sg8,
+};
+#[doc(hidden)]
+pub use crate::primitives::{smoke_add, smoke_add_explicit};
+
 pub use deltanet::{
     fused_gdn_decode, fused_gdn_prefill_pipelined, fused_gdn_replay_state,
-    fused_gdn_step_single_launch, fused_gdn_verify_with_replay, gdn_step_fused_dispatch_count,
-    reset_gdn_step_fused_dispatch_count,
+    fused_gdn_step_single_launch, fused_gdn_verify_with_replay,
 };
 pub use elementwise::{
     fused_qk_norm_rope, fused_qk_norm_rope_ex, fused_residual_rmsnorm, fused_snake1d, fused_swiglu,
 };
+pub use gemma4::{
+    gemma4_geglu, gemma4_logit_softcap, gemma4_moe_combine, gemma4_moe_router_topk,
+};
 pub use gguf::{
-    GgufDispatchCounts, GgufKernelKind, gguf_embed_gather, gguf_kernel_dispatch_count,
-    gguf_kernel_dispatch_counts, gguf_kernel_last_dispatched, gguf_linear_forward,
-    moe_gguf_switch_apply, reset_gguf_kernel_dispatch_stats,
+    GgufExpertsView, GgufLinearView, GgufOneExpertView, GgufRawEmbedView, gguf_embed_gather,
+    gguf_linear_forward, gguf_repack, moe_gguf_switch_apply,
 };
 pub use hc::{
     HcQuantDecodeOutput, fused_hc_grouped_norm_inject, fused_hc_post_combine, fused_hc_pre_mix,
     fused_hc_quantized_decode,
+};
+pub use inkling2::{
+    inkling2_attn_res_fused, inkling2_banded_sink_attn, inkling2_dynamic_conv, inkling2_fp_experts,
+    inkling2_loop_mix, inkling2_moe_short_conv, inkling2_output_gate, inkling2_qkv_post,
+    inkling2_route_topk, inkling2_router_gemv, inkling2_short_conv, inkling2_situ_interleaved,
 };
 pub use moe::{
     MoeQuantBankView, MoeSharedExpertBundle, make_one_expert_view, moe_routed_decode_verify,
@@ -38,34 +56,37 @@ pub use oqh::{
     oqh_dequantize_row_scale_rotated, oqh_gather_qmm, oqh_gather_qmv, oqh_gnorm_had, oqh_qmm,
     oqh_qmv, oqh_rmsnorm_had, oqh_rotate,
 };
-pub use trellis::{
-    TRELLIS_DECODE_MAX_M, TRELLIS_MOE_DECODE_ROWS, TRELLIS_ROT_OUT, TrellisActivation,
-    TrellisCode, reset_trellis_dispatch_counts, trellis_dense_gemm, trellis_dense_gemv,
-    trellis_dequant, trellis_moe_act_rotate, trellis_moe_combine, trellis_moe_decode_dn,
-    trellis_moe_decode_gu, trellis_moe_gemm, trellis_moe_plan, trellis_nax_dispatch_count,
-    trellis_rot_in_for, trellis_rotate, trellis_simd_dispatch_count,
-};
+pub use ple::{PleShardedTableView, ple_hash_gather_16head};
 pub use qsa::{
     QsaPrepRope, QsaTopkSelection, prep_qk_mrope_fused, qsa_indexer_score_topk,
-    qsa_prep_qk_mrope_fused_dispatch_count, qsa_verify_sdpa_fused_dispatch_count,
-    reset_qsa_fused_dispatch_counts, sparse_gqa_attention, verify_sdpa_fused,
+    sparse_gqa_attention, verify_sdpa_fused,
 };
 pub use quant_kv::{
-    nvfp4_kv_commit, nvfp4_kv_dequant, nvfp4_kv_gqa8_dispatch_count,
-    nvfp4_kv_gqa12_dispatch_count, nvfp4_kv_sdpa, nvfp4_kv_sparse_sdpa, nvfp4_kv_write,
-    quantized_kv_sdpa, quantized_kv_sdpa_with_visible, quantized_kv_sparse_sdpa_with_visible,
-    reset_nvfp4_kv_dispatch_counts, rht_rotate_forward, rht_rotate_inverse, rht_sign_vector,
+    Nvfp4Tensor, QuantizedTensor, nvfp4_kv_commit, nvfp4_kv_dequant, nvfp4_kv_sdpa,
+    nvfp4_kv_sparse_sdpa, nvfp4_kv_write, quantized_kv_sdpa, quantized_kv_sdpa_with_visible,
+    quantized_kv_sparse_sdpa_with_visible, rht_rotate_forward, rht_rotate_inverse, rht_sign_vector,
 };
 pub use sampling::{
     GpuSampleResult, GpuSamplingConfig, apply_min_p, apply_presence_frequency_penalty,
     apply_repetition_penalty, apply_top_k, apply_top_p, fused_topk_logprobs, gpu_sample,
-    gpu_sample_with_density,
+    gpu_sample_top_k_inclusive_top_p, gpu_sample_with_density, topk_indices,
+};
+pub use speculative::{dflash_block_attention, dflash2_select};
+pub use telemetry::{
+    DispatchPolicy, DispatchProbe, DispatchReport, GgufKernel, KernelId, NaxOverride,
+    QmmDispatchMode, QmmKernel, capture_dispatches, current_dispatch_policy, current_nax_override,
+    current_qmm_dispatch_mode, try_capture_dispatches, with_dispatch_policy, with_qmm_dispatch_mode,
+};
+pub use trellis::{
+    TRELLIS_DECODE_MAX_M, TRELLIS_MOE_DECODE_ROWS, TRELLIS_ROT_OUT, TrellisActivation,
+    TrellisCode, trellis_dense_gemm, trellis_dense_gemv, trellis_dequant, trellis_moe_act_rotate,
+    trellis_moe_combine, trellis_moe_decode_dn, trellis_moe_decode_gu, trellis_moe_gemm,
+    trellis_moe_plan, trellis_rot_in_for, trellis_rotate,
 };
 pub use verify_qmm::{
-    QmmDispatchMode, VerifyQmmKernelKind, current_qmm_dispatch_mode, grouped_linear_forward,
+    DenseLinearView, LinearProject, QuantLinearView, grouped_linear_forward,
     m5_gather_qmm_nax_dispatch, mlx_qmv_fast_layout, quantized_linear_forward_dispatched,
-    reset_verify_qmm_dispatch_stats, swiglu_mlp_forward_dispatched, verify_qmm_dispatch_count,
-    verify_qmm_last_dispatched_kernel, with_qmm_dispatch_mode,
+    swiglu_mlp_forward_dispatched,
 };
 
 use std::sync::OnceLock;

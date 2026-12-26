@@ -11,33 +11,34 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
 use async_trait::async_trait;
 use axum::extract::{Path as AxumPath, State};
-use axum::http::{HeaderValue, StatusCode, header};
+use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use parking_lot::RwLock;
-use rumlx_core::{ModelEntry, ProgressSnapshot, TraceRegistry};
-use rumlx_mlx::{MlxGpuExecutor, probe_hardware_profile, set_wired_limit};
+use rumlx_core::{ProgressSnapshot, TraceRegistry};
+use rumlx_mlx::{MlxGpuExecutor, bootstrap_mlx_worker, set_cache_limit};
 use rumlx_server::{
-    WorkerServerState, build_base_router, is_loopback_bind_host, serve_worker_loopback_strict,
+    ActiveSlotGuard, WorkerLaunchConfig, WorkerServerState, build_base_router,
+    is_loopback_bind_host, openai_error_response, serve_worker_loopback_strict,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard, watch};
+use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 use uuid::Uuid;
 
 use crate::config::{
-    GeometryPlan, ResolutionMode, RestoreEffectiveParams, StepCacheMode, build_restore_graph_spec,
-    compute_geometry, normalize_decoder_filename, resolve_same_dir_output_path,
+    GeometryPlan, JobCancelState, ResolutionMode, RestoreEffectiveParams, StepCacheMode,
+    build_restore_graph_spec, compute_geometry, normalize_decoder_filename, profile_for_step_cache,
+    resolve_same_dir_output_path,
 };
-use crate::media::{discover_ffmpeg_bins, probe_video};
+use crate::media::{VideoProbe, discover_ffmpeg_bins, probe_video};
 use crate::pipeline::{
     PipelineError, RestoreJobParams, RestorePipeline, RestoreProgress, RestoreRunResult,
     StageTimings,
@@ -95,6 +96,7 @@ impl HttpRestoreJobRequest {
         }
         if let Some(cache) = self.step_cache_mode {
             params.step_cache_mode = cache;
+            params.opt_profile = profile_for_step_cache(cache);
         }
         if let Some(steps) = self.steps {
             params.steps = steps;
@@ -166,7 +168,6 @@ impl RestoreJobStatus {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RestoreJobRecord {
     pub job_id: String,
-    pub id: String,
     pub status: RestoreJobStatus,
     pub stage: String,
     pub progress: f32,
@@ -183,17 +184,39 @@ pub struct RestoreJobRecord {
 }
 
 /// Pluggable execution backend for [`RestoreRouterState`] (real MLX pipeline in production,
-/// deterministic mock backend in tests).
+/// deterministic mock backend in tests and `--mock-workers`).
 #[async_trait]
 pub trait RestoreBackend: Send + Sync {
+    /// Executes one restoration job coordinated with an atomic [`JobCancelState`]
+    /// (`Running -> Cancelling` vs `Running -> Committing`).
     async fn run_job(
         &self,
         input_path: PathBuf,
         output_path: PathBuf,
         params: RestoreJobParams,
-        cancel: Arc<AtomicBool>,
+        cancel_state: Arc<JobCancelState>,
         on_progress: Arc<dyn Fn(RestoreProgress) + Send + Sync>,
     ) -> Result<RestoreRunResult, PipelineError>;
+
+    /// Probes input video metadata and computes the restoration geometry plan.
+    ///
+    /// Default implementation invokes `ffprobe` on `input_path`.
+    async fn probe_input(
+        &self,
+        input_path: PathBuf,
+        mode: ResolutionMode,
+    ) -> Result<(VideoProbe, GeometryPlan), PipelineError> {
+        tokio::task::spawn_blocking(move || {
+            let bins = discover_ffmpeg_bins()?;
+            let probe = probe_video(&bins, &input_path)?;
+            let geom = compute_geometry(probe.width, probe.height, probe.frame_count, mode)?;
+            Ok((probe, geom))
+        })
+        .await
+        .map_err(|join_err| {
+            PipelineError::InvalidInput(format!("probe task panicked: {join_err}"))
+        })?
+    }
 }
 
 /// Real MLX GPU-executor-backed restoration backend.
@@ -218,7 +241,7 @@ impl RestoreBackend for MlxRestoreBackend {
         input_path: PathBuf,
         output_path: PathBuf,
         params: RestoreJobParams,
-        cancel: Arc<AtomicBool>,
+        cancel_state: Arc<JobCancelState>,
         on_progress: Arc<dyn Fn(RestoreProgress) + Send + Sync>,
     ) -> Result<RestoreRunResult, PipelineError> {
         let executor = Arc::clone(&self.executor);
@@ -229,12 +252,12 @@ impl RestoreBackend for MlxRestoreBackend {
                 let mut guard = pipeline.lock().map_err(|_| {
                     rumlx_mlx::MlxError::InvalidArg("pipeline mutex poisoned".into())
                 })?;
-                let res = guard.run_file(
+                let res = guard.run_file_with_cancel_state(
                     &input_path,
                     &output_path,
                     false, // HTTP server strictly enforces non-overwriting output.
                     &params,
-                    cancel.as_ref(),
+                    cancel_state.as_ref(),
                     |prog| on_progress(prog),
                 );
                 Ok(res)
@@ -250,6 +273,12 @@ impl RestoreBackend for MlxRestoreBackend {
             PipelineError::InvalidInput(format!("restore worker task panicked: {join_err}"))
         })?
     }
+}
+
+/// Active-job cancellation handle stored in [`RestoreRouterState::active_job`].
+struct ActiveJobControl {
+    job_id: String,
+    cancel_state: Arc<JobCancelState>,
 }
 
 #[derive(Default)]
@@ -305,23 +334,22 @@ pub struct RestoreRouterState {
     backend: Arc<dyn RestoreBackend>,
     slot_lock: Arc<AsyncMutex<()>>,
     store: Arc<RwLock<JobStore>>,
-    active_cancel: Arc<RwLock<Option<(String, Arc<AtomicBool>)>>>,
+    active_job: Arc<RwLock<Option<ActiveJobControl>>>,
 }
 
 impl RestoreRouterState {
-    /// Creates router state and registers a cancel hook on `base` so `POST /api/cancel`
-    /// cancels any currently running restoration job.
+    /// Creates router state and registers a cancel hook on `base` so global `POST /api/cancel`
+    /// cancels whichever restoration job is currently active (if not yet committing).
     pub fn new(
         base: Arc<WorkerServerState>,
         defaults: RestoreEffectiveParams,
         backend: Arc<dyn RestoreBackend>,
     ) -> Self {
-        let active_cancel: Arc<RwLock<Option<(String, Arc<AtomicBool>)>>> =
-            Arc::new(RwLock::new(None));
-        let hook_cancel = Arc::clone(&active_cancel);
+        let active_job: Arc<RwLock<Option<ActiveJobControl>>> = Arc::new(RwLock::new(None));
+        let hook_active = Arc::clone(&active_job);
         base.register_cancel_hook(Arc::new(move || {
-            if let Some((_, ref flag)) = *hook_cancel.read() {
-                flag.store(true, Ordering::SeqCst);
+            if let Some(ref ctrl) = *hook_active.read() {
+                let _ = ctrl.cancel_state.request_cancel();
             }
         }));
 
@@ -331,9 +359,33 @@ impl RestoreRouterState {
             backend,
             slot_lock: Arc::new(AsyncMutex::new(())),
             store: Arc::new(RwLock::new(JobStore::default())),
-            active_cancel,
+            active_job,
         }
     }
+
+    /// Cancels whichever job is currently active (if not yet in the irrevocable commit phase).
+    pub fn cancel_active_job(&self) {
+        if let Some(ref ctrl) = *self.active_job.read() {
+            let _ = ctrl.cancel_state.request_cancel();
+        }
+    }
+
+    /// Waits until the single-slot execution mutex is released (all active job cleanup finished).
+    pub async fn wait_idle(&self) {
+        let _guard = self.slot_lock.lock().await;
+    }
+}
+
+/// Builds only the `/v1/restore/*` routes backed by `state` (without `rumlx-server` base routes),
+/// allowing callers that already merge `build_base_router` (such as mock workers) to reuse the
+/// exact production restore router.
+pub fn build_restore_routes(state: Arc<RestoreRouterState>) -> Router {
+    Router::new()
+        .route("/v1/restore/probe", post(probe_handler))
+        .route("/v1/restore/jobs", post(create_job_handler))
+        .route("/v1/restore/jobs/{id}", get(get_job_handler))
+        .route("/v1/restore/jobs/{id}/cancel", post(cancel_job_handler))
+        .with_state(state)
 }
 
 /// Builds the complete `:9006` restoration worker [`Router`], merging `rumlx-server`'s
@@ -344,15 +396,7 @@ pub fn build_restore_router(
     state: Arc<RestoreRouterState>,
     base_state: Arc<WorkerServerState>,
 ) -> Router {
-    let restore_routes = Router::new()
-        .route("/v1/restore/probe", post(probe_handler))
-        .route("/v1/restore/jobs", post(create_job_handler))
-        .route("/v1/restore/jobs/{id}", get(get_job_handler))
-        .route("/v1/restore/jobs/{id}/events", get(job_events_handler))
-        .route("/v1/restore/jobs/{id}/cancel", post(cancel_job_handler))
-        .with_state(state);
-
-    build_base_router(base_state).merge(restore_routes)
+    build_base_router(base_state).merge(build_restore_routes(state))
 }
 
 async fn probe_handler(
@@ -383,16 +427,8 @@ async fn probe_handler(
         }
     };
 
-    let probe_res = tokio::task::spawn_blocking(move || {
-        let bins = discover_ffmpeg_bins()?;
-        let probe = probe_video(&bins, &input_path)?;
-        let geom = compute_geometry(probe.width, probe.height, probe.frame_count, mode)?;
-        Ok::<_, PipelineError>((probe, geom))
-    })
-    .await;
-
-    match probe_res {
-        Ok(Ok((probe, geom))) => (
+    match state.backend.probe_input(input_path, mode).await {
+        Ok((probe, geom)) => (
             StatusCode::OK,
             Json(json!({
                 "input_path": trimmed,
@@ -403,16 +439,12 @@ async fn probe_handler(
                 "fps_expr": probe.fps_expr,
                 "frame_count": probe.frame_count,
                 "has_audio": probe.has_audio,
+                "video_stream_index": probe.video_stream_index,
                 "geometry": geom,
             })),
         )
             .into_response(),
-        Ok(Err(err)) => error_response(StatusCode::BAD_REQUEST, "probe_failed", err.to_string()),
-        Err(join_err) => error_response(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "probe_panicked",
-            join_err.to_string(),
-        ),
+        Err(err) => error_response(StatusCode::BAD_REQUEST, "probe_failed", err.to_string()),
     }
 }
 
@@ -460,12 +492,11 @@ async fn create_job_handler(
     };
 
     let job_id = Uuid::new_v4().to_string();
-    let cancel_flag = Arc::new(AtomicBool::new(false));
+    let cancel_state = Arc::new(JobCancelState::new());
     let output_path_str = output_path.to_string_lossy().to_string();
 
     let initial_record = RestoreJobRecord {
         job_id: job_id.clone(),
-        id: job_id.clone(),
         status: RestoreJobStatus::Running,
         stage: "queued".to_string(),
         progress: 0.0,
@@ -478,7 +509,10 @@ async fn create_job_handler(
     };
 
     state.store.write().insert_running(initial_record);
-    *state.active_cancel.write() = Some((job_id.clone(), Arc::clone(&cancel_flag)));
+    *state.active_job.write() = Some(ActiveJobControl {
+        job_id: job_id.clone(),
+        cancel_state: Arc::clone(&cancel_state),
+    });
     state.base.reset_cancel();
     state.base.set_progress(ProgressSnapshot {
         active: true,
@@ -490,14 +524,17 @@ async fn create_job_handler(
         elapsed_secs: 0.0,
         eta_secs: None,
     });
+    let active_guard = ActiveSlotGuard::acquire(Arc::clone(&state.base), slot_guard, true);
 
     let job_state = Arc::clone(&state);
     let spawned_job_id = job_id.clone();
     let started_at = Instant::now();
 
     tokio::spawn(async move {
-        // Hold the slot mutex guard for the entire lifetime of the background job.
-        let _guard = slot_guard;
+        // Hold `active_guard` (which owns `slot_guard`) for the lifetime of the background job:
+        // on drop (including panic), `requests_active` decrements and progress resets to idle
+        // BEFORE releasing the slot mutex so `wait_idle()` sees clean idle state.
+        let _active_guard = active_guard;
 
         let progress_store = Arc::clone(&job_state.store);
         let progress_base = Arc::clone(&job_state.base);
@@ -532,7 +569,7 @@ async fn create_job_handler(
                 input_path,
                 output_path,
                 params,
-                Arc::clone(&cancel_flag),
+                Arc::clone(&cancel_state),
                 on_progress,
             )
             .await;
@@ -540,7 +577,20 @@ async fn create_job_handler(
         let elapsed_secs = started_at.elapsed().as_secs_f64();
         match result {
             Ok(run_res) => {
+                let _ = cancel_state.try_begin_commit();
                 let final_out = run_res.output_path.to_string_lossy().to_string();
+                job_state.base.update_stats(|st| {
+                    st.requests_completed = st.requests_completed.saturating_add(1);
+                    st.total_clips = st.total_clips.saturating_add(1);
+                    let total_secs = run_res.timings.total_ms / 1000.0;
+                    st.sec_per_clip = Some(total_secs);
+                    st.sec_per_dit_step = (run_res.timings.total_diffusion_steps > 0).then(|| {
+                        (run_res.timings.dit_ms / 1000.0)
+                            / run_res.timings.total_diffusion_steps as f64
+                    });
+                    st.effective_fps = (total_secs > 0.0)
+                        .then(|| run_res.geometry.orig_frames as f64 / total_secs);
+                });
                 job_state.store.write().finish_job(&spawned_job_id, |rec| {
                     rec.status = RestoreJobStatus::Completed;
                     rec.stage = "completed".to_string();
@@ -583,6 +633,15 @@ async fn create_job_handler(
             Err(err) => {
                 let err_msg = err.to_string();
                 tracing::error!(job_id = %spawned_job_id, error = %err_msg, "restore job failed");
+                job_state.base.update_stats(|st| {
+                    let prev = st
+                        .extra
+                        .get("requests_failed")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    st.extra
+                        .insert("requests_failed".to_string(), json!(prev.saturating_add(1)));
+                });
                 job_state.store.write().finish_job(&spawned_job_id, |rec| {
                     rec.status = RestoreJobStatus::Failed;
                     rec.stage = "failed".to_string();
@@ -602,11 +661,11 @@ async fn create_job_handler(
             }
         }
 
-        // Clear active cancel pointer only if it still points to this job.
-        let mut active = job_state.active_cancel.write();
+        // Clear active job handle only if it still points to this job.
+        let mut active = job_state.active_job.write();
         if active
             .as_ref()
-            .is_some_and(|(active_id, _)| active_id == &spawned_job_id)
+            .is_some_and(|ctrl| ctrl.job_id == spawned_job_id)
         {
             *active = None;
         }
@@ -616,7 +675,6 @@ async fn create_job_handler(
         StatusCode::ACCEPTED,
         Json(json!({
             "job_id": job_id,
-            "id": job_id,
             "status": "running",
             "stage": "queued",
             "progress": 0.0,
@@ -640,40 +698,40 @@ async fn get_job_handler(
     }
 }
 
-async fn job_events_handler(
-    State(state): State<Arc<RestoreRouterState>>,
-    AxumPath(job_id): AxumPath<String>,
-) -> Response {
-    let Some(record) = state.store.read().get(&job_id) else {
-        return error_response(
-            StatusCode::NOT_FOUND,
-            "job_not_found",
-            format!("restore job `{job_id}` not found"),
-        );
-    };
-
-    let payload = serde_json::to_string(&record).unwrap_or_else(|_| "{}".to_string());
-    let event_name = if record.status.is_terminal() {
-        record.status.as_str()
-    } else {
-        "progress"
-    };
-    let body = format!("event: {event_name}\ndata: {payload}\n\n");
-
-    let mut resp = (StatusCode::OK, body).into_response();
-    resp.headers_mut().insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("text/event-stream"),
-    );
-    resp.headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
-    resp
-}
-
 async fn cancel_job_handler(
     State(state): State<Arc<RestoreRouterState>>,
     AxumPath(job_id): AxumPath<String>,
 ) -> Response {
+    // Match against `active_job` under lock first; NEVER invoke global `base.request_cancel()`
+    // here so a stale cancel-by-ID can never touch a newer job.
+    {
+        let active_guard = state.active_job.read();
+        if let Some(ref ctrl) = *active_guard
+            && ctrl.job_id == job_id
+        {
+            if !ctrl.cancel_state.request_cancel() {
+                return (
+                    StatusCode::OK,
+                    Json(json!({
+                        "job_id": job_id,
+                        "cancelled": false,
+                        "status": "finalizing",
+                    })),
+                )
+                    .into_response();
+            }
+            return (
+                StatusCode::OK,
+                Json(json!({
+                    "job_id": job_id,
+                    "cancelled": true,
+                    "status": "cancelling",
+                })),
+            )
+                .into_response();
+        }
+    }
+
     let Some(record) = state.store.read().get(&job_id) else {
         return error_response(
             StatusCode::NOT_FOUND,
@@ -681,46 +739,27 @@ async fn cancel_job_handler(
             format!("restore job `{job_id}` not found"),
         );
     };
-
-    if record.status.is_terminal() {
-        return (
-            StatusCode::OK,
-            Json(json!({
-                "job_id": job_id,
-                "cancelled": false,
-                "status": record.status,
-            })),
-        )
-            .into_response();
-    }
-
-    if let Some((ref active_id, ref flag)) = *state.active_cancel.read()
-        && active_id == &job_id
-    {
-        flag.store(true, Ordering::SeqCst);
-    }
-    state.base.request_cancel();
 
     (
         StatusCode::OK,
         Json(json!({
             "job_id": job_id,
-            "cancelled": true,
-            "status": "cancelling",
+            "cancelled": false,
+            "status": record.status,
         })),
     )
         .into_response()
 }
 
 fn error_response(status: StatusCode, code: &'static str, message: impl Into<String>) -> Response {
-    (
-        status,
-        Json(json!({
-            "error": code,
-            "message": message.into(),
-        })),
-    )
-        .into_response()
+    let error_type = if status == StatusCode::TOO_MANY_REQUESTS {
+        "rate_limit_error"
+    } else if status.is_server_error() {
+        "server_error"
+    } else {
+        "invalid_request_error"
+    };
+    openai_error_response(status, error_type, Some(code), message)
 }
 
 /// Worker process entrypoint consumed by `rumlx-cli` (`rumlx worker --kind restore`).
@@ -728,17 +767,17 @@ fn error_response(status: StatusCode, code: &'static str, message: impl Into<Str
 /// Enforces loopback-only bind (`127.0.0.1` / `::1`, falling back to `127.0.0.1` if a
 /// non-loopback host is passed), initializes [`MlxGpuExecutor`], loads [`RestorePipeline`],
 /// and serves via [`serve_worker_loopback_strict`] with zero `CorsLayer::permissive()`.
-#[allow(clippy::too_many_arguments)]
-pub async fn run_worker(
-    entry: ModelEntry,
-    effective_params: Value,
-    host: String,
-    port: u16,
-    memory_cap_bytes: u64,
-    metal_wired_cap_bytes: u64,
-    _data_dir: PathBuf,
-    shutdown_rx: watch::Receiver<bool>,
-) -> anyhow::Result<()> {
+pub async fn run_worker(cfg: WorkerLaunchConfig) -> anyhow::Result<()> {
+    let WorkerLaunchConfig {
+        entry,
+        effective_params,
+        host,
+        port,
+        memory_cap_bytes,
+        metal_wired_cap_bytes,
+        data_dir: _,
+        shutdown_rx,
+    } = cfg;
     let bind_host = if is_loopback_bind_host(&host) {
         host.trim().to_string()
     } else {
@@ -749,26 +788,17 @@ pub async fn run_worker(
         "127.0.0.1".to_string()
     };
 
-    let mem_cap = (memory_cap_bytes > 0).then_some(memory_cap_bytes);
-    let cache_cap = (memory_cap_bytes > 0).then_some(memory_cap_bytes / 4);
-    let executor = Arc::new(
-        MlxGpuExecutor::spawn_with_init(mem_cap, cache_cap)
-            .context("failed to initialize MLX GPU executor for restore worker")?,
-    );
-
-    if metal_wired_cap_bytes > 0 {
-        let wired_cap = metal_wired_cap_bytes;
-        executor
-            .run(move || {
-                let _ = set_wired_limit(wired_cap)?;
-                Ok(())
-            })
-            .context("failed to apply Metal wired memory cap")?;
-    }
-
+    let executor = Arc::new(MlxGpuExecutor::spawn());
     let hw = executor
-        .run(probe_hardware_profile)
-        .context("failed to probe Apple Silicon hardware profile")?;
+        .run(move || {
+            let (_metallib_path, hw) =
+                bootstrap_mlx_worker(memory_cap_bytes, metal_wired_cap_bytes)?;
+            if memory_cap_bytes > 0 {
+                let _ = set_cache_limit(memory_cap_bytes / 4);
+            }
+            Ok(hw)
+        })
+        .context("failed to initialize MLX GPU executor for restore worker")?;
 
     let defaults = RestoreEffectiveParams::from_json(&effective_params, Some(&hw))
         .context("invalid restore worker effective_params")?;
@@ -797,7 +827,8 @@ pub async fn run_worker(
         .run(move || {
             let pipe = RestorePipeline::new(&model_path, defaults_for_load)
                 .map_err(|e| rumlx_mlx::MlxError::InvalidArg(e.to_string()))?
-                .with_trace(trace_for_load);
+                .with_trace(trace_for_load)
+                .with_memory_cap(memory_cap_bytes);
             Ok(pipe)
         })
         .context("failed to load Topaz-StarLightPrecise restore pipeline")?;
@@ -808,11 +839,37 @@ pub async fn run_worker(
         defaults,
         backend,
     ));
-    let router = build_restore_router(router_state, base_state);
+    let router = build_restore_router(Arc::clone(&router_state), base_state);
 
-    serve_worker_loopback_strict(&bind_host, port, router, shutdown_rx)
+    // Cancel active job immediately when shutdown is requested so child ffmpeg/ffprobe
+    // processes terminate without waiting for HTTP drain first.
+    let mut cancel_watch_rx = shutdown_rx.clone();
+    let cancel_router_state = Arc::clone(&router_state);
+    let cancel_watcher = tokio::spawn(async move {
+        while !*cancel_watch_rx.borrow() {
+            if cancel_watch_rx.changed().await.is_err() {
+                break;
+            }
+        }
+        cancel_router_state.cancel_active_job();
+    });
+
+    let serve_res = serve_worker_loopback_strict(&bind_host, port, router, shutdown_rx).await;
+    cancel_watcher.abort();
+
+    // Ensure active job cleanup finishes (up to 4s) so child ffmpeg/ffprobe processes
+    // are killed/reaped and `.rumlx_tmp.*.mp4` is unlinked.
+    router_state.cancel_active_job();
+    if tokio::time::timeout(Duration::from_secs(4), router_state.wait_idle())
         .await
-        .context("restore worker HTTP server terminated with error")?;
+        .is_err()
+    {
+        tracing::warn!(
+            "timed out waiting 4s for active restore job cleanup during graceful worker shutdown"
+        );
+    }
+
+    serve_res.context("restore worker HTTP server terminated with error")?;
     Ok(())
 }
 

@@ -1,4 +1,32 @@
+use std::time::Duration;
+
 use tokio::sync::watch;
+
+/// Optional parent-death force-exit escalation executed on the watchdog OS thread after
+/// signalling `shutdown_tx` (so workers blocked in model loading or synchronous GPU calls
+/// release VRAM and bound TCP ports within 100 ms without needing a second OS thread or
+/// custom async waker).
+pub struct ParentWatchdogExit {
+    pub grace_delay: Duration,
+    pub on_force_exit: Box<dyn FnOnce() + Send + 'static>,
+}
+
+impl ParentWatchdogExit {
+    /// Production default: wait `grace_delay` (typically 60 ms) then terminate immediately
+    /// via `libc::_exit(0)`.
+    pub fn process_exit_after(grace_delay: Duration) -> Self {
+        Self {
+            grace_delay,
+            on_force_exit: Box::new(|| {
+                // SAFETY: called strictly after parent death + grace window to guarantee
+                // orphaned workers release VRAM and ports promptly.
+                unsafe {
+                    libc::_exit(0);
+                }
+            }),
+        }
+    }
+}
 
 /// Spawns a background parent-death watchdog that signals `shutdown_tx.send(true)`
 /// within 100 ms when the supervising parent process exits.
@@ -7,35 +35,83 @@ use tokio::sync::watch;
 /// - `pipe_fd`: anonymous parent-death pipe (`EVFILT_READ` / `EV_EOF`)
 /// - `parent_pid`: kernel process exit notification (`EVFILT_PROC` / `NOTE_EXIT`)
 ///
-/// If both `parent_pid` and `pipe_fd` are `None`, no watchdog thread is spawned.
+/// Does not close the caller's `pipe_fd`; use [`spawn_parent_watchdog_owned`] for
+/// worker process bootstrap where the watchdog should take ownership of an inherited fd.
 pub fn spawn_parent_watchdog(
     parent_pid: Option<u32>,
     pipe_fd: Option<i32>,
     shutdown_tx: watch::Sender<bool>,
+) {
+    spawn_parent_watchdog_inner(parent_pid, pipe_fd, false, shutdown_tx, None);
+}
+
+/// Spawns a parent-death watchdog that takes ownership of an inherited `pipe_fd` (duping
+/// with `FD_CLOEXEC` and closing the original descriptor immediately) and optionally runs
+/// `force_exit` after parent death is detected.
+pub fn spawn_parent_watchdog_owned(
+    parent_pid: Option<u32>,
+    pipe_fd: Option<i32>,
+    shutdown_tx: watch::Sender<bool>,
+    force_exit: Option<ParentWatchdogExit>,
+) {
+    spawn_parent_watchdog_inner(parent_pid, pipe_fd, true, shutdown_tx, force_exit);
+}
+
+fn trigger_force_exit_async(exit: ParentWatchdogExit) {
+    let _ = std::thread::Builder::new()
+        .name("rumlx-parent-death-exit".to_string())
+        .spawn(move || {
+            std::thread::sleep(exit.grace_delay);
+            (exit.on_force_exit)();
+        });
+}
+
+fn spawn_parent_watchdog_inner(
+    parent_pid: Option<u32>,
+    pipe_fd: Option<i32>,
+    close_original_fd: bool,
+    shutdown_tx: watch::Sender<bool>,
+    force_exit: Option<ParentWatchdogExit>,
 ) {
     if parent_pid.is_none() && pipe_fd.is_none() {
         return;
     }
 
     let dup_pipe_fd = match pipe_fd {
-        Some(fd) => match dup_cloexec(fd) {
-            Ok(dup) => Some(dup),
-            Err(err) => {
-                tracing::warn!(
-                    fd,
-                    error = %err,
-                    "parent watchdog pipe fd invalid or already closed; triggering shutdown"
-                );
-                let _ = shutdown_tx.send(true);
-                return;
+        Some(fd) => {
+            let dup = dup_cloexec(fd);
+            if close_original_fd && fd >= 0 {
+                // SAFETY: caller transferred ownership of the inherited watchdog fd.
+                unsafe {
+                    libc::close(fd);
+                }
             }
-        },
+            match dup {
+                Ok(dup_fd) => Some(dup_fd),
+                Err(err) => {
+                    tracing::warn!(
+                        fd,
+                        error = %err,
+                        "parent watchdog pipe fd invalid or already closed; triggering shutdown"
+                    );
+                    let _ = shutdown_tx.send(true);
+                    if let Some(exit) = force_exit {
+                        trigger_force_exit_async(exit);
+                    }
+                    return;
+                }
+            }
+        }
         None => None,
     };
 
     let builder = std::thread::Builder::new().name("rumlx-parent-watchdog".to_string());
     if let Err(err) = builder.spawn(move || {
-        run_watchdog_loop(parent_pid, dup_pipe_fd, shutdown_tx);
+        let parent_died = run_watchdog_loop(parent_pid, dup_pipe_fd, shutdown_tx);
+        if parent_died && let Some(exit) = force_exit {
+            std::thread::sleep(exit.grace_delay);
+            (exit.on_force_exit)();
+        }
     }) {
         tracing::error!(error = %err, "failed to spawn parent watchdog thread");
         if let Some(fd) = dup_pipe_fd {
@@ -82,7 +158,7 @@ fn run_watchdog_loop(
     parent_pid: Option<u32>,
     pipe_fd: Option<i32>,
     shutdown_tx: watch::Sender<bool>,
-) {
+) -> bool {
     let _pipe_guard = pipe_fd.map(OwnedRawFd);
 
     let kq_raw = unsafe { libc::kqueue() };
@@ -91,7 +167,7 @@ fn run_watchdog_loop(
             error = %std::io::Error::last_os_error(),
             "kqueue() failed in parent watchdog"
         );
-        return;
+        return false;
     }
     let kq = OwnedRawFd(kq_raw);
     let _ = unsafe { libc::fcntl(kq.0, libc::F_SETFD, libc::FD_CLOEXEC) };
@@ -119,7 +195,7 @@ fn run_watchdog_loop(
                     "parent process already exited prior to kqueue registration; triggering shutdown"
                 );
                 let _ = shutdown_tx.send(true);
-                return;
+                return true;
             }
             Err(errno) => {
                 tracing::warn!(
@@ -152,7 +228,7 @@ fn run_watchdog_loop(
                     "parent watchdog pipe closed prior to kqueue registration; triggering shutdown"
                 );
                 let _ = shutdown_tx.send(true);
-                return;
+                return true;
             }
             Err(errno) => {
                 tracing::warn!(
@@ -166,7 +242,7 @@ fn run_watchdog_loop(
     }
 
     if active_filters == 0 {
-        return;
+        return false;
     }
 
     let mut events = [unsafe { std::mem::zeroed::<libc::kevent>() }; 4];
@@ -177,7 +253,7 @@ fn run_watchdog_loop(
 
     loop {
         if shutdown_tx.is_closed() || *shutdown_tx.borrow() {
-            break;
+            return false;
         }
 
         let n = unsafe {
@@ -197,7 +273,7 @@ fn run_watchdog_loop(
                 continue;
             }
             tracing::warn!(error = %err, "kevent wait failed in parent watchdog");
-            break;
+            return false;
         }
 
         if n == 0 {
@@ -233,7 +309,7 @@ fn run_watchdog_loop(
 
         if should_shutdown {
             let _ = shutdown_tx.send(true);
-            break;
+            return true;
         }
     }
 }
@@ -288,12 +364,12 @@ fn run_watchdog_loop(
     parent_pid: Option<u32>,
     pipe_fd: Option<i32>,
     shutdown_tx: watch::Sender<bool>,
-) {
+) -> bool {
     let _pipe_guard = pipe_fd.map(OwnedRawFd);
 
     loop {
         if shutdown_tx.is_closed() || *shutdown_tx.borrow() {
-            break;
+            return false;
         }
 
         if let Some(pid) = parent_pid
@@ -305,7 +381,7 @@ fn run_watchdog_loop(
                 if errno == libc::ESRCH {
                     tracing::info!(pid, "parent process exited; triggering shutdown");
                     let _ = shutdown_tx.send(true);
-                    break;
+                    return true;
                 }
             }
         }
@@ -321,7 +397,7 @@ fn run_watchdog_loop(
                 if (pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0 {
                     tracing::info!(fd, "parent watchdog pipe closed; triggering shutdown");
                     let _ = shutdown_tx.send(true);
-                    break;
+                    return true;
                 }
                 if (pfd.revents & libc::POLLIN) != 0 {
                     let mut buf = [0u8; 256];
@@ -329,7 +405,7 @@ fn run_watchdog_loop(
                     if r <= 0 {
                         tracing::info!(fd, "parent watchdog pipe EOF; triggering shutdown");
                         let _ = shutdown_tx.send(true);
-                        break;
+                        return true;
                     }
                 }
             }

@@ -7,9 +7,10 @@ use axum::extract::ConnectInfo;
 use axum::http::{Method, Request, StatusCode, header};
 use http_body_util::BodyExt;
 use rumlx_core::{
-    ArchitectureId, GIB, HardwareProfile, ModelCapabilities, ModelEntry, ModelKind,
+    ArchitectureId, GIB, HardwareProfile, MIB, ModelCapabilities, ModelEntry, ModelFactory,
+    ModelKind,
 };
-use rumlx_ctl::supervisor::fallback_architecture_budget;
+use rumlx_ctl::supervisor::{MockModelFactory, fallback_architecture_budget};
 use rumlx_ctl::{
     Supervisor, SupervisorConfig, build_ctl_router, serve_control_plane_on_listener,
 };
@@ -126,7 +127,7 @@ async fn test_fs_and_restore_proxy_reject_non_loopback_and_missing_connect_info(
             );
             let body = read_json_body(resp).await;
             assert_eq!(
-                body["error"], "local_only",
+                body["error"]["code"], "local_only",
                 "expected error=local_only for {method} {uri} with peer={peer:?}, got {body}"
             );
         }
@@ -264,7 +265,7 @@ async fn test_fs_and_restore_proxy_reject_cross_origin_and_dns_rebinding_host() 
         );
         let body = read_json_body(resp).await;
         assert_eq!(
-            body["error"], "forbidden_origin",
+            body["error"]["code"], "forbidden_origin",
             "expected error=forbidden_origin for {method} {uri} headers={hdrs:?}, got {body}"
         );
     }
@@ -625,7 +626,7 @@ fn test_supervisor_restore_worker_forces_loopback_bind_and_connect_host() {
 }
 
 #[test]
-fn test_fallback_architecture_budget_topaz_slp_variants() {
+fn test_mock_model_factory_and_generic_fallback_budget() {
     let entry = ModelEntry {
         id: "Topaz-StarLightPrecise".to_string(),
         name: "Topaz-StarLightPrecise".to_string(),
@@ -645,58 +646,31 @@ fn test_fallback_architecture_budget_topaz_slp_variants() {
         metal_wired_limit_bytes: 96 * GIB,
         has_metal4_nax: true,
     };
-    let hw_small = HardwareProfile {
-        chip_name: "Apple M4".to_string(),
-        total_ram_bytes: 16 * GIB,
-        metal_wired_limit_bytes: 12 * GIB,
-        has_metal4_nax: false,
+
+    // MockModelFactory provides a uniform 128 MiB budget through the ModelFactory seam.
+    let mock_factory = MockModelFactory;
+    assert!(mock_factory.supports(&entry));
+    let mock_budget = mock_factory
+        .estimate_budget(&entry, &json!({}), &hw_large)
+        .expect("mock budget");
+    assert_eq!(mock_budget.resident_weights_bytes, 64 * MIB);
+    assert_eq!(mock_budget.hard_ram_cap_bytes, 128 * MIB);
+
+    // Generic fallback estimator stays bounded even for huge or zero-byte unknown checkpoints.
+    let generic = fallback_architecture_budget(&entry, &json!({}), &hw_large)
+        .expect("generic bounded fallback");
+    assert_eq!(generic.resident_weights_bytes, 7 * GIB);
+    assert!(generic.hard_ram_cap_bytes >= generic.metal_wired_bytes);
+
+    let huge_unknown = ModelEntry {
+        arch: ArchitectureId::Unknown("custom".to_string()),
+        disk_bytes: 200 * GIB,
+        ..entry
     };
-
-    // 1. BF16 resident
-    let bf16_res = fallback_architecture_budget(
-        &entry,
-        &json!({ "block_residency": "resident", "precision": "bf16" }),
-        &hw_large,
-    )
-    .expect("bf16 resident budget");
-    assert_eq!(bf16_res.resident_weights_bytes, (7.0 * GIB as f64) as u64);
-    assert_eq!(bf16_res.runtime_workspace_bytes, (5.0 * GIB as f64) as u64);
-    assert_eq!(bf16_res.metal_wired_bytes, (10.5 * GIB as f64) as u64);
-    assert_eq!(bf16_res.hard_ram_cap_bytes, (12.0 * GIB as f64) as u64);
-
-    // 2. Q8 resident
-    let q8_res = fallback_architecture_budget(
-        &entry,
-        &json!({ "block_residency": "resident", "precision": "q8_mixed" }),
-        &hw_large,
-    )
-    .expect("q8 resident budget");
-    assert_eq!(q8_res.resident_weights_bytes, (4.3 * GIB as f64) as u64);
-    assert_eq!(q8_res.runtime_workspace_bytes, (5.0 * GIB as f64) as u64);
-    assert_eq!(q8_res.metal_wired_bytes, (8.0 * GIB as f64) as u64);
-    assert_eq!(q8_res.hard_ram_cap_bytes, (9.5 * GIB as f64) as u64);
-
-    // 3. BF16 streaming (< 24 GiB default, or explicit streaming even if precision=="q8_mixed")
-    let stream_default = fallback_architecture_budget(&entry, &json!({}), &hw_small)
-        .expect("streaming default budget");
-    assert_eq!(
-        stream_default.resident_weights_bytes,
-        (1.2 * GIB as f64) as u64
-    );
-    assert_eq!(
-        stream_default.runtime_workspace_bytes,
-        (4.8 * GIB as f64) as u64
-    );
-    assert_eq!(stream_default.metal_wired_bytes, (5.0 * GIB as f64) as u64);
-    assert_eq!(stream_default.hard_ram_cap_bytes, (6.0 * GIB as f64) as u64);
-
-    let stream_q8_ignored = fallback_architecture_budget(
-        &entry,
-        &json!({ "block_residency": "streaming", "precision": "q8_mixed" }),
-        &hw_large,
-    )
-    .expect("streaming ignores q8");
-    assert_eq!(stream_q8_ignored, stream_default);
+    let capped = fallback_architecture_budget(&huge_unknown, &json!({}), &hw_large)
+        .expect("capped unknown fallback");
+    assert_eq!(capped.resident_weights_bytes, 32 * GIB);
+    assert_eq!(capped.runtime_workspace_bytes, 4 * GIB);
 }
 
 #[tokio::test]
@@ -735,9 +709,67 @@ async fn test_serve_control_plane_on_listener_uses_bound_port_and_connect_info()
     assert_eq!(bad.status(), 403);
     assert!(bad.headers().get("access-control-allow-origin").is_none());
     let bad_json: Value = bad.json().await.expect("error json");
-    assert_eq!(bad_json["error"], "forbidden_origin");
+    assert_eq!(bad_json["error"]["code"], "forbidden_origin");
 
     let _ = shutdown_tx.send(true);
     let res = handle.await.expect("join server");
     assert!(res.is_ok(), "clean shutdown expected: {res:?}");
+}
+
+#[tokio::test]
+async fn test_non_9000_expected_port_in_local_only_message_and_host_check() {
+    let (_m, _d, sup) = build_test_supervisor("0.0.0.0", 9123);
+    let app = rumlx_ctl::api::build_ctl_router_with_port(sup, 9123);
+
+    // Non-loopback peer receives dynamic :9123 guidance, never hardcoded :9000.
+    let remote = SocketAddr::from(([192, 168, 1, 50], 54321));
+    let remote_resp = app
+        .clone()
+        .oneshot(build_req(
+            Method::GET,
+            "/api/fs/list",
+            Some(remote),
+            &[("host", "127.0.0.1:9123")],
+        ))
+        .await
+        .expect("remote fs list");
+    assert_eq!(remote_resp.status(), StatusCode::FORBIDDEN);
+    let remote_body = read_json_body(remote_resp).await;
+    assert_eq!(remote_body["error"]["code"], "local_only");
+    let msg = remote_body["error"]["message"].as_str().unwrap();
+    assert!(msg.contains("http://127.0.0.1:9123"), "got: {msg}");
+    assert!(!msg.contains(":9000"), "must not hardcode :9000, got: {msg}");
+
+    // Host targeting :9000 when bound to :9123 is rejected with 403 forbidden_origin.
+    let loopback = SocketAddr::from(([127, 0, 0, 1], 54321));
+    let wrong_host_resp = app
+        .clone()
+        .oneshot(build_req(
+            Method::GET,
+            "/api/fs/list",
+            Some(loopback),
+            &[("host", "127.0.0.1:9000")],
+        ))
+        .await
+        .expect("wrong port host");
+    assert_eq!(wrong_host_resp.status(), StatusCode::FORBIDDEN);
+    let wrong_host_body = read_json_body(wrong_host_resp).await;
+    assert_eq!(wrong_host_body["error"]["code"], "forbidden_origin");
+
+    // Host matching :9123 succeeds.
+    let tmp = tempfile::tempdir().expect("tmp");
+    let uri = format!(
+        "/api/fs/list?dir={}",
+        percent_encode_query(tmp.path().to_str().unwrap())
+    );
+    let ok_resp = app
+        .oneshot(build_req(
+            Method::GET,
+            &uri,
+            Some(loopback),
+            &[("host", "127.0.0.1:9123")],
+        ))
+        .await
+        .expect("matching port host");
+    assert_eq!(ok_resp.status(), StatusCode::OK);
 }

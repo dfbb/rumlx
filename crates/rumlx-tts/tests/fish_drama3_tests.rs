@@ -34,9 +34,8 @@ use rumlx_tts::{
     TtsBackend, TtsError, TtsFactory, TtsRouterState, TtsRuntimeParams, VOICE_CACHE_SIZE,
     ValidatedSpeechRequest, VoicePrefixCache, VoicePrefixSnapshot, build_fish_drama3_graph,
     build_tts_router, compute_voice_cache_key, decode_reference_audio_bounded, primary_speaker_tag,
-    reference_transcript_for, sample_main_token_ras, sample_top_k_top_p, split_text,
-    split_text_for_speaker, validate_reference_audio_limits, validate_speaker_tag, validate_text,
-    with_speaker_tag_for,
+    reference_transcript_for, resolve_voice_cache_key, sample_main_token_ras, sample_top_k_top_p,
+    split_text, split_text_for_speaker, validate_speaker_tag, validate_text, with_speaker_tag_for,
 };
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
@@ -840,16 +839,12 @@ async fn test_tts_reference_audio_duration_limit_rejects_oversized_with_400() {
     let wav_1_5s_44k = encode_wav_pcm16(&vec![0.1_f32; 66_150], 44_100);
     let wav_1_5s_16k = encode_wav_pcm16(&vec![0.1_f32; 24_000], 16_000);
 
-    // 2. Direct validator & bounded decoder checks
+    // 2. Bounded decoder checks (replacing removed validate_reference_audio_limits helper)
     let ok_ref = vec![ReferenceAudioInput {
         audio_bytes: wav_0_5s_44k.clone(),
         hint_ext: Some("wav".to_string()),
         ref_text: "short ref".to_string(),
     }];
-    assert_eq!(
-        validate_reference_audio_limits(&ok_ref, 44_100, 44_100).unwrap(),
-        22_050
-    );
     assert_eq!(
         decode_reference_audio_bounded(&ok_ref, 44_100, 44_100).unwrap()[0].len(),
         22_050
@@ -861,11 +856,24 @@ async fn test_tts_reference_audio_duration_limit_rejects_oversized_with_400() {
         ref_text: "long 16k ref".to_string(),
     }];
     assert!(matches!(
-        validate_reference_audio_limits(&too_long_ref, 44_100, 44_100),
+        decode_reference_audio_bounded(&too_long_ref, 44_100, 44_100),
         Err(AudioIoError::DurationLimitExceeded { .. })
     ));
+
+    let combined_too_long = vec![
+        ReferenceAudioInput {
+            audio_bytes: wav_0_6s_44k.clone(),
+            hint_ext: Some("wav".to_string()),
+            ref_text: "first".to_string(),
+        },
+        ReferenceAudioInput {
+            audio_bytes: wav_0_6s_44k.clone(),
+            hint_ext: Some("wav".to_string()),
+            ref_text: "second".to_string(),
+        },
+    ];
     assert!(matches!(
-        decode_reference_audio_bounded(&too_long_ref, 44_100, 44_100),
+        decode_reference_audio_bounded(&combined_too_long, 44_100, 44_100),
         Err(AudioIoError::DurationLimitExceeded { .. })
     ));
 
@@ -1547,10 +1555,10 @@ fn test_voice_cache_miss_avoids_double_copy_and_preserves_exact_stats() {
     let key = compute_voice_cache_key(&[], "<|speaker:0|>");
 
     // Simulate `get_or_encode_voice` miss: `get_mut` records 1 miss, then `put` inserts empty prefix.
-    assert!(model.voice_cache.get_mut(&key).is_none());
-    assert_eq!(model.voice_cache.misses(), 1);
-    assert_eq!(model.voice_cache.hits(), 0);
-    model.voice_cache.put(
+    assert!(model.get_cached_voice_mut(&key).is_none());
+    assert_eq!(model.voice_cache().misses(), 1);
+    assert_eq!(model.voice_cache().hits(), 0);
+    model.put_cached_voice(
         key.clone(),
         CachedVoice {
             references: Vec::new(),
@@ -1564,11 +1572,11 @@ fn test_voice_cache_miss_avoids_double_copy_and_preserves_exact_stats() {
         .start_caches_for_voice(&key, &frames, system_rows, None)
         .unwrap();
     assert_eq!(
-        model.voice_cache.hits(),
+        model.voice_cache().hits(),
         0,
         "first miss must not fabricate a cache hit via get_mut"
     );
-    assert_eq!(model.voice_cache.misses(), 1);
+    assert_eq!(model.voice_cache().misses(), 1);
 
     // Verify geometric/ladder growth is enabled on all KV caches
     for bc in &live_bc {
@@ -1584,7 +1592,7 @@ fn test_voice_cache_miss_avoids_double_copy_and_preserves_exact_stats() {
 
     // Verify live caches and cached snapshot hold distinct GPU buffers (isolated deep copy)
     let snap_ref = model
-        .voice_cache
+        .voice_cache()
         .peek(&key)
         .and_then(|e| e.prefix.as_ref())
         .expect("prefix snapshot must be stored");
@@ -1607,14 +1615,14 @@ fn test_voice_cache_miss_avoids_double_copy_and_preserves_exact_stats() {
     h_live.eval().unwrap();
 
     // Second request (hit): `get_mut` increments hits to 1, `start_caches_for_voice` restores snapshot
-    assert!(model.voice_cache.get_mut(&key).is_some());
-    assert_eq!(model.voice_cache.hits(), 1);
-    assert_eq!(model.voice_cache.misses(), 1);
+    assert!(model.get_cached_voice_mut(&key).is_some());
+    assert_eq!(model.voice_cache().hits(), 1);
+    assert_eq!(model.voice_cache().misses(), 1);
 
     let (mut restored_bc, mut restored_tc) = model
         .start_caches_for_voice(&key, &frames, system_rows, None)
         .unwrap();
-    assert_eq!(model.voice_cache.hits(), 1);
+    assert_eq!(model.voice_cache().hits(), 1);
     let h_restored = model
         .prefill(
             &frames,
@@ -2029,14 +2037,15 @@ impl TtsBackend for CountingRefDecodeBackend {
         })
     }
 
-    fn synthesize_with_permit_and_decoded_refs(
+    fn synthesize_with_permit(
         &self,
-        req: ValidatedSpeechRequest,
-        decoded_refs: Option<Vec<Vec<f32>>>,
+        input: rumlx_tts::SynthesisInput,
         _server_state: Arc<WorkerServerState>,
         chunk_tx: tokio::sync::mpsc::UnboundedSender<Result<Vec<f32>, TtsError>>,
         permit: tokio::sync::OwnedSemaphorePermit,
     ) -> tokio::task::JoinHandle<Result<SynthesisStats, TtsError>> {
+        let req = input.req;
+        let decoded_refs = input.decoded_refs;
         let speaker_tag = req
             .options
             .speaker_tag
@@ -2163,4 +2172,51 @@ async fn test_ref_audio_single_decode_on_miss_and_zero_decode_on_cache_hit() {
             Some("<|speaker:0|>".to_string()),
         ]
     );
+}
+
+#[test]
+fn test_resolve_voice_cache_key_and_index_eviction_sync() {
+    ensure_mlx_initialized();
+    let refs = vec![ReferenceAudioInput {
+        audio_bytes: b"ref-audio".to_vec(),
+        hint_ext: Some("wav".to_string()),
+        ref_text: "hello".to_string(),
+    }];
+    let (tag_none, key_none) = resolve_voice_cache_key(&refs, None).unwrap();
+    let (tag_empty, key_empty) = resolve_voice_cache_key(&refs, Some("")).unwrap();
+    let (tag_alias, key_alias) = resolve_voice_cache_key(&refs, Some("alloy")).unwrap();
+    let (tag_explicit, key_explicit) =
+        resolve_voice_cache_key(&refs, Some("<|speaker:0|>")).unwrap();
+    assert_eq!(tag_none, "<|speaker:0|>");
+    assert_eq!(tag_empty, "<|speaker:0|>");
+    assert_eq!(tag_alias, "<|speaker:0|>");
+    assert_eq!(tag_explicit, "<|speaker:0|>");
+    assert_eq!(key_none, key_empty);
+    assert_eq!(key_none, key_alias);
+    assert_eq!(key_none, key_explicit);
+    assert!(resolve_voice_cache_key(&refs, Some("<|speaker:999|>")).is_err());
+
+    let cfg = FishDrama3Config::tiny_for_test();
+    let mut model = FishDrama3Model::new_synthetic("fish-drama3-key-index", cfg).unwrap();
+    let index = model.cached_voice_keys_index();
+    let empty_voice = || CachedVoice {
+        references: Vec::new(),
+        prefix: None,
+    };
+
+    for i in 0..VOICE_CACHE_SIZE {
+        model.put_cached_voice(format!("k{i}"), empty_voice());
+    }
+    // Re-inserting an existing key must keep it indexed (not falsely removed by LruCache::push).
+    model.put_cached_voice("k0".to_string(), empty_voice());
+    assert!(index.read().contains("k0"));
+    // Inserting beyond capacity evicts the LRU entry ("k1") from both LRU and index.
+    model.put_cached_voice("k_new".to_string(), empty_voice());
+    assert!(!index.read().contains("k1"));
+    assert!(index.read().contains("k0"));
+    assert!(index.read().contains("k_new"));
+    assert_eq!(index.read().len(), VOICE_CACHE_SIZE);
+
+    model.clear_voice_cache();
+    assert!(index.read().is_empty());
 }

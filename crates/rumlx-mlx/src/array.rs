@@ -2,8 +2,43 @@ use std::ffi::{CStr, c_int, c_void};
 use std::fmt;
 
 use half::{bf16, f16};
+use serde::{Deserialize, Serialize};
 
 use crate::error::{MlxError, check_status, clear_last_error, ensure_error_handler_installed};
+
+/// Quantization scheme supported by MLX v0.32.5 (`affine`, `mxfp4`, `nvfp4`, `mxfp8`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum QuantMode {
+    #[default]
+    Affine,
+    Mxfp4,
+    Nvfp4,
+    Mxfp8,
+}
+
+impl QuantMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Affine => "affine",
+            Self::Mxfp4 => "mxfp4",
+            Self::Nvfp4 => "nvfp4",
+            Self::Mxfp8 => "mxfp8",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self, MlxError> {
+        match s.to_ascii_lowercase().as_str() {
+            "affine" => Ok(Self::Affine),
+            "mxfp4" => Ok(Self::Mxfp4),
+            "nvfp4" => Ok(Self::Nvfp4),
+            "mxfp8" => Ok(Self::Mxfp8),
+            other => Err(MlxError::InvalidArg(format!(
+                "unsupported quantization mode: {other}"
+            ))),
+        }
+    }
+}
 
 /// Element data type of an [`MlxArray`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

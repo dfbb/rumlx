@@ -23,14 +23,15 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
 use rumlx_core::{GIB, GraphEdge, GraphNode, ModelGraphSpec, TraceRegistry};
+use rumlx_mlx::kernels::VerifyTree;
+use rumlx_mlx::telemetry::{QmmDispatchMode, current_qmm_dispatch_mode, with_qmm_dispatch_mode};
 use rumlx_mlx::{
     BatchKvCache, DeltaNetCache, Dtype, Embedding, GatedDeltaNetConfig, GatedDeltaNetLayer,
     GgufArchive, GgufEmbedding, GgufQuantFormat, GgufSwitchLinear, GgufTensorClass,
     GgufTiledVHeadRowOrder, KvQuantFormat, Linear, MaybeQuantizedEmbedding, MaybeQuantizedLinear,
     MlxArray, MlxError, MoeLayer, OffloadExpertSource, OffloadSwitchLinear, OutputGateAct,
-    QmmDispatchMode, RmsNormGated, SafetensorsLoader, SharedMlp, SwitchGlu, SwitchLinear,
-    VerifyTree, async_eval, current_qmm_dispatch_mode, eval, ops, probe_hardware_profile,
-    safe_clear_cache, simulate_moe_offload_budget, with_qmm_dispatch_mode,
+    RmsNormGated, SafetensorsLoader, SharedMlp, SwitchGlu, SwitchLinear, async_eval, eval, ops,
+    probe_hardware_profile, safe_clear_cache, simulate_moe_offload_budget,
 };
 
 /// Lightweight inter-layer `async_eval` cadence across the 40-layer Qwen4 backbone so
@@ -3931,7 +3932,7 @@ impl crate::traits::LlmModel for Qwen4Model {
     }
 
     fn chat_adapter(&self) -> std::sync::Arc<dyn crate::traits::ModelChatAdapter> {
-        std::sync::Arc::new(crate::traits::Qwen4ChatAdapter::from_config(&self.config))
+        std::sync::Arc::new(crate::qwen4::Qwen4ChatAdapter::from_config(&self.config))
     }
 
     fn speculative_capability(&self) -> crate::traits::SpeculativeCapability {
@@ -3946,6 +3947,45 @@ impl crate::traits::LlmModel for Qwen4Model {
 
     fn supported_hidden_taps(&self) -> &[crate::traits::HiddenTapKind] {
         QWEN4_SUPPORTED_HIDDEN_TAPS
+    }
+
+    fn supports_context_copy(&self) -> bool {
+        true
+    }
+
+    fn prepare_for_serving(
+        &mut self,
+        params: &crate::config::LlmEffectiveParams,
+    ) -> Result<(), MlxError> {
+        if params.dflash_enabled
+            && let Some(ref mut df) = self.dflash
+            && df.config.hidden_size >= 1024
+        {
+            let n = df.quantize_linear_layers_only_q4()?;
+            if n > 0 {
+                tracing::info!(
+                    quantized_linears = n,
+                    "DFlash2 Turbo quantized Linear layers to Q4 GS64 (preserving BF16 codebooks, 3D convs, Norms)"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn encode_vision_image_with_grid(
+        &self,
+        raw_bytes: &[u8],
+        trace: Option<&TraceRegistry>,
+    ) -> Result<(MlxArray, [i32; 3], usize), MlxError> {
+        let Some(vt) = self.vision_tower.as_ref() else {
+            return Err(MlxError::InvalidArg("vision_tower not loaded".into()));
+        };
+        let pi = crate::qwen4::vision::preprocess_image_bytes(raw_bytes, &vt.preprocessor)?;
+        if let (Some(tr), Some(vid)) = (trace, self.graph_ids.vision) {
+            tr.inc_node(vid);
+        }
+        let vis_emb = vt.forward(&pi.pixel_values, &[pi.grid_thw])?;
+        Ok((vis_emb, pi.grid_thw, pi.num_vision_tokens))
     }
 
     fn make_llm_cache(
@@ -4074,6 +4114,81 @@ impl crate::traits::LlmModel for Qwen4Model {
             .collect();
         out.sort_by_key(|(idx, _, _)| *idx);
         out
+    }
+
+    fn build_prefix_cache(
+        &self,
+        model_key: &str,
+        max_bytes: u64,
+        params: &crate::config::LlmEffectiveParams,
+        ssd_dir: Option<std::path::PathBuf>,
+        ssd_cap_bytes: u64,
+    ) -> Option<std::sync::Arc<parking_lot::Mutex<crate::cache::BlockPagedPrefixCache>>> {
+        let mut ple_layer_ids: Vec<usize> = self.ple_layers.keys().copied().collect();
+        ple_layer_ids.sort_unstable();
+        let sidecar_dtype = if params.row_exact_verify {
+            crate::cache::DeltaNetSidecarDtype::Float32
+        } else {
+            crate::cache::DeltaNetSidecarDtype::BFloat16
+        };
+        let kv_format = params.effective_kv_format(Some(&self.config.text_config));
+        Some(std::sync::Arc::new(parking_lot::Mutex::new(
+            crate::cache::BlockPagedPrefixCache::new_with_kv_format(
+                model_key,
+                &self.config.text_config,
+                max_bytes,
+                kv_format,
+                params.effective_kv_k_bits(),
+                params.effective_kv_v_bits(),
+                params.kv_rht,
+                sidecar_dtype,
+                ssd_dir,
+                ssd_cap_bytes,
+                &ple_layer_ids,
+            ),
+        )))
+    }
+
+    fn build_coarse_draft_head(
+        &self,
+        params: &crate::config::LlmEffectiveParams,
+    ) -> Option<crate::speculative::CoarseDraftHead> {
+        if !(params.mtp_enabled && !params.dflash_enabled && self.mtp.is_some()) {
+            return None;
+        }
+        let lm_head = self.lm_head.as_ref()?;
+        match crate::speculative::CoarseDraftHead::build_if_beneficial(lm_head) {
+            Ok(head) => head,
+            Err(e) => {
+                tracing::warn!(error = %e, "CoarseDraftHead build skipped; using full lm_head");
+                None
+            }
+        }
+    }
+
+    fn build_draft_vocabulary(
+        &self,
+        params: &crate::config::LlmEffectiveParams,
+    ) -> Option<crate::speculative::DraftVocabulary> {
+        if !(params.dflash_enabled && self.dflash.is_some()) {
+            return None;
+        }
+        crate::speculative::DraftVocabulary::qwen_pruned_60(
+            self.config.text_config.vocab_size as usize,
+        )
+        .ok()
+        .flatten()
+    }
+
+    fn supports_continuous_batch(&self) -> bool {
+        true
+    }
+
+    fn is_continuous_batch_cache_compatible(&self, cache: &dyn crate::traits::LlmCache) -> bool {
+        cache
+            .as_any()
+            .downcast_ref::<Qwen4Cache>()
+            .is_some_and(|c| BatchQwen4Cache::is_compatible_single(c, &self.config.text_config))
     }
 
     fn as_qwen4(&self) -> Option<&Qwen4Model> {

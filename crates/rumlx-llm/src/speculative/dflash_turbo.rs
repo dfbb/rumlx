@@ -13,10 +13,11 @@
 //!    overlapping next-round DFlash2 drafting via `async_eval` with CPU verify/SSE emit.
 //! 6. Default causal block limit of `4` ([`DEFAULT_CAUSAL_DFLASH2_BLOCK`]).
 
+use rumlx_mlx::kernels::{GpuSamplingConfig, gpu_sample_with_density};
+use rumlx_mlx::telemetry::{QmmDispatchMode, with_qmm_dispatch_mode};
 use rumlx_mlx::{
-    Dtype, GpuSamplingConfig, MaybeQuantizedEmbedding, MaybeQuantizedLinear, MlxArray, MlxError,
-    QmmDispatchMode, QuantMode, QuantizedLinear, async_eval, gpu_sample_with_density, ops,
-    with_qmm_dispatch_mode,
+    Dtype, MaybeQuantizedEmbedding, MaybeQuantizedLinear, MlxArray, MlxError, QuantMode,
+    QuantizedLinear, async_eval, ops,
 };
 
 use crate::qwen4::dflash::DFlash2DraftModel;

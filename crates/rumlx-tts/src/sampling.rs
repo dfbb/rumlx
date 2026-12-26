@@ -4,114 +4,22 @@
 //! Accelerated with:
 //! - [`rumlx_mlx::kernels::gpu_sample`] (3-kernel Metal fast path) for `keep_crossing = true`
 //!   bounded top-k draws (`1 <= k <= 64`, `256 <= V <= 262144`, including every RAS retry draw).
-//! - [`rumlx_mlx::kernels::fused_topk_logprobs`] + single-simdgroup inclusive top-p sample kernel
-//!   for all 9 codebook head draws (`V = 4096, k = 30, keep_crossing = false`, 3 kernels total).
+//! - [`rumlx_mlx::kernels::gpu_sample_top_k_inclusive_top_p`] for all 9 codebook head draws
+//!   (`V = 4096, k = 30, keep_crossing = false`).
 //! - [`rumlx_mlx::CompiledFn::compile_shapeless`] for pure elementwise math subgraphs
 //!   (temperature scale/shift, probability normalization, top-p masking, and RAS history check),
 //!   keeping all RNG and non-shapeless `cumsum` ops strictly outside compiled closures.
 
 use std::sync::OnceLock;
 
-use rumlx_mlx::kernels::{GpuSamplingConfig, fused_topk_logprobs, gpu_sample};
-use rumlx_mlx::{
-    CompiledFn, Dtype, MetalKernel, MlxArray, MlxError, TemplateArg, metal_is_available, ops,
-};
+use rumlx_mlx::kernels::{GpuSamplingConfig, gpu_sample, gpu_sample_top_k_inclusive_top_p};
+use rumlx_mlx::{CompiledFn, Dtype, MlxArray, MlxError, metal_is_available, ops};
 
 use crate::config::{MIN_TEMPERATURE, RAS_TEMPERATURE, RAS_TOP_K, RAS_TOP_P};
 
 const METAL_TOPK_MIN_VOCAB: i32 = 256;
 const METAL_TOPK_MAX_VOCAB: i32 = 262_144;
 const METAL_TOPK_MAX_K: i32 = 64;
-
-const FUSED_TOPK_SAMPLE_INCLUSIVE_SOURCE: &str = r#"
-    uint lane = thread_position_in_threadgroup.x;
-    uint row = threadgroup_position_in_grid.y;
-    float top_p = params[0];
-    threadgroup float sv[64];
-    threadgroup int si[64];
-    for (int i = int(lane); i < K; i += 32) {
-        sv[i] = float(vals[row * uint(K) + uint(i)]);
-        si[i] = int(idx[row * uint(K) + uint(i)]);
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (K <= 32) {
-        bool live = int(lane) < K;
-        float lp = live ? sv[lane] : -INFINITY;
-        int id = live ? si[lane] : 0;
-        if (top_p > 0.0f && top_p < 1.0f) {
-            float p = (live && lp > -INFINITY) ? exp(lp) : 0.0f;
-            float passed = simd_prefix_inclusive_sum(p);
-            if (lane > 0u && passed > top_p) {
-                lp = -INFINITY;
-            }
-        }
-        float sm = simd_max(lp);
-        float e = (lp > -INFINITY) ? exp(lp - sm) : 0.0f;
-        float total = simd_sum(e);
-        float cdf = total > 0.0f ? (simd_prefix_inclusive_sum(e) / total) : 0.0f;
-        float u = uniforms[row];
-        int first = simd_min((e > 0.0f && cdf > u) ? int(lane) : K);
-        int last = simd_max(e > 0.0f ? int(lane) : -1);
-        int pick = first < K ? first : (last >= 0 ? last : 0);
-        int chosen = simd_shuffle(id, ushort(pick));
-        if (lane == 0u) {
-            out[row] = chosen;
-        }
-    } else {
-        float lp0 = sv[lane];
-        float lp1 = (int(lane) + 32 < K) ? sv[lane + 32] : -INFINITY;
-        if (top_p > 0.0f && top_p < 1.0f) {
-            float p0 = (lp0 > -INFINITY) ? exp(lp0) : 0.0f;
-            float p1 = (lp1 > -INFINITY) ? exp(lp1) : 0.0f;
-            float pass0 = simd_prefix_inclusive_sum(p0);
-            float sum_p0 = simd_sum(p0);
-            float pass1 = sum_p0 + simd_prefix_inclusive_sum(p1);
-            if (lane > 0u && pass0 > top_p) lp0 = -INFINITY;
-            if (pass1 > top_p) lp1 = -INFINITY;
-        }
-        float sm = simd_max(max(lp0, lp1));
-        float e0 = (lp0 > -INFINITY) ? exp(lp0 - sm) : 0.0f;
-        float e1 = (lp1 > -INFINITY) ? exp(lp1 - sm) : 0.0f;
-        float sum0 = simd_sum(e0);
-        float total = sum0 + simd_sum(e1);
-        float u = uniforms[row] * total;
-        if (u < sum0) {
-            float cdf = simd_prefix_inclusive_sum(e0);
-            int first = simd_min((e0 > 0.0f && cdf > u) ? int(lane) : 32);
-            int last = simd_max(e0 > 0.0f ? int(lane) : -1);
-            int pick = first < 32 ? first : (last >= 0 ? last : 0);
-            if (lane == 0u) {
-                out[row] = si[pick];
-            }
-        } else {
-            float cdf = sum0 + simd_prefix_inclusive_sum(e1);
-            int first = simd_min((e1 > 0.0f && cdf > u) ? int(lane) : 32);
-            int last = simd_max(e1 > 0.0f ? int(lane) : -1);
-            int pick = first < 32 ? first : (last >= 0 ? last : 0);
-            if (lane == 0u) {
-                out[row] = si[pick + 32];
-            }
-        }
-    }
-"#;
-
-static FUSED_TOPK_SAMPLE_INCLUSIVE_KERNEL: OnceLock<Result<MetalKernel, String>> = OnceLock::new();
-
-fn get_fused_topk_sample_inclusive_kernel() -> Result<&'static MetalKernel, MlxError> {
-    let entry = FUSED_TOPK_SAMPLE_INCLUSIVE_KERNEL.get_or_init(|| {
-        MetalKernel::new(
-            "rumlx_tts_fused_topk_sample_inclusive",
-            &["vals", "idx", "params", "uniforms"],
-            &["out"],
-            FUSED_TOPK_SAMPLE_INCLUSIVE_SOURCE,
-            "",
-            true,
-            false,
-        )
-        .map_err(|e| e.to_string())
-    });
-    entry.as_ref().map_err(|msg| MlxError::CApi(msg.clone()))
-}
 
 static SCALE_SHIFT_FN: OnceLock<Result<CompiledFn, String>> = OnceLock::new();
 static PROBS_FROM_LSE_FN: OnceLock<Result<CompiledFn, String>> = OnceLock::new();
@@ -251,8 +159,8 @@ pub fn sample_top_k_top_p(
         return gpu_sample(&scaled, None, &cfg, None)?.astype(Dtype::Int32);
     }
 
-    // Fast path 2: 2-stage Metal `fused_topk_logprobs` + single-simdgroup inclusive top-p
-    // categorical draw for all 9 codebook head draws (`V = 4096, k = 30, keep_crossing = false`).
+    // Fast path 2: shared Metal inclusive top-p bounded top-k sampler from `rumlx-mlx`
+    // for all 9 codebook head draws (`V = 4096, k = 30, keep_crossing = false`).
     if use_metal_topk && !keep_crossing {
         let scaled = if is_unit_temp {
             logits_f32
@@ -260,30 +168,8 @@ pub fn sample_top_k_top_p(
             let inv_t_arr = MlxArray::from_f32(inv_temp);
             get_scale_shift_fn()?.call_one(&[&logits_f32, &inv_t_arr])?
         };
-        let (sorted_ids, sorted_logprobs) = fused_topk_logprobs(&scaled, k, true)?;
-        let params = MlxArray::from_slice_f32(
-            &[if top_p > 0.0 && top_p < 1.0 {
-                top_p
-            } else {
-                0.0
-            }],
-            &[1],
-        )?;
-        let low = MlxArray::from_f32(0.0);
-        let high = MlxArray::from_f32(1.0);
-        let uniforms = ops::random_uniform(&low, &high, &[batch], Dtype::Float32, None)?;
-        let kernel = get_fused_topk_sample_inclusive_kernel()?;
-        let mut outs = kernel.apply(
-            &[&sorted_logprobs, &sorted_ids, &params, &uniforms],
-            &[&[batch]],
-            &[Dtype::Int32],
-            (32, batch, 1),
-            (32, 1, 1),
-            &[("K", TemplateArg::Int(k))],
-            None,
-            false,
-        )?;
-        return Ok(outs.pop().unwrap());
+        return gpu_sample_top_k_inclusive_top_p(&scaled, k as usize, top_p, 1.0, None)?
+            .astype(Dtype::Int32);
     }
 
     // General path (default uncapped main-token draw `top_k = None`, `k > 64`, or tiny vocab):

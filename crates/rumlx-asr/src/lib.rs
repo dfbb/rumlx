@@ -13,7 +13,6 @@ pub mod mel_gpu;
 pub mod model;
 pub mod server;
 
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use rumlx_core::{
@@ -22,7 +21,6 @@ use rumlx_core::{
 };
 use rumlx_server::WorkerServerState;
 use serde_json::Value;
-use tokio::sync::watch;
 
 pub use alignment::{
     AlignmentHeads, PreparedAlignmentPlan, WordAligner, WordBoundaryHead, WordTimestamp,
@@ -95,64 +93,57 @@ impl ModelFactory for AsrFactory {
     }
 }
 
+/// Computes the effective runtime workspace budget under `memory_cap_bytes`.
+///
+/// Monotonically non-decreasing for positive caps: tight caps at or below
+/// `budget.resident_weights_bytes` clamp to `0`, while `0` means uncapped.
+pub fn compute_effective_workspace(memory_cap_bytes: u64, budget: &MemoryBudget) -> u64 {
+    if memory_cap_bytes == 0 {
+        budget.runtime_workspace_bytes
+    } else {
+        memory_cap_bytes
+            .saturating_sub(budget.resident_weights_bytes)
+            .min(budget.runtime_workspace_bytes)
+    }
+}
+
 /// Starts the `rumlx-asr` worker process on `host:port`.
 ///
-/// Calls `rumlx_mlx::init_embedded_mlx_runtime(Some(memory_cap_bytes), None)?` as its
+/// Calls `rumlx_mlx::bootstrap_mlx_worker(memory_cap_bytes, metal_wired_cap_bytes)?` as its
 /// very first action before touching any MLX API, loads the Cohere ASR v2 checkpoint on
 /// a dedicated single-thread GPU actor, and serves HTTP until `shutdown_rx` or OS signal.
-#[allow(clippy::too_many_arguments)]
-pub async fn run_worker(
-    entry: ModelEntry,
-    effective_params: Value,
-    host: String,
-    port: u16,
-    memory_cap_bytes: u64,
-    metal_wired_cap_bytes: u64,
-    _data_dir: PathBuf,
-    shutdown_rx: watch::Receiver<bool>,
-) -> anyhow::Result<()> {
-    rumlx_mlx::init_embedded_mlx_runtime(Some(memory_cap_bytes), None)?;
-    if metal_wired_cap_bytes > 0
-        && let Err(err) = rumlx_mlx::set_wired_limit(metal_wired_cap_bytes)
-    {
-        tracing::warn!(
-            wired_cap = metal_wired_cap_bytes,
-            error = %err,
-            "failed to apply MLX Metal wired limit; continuing with system default"
-        );
-    }
+pub async fn run_worker(cfg: rumlx_server::WorkerLaunchConfig) -> anyhow::Result<()> {
+    let (_metallib_path, _hw) =
+        rumlx_mlx::bootstrap_mlx_worker(cfg.memory_cap_bytes, cfg.metal_wired_cap_bytes)?;
 
-    let mut defaults = AsrServerDefaults::from_params(&effective_params);
-    let budget = estimate_cohere_asr_budget(&entry);
-    let effective_workspace = if memory_cap_bytes > budget.resident_weights_bytes {
-        (memory_cap_bytes - budget.resident_weights_bytes).min(budget.runtime_workspace_bytes)
-    } else {
-        budget.runtime_workspace_bytes
-    };
+    let mut defaults = AsrServerDefaults::from_params(&cfg.effective_params);
+    let budget = estimate_cohere_asr_budget(&cfg.entry);
+    let effective_workspace = compute_effective_workspace(cfg.memory_cap_bytes, &budget);
     let admitted_max_audio_samples = max_mono_samples_for_workspace(effective_workspace);
     defaults.max_audio_samples = defaults.max_audio_samples.min(admitted_max_audio_samples);
 
     tracing::info!(
-        model_id = %entry.id,
-        path = %entry.path.display(),
-        host = %host,
-        port = port,
-        memory_cap_bytes = memory_cap_bytes,
+        model_id = %cfg.entry.id,
+        path = %cfg.entry.path.display(),
+        host = %cfg.host,
+        port = cfg.port,
+        memory_cap_bytes = cfg.memory_cap_bytes,
         max_audio_samples = defaults.max_audio_samples,
         max_in_flight = defaults.max_in_flight,
         "Loading Cohere ASR v2 checkpoint"
     );
 
-    let backend = Arc::new(CohereAsrBackend::spawn_load(
-        entry.path.clone(),
-        entry.id.clone(),
+    let backend = Arc::new(CohereAsrBackend::spawn_load_with_workspace(
+        cfg.entry.path.clone(),
+        cfg.entry.id.clone(),
         defaults,
+        effective_workspace,
     )?);
 
     let trace = Arc::new(TraceRegistry::new(backend.graph_spec().clone()));
-    let base_state = Arc::new(WorkerServerState::new(entry, trace));
+    let base_state = Arc::new(WorkerServerState::new(cfg.entry, trace));
     let router = build_asr_router(backend, base_state);
 
-    rumlx_server::serve_worker(&host, port, router, shutdown_rx).await?;
+    rumlx_server::serve_worker(&cfg.host, cfg.port, router, cfg.shutdown_rx).await?;
     Ok(())
 }

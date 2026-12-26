@@ -17,12 +17,12 @@ use std::fs;
 use std::path::PathBuf;
 
 use half::bf16;
+use rumlx_mlx::kernels::{GatedNormAct, TrellisActivation, TrellisCode, trellis_rot_in_for};
+use rumlx_mlx::telemetry::{DispatchProbe, KernelId};
 use rumlx_mlx::{
-    Dtype, GatedNormAct, Linear, MaybeQuantizedLinear, MlxArray, OqhLinear, OqhProducerFusion,
-    OqhSwitchLinear, SafetensorsLoader, TrellisActivation, TrellisCode, TrellisExpertStack,
-    TrellisExperts, TrellisLinear, TrellisMoE, eval, has_metal4_nax, init_embedded_mlx_runtime,
-    ops, reset_trellis_dispatch_counts, trellis_nax_dispatch_count, trellis_rot_in_for,
-    trellis_simd_dispatch_count,
+    Dtype, Linear, MaybeQuantizedLinear, MlxArray, OqhLinear, OqhProducerFusion, OqhSwitchLinear,
+    SafetensorsLoader, TrellisExpertStack, TrellisExperts, TrellisLinear, TrellisMoE, eval,
+    has_metal4_nax, init_embedded_mlx_runtime, ops,
 };
 
 struct SplitMix64(u64);
@@ -752,7 +752,7 @@ fn test_oqh_v1_row_scale_group_affine_and_producer_sigmoid_vs_silu_isolation() {
 #[test]
 fn test_oqh_v2_trellis_all_7_codes_linear_moe_and_trellis_experts_parity() {
     init_embedded_mlx_runtime(None, None).unwrap();
-    reset_trellis_dispatch_counts();
+    let probe = DispatchProbe::process_wide();
     let nax_on = has_metal4_nax();
     let mut rng = SplitMix64::new(0x000A_0002);
 
@@ -1211,26 +1211,21 @@ fn test_oqh_v2_trellis_all_7_codes_linear_moe_and_trellis_experts_parity() {
     }
 
     // Verify dispatch routing: M5+ NAX dispatches Metal 4 NAX; RUMLX_FORCE_DISABLE_NAX=1 dispatches Metal 3.2 SIMD!
+    let trellis_report = probe.finish();
+    let nax_hits = trellis_report.count(KernelId::TrellisNax);
+    let simd_hits = trellis_report.count(KernelId::TrellisSimd);
     if nax_on {
         assert!(
-            trellis_nax_dispatch_count() > 0 && trellis_simd_dispatch_count() == 0,
-            "expected NAX Trellis GEMM dispatches on Metal 4 host, got nax={} simd={}",
-            trellis_nax_dispatch_count(),
-            trellis_simd_dispatch_count()
+            nax_hits > 0 && simd_hits == 0,
+            "expected NAX Trellis GEMM dispatches on Metal 4 host, got nax={nax_hits} simd={simd_hits}"
         );
     } else {
         assert!(
-            trellis_simd_dispatch_count() > 0 && trellis_nax_dispatch_count() == 0,
-            "expected Metal 3.2 SIMD fallback dispatches when NAX disabled, got nax={} simd={}",
-            trellis_nax_dispatch_count(),
-            trellis_simd_dispatch_count()
+            simd_hits > 0 && nax_hits == 0,
+            "expected Metal 3.2 SIMD fallback dispatches when NAX disabled, got nax={nax_hits} simd={simd_hits}"
         );
     }
-    eprintln!(
-        "[trellis nax={nax_on}] dispatch counts: nax={} simd={}",
-        trellis_nax_dispatch_count(),
-        trellis_simd_dispatch_count()
-    );
+    eprintln!("[trellis nax={nax_on}] dispatch counts: nax={nax_hits} simd={simd_hits}");
 
     // 5. Verify SafetensorsLoader covers `switch_mlp`, `ffn.experts`, and `mlp.experts` paths
     {
@@ -1374,9 +1369,10 @@ fn test_oqh_v2_trellis_all_7_codes_linear_moe_and_trellis_experts_parity() {
 #[test]
 fn test_p2_carbon_oqh_and_trellis_all_guards_and_fixes() {
     init_embedded_mlx_runtime(None, None).unwrap();
-    use rumlx_mlx::{
-        LinearWeightKind, oqh_qmv, trellis_moe_act_rotate, trellis_moe_combine,
-        trellis_moe_decode_dn, trellis_moe_decode_gu, trellis_moe_gemm, trellis_moe_plan,
+    use rumlx_mlx::LinearWeightKind;
+    use rumlx_mlx::kernels::{
+        oqh_qmv, trellis_moe_act_rotate, trellis_moe_combine, trellis_moe_decode_dn,
+        trellis_moe_decode_gu, trellis_moe_gemm, trellis_moe_plan,
     };
 
     let build_expert_stack = |rng: &mut SplitMix64,

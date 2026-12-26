@@ -13,21 +13,24 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
+use std::sync::Arc;
 
-use rumlx_core::{ArchitectureId, TraceRegistry};
+use rumlx_core::{ArchitectureId, ModelCapabilities, ModelEntry, ModelKind, TraceRegistry};
 use rumlx_llm::{
-    ChatMessage, ChatOptions, Gemma4Cache, Gemma4ChatAdapter, Gemma4Model, Gemma4SharedKvSlice,
-    HiddenTapKind, LlmEffectiveParams, LlmModel, LogitsMode, ModelChatAdapter,
-    Qwen4Tokenizer, Qwen35ChatAdapter, Qwen35Linear, Qwen35Model, SpeculativeCapability,
-    compute_proportional_rope_freqs, compute_yarn_rope_freqs, dequantize_qwen38_block_fp8,
-    gemma4_audio_encoder_rows, gemma4_compact_audio_rows, split_qwen3_next_qkvz_ba,
-    strip_gemma4_prior_assistant_markup,
+    ChatGenerationRequest, ChatMessage, ChatOptions, Gemma4Cache, Gemma4ChatAdapter,
+    Gemma4LayerCache, Gemma4Model, Gemma4SharedKvSlice, GenerationEvent, GenericPrefixCachePool,
+    HiddenTapKind, LlmCache, LlmEffectiveParams, LlmEngine, LlmModel, LogitsMode, ModelChatAdapter,
+    Qwen4Tokenizer, Qwen35ChatAdapter, Qwen35Linear, Qwen35Model, SamplingParams,
+    SpeculativeCapability, StandardKvLlmCache, compute_proportional_rope_freqs,
+    compute_yarn_rope_freqs, dequantize_qwen38_block_fp8, gemma4_audio_encoder_rows,
+    gemma4_compact_audio_rows, split_qwen3_next_qkvz_ba, strip_gemma4_prior_assistant_markup,
 };
 use rumlx_mlx::kernels::GpuSamplingConfig;
-use rumlx_mlx::{
-    Dtype, MlxArray, SafetensorsLoader, eval, ops,
-    primitives::{gemma4_geglu, gemma4_logit_softcap, gemma4_moe_combine, gemma4_moe_router_topk},
+use rumlx_mlx::kernels::gemma4::{
+    gemma4_geglu, gemma4_logit_softcap, gemma4_moe_combine, gemma4_moe_router_topk,
 };
+use rumlx_mlx::{Dtype, MlxArray, MlxGpuExecutor, SafetensorsLoader, eval, ops};
+use rumlx_server::WorkerServerState;
 use safetensors::tensor::{Dtype as SafeDtype, TensorView};
 use serde_json::json;
 
@@ -2077,6 +2080,521 @@ fn test_gemma4_donor_vs_non_donor_moe_fusion_and_stateless_assistant_logical_rin
     assert!(g4_content.contains("The answer is 42"), "g4_content={g4_content:?}");
     assert!(!g4_content.contains("<turn|>"), "turn marker leaked: {g4_content:?}");
     assert!(!g4_content.contains("<channel|>"), "channel marker leaked: {g4_content:?}");
+
+    let _ = fs::remove_dir_all(&tmp_root);
+}
+
+// ============================================================================
+// Test 3: Wave 3 `PrefixSnapshot` & `GenericPrefixCachePool` Parity + Engine Reuse
+// ============================================================================
+
+fn build_compact_qwen35_tokenizer() -> Qwen4Tokenizer {
+    // Strictly <= 64 tokens so every encoded token ID fits inside `write_synthetic_qwen35_dir`'s
+    // vocab_size = 64.
+    let mut vocab: Vec<(String, u32)> = Vec::new();
+    let mut id = 0u32;
+    let specials = ["<|im_start|>", "<|im_end|>", "<think>", "</think>"];
+    let base = [
+        "<pad>", "<eos>", "<bos>", "<unk>", "<|im_start|>", "<|im_end|>", "<think>", "</think>",
+        "user", "system", "assistant", "\n", " ", "<", ">", "|", "_", "-",
+    ];
+    for t in base {
+        vocab.push((t.to_string(), id));
+        id += 1;
+    }
+    for c in 'a'..='z' {
+        vocab.push((c.to_string(), id));
+        id += 1;
+    }
+    for c in '0'..='9' {
+        vocab.push((c.to_string(), id));
+        id += 1;
+    }
+    assert!(vocab.len() <= 64, "compact vocab must fit vocab_size=64");
+
+    let mut vocab_map = serde_json::Map::new();
+    for (k, v) in &vocab {
+        vocab_map.insert(k.clone(), json!(v));
+    }
+    let added_tokens: Vec<_> = specials
+        .iter()
+        .filter_map(|&sp| {
+            vocab.iter().find(|(k, _)| k == sp).map(|(_, vid)| {
+                json!({
+                    "id": vid,
+                    "content": sp,
+                    "single_word": false,
+                    "lstrip": false,
+                    "rstrip": false,
+                    "normalized": false,
+                    "special": true
+                })
+            })
+        })
+        .collect();
+    let tok_json = json!({
+        "version": "1.0",
+        "truncation": null,
+        "padding": null,
+        "added_tokens": added_tokens,
+        "normalizer": null,
+        "pre_tokenizer": null,
+        "post_processor": null,
+        "decoder": null,
+        "model": {
+            "type": "BPE",
+            "dropout": null,
+            "unk_token": "<unk>",
+            "continuing_subword_prefix": null,
+            "end_of_word_suffix": null,
+            "fuse_unk": false,
+            "byte_fallback": false,
+            "vocab": vocab_map,
+            "merges": []
+        }
+    });
+    let dir = std::env::temp_dir().join(format!("rumlx_w3_compact_tok_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(
+        dir.join("tokenizer.json"),
+        serde_json::to_vec(&tok_json).unwrap(),
+    )
+    .unwrap();
+    let tok = Qwen4Tokenizer::from_dir(&dir).expect("build compact qwen35 tokenizer");
+    let _ = fs::remove_dir_all(&dir);
+    tok
+}
+
+#[test]
+fn test_qwen35_prefix_snapshot_pool_roundtrip_and_logits_parity() {
+    let tmp_root = std::env::temp_dir().join(format!("rumlx_w3_prefix_qwen35_{}", std::process::id()));
+    let model_dir = tmp_root.join("dense");
+    write_synthetic_qwen35_dir(&model_dir, "qwen3_5", 0, false, false, false, false);
+
+    let model = Qwen35Model::load_from_path("qwen35-prefix-syn", &model_dir, true, false, false)
+        .expect("load synthetic qwen3_5");
+    let prefix = [4u32, 5, 6, 7, 8, 9, 10, 11];
+    let suffix = [12u32, 13, 14, 15];
+    let mut full = Vec::with_capacity(prefix.len() + suffix.len());
+    full.extend_from_slice(&prefix);
+    full.extend_from_slice(&suffix);
+
+    let mut src_cache = model.make_llm_cache(&LlmEffectiveParams::default());
+    let _ = model
+        .forward_tokens_mode(&prefix, src_cache.as_mut(), false, LogitsMode::LastTokenOnly, None)
+        .unwrap();
+    assert_eq!(src_cache.token_pos(), prefix.len());
+
+    let mut pool = GenericPrefixCachePool::new(16 * 1024 * 1024);
+    assert!(
+        pool.insert_from_cache(prefix.to_vec(), src_cache.as_ref())
+            .expect("insert qwen35 snapshot")
+    );
+
+    // Mutate source cache after capture to verify deep-copy isolation across GDN + FullAttn.
+    let _ = model
+        .forward_tokens_mode(&[63], src_cache.as_mut(), false, LogitsMode::LastTokenOnly, None)
+        .unwrap();
+    assert_eq!(src_cache.token_pos(), prefix.len() + 1);
+
+    let mut dst_cache = model.make_llm_cache(&LlmEffectiveParams::default());
+    let matched = pool
+        .match_and_restore(&full, dst_cache.as_mut())
+        .expect("restore qwen35 snapshot");
+    assert_eq!(matched, prefix.len());
+    assert_eq!(dst_cache.token_pos(), prefix.len());
+
+    let dst_out = model
+        .forward_tokens_mode(&suffix, dst_cache.as_mut(), false, LogitsMode::AllTokens, None)
+        .unwrap();
+
+    let mut ref_cache = model.make_llm_cache(&LlmEffectiveParams::default());
+    let ref_out = model
+        .forward_tokens_mode(&full, ref_cache.as_mut(), false, LogitsMode::AllTokens, None)
+        .unwrap();
+    let ref_tail = ref_out
+        .logits
+        .slice_axis(1, prefix.len() as i32, full.len() as i32)
+        .unwrap();
+    eval(&[&dst_out.logits, &ref_tail]).unwrap();
+    let diff = max_abs_diff(&dst_out.logits, &ref_tail);
+    assert!(
+        diff < 1e-4,
+        "qwen35 prefix restore logits mismatch vs full forward: max_abs_diff={diff}"
+    );
+
+    // Incompatible snapshot type must be rejected cleanly.
+    let mut std_cache = StandardKvLlmCache::new(4, Some(64));
+    let k = MlxArray::zeros(&[1, 1, 2, 8], Dtype::Float32).unwrap();
+    let v = MlxArray::zeros(&[1, 1, 2, 8], Dtype::Float32).unwrap();
+    for layer in &mut std_cache.layers {
+        let _ = layer.update_and_fetch(&k, &v).unwrap();
+    }
+    let wrong_snap = std_cache.capture_prefix_snapshot().unwrap().unwrap();
+    assert!(!dst_cache.restore_prefix_snapshot(wrong_snap.as_ref()).unwrap());
+
+    let stats = pool.stats();
+    assert_eq!(stats.lookups, 1);
+    assert_eq!(stats.hits, 1);
+    assert_eq!(stats.total_prompt_tokens, full.len() as u64);
+    assert_eq!(stats.cached_prefix_tokens, prefix.len() as u64);
+    assert_eq!(stats.entry_count, 1);
+    assert!(stats.current_bytes > 0);
+
+    let _ = fs::remove_dir_all(&tmp_root);
+}
+
+#[test]
+fn test_gemma4_prefix_snapshot_pool_roundtrip_with_sliding_wrap_parity() {
+    let tmp_root = std::env::temp_dir().join(format!("rumlx_w3_prefix_gemma4_{}", std::process::id()));
+    let prefix = [4u32, 5, 6, 7, 8, 9, 10]; // length 7 > sliding_window 4 -> ring wraps
+    let suffix = [11u32, 12, 13];
+    let mut full = Vec::with_capacity(prefix.len() + suffix.len());
+    full.extend_from_slice(&prefix);
+    full.extend_from_slice(&suffix);
+
+    for (subdir, model_type, enable_moe, num_kv_shared_layers) in [
+        ("donor_wrap", "gemma4", false, 2usize),
+        ("moe_wrap", "gemma4_unified", true, 0usize),
+    ] {
+        let model_dir = tmp_root.join(subdir);
+        write_synthetic_gemma4_dir(&model_dir, model_type, enable_moe, num_kv_shared_layers, 4, false);
+        let model = Gemma4Model::load_from_dir(subdir, &model_dir, true, false)
+            .expect("load synthetic gemma4");
+
+        let mut src_cache = model.make_llm_cache(&LlmEffectiveParams::default());
+        let _ = model
+            .forward_tokens_mode(&prefix, src_cache.as_mut(), false, LogitsMode::LastTokenOnly, None)
+            .unwrap();
+        let src_wp = match &src_cache.as_any().downcast_ref::<Gemma4Cache>().unwrap().slots[0] {
+            Gemma4LayerCache::Sliding(ring) => {
+                assert!(ring.is_wrapped(), "{subdir}: sliding ring must have wrapped");
+                ring.write_ptr()
+            }
+            _ => panic!("{subdir}: expected sliding layer at slot 0"),
+        };
+
+        let mut pool = GenericPrefixCachePool::new(16 * 1024 * 1024);
+        assert!(
+            pool.insert_from_cache(prefix.to_vec(), src_cache.as_ref())
+                .expect("insert gemma4 snapshot")
+        );
+
+        // Mutate source cache after capture to verify deep-copy isolation.
+        let _ = model
+            .forward_tokens_mode(&[63], src_cache.as_mut(), false, LogitsMode::LastTokenOnly, None)
+            .unwrap();
+
+        let mut dst_cache = model.make_llm_cache(&LlmEffectiveParams::default());
+        let matched = pool
+            .match_and_restore(&full, dst_cache.as_mut())
+            .expect("restore gemma4 snapshot");
+        assert_eq!(matched, prefix.len(), "{subdir}");
+        assert_eq!(dst_cache.token_pos(), prefix.len(), "{subdir}");
+        {
+            let gcache = dst_cache.as_any().downcast_ref::<Gemma4Cache>().unwrap();
+            assert!(
+                gcache.latest_shared_kv.is_some(),
+                "{subdir}: latest_shared_kv must be recomputed on restore"
+            );
+            match &gcache.slots[0] {
+                Gemma4LayerCache::Sliding(ring) => {
+                    assert!(ring.is_wrapped(), "{subdir}: restored ring must remain wrapped");
+                    assert_eq!(ring.write_ptr(), src_wp, "{subdir}: ring write_ptr mismatch");
+                }
+                _ => panic!("{subdir}: expected sliding layer at slot 0"),
+            }
+        }
+
+        let dst_out = model
+            .forward_tokens_mode(&suffix, dst_cache.as_mut(), false, LogitsMode::AllTokens, None)
+            .unwrap();
+        let mut ref_cache = model.make_llm_cache(&LlmEffectiveParams::default());
+        let ref_out = model
+            .forward_tokens_mode(&full, ref_cache.as_mut(), false, LogitsMode::AllTokens, None)
+            .unwrap();
+        let ref_tail = ref_out
+            .logits
+            .slice_axis(1, prefix.len() as i32, full.len() as i32)
+            .unwrap();
+        eval(&[&dst_out.logits, &ref_tail]).unwrap();
+        let diff = max_abs_diff(&dst_out.logits, &ref_tail);
+        assert!(
+            diff < 1e-4,
+            "{subdir}: gemma4 wrapped prefix restore logits mismatch: max_abs_diff={diff}"
+        );
+
+        let stats = pool.stats();
+        assert_eq!(stats.lookups, 1, "{subdir}");
+        assert_eq!(stats.hits, 1, "{subdir}");
+        assert_eq!(stats.total_prompt_tokens, full.len() as u64, "{subdir}");
+        assert_eq!(stats.cached_prefix_tokens, prefix.len() as u64, "{subdir}");
+        assert_eq!(stats.entry_count, 1, "{subdir}");
+        assert!(stats.current_bytes > 0, "{subdir}");
+    }
+
+    let _ = fs::remove_dir_all(&tmp_root);
+}
+
+#[tokio::test]
+async fn test_llm_engine_generic_prefix_cache_multi_turn_reuse() {
+    let tmp_root = std::env::temp_dir().join(format!("rumlx_w3_engine_prefix_{}", std::process::id()));
+    let model_dir = tmp_root.join("qwen35");
+    write_synthetic_qwen35_dir(&model_dir, "qwen3_5", 0, false, false, false, false);
+    let tokenizer = Arc::new(build_compact_qwen35_tokenizer());
+
+    let build_engine = |prefix_cache_max_bytes: u64| {
+        let executor = MlxGpuExecutor::spawn();
+        let dir_clone = model_dir.clone();
+        let model = executor
+            .run(move || {
+                Qwen35Model::load_from_path("qwen35-engine-prefix", &dir_clone, true, false, false)
+            })
+            .expect("load qwen35 on executor");
+        let trace = Arc::new(TraceRegistry::new(model.graph_spec().clone()));
+        let entry = ModelEntry {
+            id: "qwen35-engine-prefix".to_string(),
+            name: "Qwen3.5 Engine Prefix Synthetic".to_string(),
+            path: model_dir.clone(),
+            kind: ModelKind::Llm,
+            arch: ArchitectureId::Qwen35,
+            capabilities: ModelCapabilities {
+                chat: true,
+                ..Default::default()
+            },
+            disk_bytes: 0,
+            default_params: json!({
+                "language_only": true,
+                "max_context": 128,
+                "mtp_enabled": false,
+                "max_concurrent_requests": 1
+            }),
+        };
+        let base_state = Arc::new(WorkerServerState::new(entry, trace));
+        let eff = LlmEffectiveParams {
+            language_only: true,
+            max_context: 128,
+            mtp_enabled: false,
+            prefill_chunk_size: 64,
+            ..LlmEffectiveParams::default()
+        };
+        Arc::new(LlmEngine::new(
+            executor,
+            model,
+            Arc::clone(&tokenizer),
+            eff,
+            base_state,
+            prefix_cache_max_bytes,
+        ))
+    };
+
+    let make_req = |messages: Vec<ChatMessage>| ChatGenerationRequest {
+        messages,
+        raw_images: Vec::new(),
+        tools: Vec::new(),
+        chat_options: ChatOptions {
+            add_generation_prompt: true,
+            enable_thinking: None,
+            reasoning_effort: None,
+            preserve_thinking: true,
+            ..Default::default()
+        },
+        sampling: SamplingParams {
+            temperature: 0.0,
+            top_p: 1.0,
+            top_k: 0,
+            repetition_penalty: 1.0,
+            max_tokens: 4,
+            seed: Some(7),
+            stop_token_ids: vec![1, 5],
+            stop_sequences: Vec::new(),
+            ..Default::default()
+        },
+    };
+
+    async fn run_one(engine: &Arc<LlmEngine>, req: ChatGenerationRequest) -> (String, String, usize) {
+        let mut rx = engine.submit_chat(req).await.expect("submit_chat");
+        let mut text = String::new();
+        while let Some(ev) = rx.recv().await {
+            match ev {
+                GenerationEvent::Delta(d) => text.push_str(&d.content_delta),
+                GenerationEvent::Finished(s) => {
+                    return (text, s.finish_reason, s.completion_tokens);
+                }
+                GenerationEvent::Error(err) => panic!("generation failed: {err}"),
+            }
+        }
+        panic!("stream ended without Finished event");
+    }
+
+    let engine_cached = build_engine(8 * 1024 * 1024);
+    let engine_uncached = build_engine(0);
+
+    let turn1 = vec![ChatMessage::user("abcdef")];
+    let (r1_cached, r1_c_reason, r1_c_toks) = run_one(&engine_cached, make_req(turn1.clone())).await;
+    let (r1_uncached, r1_u_reason, r1_u_toks) = run_one(&engine_uncached, make_req(turn1)).await;
+    assert_eq!(r1_cached, r1_uncached);
+    assert_eq!(r1_c_reason, r1_u_reason);
+    assert_eq!(r1_c_toks, r1_u_toks);
+
+    let assistant_reply = if !r1_cached.is_empty() {
+        r1_cached.clone()
+    } else {
+        "xy".to_string()
+    };
+    let turn2 = vec![
+        ChatMessage::user("abcdef"),
+        ChatMessage::assistant(assistant_reply),
+        ChatMessage::user("g"),
+    ];
+    let (r2_cached, r2_c_reason, r2_c_toks) = run_one(&engine_cached, make_req(turn2.clone())).await;
+    let (r2_uncached, r2_u_reason, r2_u_toks) = run_one(&engine_uncached, make_req(turn2)).await;
+    assert_eq!(r2_cached, r2_uncached, "cached multi-turn greedy text must match uncached");
+    assert_eq!(r2_c_reason, r2_u_reason);
+    assert_eq!(r2_c_toks, r2_u_toks);
+
+    let stats_cached = engine_cached.prefix_cache_stats();
+    let stats_uncached = engine_uncached.prefix_cache_stats();
+    assert!(
+        stats_cached.hits >= 1,
+        "expected >= 1 generic prefix cache hit, got {stats_cached:?}"
+    );
+    assert!(
+        stats_cached.cached_prefix_tokens > 0,
+        "expected cached_prefix_tokens > 0, got {stats_cached:?}"
+    );
+    assert_eq!(stats_uncached.hits, 0);
+
+    let _ = fs::remove_dir_all(&tmp_root);
+}
+
+#[tokio::test]
+async fn test_qwen35_mtp_prefix_cache_hit_skips_empty_mtp_state() {
+    let tmp_root = std::env::temp_dir().join(format!(
+        "rumlx_c1_qwen35_mtp_prefix_{}",
+        std::process::id()
+    ));
+    let model_dir = tmp_root.join("qwen35_mtp");
+    write_synthetic_qwen35_dir(&model_dir, "qwen3_5", 0, false, true, false, false);
+    let tokenizer = Arc::new(build_compact_qwen35_tokenizer());
+
+    let build_engine = |prefix_cache_max_bytes: u64| {
+        let executor = MlxGpuExecutor::spawn();
+        let dir_clone = model_dir.clone();
+        let model = executor
+            .run(move || {
+                Qwen35Model::load_from_path("qwen35-mtp-prefix", &dir_clone, true, true, false)
+            })
+            .expect("load qwen35 mtp on executor");
+        let trace = Arc::new(TraceRegistry::new(model.graph_spec().clone()));
+        let entry = ModelEntry {
+            id: "qwen35-mtp-prefix".to_string(),
+            name: "Qwen3.5 MTP Prefix Synthetic".to_string(),
+            path: model_dir.clone(),
+            kind: ModelKind::Llm,
+            arch: ArchitectureId::Qwen35,
+            capabilities: ModelCapabilities {
+                chat: true,
+                ..Default::default()
+            },
+            disk_bytes: 0,
+            default_params: json!({
+                "language_only": true,
+                "max_context": 128,
+                "mtp_enabled": true,
+                "max_concurrent_requests": 1
+            }),
+        };
+        let base_state = Arc::new(WorkerServerState::new(entry, trace));
+        let eff = LlmEffectiveParams {
+            language_only: true,
+            max_context: 128,
+            mtp_enabled: true,
+            prefill_chunk_size: 64,
+            ..LlmEffectiveParams::default()
+        };
+        Arc::new(LlmEngine::new(
+            executor,
+            model,
+            Arc::clone(&tokenizer),
+            eff,
+            base_state,
+            prefix_cache_max_bytes,
+        ))
+    };
+
+    let make_req = |messages: Vec<ChatMessage>| ChatGenerationRequest {
+        messages,
+        raw_images: Vec::new(),
+        tools: Vec::new(),
+        chat_options: ChatOptions {
+            add_generation_prompt: true,
+            enable_thinking: None,
+            reasoning_effort: None,
+            preserve_thinking: true,
+            ..Default::default()
+        },
+        sampling: SamplingParams {
+            temperature: 0.0,
+            top_p: 1.0,
+            top_k: 0,
+            repetition_penalty: 1.0,
+            max_tokens: 4,
+            seed: Some(7),
+            stop_token_ids: vec![1, 5],
+            stop_sequences: Vec::new(),
+            ..Default::default()
+        },
+    };
+
+    async fn run_one(engine: &Arc<LlmEngine>, req: ChatGenerationRequest) -> (String, usize, u64) {
+        let mut rx = engine.submit_chat(req).await.expect("submit_chat");
+        let mut text = String::new();
+        while let Some(ev) = rx.recv().await {
+            match ev {
+                GenerationEvent::Delta(d) => text.push_str(&d.content_delta),
+                GenerationEvent::Finished(s) => {
+                    return (text, s.cached_tokens, s.mtp_drafted);
+                }
+                GenerationEvent::Error(err) => panic!("generation failed: {err}"),
+            }
+        }
+        panic!("stream ended without Finished event");
+    }
+
+    let engine_cached = build_engine(8 * 1024 * 1024);
+    let engine_uncached = build_engine(0);
+
+    let turn1 = vec![ChatMessage::user("abcdef")];
+    let (r1_cached, _, _) = run_one(&engine_cached, make_req(turn1.clone())).await;
+    let _ = run_one(&engine_uncached, make_req(turn1)).await;
+
+    let assistant_reply = if !r1_cached.is_empty() {
+        r1_cached
+    } else {
+        "xy".to_string()
+    };
+    let turn2 = vec![
+        ChatMessage::user("abcdef"),
+        ChatMessage::assistant(assistant_reply),
+        ChatMessage::user("g"),
+    ];
+    let (r2_cached, r2_cached_tokens, r2_mtp_drafted) =
+        run_one(&engine_cached, make_req(turn2.clone())).await;
+    let (r2_uncached, _, _) = run_one(&engine_uncached, make_req(turn2)).await;
+    assert!(
+        r2_cached_tokens > 0,
+        "expected Qwen3.5 MTP turn2 to hit generic prefix cache"
+    );
+    assert_eq!(
+        r2_mtp_drafted, 0,
+        "prefix cache hit without MTP snapshot must NOT attach empty Qwen35MtpState"
+    );
+    assert_eq!(
+        r2_cached, r2_uncached,
+        "Qwen3.5 MTP prefix cache hit output must match uncached output"
+    );
 
     let _ = fs::remove_dir_all(&tmp_root);
 }

@@ -20,9 +20,11 @@ use lru::LruCache;
 use parking_lot::Mutex;
 use rumlx_core::TraceRegistry;
 use rumlx_metal::{
-    GemmEpilogue, GemmOutputDtype, MetalBuffer, MetalCommandStream, MetalContext, MetalError,
+    BufferSlice, GemmEpilogue, GemmOutputDtype, MetalBuffer, MetalCommandStream, MetalContext,
+    MetalError,
     SafetensorsIndex, SsdBlockStreamer, StorageMode, StreamerConfig, causal_gqa_attention_bf16,
-    causal_gqa_attention_f16, gated_residual_f32, gemm_bf16_nax_typed, gemm_fp16_mps,
+    causal_gqa_attention_f16, gated_residual_f32, gemm_bf16_nax_typed, gemm_bf16_nax_typed_sliced,
+    gemm_fp16_mps,
     gemm_fp16_to_f32_mps, rms_norm_f32_to_bf16, rms_norm_f32_to_f16, rope_bf16, rope_f16,
     set_fd_nocache, swiglu_split_bf16, swiglu_split_f16,
 };
@@ -32,7 +34,7 @@ use uuid::Uuid;
 
 use crate::config::{FASTH3_TEXT_ENC_LAYERS, TextEncoderPolicy, VideoGraphNodes};
 use crate::modulation::{
-    cast_slot_slice_to_f16_gpu, gemm_bf16_nax_with_weight_offset_typed, read_tensor_as_bf16,
+    cast_slot_slice_to_f16_gpu, read_tensor_as_bf16,
     read_tensor_as_f16, read_tensor_as_f32, view_map,
 };
 
@@ -1227,11 +1229,10 @@ fn run_streamed_linear_lowp(
         .get(weight_name)
         .ok_or_else(|| MetalError::Streaming(format!("missing streamed tensor '{weight_name}'")))?;
     if use_nax {
-        gemm_bf16_nax_with_weight_offset_typed(
+        gemm_bf16_nax_typed_sliced(
             stream,
-            a_lowp,
-            slot_buf,
-            view.byte_offset,
+            BufferSlice::whole(a_lowp),
+            BufferSlice::offset(slot_buf, view.byte_offset),
             out_lowp,
             GemmOutputDtype::Bf16,
             m,
@@ -1274,11 +1275,10 @@ fn run_streamed_linear_residual_f32(
         .get(weight_name)
         .ok_or_else(|| MetalError::Streaming(format!("missing streamed tensor '{weight_name}'")))?;
     if use_nax {
-        gemm_bf16_nax_with_weight_offset_typed(
+        gemm_bf16_nax_typed_sliced(
             stream,
-            a_lowp,
-            slot_buf,
-            view.byte_offset,
+            BufferSlice::whole(a_lowp),
+            BufferSlice::offset(slot_buf, view.byte_offset),
             hidden_f32,
             GemmOutputDtype::F32,
             m,

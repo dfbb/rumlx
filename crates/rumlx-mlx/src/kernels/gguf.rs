@@ -15,108 +15,78 @@
 //! - Embedding (`MaybeQuantizedEmbedding::Gguf`):
 //!   - `gguf_embed_gather` (`rumlx_mlx_base.metallib`, native GGML row gather)
 
-use std::cell::Cell;
-
 use crate::array::{Dtype, MlxArray};
 use crate::error::MlxError;
-use crate::gguf::{GgufExperts, GgufLinear, GgufRawEmbedTable};
 use crate::ops;
-use crate::primitives::{gguf_embed_gather_prim, gguf_linear_prim, moe_gguf_prim};
+use crate::primitives::{
+    gguf_embed_gather_prim, gguf_linear_prim, gguf_repack_prim, moe_gguf_prim,
+};
 use crate::runtime::has_metal4_nax;
+use crate::telemetry::{GgufKernel, record_gguf};
 
-/// Identifies which real-time GGUF Metal kernel executed a dispatch.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum GgufKernelKind {
-    /// Metal 3.2 register-resident column GEMV (`M in 1..=2`).
-    Column,
-    /// Metal 3.2 universal `simdgroup_matrix<half, 8, 8>` GEMM (`M=3` or non-NAX fallback).
-    SgMatrix,
-    /// Metal 4.0 NAX exact BF16/FP16 dequantized staged GEMM (`execution_simdgroups<4>`).
-    StagedNax,
-    /// Metal 4.0 NAX INT8 Prefill GEMM (strict whitelist: `Q8_0`/`AF4G64`/`AF5G64`/`AF8G64`).
-    StagedNaxInt8,
-    /// Metal 4.0 NAX 16-row single-expert MoE GEMM (`execution_simdgroups<4>`, 1-expert views).
-    MoeNax,
-    /// Metal 3.2 16-row single-expert MoE GEMM fallback (M1–M4 / NAX-disabled, 1-expert views).
-    MoeBase,
-    /// Metal 3.2 native GGML row embedding gather (`IQ3_S`, `IQ4_NL`, `Q6_K`, `Q8_0`, ...).
-    EmbedGather,
+/// Zero-copy borrowed view of a 2D `MDGG0001` linear projection matrix, keeping
+/// Tier 2 `kernels::gguf` decoupled from Tier 3 `crate::gguf`.
+#[derive(Debug, Clone, Copy)]
+pub struct GgufLinearView<'a> {
+    pub plane0: &'a MlxArray,
+    pub plane1: Option<&'a MlxArray>,
+    pub meta: &'a MlxArray,
+    pub bias: Option<&'a MlxArray>,
+    pub fmt_id: u32,
+    pub int8_prefill_whitelisted: bool,
+    pub in_features: usize,
+    pub out_features: usize,
 }
 
-/// Thread-local dispatch counters across all real-time GGUF Metal kernels.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct GgufDispatchCounts {
-    pub column: u64,
-    pub sgmatrix: u64,
-    pub staged_nax: u64,
-    pub staged_nax_int8: u64,
-    pub moe_nax: u64,
-    pub moe_base: u64,
-    pub embed_gather: u64,
+/// Zero-copy borrowed 1-expert view descriptor bypassing MLX's 50 MiB buffer cap.
+#[derive(Debug, Clone, Copy)]
+pub struct GgufOneExpertView<'a> {
+    pub plane0_view: &'a MlxArray,
+    pub plane1_view: Option<&'a MlxArray>,
+    pub meta_view: &'a MlxArray,
+    pub expert_stride_p0: u64,
+    pub expert_stride_p1: u64,
+    pub expert_stride_meta: u64,
 }
 
-thread_local! {
-    static GGUF_DISPATCH_COUNTS: Cell<GgufDispatchCounts> = const { Cell::new(GgufDispatchCounts {
-        column: 0,
-        sgmatrix: 0,
-        staged_nax: 0,
-        staged_nax_int8: 0,
-        moe_nax: 0,
-        moe_base: 0,
-        embed_gather: 0,
-    }) };
-    static GGUF_LAST_DISPATCHED: Cell<Option<GgufKernelKind>> = const { Cell::new(None) };
+/// Zero-copy borrowed view of a 3D `MDGG0001` MoE expert stack.
+#[derive(Debug, Clone, Copy)]
+pub struct GgufExpertsView<'a> {
+    pub one_expert_views: GgufOneExpertView<'a>,
+    pub expert_scales: Option<&'a MlxArray>,
+    pub fmt_id: u32,
+    pub num_experts: usize,
+    pub in_features: usize,
+    pub out_features: usize,
 }
 
-fn record_gguf_dispatch(kind: GgufKernelKind) {
-    GGUF_DISPATCH_COUNTS.with(|c| {
-        let mut counts = c.get();
-        match kind {
-            GgufKernelKind::Column => counts.column += 1,
-            GgufKernelKind::SgMatrix => counts.sgmatrix += 1,
-            GgufKernelKind::StagedNax => counts.staged_nax += 1,
-            GgufKernelKind::StagedNaxInt8 => counts.staged_nax_int8 += 1,
-            GgufKernelKind::MoeNax => counts.moe_nax += 1,
-            GgufKernelKind::MoeBase => counts.moe_base += 1,
-            GgufKernelKind::EmbedGather => counts.embed_gather += 1,
-        }
-        c.set(counts);
-    });
-    GGUF_LAST_DISPATCHED.with(|l| l.set(Some(kind)));
+/// Zero-copy borrowed view of a native GGML token embedding table.
+#[derive(Debug, Clone, Copy)]
+pub struct GgufRawEmbedView<'a> {
+    pub raw_rows: &'a MlxArray,
+    pub ggml_type: u32,
+    pub vocab_size: usize,
+    pub embed_dim: usize,
+    pub row_bytes: usize,
 }
 
-/// Resets thread-local real-time GGUF kernel dispatch counters and last-dispatched kind.
-pub fn reset_gguf_kernel_dispatch_stats() {
-    GGUF_DISPATCH_COUNTS.with(|c| c.set(GgufDispatchCounts::default()));
-    GGUF_LAST_DISPATCHED.with(|l| l.set(None));
-}
-
-/// Returns how many times `kind` was dispatched on the current thread since the last reset.
-pub fn gguf_kernel_dispatch_count(kind: GgufKernelKind) -> u64 {
-    let counts = GGUF_DISPATCH_COUNTS.with(Cell::get);
-    match kind {
-        GgufKernelKind::Column => counts.column,
-        GgufKernelKind::SgMatrix => counts.sgmatrix,
-        GgufKernelKind::StagedNax => counts.staged_nax,
-        GgufKernelKind::StagedNaxInt8 => counts.staged_nax_int8,
-        GgufKernelKind::MoeNax => counts.moe_nax,
-        GgufKernelKind::MoeBase => counts.moe_base,
-        GgufKernelKind::EmbedGather => counts.embed_gather,
-    }
-}
-
-/// Returns a snapshot of all thread-local real-time GGUF kernel dispatch counters.
-pub fn gguf_kernel_dispatch_counts() -> GgufDispatchCounts {
-    GGUF_DISPATCH_COUNTS.with(Cell::get)
-}
-
-/// Returns the most recently dispatched real-time GGUF kernel kind on the current thread.
-pub fn gguf_kernel_last_dispatched() -> Option<GgufKernelKind> {
-    GGUF_LAST_DISPATCHED.with(Cell::get)
+/// Metal 3.2 GGUF native-row -> `MDGG0001` three-plane GPU repacker.
+pub fn gguf_repack(
+    src: &MlxArray,
+    rows: u32,
+    input_size: u32,
+    fmt: u32,
+    has_plane1: bool,
+) -> Result<(MlxArray, Option<MlxArray>, MlxArray), MlxError> {
+    gguf_repack_prim(src, rows, input_size, fmt, has_plane1)
 }
 
 /// Dispatches a real-time `MDGG0001` linear projection `y = x @ W^T [+ bias]`.
-pub fn gguf_linear_forward(linear: &GgufLinear, x: &MlxArray) -> Result<MlxArray, MlxError> {
+pub fn gguf_linear_forward<'a>(
+    linear: impl Into<GgufLinearView<'a>>,
+    x: &MlxArray,
+) -> Result<MlxArray, MlxError> {
+    let linear = linear.into();
     let x_shape = x.shape();
     if x_shape.is_empty() {
         return Err(MlxError::ShapeMismatch(
@@ -147,7 +117,7 @@ pub fn gguf_linear_forward(linear: &GgufLinear, x: &MlxArray) -> Result<MlxArray
     };
 
     let bias_cast;
-    let bias_ref = match &linear.bias {
+    let bias_ref = match linear.bias {
         Some(b) if b.dtype() == x_ref.dtype() => Some(b),
         Some(b) => {
             bias_cast = b.astype(x_ref.dtype())?;
@@ -157,44 +127,42 @@ pub fn gguf_linear_forward(linear: &GgufLinear, x: &MlxArray) -> Result<MlxArray
     };
 
     let (mode, kind) = if m <= 2 {
-        (0, GgufKernelKind::Column)
+        (0, GgufKernel::Column)
     } else if has_metal4_nax() && m >= 4 {
-        if m >= 32
-            && linear.in_features.is_multiple_of(64)
-            && linear.fmt.is_int8_prefill_whitelisted()
-        {
-            (3, GgufKernelKind::StagedNaxInt8)
+        if m >= 32 && linear.in_features.is_multiple_of(64) && linear.int8_prefill_whitelisted {
+            (3, GgufKernel::StagedNaxInt8)
         } else {
-            (2, GgufKernelKind::StagedNax)
+            (2, GgufKernel::StagedNax)
         }
     } else {
-        (1, GgufKernelKind::SgMatrix)
+        (1, GgufKernel::SgMatrix)
     };
 
     let out = gguf_linear_prim(
         x_ref,
-        &linear.plane0,
-        linear.plane1.as_ref(),
-        &linear.meta,
+        linear.plane0,
+        linear.plane1,
+        linear.meta,
         bias_ref,
         linear.out_features as u32,
         linear.in_features as u32,
-        linear.fmt.id(),
+        linear.fmt_id,
         mode,
     )?;
-    record_gguf_dispatch(kind);
+    record_gguf(kind);
     Ok(out)
 }
 
 /// Dispatches a real-time `MDGG0001` segmented MoE projection over `experts`
 /// using zero-copy 1-expert views (`experts.one_expert_views`) to bypass MLX's
 /// 50 MiB command-buffer auto-flush.
-pub fn moe_gguf_switch_apply(
-    experts: &GgufExperts,
+pub fn moe_gguf_switch_apply<'a>(
+    experts: impl Into<GgufExpertsView<'a>>,
     x: &MlxArray,
     indices: &MlxArray,
     sorted_indices: bool,
 ) -> Result<MlxArray, MlxError> {
+    let experts = experts.into();
     let x_shape = x.shape();
     let idx_shape = indices.shape();
     if x_shape.is_empty() || idx_shape.is_empty() {
@@ -241,9 +209,9 @@ pub fn moe_gguf_switch_apply(
 
     let use_nax = has_metal4_nax();
     let kind = if use_nax {
-        GgufKernelKind::MoeNax
+        GgufKernel::MoeNax
     } else {
-        GgufKernelKind::MoeBase
+        GgufKernel::MoeBase
     };
     let views = &experts.one_expert_views;
 
@@ -251,21 +219,21 @@ pub fn moe_gguf_switch_apply(
         let idx_u32 = indices.flatten(0, -1)?.astype(Dtype::UInt32)?;
         let out_sorted = moe_gguf_prim(
             &x_2d,
-            &views.plane0_view,
-            views.plane1_view.as_ref(),
-            &views.meta_view,
+            views.plane0_view,
+            views.plane1_view,
+            views.meta_view,
             &idx_u32,
             None,
             experts.num_experts as u32,
             experts.out_features as u32,
             experts.in_features as u32,
-            experts.fmt.id(),
+            experts.fmt_id,
             views.expert_stride_p0,
             views.expert_stride_p1,
             views.expert_stride_meta,
             use_nax,
         )?;
-        record_gguf_dispatch(kind);
+        record_gguf(kind);
         let out_scaled = apply_gguf_expert_scales(out_sorted, &idx_u32, experts)?;
         return out_scaled.reshape(&target_shape);
     }
@@ -283,21 +251,21 @@ pub fn moe_gguf_switch_apply(
 
     let out_sorted = moe_gguf_prim(
         &x_2d,
-        &views.plane0_view,
-        views.plane1_view.as_ref(),
-        &views.meta_view,
+        views.plane0_view,
+        views.plane1_view,
+        views.meta_view,
         &idx_sorted,
         Some(&row_map),
         experts.num_experts as u32,
         experts.out_features as u32,
         experts.in_features as u32,
-        experts.fmt.id(),
+        experts.fmt_id,
         views.expert_stride_p0,
         views.expert_stride_p1,
         views.expert_stride_meta,
         use_nax,
     )?;
-    record_gguf_dispatch(kind);
+    record_gguf(kind);
 
     let out_sorted_2d = out_sorted.reshape(&[total_routes as i32, experts.out_features as i32])?;
     let out_scaled_2d = apply_gguf_expert_scales(out_sorted_2d, &idx_sorted, experts)?;
@@ -308,9 +276,9 @@ pub fn moe_gguf_switch_apply(
 fn apply_gguf_expert_scales(
     out_sorted: MlxArray,
     idx_u32: &MlxArray,
-    experts: &GgufExperts,
+    experts: GgufExpertsView<'_>,
 ) -> Result<MlxArray, MlxError> {
-    let Some(ref escales) = experts.expert_scales else {
+    let Some(escales) = experts.expert_scales else {
         return Ok(out_sorted);
     };
     let out_dtype = out_sorted.dtype();
@@ -334,11 +302,12 @@ fn apply_gguf_expert_scales(
 }
 
 /// Dispatches Metal 3.2 on-the-fly native GGML row gather (`gguf_embed_gather`).
-pub fn gguf_embed_gather(
-    table: &GgufRawEmbedTable,
+pub fn gguf_embed_gather<'a>(
+    table: impl Into<GgufRawEmbedView<'a>>,
     indices: &MlxArray,
     out_dtype: Dtype,
 ) -> Result<MlxArray, MlxError> {
+    let table = table.into();
     let idx_shape = indices.shape();
     if idx_shape.is_empty() {
         return Err(MlxError::ShapeMismatch(
@@ -372,13 +341,13 @@ pub fn gguf_embed_gather(
 
     let out = gguf_embed_gather_prim(
         tok_ref,
-        &table.raw_rows,
-        table.ggml_type as u32,
+        table.raw_rows,
+        table.ggml_type,
         table.vocab_size as u32,
         table.embed_dim as u32,
         table.row_bytes as u32,
         dt_tag,
     )?;
-    record_gguf_dispatch(GgufKernelKind::EmbedGather);
+    record_gguf(GgufKernel::EmbedGather);
     Ok(out)
 }

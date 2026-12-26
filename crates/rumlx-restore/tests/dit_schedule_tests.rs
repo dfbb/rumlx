@@ -3,17 +3,22 @@ use std::fs;
 use std::sync::{Mutex, MutexGuard};
 
 use half::bf16;
-use rumlx_mlx::{Dtype, MlxArray, init_embedded_mlx_runtime};
+use rumlx_mlx::{Dtype, MlxArray, init_embedded_mlx_runtime, ops};
 use rumlx_restore::dit::{
-    DitError, DitOptFlags, NADIT_DIM, NADIT_HEAD_DIM, NADIT_HEADS, NADIT_MLP_HIDDEN,
-    NADIT_NUM_BLOCKS, NaDiT3B, RopeCache, WindowMethod, patchify_video, sinusoidal_embedding,
-    unpatchify_video, window_slices,
+    DenseLinear, DitError, DitOptFlags, LinearWeight, NADIT_DIM, NADIT_HEAD_DIM, NADIT_HEADS,
+    NADIT_MLP_HIDDEN, NADIT_NUM_BLOCKS, NaDiT3B, RopeCache, SwiGluWeights, WindowMethod,
+    patchify_video, sinusoidal_embedding, unpatchify_video, window_slices,
 };
 use rumlx_restore::schedule::{
-    DEFAULT_NUM_TRAIN_TIMESTEPS, blend_temporal_chunks, cfg_cache_skip_steps, cfg_combine,
-    cfg_combine_cached, check_step_finite, dump_noise_safetensors, euler_v_lerp_step,
-    latent_condition_noise, load_noise_safetensors, sample_chunk_noises_bf16, sample_gaussian_bf16,
-    temporal_chunks, temporal_weights, timestep_transform, uniform_trailing_timesteps,
+    DEFAULT_NUM_TRAIN_TIMESTEPS, RollingTemporalBlender, blend_temporal_chunks,
+    cfg_cache_skip_steps, cfg_combine, cfg_combine_cached, check_step_finite,
+    dump_noise_safetensors, euler_v_lerp_step, latent_condition_noise, load_noise_safetensors,
+    sample_chunk_noises_bf16, sample_gaussian_bf16, temporal_chunks, temporal_weights,
+    timestep_transform, uniform_trailing_timesteps,
+};
+use rumlx_restore::step_cache::{
+    CacheDecision, ComputedStepOutputs, ErrorGuardedVelocityCache, FirstBlockCache,
+    StepCacheController, TaylorSeerCache, TeaMagCache,
 };
 use rumlx_restore::{BlockResidency, PrecisionMode};
 use safetensors::tensor::TensorView;
@@ -151,6 +156,82 @@ fn test_schedule_timesteps_transform_and_chunk_blending() {
     for &v in &frames[8..] {
         assert!((v - 3.0).abs() < 1e-5, "frames[8..] expected 3.0, got {v}");
     }
+}
+
+#[test]
+fn test_rolling_temporal_blender_streaming_eviction_and_equivalence() {
+    let _mlx = init_test_mlx();
+
+    let total_t = 20usize;
+    let spans = temporal_chunks(total_t, 9, 3);
+    assert_eq!(spans, vec![(0, 9), (6, 15), (12, 20)]);
+
+    let make_chunk = |len: usize, base: f32| -> MlxArray {
+        let mut data = Vec::with_capacity(len * 2 * 2 * 3);
+        for t in 0..len {
+            for p in 0..(2 * 2 * 3) {
+                data.push(base + (t as f32) * 0.5 + (p as f32) * 0.01);
+            }
+        }
+        MlxArray::from_slice_f32(&data, &[len as i32, 2, 2, 3]).unwrap()
+    };
+    let c0 = make_chunk(9, 1.0);
+    let c1 = make_chunk(9, 10.0);
+    let c2 = make_chunk(8, 25.0);
+
+    let full = blend_temporal_chunks(
+        &[(0, 9, c0.clone()), (6, 15, c1.clone()), (12, 20, c2.clone())],
+        total_t,
+    )
+    .unwrap();
+
+    let mut blender = RollingTemporalBlender::new(total_t, spans).unwrap();
+    let d0 = blender.push_chunk(0, &c0).unwrap();
+    assert_eq!(d0.len(), 6);
+    assert_eq!(blender.pending_len(), 3);
+    assert_eq!(blender.finalized_count(), 6);
+
+    let d1 = blender.push_chunk(1, &c1).unwrap();
+    assert_eq!(d1.len(), 6);
+    assert_eq!(blender.pending_len(), 3);
+    assert_eq!(blender.finalized_count(), 12);
+
+    let d2 = blender.push_chunk(2, &c2).unwrap();
+    assert_eq!(d2.len(), 8);
+    assert!(blender.is_empty());
+    assert_eq!(blender.pending_len(), 0);
+    assert_eq!(blender.finalized_count(), total_t);
+    blender.finish().unwrap();
+
+    let mut all_frames = Vec::with_capacity(total_t);
+    all_frames.extend(d0);
+    all_frames.extend(d1);
+    all_frames.extend(d2);
+    let refs: Vec<&MlxArray> = all_frames.iter().collect();
+    let streamed = ops::concatenate(&refs, 0).unwrap();
+    assert_eq!(streamed.shape(), full.shape());
+    for (a, b) in streamed
+        .to_vec_f32()
+        .unwrap()
+        .into_iter()
+        .zip(full.to_vec_f32().unwrap())
+    {
+        assert!((a - b).abs() < 1e-6, "streamed={a} != full={b}");
+    }
+
+    // Error invariants: empty/zero, unordered spans, out-of-order push, shape mismatch, gap, incomplete finish.
+    assert!(RollingTemporalBlender::new(0, vec![(0, 1)]).is_err());
+    assert!(RollingTemporalBlender::new(4, vec![]).is_err());
+    assert!(RollingTemporalBlender::new(10, vec![(4, 8), (0, 5)]).is_err());
+
+    let mut b_err = RollingTemporalBlender::new(10, vec![(0, 6), (4, 10)]).unwrap();
+    assert!(b_err.push_chunk(1, &make_chunk(6, 0.0)).is_err());
+    let _ = b_err.push_chunk(0, &make_chunk(6, 0.0)).unwrap();
+    assert!(b_err.push_chunk(1, &MlxArray::zeros(&[6, 3, 2, 3], Dtype::Float32).unwrap()).is_err());
+    assert!(b_err.finish().is_err());
+
+    let mut b_gap = RollingTemporalBlender::new(10, vec![(0, 4), (6, 10)]).unwrap();
+    assert!(b_gap.push_chunk(0, &make_chunk(4, 0.0)).is_err());
 }
 
 #[test]
@@ -564,5 +645,333 @@ fn test_dit_patchify_unpatchify_and_sinusoidal_embedding() {
     }
     for &c in &v0[128..] {
         assert!((c - 1.0).abs() < 1e-6, "cos(0) must be 1, got {c}");
+    }
+}
+
+#[test]
+fn test_swiglu_weights_fused_unfused_bit_identical_bf16_and_q8() {
+    let _mlx = init_test_mlx();
+
+    let make_bf16 = |shape: &[i32], seed: u64, scale: f32| -> MlxArray {
+        let len: usize = shape.iter().map(|&d| d as usize).product();
+        let mut s = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut buf = Vec::with_capacity(len);
+        for _ in 0..len {
+            s = s
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let u = ((s >> 33) as f32) / ((1u64 << 31) as f32) * 2.0 - 1.0;
+            buf.push(bf16::from_f32(u * scale));
+        }
+        MlxArray::from_slice_bf16(&buf, shape).unwrap()
+    };
+
+    // Exact real NaDiT MLP hidden width (6912, divisible by Q8 group size 64) with in_dim = 256.
+    let batch = 4i32;
+    let in_dim = 256i32;
+    let hidden = NADIT_MLP_HIDDEN as i32;
+
+    let x = make_bf16(&[batch, in_dim], 1, 0.5);
+    let w_in = make_bf16(&[hidden, in_dim], 2, 0.03);
+    let w_gate = make_bf16(&[hidden, in_dim], 3, 0.03);
+    let w_out = make_bf16(&[in_dim, hidden], 4, 0.03);
+    let w_gu = ops::concatenate(&[&w_gate, &w_in], 0).unwrap();
+
+    let unfused_flags = DitOptFlags {
+        fused_mlp_gu: false,
+        ..DitOptFlags::default()
+    };
+
+    // 1. BF16: SwiGluWeights::Fused with fused_mlp_gu=false matches Unfused bit-identically.
+    let mlp_bf16_unfused = SwiGluWeights::Unfused {
+        proj_in: DenseLinear::from_bf16(w_in.clone(), None),
+        proj_in_gate: DenseLinear::from_bf16(w_gate.clone(), None),
+        proj_out: DenseLinear::from_bf16(w_out.clone(), None),
+    };
+    let mlp_bf16_fused = SwiGluWeights::Fused {
+        proj_gu: DenseLinear::from_bf16(w_gu.clone(), None),
+        proj_out: DenseLinear::from_bf16(w_out.clone(), None),
+    };
+    let y_bf16_unfused = mlp_bf16_unfused.forward(&x, &unfused_flags).unwrap();
+    let y_bf16_fused = mlp_bf16_fused.forward(&x, &unfused_flags).unwrap();
+    assert_eq!(y_bf16_fused.shape(), vec![batch, in_dim]);
+    assert_eq!(y_bf16_fused.dtype(), Dtype::BFloat16);
+    assert_eq!(
+        y_bf16_fused.to_vec_bf16().unwrap(),
+        y_bf16_unfused.to_vec_bf16().unwrap(),
+        "BF16 SwiGluWeights::Fused(fused_mlp_gu=false) must match Unfused bit-identically"
+    );
+
+    // 2. AffineQ8: row-sliced proj_gu matches separately quantized gate/up bit-identically.
+    let q8_in = LinearWeight::quantize_q8_affine(&w_in).unwrap();
+    let q8_gate = LinearWeight::quantize_q8_affine(&w_gate).unwrap();
+    let q8_gu = LinearWeight::quantize_q8_affine(&w_gu).unwrap();
+
+    let mlp_q8_unfused = SwiGluWeights::Unfused {
+        proj_in: DenseLinear::new(q8_in, None),
+        proj_in_gate: DenseLinear::new(q8_gate, None),
+        proj_out: DenseLinear::new(LinearWeight::quantize_q8_affine(&w_out).unwrap(), None),
+    };
+    let mlp_q8_fused = SwiGluWeights::Fused {
+        proj_gu: DenseLinear::new(q8_gu, None),
+        proj_out: DenseLinear::new(LinearWeight::quantize_q8_affine(&w_out).unwrap(), None),
+    };
+    let y_q8_unfused = mlp_q8_unfused.forward(&x, &unfused_flags).unwrap();
+    let y_q8_fused = mlp_q8_fused.forward(&x, &unfused_flags).unwrap();
+    assert_eq!(y_q8_fused.shape(), vec![batch, in_dim]);
+    assert_eq!(y_q8_fused.dtype(), Dtype::BFloat16);
+    assert_eq!(
+        y_q8_fused.to_vec_bf16().unwrap(),
+        y_q8_unfused.to_vec_bf16().unwrap(),
+        "AffineQ8 SwiGluWeights::Fused(fused_mlp_gu=false) must match Unfused bit-identically"
+    );
+}
+
+#[test]
+fn test_step_cache_cfg_cache_interleaved_preserves_negative_state() {
+    let _mlx = init_test_mlx();
+
+    let total_steps = 50usize;
+    let d0_pos = MlxArray::full(&[4, 16], 1.0, Dtype::Float32).unwrap();
+    let d0_pos_shifted = MlxArray::full(&[4, 16], 2.0, Dtype::Float32).unwrap();
+    let d0_neg = MlxArray::full(&[4, 16], -1.0, Dtype::Float32).unwrap();
+    let res_pos = MlxArray::full(&[4, 16], 0.5, Dtype::Float32).unwrap();
+    let res_pos2 = MlxArray::full(&[4, 16], 0.75, Dtype::Float32).unwrap();
+    let res_neg = MlxArray::full(&[4, 16], -0.25, Dtype::Float32).unwrap();
+    let vel_pos = MlxArray::full(&[1, 2, 2, 16], 0.8, Dtype::Float32).unwrap();
+    let vel_pos2 = MlxArray::full(&[1, 2, 2, 16], 0.9, Dtype::Float32).unwrap();
+    let vel_neg = MlxArray::full(&[1, 2, 2, 16], -0.4, Dtype::Float32).unwrap();
+
+    // 1. Interleaving a positive-only cfg_cache compute step must NOT wipe negative-branch state
+    //    across FirstBlockCache, TaylorSeerCache, TeaCache, MagCache, and VelocityGuard.
+    let controllers: Vec<(&str, Box<dyn StepCacheController>, bool)> = vec![
+        (
+            "FirstBlockCache",
+            Box::new(FirstBlockCache::new(0.06, 2)),
+            false,
+        ),
+        (
+            "TaylorSeerCache",
+            Box::new(TaylorSeerCache::new(0.08, 2)),
+            false,
+        ),
+        ("TeaCache", Box::new(TeaMagCache::new_tea(0.08, 2)), false),
+        ("MagCache", Box::new(TeaMagCache::new_mag(0.05, 2)), false),
+        (
+            "VelocityGuard",
+            Box::new(ErrorGuardedVelocityCache::new(0.05, 2)),
+            true,
+        ),
+    ];
+
+    for (name, mut ctrl, expect_vel) in controllers {
+        ctrl.on_chunk_start(0);
+
+        // Step 10 (protected): full-CFG compute populates both positive and negative cache state.
+        let dec10 = ctrl
+            .decide_step(10, total_steps, &d0_pos, Some(&d0_neg))
+            .unwrap();
+        assert!(matches!(dec10, CacheDecision::Compute), "{name} step 10");
+        ctrl.record_computed(
+            10,
+            &ComputedStepOutputs {
+                delta0_pos: &d0_pos,
+                delta0_neg: Some(&d0_neg),
+                residual_pos: &res_pos,
+                residual_neg: Some(&res_neg),
+                vel_pos: &vel_pos,
+                vel_neg: Some(&vel_neg),
+            },
+        )
+        .unwrap();
+
+        // Step 12 (unprotected): positive-only cfg_cache step (delta0_neg=None) forces Compute.
+        let dec12 = ctrl
+            .decide_step(12, total_steps, &d0_pos_shifted, None)
+            .unwrap();
+        assert!(matches!(dec12, CacheDecision::Compute), "{name} step 12");
+        ctrl.record_computed(
+            12,
+            &ComputedStepOutputs {
+                delta0_pos: &d0_pos_shifted,
+                delta0_neg: None,
+                residual_pos: &res_pos2,
+                residual_neg: None,
+                vel_pos: &vel_pos2,
+                vel_neg: None,
+            },
+        )
+        .unwrap();
+
+        // Step 13 (unprotected): full-CFG step matching step 12 pos and step 10 neg MUST hit!
+        let dec13 = ctrl
+            .decide_step(13, total_steps, &d0_pos_shifted, Some(&d0_neg))
+            .unwrap();
+        match dec13 {
+            CacheDecision::ReuseResidual { neg_residual, .. } => {
+                assert!(!expect_vel, "{name} expected ReuseVelocity");
+                assert!(
+                    neg_residual.is_some(),
+                    "{name} must preserve and return negative residual after cfg_cache step"
+                );
+            }
+            CacheDecision::ReuseVelocity { neg_vel, .. } => {
+                assert!(expect_vel, "{name} expected ReuseResidual");
+                assert!(
+                    neg_vel.is_some(),
+                    "{name} must preserve and return negative velocity after cfg_cache step"
+                );
+            }
+            CacheDecision::Compute => {
+                panic!("{name} lost negative-branch state across positive-only cfg_cache step!");
+            }
+        }
+    }
+
+    // 2. TeaCache: positive-only cfg_cache HIT must NOT reset accum_err_neg to 0.0.
+    let mut tea = TeaMagCache::new_tea(0.08, 3);
+    tea.on_chunk_start(0);
+    let neg_100 = MlxArray::full(&[4, 16], 1.00, Dtype::Float32).unwrap();
+    let neg_105 = MlxArray::full(&[4, 16], 1.05, Dtype::Float32).unwrap();
+    let neg_110 = MlxArray::full(&[4, 16], 1.10, Dtype::Float32).unwrap();
+    tea.record_computed(
+        10,
+        &ComputedStepOutputs {
+            delta0_pos: &d0_pos,
+            delta0_neg: Some(&neg_100),
+            residual_pos: &res_pos,
+            residual_neg: Some(&res_neg),
+            vel_pos: &vel_pos,
+            vel_neg: Some(&vel_neg),
+        },
+    )
+    .unwrap();
+    // Step 12: neg drift = 0.05 < 0.08 -> hit, accum_err_neg = 0.05.
+    assert!(matches!(
+        tea.decide_step(12, total_steps, &d0_pos, Some(&neg_105))
+            .unwrap(),
+        CacheDecision::ReuseResidual {
+            neg_residual: Some(_),
+            ..
+        }
+    ));
+    // Step 13: positive-only cfg_cache hit -> must preserve accum_err_neg = 0.05.
+    assert!(matches!(
+        tea.decide_step(13, total_steps, &d0_pos, None).unwrap(),
+        CacheDecision::ReuseResidual {
+            neg_residual: None,
+            ..
+        }
+    ));
+    // Step 14: additional neg drift = 0.05/1.05 = 0.0476 -> total 0.0976 >= 0.08 -> Compute!
+    assert!(
+        matches!(
+            tea.decide_step(14, total_steps, &d0_pos, Some(&neg_110))
+                .unwrap(),
+            CacheDecision::Compute
+        ),
+        "TeaCache must not reset accum_err_neg on positive-only cfg_cache hits"
+    );
+
+    // 3. MagCache: positive-only cfg_cache HIT must NOT reset accum_err_neg or prev_mag_neg.
+    let mut mag = TeaMagCache::new_mag(0.05, 3);
+    mag.on_chunk_start(0);
+    let neg_103 = MlxArray::full(&[4, 16], 1.03, Dtype::Float32).unwrap();
+    let neg_106 = MlxArray::full(&[4, 16], 1.06, Dtype::Float32).unwrap();
+    mag.record_computed(
+        10,
+        &ComputedStepOutputs {
+            delta0_pos: &d0_pos,
+            delta0_neg: Some(&neg_100),
+            residual_pos: &res_pos,
+            residual_neg: Some(&res_neg),
+            vel_pos: &vel_pos,
+            vel_neg: Some(&vel_neg),
+        },
+    )
+    .unwrap();
+    // Step 12: |1.03/1.00 - 1| = 0.03 < 0.05 -> hit, accum_err_neg = 0.03, prev_mag_neg = 1.03.
+    assert!(matches!(
+        mag.decide_step(12, total_steps, &d0_pos, Some(&neg_103))
+            .unwrap(),
+        CacheDecision::ReuseResidual {
+            neg_residual: Some(_),
+            ..
+        }
+    ));
+    // Step 13: positive-only cfg_cache hit -> preserves accum_err_neg and prev_mag_neg.
+    assert!(matches!(
+        mag.decide_step(13, total_steps, &d0_pos, None).unwrap(),
+        CacheDecision::ReuseResidual {
+            neg_residual: None,
+            ..
+        }
+    ));
+    // Step 14: |1.06/1.03 - 1| = 0.0291 -> total 0.0591 >= 0.05 -> Compute!
+    assert!(
+        matches!(
+            mag.decide_step(14, total_steps, &d0_pos, Some(&neg_106))
+                .unwrap(),
+            CacheDecision::Compute
+        ),
+        "MagCache must not reset accum_err_neg / prev_mag_neg on positive-only cfg_cache hits"
+    );
+
+    // 4. TaylorSeerCache: positive-only cfg_cache computed step must NOT clear 3-point neg_history.
+    let quad = |t: usize| -> f32 {
+        let tf = t as f32;
+        0.5 * tf * tf - 3.0 * tf + 7.0
+    };
+    let mut taylor = TaylorSeerCache::new(0.08, 2);
+    taylor.on_chunk_start(0);
+    for t in [8usize, 9, 10] {
+        let r_neg_t = MlxArray::full(&[2, 2], quad(t), Dtype::Float32).unwrap();
+        taylor
+            .record_computed(
+                t,
+                &ComputedStepOutputs {
+                    delta0_pos: &d0_pos,
+                    delta0_neg: Some(&d0_neg),
+                    residual_pos: &res_pos,
+                    residual_neg: Some(&r_neg_t),
+                    vel_pos: &vel_pos,
+                    vel_neg: Some(&vel_neg),
+                },
+            )
+            .unwrap();
+    }
+    // Interleaved positive-only cfg_cache compute step at t=12.
+    taylor
+        .record_computed(
+            12,
+            &ComputedStepOutputs {
+                delta0_pos: &d0_pos_shifted,
+                delta0_neg: None,
+                residual_pos: &res_pos2,
+                residual_neg: None,
+                vel_pos: &vel_pos2,
+                vel_neg: None,
+            },
+        )
+        .unwrap();
+    // Next full-CFG step at t=13 must extrapolate exact quadratic value quad(13) from [8, 9, 10].
+    match taylor
+        .decide_step(13, total_steps, &d0_pos_shifted, Some(&d0_neg))
+        .unwrap()
+    {
+        CacheDecision::ReuseResidual {
+            neg_residual: Some(nr),
+            ..
+        } => {
+            let expected = quad(13);
+            let got = nr.to_vec_f32().unwrap();
+            for &v in &got {
+                assert!(
+                    (v - expected).abs() < 1e-3,
+                    "TaylorSeerCache quadratic neg_history corrupted: got {v}, expected {expected}"
+                );
+            }
+        }
+        other => panic!("expected ReuseResidual with Some(neg_residual), got {other:?}"),
     }
 }

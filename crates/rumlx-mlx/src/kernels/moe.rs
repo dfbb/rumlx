@@ -8,14 +8,13 @@
 
 use std::sync::OnceLock;
 
-use crate::array::{Dtype, MlxArray};
+use crate::array::{Dtype, MlxArray, QuantMode};
 use crate::error::MlxError;
 use crate::fast::{MetalKernel, TemplateArg};
-use crate::kernels::verify_qmm::{VerifyQmmKernelKind, record_dispatched_kernel};
+use crate::kernels::verify_qmm::{LinearProject, QuantLinearView};
 use crate::metallib::metal_is_available;
-use crate::nn::linear::{MaybeQuantizedLinear, QuantizedLinear};
 use crate::ops;
-use crate::quant::QuantMode;
+use crate::telemetry::{QmmKernel, record_qmm};
 
 // ============================================================================
 // Shared Affine QMV Metal Header (bits ∈ {2,3,4,5,6,8}, GS ∈ {32,64,128})
@@ -1299,13 +1298,13 @@ pub struct MoeQuantBankView<'a> {
 }
 
 /// Optional shared expert + gate bundle folded directly into [`moe_routed_decode_verify`].
-#[derive(Debug, Clone)]
+#[derive(Clone, Copy)]
 pub struct MoeSharedExpertBundle<'a> {
-    pub gate_proj: &'a QuantizedLinear,
-    pub up_proj: &'a QuantizedLinear,
-    pub down_proj: &'a QuantizedLinear,
+    pub gate_proj: QuantLinearView<'a>,
+    pub up_proj: QuantLinearView<'a>,
+    pub down_proj: QuantLinearView<'a>,
     /// Optional sigmoid-gated scalar projection (`[1, hidden]`).
-    pub shared_gate: Option<&'a MaybeQuantizedLinear>,
+    pub shared_gate: Option<&'a dyn LinearProject>,
 }
 
 fn affine_fmt_supported(bits: i32, gs: i32, mode: QuantMode) -> bool {
@@ -1428,7 +1427,8 @@ pub fn moe_routed_decode_verify(
                     dummy_t.clone(),
                     MlxArray::zeros(&[1, H], dtype)?,
                 ),
-                Some(MaybeQuantizedLinear::Dense(lin)) => {
+                Some(g) if g.as_dense_view().is_some() => {
+                    let lin = g.as_dense_view().unwrap();
                     if lin.bias.is_some() || lin.out_features() != 1 || lin.in_features() != H {
                         return Ok(None);
                     }
@@ -1449,7 +1449,8 @@ pub fn moe_routed_decode_verify(
                         gw,
                     )
                 }
-                Some(MaybeQuantizedLinear::Quantized(ql)) => {
+                Some(g) if g.as_quant_view().is_some() => {
+                    let ql = g.as_quant_view().unwrap();
                     if ql.bias.is_some()
                         || ql.biases.is_none()
                         || ql.out_features() != 1
@@ -1467,15 +1468,11 @@ pub fn moe_routed_decode_verify(
                         i32::from(qmv_fast_layout(H, ql.bits)),
                         ql.weight.clone(),
                         ql.scales.clone(),
-                        ql.biases.as_ref().unwrap().clone(),
+                        ql.biases.unwrap().clone(),
                         dummy_t.clone(),
                     )
                 }
-                Some(
-                    MaybeQuantizedLinear::Gguf(_)
-                    | MaybeQuantizedLinear::Oqh(_)
-                    | MaybeQuantizedLinear::Trellis(_),
-                ) => return Ok(None),
+                Some(_) => return Ok(None),
             };
 
         let s_fast = i32::from(qmv_fast_layout(H, sh.gate_proj.bits));
@@ -1491,12 +1488,12 @@ pub fn moe_routed_decode_verify(
                 gate_up.scales_view,
                 gate_up.biases_view,
                 &rhs_2d,
-                &sh.gate_proj.weight,
-                &sh.gate_proj.scales,
-                sh.gate_proj.biases.as_ref().unwrap(),
-                &sh.up_proj.weight,
-                &sh.up_proj.scales,
-                sh.up_proj.biases.as_ref().unwrap(),
+                sh.gate_proj.weight,
+                sh.gate_proj.scales,
+                sh.gate_proj.biases.unwrap(),
+                sh.up_proj.weight,
+                sh.up_proj.scales,
+                sh.up_proj.biases.unwrap(),
                 &g_w,
                 &g_s,
                 &g_b,
@@ -1540,9 +1537,9 @@ pub fn moe_routed_decode_verify(
                 down.weight_view,
                 down.scales_view,
                 down.biases_view,
-                &sh.down_proj.weight,
-                &sh.down_proj.scales,
-                sh.down_proj.biases.as_ref().unwrap(),
+                sh.down_proj.weight,
+                sh.down_proj.scales,
+                sh.down_proj.biases.unwrap(),
                 &rhs_2d,
                 &scores_2d,
             ],
@@ -1569,7 +1566,7 @@ pub fn moe_routed_decode_verify(
             None,
             false,
         )?;
-        record_dispatched_kernel(VerifyQmmKernelKind::MoeRoutedDecodeVerify);
+        record_qmm(QmmKernel::MoeRoutedDecodeVerify);
         return Ok(Some(final_outs.pop().unwrap()));
     }
 
@@ -1634,7 +1631,7 @@ pub fn moe_routed_decode_verify(
         None,
         false,
     )?;
-    record_dispatched_kernel(VerifyQmmKernelKind::MoeRoutedDecodeVerify);
+    record_qmm(QmmKernel::MoeRoutedDecodeVerify);
     Ok(Some(final_outs.pop().unwrap()))
 }
 
@@ -1763,7 +1760,8 @@ pub fn moe_routed_decode_verify_inline_router(
                     dummy_t.clone(),
                     MlxArray::zeros(&[1, H], dtype)?,
                 ),
-                Some(MaybeQuantizedLinear::Dense(lin)) => {
+                Some(g) if g.as_dense_view().is_some() => {
+                    let lin = g.as_dense_view().unwrap();
                     if lin.bias.is_some() || lin.out_features() != 1 || lin.in_features() != H {
                         return Ok(None);
                     }
@@ -1784,7 +1782,8 @@ pub fn moe_routed_decode_verify_inline_router(
                         gw,
                     )
                 }
-                Some(MaybeQuantizedLinear::Quantized(ql)) => {
+                Some(g) if g.as_quant_view().is_some() => {
+                    let ql = g.as_quant_view().unwrap();
                     if ql.bias.is_some()
                         || ql.biases.is_none()
                         || ql.out_features() != 1
@@ -1802,15 +1801,11 @@ pub fn moe_routed_decode_verify_inline_router(
                         i32::from(qmv_fast_layout(H, ql.bits)),
                         ql.weight.clone(),
                         ql.scales.clone(),
-                        ql.biases.as_ref().unwrap().clone(),
+                        ql.biases.unwrap().clone(),
                         dummy_t.clone(),
                     )
                 }
-                Some(
-                    MaybeQuantizedLinear::Gguf(_)
-                    | MaybeQuantizedLinear::Oqh(_)
-                    | MaybeQuantizedLinear::Trellis(_),
-                ) => return Ok(None),
+                Some(_) => return Ok(None),
             };
 
         let s_fast = i32::from(qmv_fast_layout(H, sh.gate_proj.bits));
@@ -1826,12 +1821,12 @@ pub fn moe_routed_decode_verify_inline_router(
                 gate_up.scales_view,
                 gate_up.biases_view,
                 &logits_2d,
-                &sh.gate_proj.weight,
-                &sh.gate_proj.scales,
-                sh.gate_proj.biases.as_ref().unwrap(),
-                &sh.up_proj.weight,
-                &sh.up_proj.scales,
-                sh.up_proj.biases.as_ref().unwrap(),
+                sh.gate_proj.weight,
+                sh.gate_proj.scales,
+                sh.gate_proj.biases.unwrap(),
+                sh.up_proj.weight,
+                sh.up_proj.scales,
+                sh.up_proj.biases.unwrap(),
                 &g_w,
                 &g_s,
                 &g_b,
@@ -1881,9 +1876,9 @@ pub fn moe_routed_decode_verify_inline_router(
                 down.weight_view,
                 down.scales_view,
                 down.biases_view,
-                &sh.down_proj.weight,
-                &sh.down_proj.scales,
-                sh.down_proj.biases.as_ref().unwrap(),
+                sh.down_proj.weight,
+                sh.down_proj.scales,
+                sh.down_proj.biases.unwrap(),
                 &rhs_2d,
                 &scores_2d,
             ],
@@ -1910,7 +1905,7 @@ pub fn moe_routed_decode_verify_inline_router(
             None,
             false,
         )?;
-        record_dispatched_kernel(VerifyQmmKernelKind::MoeInlineRouterGateUp);
+        record_qmm(QmmKernel::MoeInlineRouterGateUp);
         return Ok(Some((
             final_outs.pop().unwrap(),
             rhs_2d.reshape(&[B, L, top_k])?,
@@ -1984,7 +1979,7 @@ pub fn moe_routed_decode_verify_inline_router(
         None,
         false,
     )?;
-    record_dispatched_kernel(VerifyQmmKernelKind::MoeInlineRouterGateUp);
+    record_qmm(QmmKernel::MoeInlineRouterGateUp);
     Ok(Some((
         final_outs.pop().unwrap(),
         rhs_2d.reshape(&[B, L, top_k])?,

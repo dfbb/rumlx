@@ -32,16 +32,16 @@ use rumlx_core::{
     inspect_model_dir,
 };
 use rumlx_mlx::fast;
+use rumlx_mlx::kernels::inkling2 as models;
 use rumlx_mlx::kernels::moe::{MoeQuantBankView, MoeSharedExpertBundle, moe_routed_decode_verify};
-use rumlx_mlx::kernels::verify_qmm::{QmmDispatchMode, current_qmm_dispatch_mode};
 use rumlx_mlx::metallib::{has_nax_jit_consecutive, metal_is_available};
 use rumlx_mlx::nn::{
     Embedding, Linear, MaybeQuantizedEmbedding, MaybeQuantizedLinear, QuantizedEmbedding,
     QuantizedLinear, RmsNorm, RmsNormConfig, SharedMlp, SwitchGlu, SwitchLinear,
 };
+use rumlx_mlx::telemetry::{QmmDispatchMode, current_qmm_dispatch_mode};
 use rumlx_mlx::{
     Dtype, LinearWeightKind, MlxArray, MlxError, QuantMode, SafetensorsLoader, eval, ops,
-    primitives,
 };
 use serde_json::Value;
 
@@ -386,7 +386,7 @@ pub fn noaux_tc_route_f32(
         let n_rows = B * L;
         let logits_2d = logits_f32.reshape(&[n_rows, E])?;
         let (inds_2d, weights_2d) =
-            primitives::inkling2_route_topk(&logits_2d, &bias_f32, k_i32, routed_scaling_factor)?;
+            models::inkling2_route_topk(&logits_2d, &bias_f32, k_i32, routed_scaling_factor)?;
         return Ok((
             inds_2d.reshape(&[B, L, k_i32])?,
             weights_2d.reshape(&[B, L, k_i32])?,
@@ -1169,9 +1169,9 @@ impl Glm4MoeBlock {
                 down_proj: MaybeQuantizedLinear::Quantized(sd),
                 gate_up_proj: None,
             }) => Some(MoeSharedExpertBundle {
-                gate_proj: sg,
-                up_proj: su,
-                down_proj: sd,
+                gate_proj: sg.into(),
+                up_proj: su.into(),
+                down_proj: sd.into(),
                 shared_gate: None,
             }),
             _ => None,

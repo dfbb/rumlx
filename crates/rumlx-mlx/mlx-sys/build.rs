@@ -232,17 +232,23 @@ fn build_mlx_from_source(out_dir: &Path, deployment_target: &str) -> PathBuf {
 fn generate_bindings(out_dir: &Path) {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
     let include_root = manifest_dir.join("csrc/mlx-c");
+    let csrc_root = manifest_dir.join("csrc");
 
     let bindings = bindgen::Builder::default()
         .header(include_root.join("mlx/c/mlx.h").to_string_lossy())
+        .header(csrc_root.join("rumlx_primitives.h").to_string_lossy())
         .clang_arg(format!("-I{}", include_root.display()))
+        .clang_arg(format!("-I{}", csrc_root.display()))
         .parse_callbacks(Box::new(bindgen::CargoCallbacks::new()))
         .allowlist_function("mlx_.*")
         .allowlist_function("_mlx_.*")
+        .allowlist_function("rumlx_prim_.*")
+        .allowlist_function("rumlx_primitives_.*")
+        .allowlist_function("rumlx_array_id")
         .allowlist_type("mlx_.*")
         .allowlist_var("MLX_.*")
         .generate()
-        .expect("Unable to generate mlx-c bindings");
+        .expect("Unable to generate mlx-c and rumlx_primitives bindings");
 
     bindings
         .write_to_file(out_dir.join("bindings.rs"))
@@ -259,7 +265,11 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=csrc/metallib_shim.cpp");
     println!("cargo:rerun-if-changed=csrc/rumlx_primitives.h");
-    println!("cargo:rerun-if-changed=csrc/rumlx_primitives.cpp");
+    println!("cargo:rerun-if-changed=csrc/rumlx_primitives_common.h");
+    println!("cargo:rerun-if-changed=csrc/rumlx_primitives_core.cpp");
+    println!("cargo:rerun-if-changed=csrc/rumlx_primitives_llm_ops.cpp");
+    println!("cargo:rerun-if-changed=csrc/rumlx_primitives_oqh_trellis.cpp");
+    println!("cargo:rerun-if-changed=csrc/rumlx_primitives_models.cpp");
     println!("cargo:rerun-if-changed=csrc/patch_mlx_nax.cmake");
     println!("cargo:rerun-if-changed=csrc/mlx-c/CMakeLists.txt");
     println!("cargo:rerun-if-changed=csrc/mlx-c/mlx/c/mlx.h");

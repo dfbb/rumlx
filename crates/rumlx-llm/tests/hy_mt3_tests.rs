@@ -1101,16 +1101,16 @@ async fn test_hy_mt3_30b_a3b_real_e2e() {
 
     let model_id = entry.id.clone();
     let worker_task = tokio::spawn(async move {
-        run_worker(
+        run_worker(rumlx_server::WorkerLaunchConfig {
             entry,
-            Value::Object(params),
-            "127.0.0.1".into(),
+            effective_params: Value::Object(params),
+            host: "127.0.0.1".into(),
             port,
-            0,
-            0,
+            memory_cap_bytes: 0,
+            metal_wired_cap_bytes: 0,
             data_dir,
-            rx,
-        )
+            shutdown_rx: rx,
+        })
         .await
     });
 

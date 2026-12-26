@@ -9,6 +9,168 @@ use crate::discovery::ModelEntry;
 use crate::memory::{GIB, HardwareProfile};
 use crate::model_kind::{ArchitectureId, CoreError};
 
+/// Default context window (256K tokens) shared across all modern text LLMs.
+pub const DEFAULT_TEXT_MAX_CONTEXT: usize = 262_144;
+/// Canonical default BF16 VAE decoder filename for `Topaz-StarLightPrecise`.
+pub const TOPAZ_SLP_DEFAULT_DECODER: &str = "vae_decoder_bf16.safetensors";
+/// Canonical default step cache mode for `Topaz-StarLightPrecise` (`tier2`).
+pub const TOPAZ_SLP_DEFAULT_STEP_CACHE: &str = "tea_cache";
+
+/// Canonical baseline inference parameters for a recognized model architecture before
+/// checkpoint-specific discovery metadata, hardware scaling, or user overrides are applied.
+pub fn arch_default_params(arch: &ArchitectureId) -> Value {
+    match arch {
+        ArchitectureId::Qwen4Moe => json!({
+            "max_context": DEFAULT_TEXT_MAX_CONTEXT,
+            "ple_mode": "ssd",
+            "kv_cache_bits": 8,
+            "num_draft_tokens": 3,
+            "dflash_enabled": true,
+            "temperature": 0.7,
+            "top_p": 0.9,
+        }),
+        ArchitectureId::Qwen35
+        | ArchitectureId::Inkling2Loop
+        | ArchitectureId::InklingSmall
+        | ArchitectureId::Glm4MoeHyV3
+        | ArchitectureId::Gemma4 => json!({
+            "max_context": DEFAULT_TEXT_MAX_CONTEXT,
+            "kv_cache_bits": Value::Null,
+            "temperature": 0.7,
+            "top_p": 0.9,
+        }),
+        ArchitectureId::DeepSeekV41Flash => json!({
+            "max_context": DEFAULT_TEXT_MAX_CONTEXT,
+            "kv_cache_bits": Value::Null,
+            "engram_mode": "ssd",
+            "temperature": 0.7,
+            "top_p": 0.9,
+        }),
+        ArchitectureId::QwenImage21 => json!({
+            "width": 1024,
+            "height": 1024,
+            "steps": 40,
+            "cfg_scale": 4.0,
+            "text_encoder_policy": "unload_after_encode",
+        }),
+        ArchitectureId::FishDrama3 => json!({
+            "temperature": 0.8,
+            "top_p": 0.8,
+            "repetition_penalty": 1.1,
+            "max_new_tokens": 2048,
+        }),
+        ArchitectureId::CohereAsrV2 => json!({
+            "language": "auto",
+            "word_timestamps": true,
+        }),
+        ArchitectureId::MiniMaxH3Fast => json!({
+            "width": 1280,
+            "height": 720,
+            "num_frames": 81,
+            "steps": 4,
+            "compute_mode": "mps_fp16",
+            "residency": "adaptive_block_stream",
+            "stream_text_encoder": true,
+        }),
+        ArchitectureId::TopazStarLightPrecise => json!({
+            "block_residency": "resident",
+            "precision": "bf16",
+            "resolution_mode": "auto",
+            "decoder": TOPAZ_SLP_DEFAULT_DECODER,
+            "step_cache_mode": TOPAZ_SLP_DEFAULT_STEP_CACHE,
+            "steps": 50,
+            "cfg_scale": 7.5,
+            "cfg_cache": false,
+            "noise_scale": 0.25,
+            "seed": 42,
+            "shared_noise": false,
+            "chunk_size": 9,
+            "overlap": 3,
+            "vae_split_size": 4,
+        }),
+        ArchitectureId::Unknown(_) => json!({}),
+    }
+}
+
+/// Canonical parameter enum options exported by the Control Plane (`/api/system`) so
+/// Web UI controls never hand-mirror Rust enum strings.
+pub fn param_enums_schema() -> Value {
+    json!({
+        "ple_mode": ["auto", "in_ram", "ssd", "off"],
+        "engram_mode": ["auto", "in_ram", "ssd"],
+        "quantize": [4, 8, "none"],
+        "kv_cache_bits": [4, 8],
+        "text_encoder_policy": ["resident", "unload_after_encode", "ssd_layer_stream"],
+        "transcript_mode": ["clean", "verbatim"],
+        "compute_mode": ["metal4_nax_int8", "mps_fp16"],
+        "residency": ["resident", "staged", "adaptive_block_stream"],
+        "block_residency": ["resident", "streaming"],
+        "precision": ["bf16", "q8_mixed"],
+        "resolution_mode": ["auto", "480", "720"],
+        "decoder": [
+            "vae_decoder_bf16.safetensors",
+            "vae_decoder_m05_bf16.safetensors",
+            "vae_decoder_m10_bf16.safetensors"
+        ],
+        "step_cache_mode": [
+            "off",
+            "fb_cache",
+            "taylor_seer",
+            "tea_cache",
+            "mag_cache",
+            "velocity_guard"
+        ],
+    })
+}
+
+/// Optional static user configuration file `<data_dir>/models.toml`, layered beneath
+/// `<data_dir>/state.json` and explicit CLI overrides.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ModelsToml {
+    #[serde(default)]
+    pub models_dirs: Vec<PathBuf>,
+    #[serde(default)]
+    pub aliases: BTreeMap<String, String>,
+    #[serde(default)]
+    pub params: BTreeMap<String, Value>,
+}
+
+/// Loads `<data_dir>/models.toml` if present, returning [`ModelsToml::default()`] on
+/// missing or unreadable files (logging a warning on parse failure).
+pub fn load_models_toml(data_dir: &Path) -> ModelsToml {
+    let path = data_dir.join("models.toml");
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return ModelsToml::default();
+    };
+    match toml::from_str::<ModelsToml>(&raw) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            eprintln!("warning: failed to parse {}: {err}", path.display());
+            ModelsToml::default()
+        }
+    }
+}
+
+/// Merges and deduplicates model scan directories across CLI flags, `state.json`, and
+/// `models.toml` in priority order (`cli_dirs` → `persisted.models_dirs` → `toml_cfg.models_dirs`).
+pub fn collect_scan_dirs(
+    cli_dirs: &[PathBuf],
+    persisted: &PersistedState,
+    toml_cfg: &ModelsToml,
+) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    for dir in cli_dirs
+        .iter()
+        .chain(persisted.models_dirs.iter())
+        .chain(toml_cfg.models_dirs.iter())
+    {
+        if !dirs.contains(dir) {
+            dirs.push(dir.clone());
+        }
+    }
+    dirs
+}
+
 /// Persisted user configuration stored at `~/.config/rumlx/state.json`
 /// (or `<data-dir>/state.json`).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -141,71 +303,43 @@ pub fn hardware_default_params(entry: &ModelEntry, hw: &HardwareProfile) -> Valu
                 "ssd"
             };
             obj.insert("ple_mode".into(), json!(ple_mode));
+            obj.entry("max_context".to_string())
+                .or_insert_with(|| json!(DEFAULT_TEXT_MAX_CONTEXT));
         }
         ArchitectureId::Qwen35 => {
-            let max_ctx: u64 = if hw.total_ram_bytes >= 48 * GIB {
-                32768
-            } else {
-                16384
-            };
             obj.entry("max_context".to_string())
-                .or_insert_with(|| json!(max_ctx));
+                .or_insert_with(|| json!(DEFAULT_TEXT_MAX_CONTEXT));
             // Qwen3.5 uses full-precision BF16/FP16 KvCache (never advertise fake KV quantization).
             obj.insert("kv_cache_bits".into(), Value::Null);
         }
         ArchitectureId::Inkling2Loop => {
-            let max_ctx: u64 = if hw.total_ram_bytes >= 36 * GIB {
-                32768
-            } else {
-                16384
-            };
             obj.entry("max_context".to_string())
-                .or_insert_with(|| json!(max_ctx));
+                .or_insert_with(|| json!(DEFAULT_TEXT_MAX_CONTEXT));
             obj.insert("kv_cache_bits".into(), Value::Null);
         }
         ArchitectureId::InklingSmall => {
-            let max_ctx: u64 = if hw.total_ram_bytes >= 24 * GIB {
-                32768
-            } else {
-                16384
-            };
             obj.entry("max_context".to_string())
-                .or_insert_with(|| json!(max_ctx));
+                .or_insert_with(|| json!(DEFAULT_TEXT_MAX_CONTEXT));
             obj.insert("kv_cache_bits".into(), Value::Null);
         }
         ArchitectureId::Glm4MoeHyV3 => {
-            let max_ctx: u64 = if hw.total_ram_bytes >= 48 * GIB {
-                32768
-            } else {
-                16384
-            };
             obj.entry("max_context".to_string())
-                .or_insert_with(|| json!(max_ctx));
+                .or_insert_with(|| json!(DEFAULT_TEXT_MAX_CONTEXT));
             obj.insert("kv_cache_bits".into(), Value::Null);
         }
         ArchitectureId::Gemma4 => {
-            let max_ctx: u64 = if hw.total_ram_bytes >= 36 * GIB {
-                32768
-            } else {
-                16384
-            };
             obj.entry("max_context".to_string())
-                .or_insert_with(|| json!(max_ctx));
+                .or_insert_with(|| json!(DEFAULT_TEXT_MAX_CONTEXT));
             obj.insert("kv_cache_bits".into(), Value::Null);
         }
         ArchitectureId::DeepSeekV41Flash => {
-            let max_ctx: u64 = if hw.total_ram_bytes >= 64 * GIB {
-                32768
-            } else {
-                16384
-            };
             let engram_mode = if hw.metal_wired_limit_bytes >= 96 * GIB {
                 "auto"
             } else {
                 "ssd"
             };
             obj.entry("max_context".to_string())
-                .or_insert_with(|| json!(max_ctx));
+                .or_insert_with(|| json!(DEFAULT_TEXT_MAX_CONTEXT));
             obj.insert("kv_cache_bits".into(), Value::Null);
             obj.insert("engram_mode".into(), json!(engram_mode));
         }
@@ -242,6 +376,12 @@ pub fn hardware_default_params(entry: &ModelEntry, hw: &HardwareProfile) -> Valu
             }
         }
         ArchitectureId::TopazStarLightPrecise => {
+            let defaults = arch_default_params(&ArchitectureId::TopazStarLightPrecise);
+            if let Some(def_obj) = defaults.as_object() {
+                for (k, v) in def_obj {
+                    obj.entry(k.clone()).or_insert_with(|| v.clone());
+                }
+            }
             let block_residency = if hw.total_ram_bytes >= 24 * GIB {
                 "resident"
             } else {
@@ -249,27 +389,6 @@ pub fn hardware_default_params(entry: &ModelEntry, hw: &HardwareProfile) -> Valu
             };
             obj.insert("block_residency".into(), json!(block_residency));
             obj.insert("precision".into(), json!("bf16"));
-            obj.entry("resolution_mode".to_string())
-                .or_insert_with(|| json!("auto"));
-            obj.entry("decoder".to_string())
-                .or_insert_with(|| json!("vae_decoder_bf16.safetensors"));
-            obj.entry("step_cache_mode".to_string())
-                .or_insert_with(|| json!("tea_cache"));
-            obj.entry("steps".to_string()).or_insert_with(|| json!(50));
-            obj.entry("cfg_scale".to_string())
-                .or_insert_with(|| json!(7.5));
-            obj.entry("cfg_cache".to_string())
-                .or_insert_with(|| json!(false));
-            obj.entry("noise_scale".to_string())
-                .or_insert_with(|| json!(0.25));
-            obj.entry("seed".to_string()).or_insert_with(|| json!(42));
-            obj.entry("shared_noise".to_string())
-                .or_insert_with(|| json!(false));
-            obj.entry("chunk_size".to_string())
-                .or_insert_with(|| json!(9));
-            obj.entry("overlap".to_string()).or_insert_with(|| json!(3));
-            obj.entry("vae_split_size".to_string())
-                .or_insert_with(|| json!(4));
         }
         ArchitectureId::FishDrama3 | ArchitectureId::CohereAsrV2 | ArchitectureId::Unknown(_) => {}
     }

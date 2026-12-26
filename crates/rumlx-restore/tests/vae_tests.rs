@@ -701,3 +701,203 @@ fn test_vae_real_weights_roundtrip_psnr() {
         );
     }
 }
+
+#[test]
+fn test_vae_rejects_invalid_split_size() {
+    let _guard = init_test_mlx();
+    let mut vae = VideoAutoencoder3D::new_synthetic_tiny().expect("synthetic tiny VAE");
+
+    let frames = 9usize;
+    let clip = MlxArray::from_slice_f32(
+        &deterministic_vec(frames * 16 * 16 * 3, 701, 0.8),
+        &[1, frames as i32, 16, 16, 3],
+    )
+    .unwrap()
+    .astype(Dtype::BFloat16)
+    .unwrap();
+    let latent = MlxArray::from_slice_f32(
+        &deterministic_vec(3 * 2 * 2 * 16, 702, 0.5),
+        &[1, 3, 2, 2, 16],
+    )
+    .unwrap()
+    .astype(Dtype::BFloat16)
+    .unwrap();
+
+    for bad_split in [0usize, 1, 2, 3, 5, 6, 7, 9] {
+        let enc_res = vae.encode_sliced(frames, bad_split, |s, e| {
+            Ok(clip.slice_axis(1, s as i32, e as i32)?)
+        });
+        assert!(
+            matches!(enc_res, Err(VaeError::InvalidInput(_))),
+            "expected InvalidInput for encode split_size={bad_split}, got {enc_res:?}"
+        );
+
+        let dec_res = vae.decode_sliced(&latent, bad_split, false, |_chunk| Ok(()));
+        assert!(
+            matches!(dec_res, Err(VaeError::InvalidInput(_))),
+            "expected InvalidInput for decode split_size={bad_split}, got {dec_res:?}"
+        );
+    }
+
+    // Valid multiples of 4 succeed and satisfy expected latent frame count 1 + (T - 1) / 4.
+    let z4 = vae
+        .encode_sliced(
+            frames,
+            4,
+            |s, e| Ok(clip.slice_axis(1, s as i32, e as i32)?),
+        )
+        .expect("split_size=4 must succeed");
+    assert_eq!(z4.shape(), vec![1, 3, 2, 2, 16]);
+
+    let z8 = vae
+        .encode_sliced(
+            frames,
+            8,
+            |s, e| Ok(clip.slice_axis(1, s as i32, e as i32)?),
+        )
+        .expect("split_size=8 must succeed");
+    assert_eq!(z8.shape(), vec![1, 3, 2, 2, 16]);
+}
+
+#[test]
+fn test_vae_streaming_sessions_parity_and_drop_reset() {
+    let _guard = init_test_mlx();
+    let mut vae = VideoAutoencoder3D::new_synthetic_tiny().expect("synthetic tiny VAE");
+
+    let frames = 13usize; // 5 + 4 + 4 -> latent frames = 1 + (13 - 1)/4 = 4 (slices 2 + 1 + 1)
+    let clip = MlxArray::from_slice_f32(
+        &deterministic_vec(frames * 16 * 16 * 3, 801, 0.8),
+        &[1, frames as i32, 16, 16, 3],
+    )
+    .unwrap()
+    .astype(Dtype::BFloat16)
+    .unwrap();
+
+    // 1. Reference encode_sliced & decode_sliced (split_size=4, allow_step2=false).
+    let z_ref = vae
+        .encode_sliced(
+            frames,
+            4,
+            |s, e| Ok(clip.slice_axis(1, s as i32, e as i32)?),
+        )
+        .expect("reference encode_sliced");
+    assert_eq!(z_ref.shape(), vec![1, 4, 2, 2, 16]);
+
+    let mut ref_rgb_chunks = Vec::new();
+    vae.decode_sliced(&z_ref, 4, false, |chunk| {
+        ref_rgb_chunks.push(chunk);
+        Ok(())
+    })
+    .expect("reference decode_sliced");
+    let ref_rgb_refs: Vec<&MlxArray> = ref_rgb_chunks.iter().collect();
+    let rgb_ref = ops::concatenate(&ref_rgb_refs, 1).unwrap();
+    assert_eq!(rgb_ref.shape(), vec![1, frames as i32, 16, 16, 3]);
+
+    // 2. Rolling encode + decode via disjoint start_streaming_sessions(true, true).
+    let mut sess_z_chunks = Vec::new();
+    let mut sess_rgb_chunks = Vec::new();
+    {
+        let (mut enc, mut dec) = vae
+            .start_streaming_sessions(true, true)
+            .expect("start_streaming_sessions");
+        for (start, end, expected_lat_t, expected_rgb_t) in
+            [(0i32, 5i32, 2i32, 5i32), (5, 9, 1, 4), (9, 13, 1, 4)]
+        {
+            let rgb_in = clip.slice_axis(1, start, end).unwrap();
+            let z_slice = enc.encode_slice(&rgb_in).expect("encode_slice");
+            assert_eq!(z_slice.shape(), vec![1, expected_lat_t, 2, 2, 16]);
+            let rgb_out = dec.decode_slice(&z_slice).expect("decode_slice");
+            assert_eq!(rgb_out.shape(), vec![1, expected_rgb_t, 16, 16, 3]);
+            sess_z_chunks.push(z_slice);
+            sess_rgb_chunks.push(rgb_out);
+        }
+    }
+    assert!(
+        !vae.encoder().unwrap().is_streaming(),
+        "VaeEncodeSession::drop must reset encoder streaming=false"
+    );
+    assert!(
+        !vae.decoder().unwrap().is_streaming(),
+        "VaeDecodeSession::drop must reset decoder streaming=false"
+    );
+
+    let sz_refs: Vec<&MlxArray> = sess_z_chunks.iter().collect();
+    let z_sess = ops::concatenate(&sz_refs, 1).unwrap();
+    let sr_refs: Vec<&MlxArray> = sess_rgb_chunks.iter().collect();
+    let rgb_sess = ops::concatenate(&sr_refs, 1).unwrap();
+
+    assert_eq!(
+        z_sess.to_vec_bf16().unwrap(),
+        z_ref.to_vec_bf16().unwrap(),
+        "start_streaming_sessions encode_slice must be bit-identical to encode_sliced"
+    );
+    assert_eq!(
+        rgb_sess.to_vec_bf16().unwrap(),
+        rgb_ref.to_vec_bf16().unwrap(),
+        "start_streaming_sessions decode_slice must be bit-identical to decode_sliced"
+    );
+
+    // 3. Mid-stream early drop resets caches cleanly so a subsequent run is bit-identical.
+    {
+        let (mut enc, mut dec) = vae
+            .start_streaming_sessions(true, true)
+            .expect("mid-stream session");
+        let z0 = enc
+            .encode_slice(&clip.slice_axis(1, 0, 5).unwrap())
+            .expect("partial encode");
+        let _r0 = dec.decode_slice(&z0).expect("partial decode");
+        // Drop sessions mid-stream without finishing remaining slices!
+    }
+    assert!(!vae.encoder().unwrap().is_streaming());
+    assert!(!vae.decoder().unwrap().is_streaming());
+
+    let mut rerun_z = Vec::new();
+    let mut rerun_rgb = Vec::new();
+    {
+        let (mut enc, mut dec) = vae
+            .start_streaming_sessions(true, true)
+            .expect("post-drop session");
+        for (start, end) in [(0i32, 5i32), (5, 9), (9, 13)] {
+            let z_slice = enc
+                .encode_slice(&clip.slice_axis(1, start, end).unwrap())
+                .expect("post-drop encode_slice");
+            let rgb_slice = dec.decode_slice(&z_slice).expect("post-drop decode_slice");
+            rerun_z.push(z_slice);
+            rerun_rgb.push(rgb_slice);
+        }
+    }
+    let rz_refs: Vec<&MlxArray> = rerun_z.iter().collect();
+    let rr_refs: Vec<&MlxArray> = rerun_rgb.iter().collect();
+    assert_eq!(
+        ops::concatenate(&rz_refs, 1)
+            .unwrap()
+            .to_vec_bf16()
+            .unwrap(),
+        z_ref.to_vec_bf16().unwrap(),
+        "encoder streaming caches leaked after mid-stream session drop"
+    );
+    assert_eq!(
+        ops::concatenate(&rr_refs, 1)
+            .unwrap()
+            .to_vec_bf16()
+            .unwrap(),
+        rgb_ref.to_vec_bf16().unwrap(),
+        "decoder streaming caches leaked after mid-stream session drop"
+    );
+
+    // 4. Error handling when encoder or decoder is missing must not leak streaming state.
+    let mut empty = VideoAutoencoder3D::new(None, None);
+    assert!(matches!(
+        empty.start_streaming_sessions(true, true),
+        Err(VaeError::EncoderNotLoaded)
+    ));
+    let mut enc_only = VideoAutoencoder3D::new(vae.encoder().cloned(), None);
+    assert!(matches!(
+        enc_only.start_streaming_sessions(true, true),
+        Err(VaeError::DecoderNotLoaded)
+    ));
+    assert!(
+        !enc_only.encoder().unwrap().is_streaming(),
+        "failed start_streaming_sessions must not mutate encoder streaming flag"
+    );
+}

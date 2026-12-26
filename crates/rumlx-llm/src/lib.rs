@@ -20,13 +20,14 @@ pub mod traits;
 pub use cache::{
     BlockPagedPrefixCache, CacheBlock, CachedVisionFeatures, CompressedDeltaNetSnap,
     DEFAULT_VISION_CACHE_MAX_ENTRIES, DEFAULT_VISION_CACHE_RAM_BYTES,
-    DEFAULT_VISION_CACHE_SSD_BYTES, DeltaNetSidecarDtype, DeltaNetSnap, HybridRecurrentSidecar,
-    IndexerBlockSlice, KvBlockSlice, MtpSnap, PREFIX_BLOCK_SIZE, PagedPrefixMatch,
-    PagedSsdCacheStore, PendingMtpCatchup, PleLayerSnap, PrefixCachePool, PrefixCacheStats,
-    QsaIndexerSnap, Qwen4BoundarySnapshot, Qwen4SpeculativeWindow, StandardKvLlmCache,
-    VisionCacheStats, VisionFeatureCache, array_all_finite, compute_paged_block_hashes,
-    model_cache_identity,
+    DEFAULT_VISION_CACHE_SSD_BYTES, DeltaNetSidecarDtype, DeltaNetSnap, GenericPrefixCachePool,
+    HybridRecurrentSidecar, IndexerBlockSlice, KvBlockSlice, MtpSnap, PREFIX_BLOCK_SIZE,
+    PagedPrefixMatch, PagedSsdCacheStore, PleLayerSnap, PrefixCachePool,
+    PrefixCacheStats, QsaIndexerSnap, Qwen4BoundarySnapshot,
+    StandardKvLlmCache, StandardKvPrefixSnapshot, VisionCacheStats, VisionFeatureCache,
+    array_all_finite, compute_paged_block_hashes, model_cache_identity,
 };
+pub use rumlx_core::DEFAULT_TEXT_MAX_CONTEXT;
 pub use config::{
     BASE_ACTIVATION_SCRATCH_BYTES, DEEPSEEK_V41_FLASH_MAX_DISK_BYTES,
     DEEPSEEK_V41_FLASH_MAX_HIDDEN_SIZE, DEEPSEEK_V41_FLASH_MAX_LAYERS,
@@ -80,7 +81,10 @@ pub use models::inkling_small::{
     InklingSmallVisionConfig, InklingSmallVisionTower, build_inkling_small_graph_spec,
     load_hf_quant_config_fallback, shared_experts_to_dense_tensor,
 };
-pub use models::load_llm_model;
+pub use models::{
+    LLM_FAMILIES, LlmFamilyDescriptor, family_descriptor, is_supported_llm_arch, load_llm_model,
+    plan_runtime_memory_caps_for_entry,
+};
 pub use models::qwen35::{
     Qwen35Attention, Qwen35Cache, Qwen35Config, Qwen35DeltaNet, Qwen35GraphNodeIds,
     Qwen35LayerCache, Qwen35Linear, Qwen35Model, Qwen35MtpHiddenVariant, Qwen35MtpModule,
@@ -88,6 +92,7 @@ pub use models::qwen35::{
     build_qwen35_graph_spec, compute_yarn_rope_freqs, dequantize_qwen38_block_fp8,
     split_qwen3_next_qkvz_ba, try_split_qwen3_next_projections_at_load,
 };
+pub use qwen4::Qwen4ChatAdapter;
 pub use qwen4::dflash::{
     CandidateSelector, DFlash2DraftModel, DFlashConfidenceSizer, DFlashSelectedPosition,
     GroupedDynamicCausalConv,
@@ -112,7 +117,10 @@ pub use qwen4::qsa::{
 pub use qwen4::vision::{MRopePrefillData, PreprocessedImage, Qwen4VisionTower};
 pub use scheduler::{
     ChatGenerationRequest, ContextCopy, DecodeFairnessGate, DepthController, GenerationEvent,
-    GenerationSummary, LlmEngine, SamplingParams, StopSequenceMatcher, gpu_sample_from_logits,
+    GenerationSummary, LightningMtpCoordinator, LightningMtpVerifyOutput,
+    LightningMtpVerifyRequest, LlmEngine, PendingMtpCatchup, Qwen4SpeculativeWindow,
+    SamplingParams, StopSequenceMatcher, commit_accepted_path, gpu_sample_from_logits,
+    max_speculative_batch_size,
 };
 pub use server::{build_llm_router, run_worker};
 pub use speculative::{
@@ -124,11 +132,9 @@ pub use speculative::{
     DeepSeekV41DSparkStage, DeepSeekV41DSparkState, DraftVocabSelection, DraftVocabulary,
     Gemma4AssistantConfig, Gemma4AssistantDrafter, Gemma4AssistantLayer, Gemma4AssistantState,
     Gemma4Rope, Gemma4SharedKvBank, Gemma4SharedKvSlice, Inkling2DSparkConfig,
-    Inkling2DSparkDrafter, LightningMtpCoordinator, LightningMtpVerifyOutput,
-    LightningMtpVerifyRequest, MAX_COPY, NARROW_COPY, ParkMemory, build_draft_step_history,
-    coarse_rescore_quantized_dispatch_count, commit_accepted_path, compute_proportional_rope_freqs,
-    max_speculative_batch_size, reset_coarse_rescore_quantized_dispatch_count,
-    sample_generic_draft_step,
+    Inkling2DSparkDrafter, MAX_COPY, NARROW_COPY, ParkMemory, build_draft_step_history,
+    coarse_rescore_quantized_dispatch_count, compute_proportional_rope_freqs,
+    reset_coarse_rescore_quantized_dispatch_count, sample_generic_draft_step,
 };
 pub use tokenizer::{
     ChatMessage, ChatOptions, ChatPart, ChatRole, ChatToolCall, DEEPSEEK_V41_ASSISTANT_TOKEN,
@@ -149,5 +155,5 @@ pub use tokenizer::{
 pub use traits::{
     ChatResponseParser, GenericDraftDensity, GenericDraftOutput, HiddenTap, HiddenTapKind,
     LlmCache, LlmForwardOutput, LlmModel, LlmModelInfo, ModelChatAdapter, PlainTextResponseParser,
-    Qwen4ChatAdapter, SpeculativeCapability, SpeculativeDraftState, VerifyTree,
+    PrefixSnapshot, SpeculativeCapability, SpeculativeDraftState, VerifyTree,
 };

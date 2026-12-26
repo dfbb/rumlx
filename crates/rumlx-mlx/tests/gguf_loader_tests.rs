@@ -986,10 +986,8 @@ fn relative_l2_err(got: &[f32], expected: &[f32]) -> f32 {
 fn test_gguf_realtime_kernels_match_dequant_reference_across_m_and_nax_fallback() {
     use rumlx_mlx::gguf::{GgufEmbedding, GgufRawEmbedTable};
     use rumlx_mlx::nn::{GgufSwitchLinear, MaybeQuantizedEmbedding, MaybeQuantizedLinear, SwitchLinear};
-    use rumlx_mlx::{
-        GgufKernelKind, MlxArray, gguf_kernel_dispatch_count, gguf_kernel_last_dispatched,
-        has_metal4_nax, reset_gguf_kernel_dispatch_stats,
-    };
+    use rumlx_mlx::telemetry::{DispatchProbe, GgufKernel};
+    use rumlx_mlx::{MlxArray, has_metal4_nax};
 
     init_embedded_mlx_runtime(None, None).expect("init embedded MLX runtime");
     let nax_enabled = has_metal4_nax();
@@ -1062,36 +1060,37 @@ fn test_gguf_realtime_kernels_match_dequant_reference_across_m_and_nax_fallback(
                 .unwrap();
             x.eval().unwrap();
 
-            reset_gguf_kernel_dispatch_stats();
+            let probe = DispatchProbe::start();
             let y = lin.forward(&x).expect("MaybeQuantizedLinear::Gguf forward");
             y.eval().unwrap();
+            let report = probe.finish();
             assert_eq!(y.shape(), vec![m as i32, n_out as i32]);
             assert_eq!(y.dtype(), Dtype::BFloat16);
 
             // Hard-assert exact kernel dispatch routing + INT8 Prefill whitelist!
             let expected_kind = if m <= 2 {
-                GgufKernelKind::Column
+                GgufKernel::Column
             } else if nax_enabled && m >= 4 {
                 if m >= 32 && is_int8_whitelisted {
-                    GgufKernelKind::StagedNaxInt8
+                    GgufKernel::StagedNaxInt8
                 } else {
-                    GgufKernelKind::StagedNax
+                    GgufKernel::StagedNax
                 }
             } else {
-                GgufKernelKind::SgMatrix
+                GgufKernel::SgMatrix
             };
             assert_eq!(
-                gguf_kernel_last_dispatched(),
+                report.last_gguf(),
                 Some(expected_kind),
                 "format={} M={m} nax={nax_enabled} expected {:?}, got {:?}",
                 ggml_type.name(),
                 expected_kind,
-                gguf_kernel_last_dispatched()
+                report.last_gguf()
             );
-            assert_eq!(gguf_kernel_dispatch_count(expected_kind), 1);
+            assert_eq!(report.count(expected_kind), 1);
             if !is_int8_whitelisted {
                 assert_eq!(
-                    gguf_kernel_dispatch_count(GgufKernelKind::StagedNaxInt8),
+                    report.count(GgufKernel::StagedNaxInt8),
                     0,
                     "non-whitelisted format {} MUST NEVER enter INT8 Prefill!",
                     ggml_type.name()
@@ -1190,20 +1189,21 @@ fn test_gguf_realtime_kernels_match_dequant_reference_across_m_and_nax_fallback(
         x_arr.eval().unwrap();
         idx_arr.eval().unwrap();
 
-        reset_gguf_kernel_dispatch_stats();
+        let probe = DispatchProbe::start();
         let out = sw
             .apply(&x_arr, &idx_arr, false)
             .expect("SwitchLinear::Gguf apply");
         out.eval().unwrap();
+        let report = probe.finish();
         assert_eq!(out.shape(), vec![1, m_tokens as i32, top_k as i32, 1, moe_n as i32]);
 
         let expected_moe_kind = if nax_enabled {
-            GgufKernelKind::MoeNax
+            GgufKernel::MoeNax
         } else {
-            GgufKernelKind::MoeBase
+            GgufKernel::MoeBase
         };
         assert_eq!(
-            gguf_kernel_last_dispatched(),
+            report.last_gguf(),
             Some(expected_moe_kind),
             "MoE 512E/10A M={m_tokens} nax={nax_enabled} expected {:?}",
             expected_moe_kind
@@ -1286,13 +1286,14 @@ fn test_gguf_realtime_kernels_match_dequant_reference_across_m_and_nax_fallback(
         emb.eval_weights().expect("eval GGUF embedding");
         assert_eq!(emb.activation_dtype(), Dtype::Float32);
 
-        reset_gguf_kernel_dispatch_stats();
+        let probe = DispatchProbe::start();
         let gathered = emb.forward(&tok_arr).expect("MaybeQuantizedEmbedding::Gguf forward");
         gathered.eval().unwrap();
+        let report = probe.finish();
         assert_eq!(gathered.shape(), vec![2, 3, dim as i32]);
         assert_eq!(gathered.dtype(), Dtype::Float32);
-        assert_eq!(gguf_kernel_last_dispatched(), Some(GgufKernelKind::EmbedGather));
-        assert_eq!(gguf_kernel_dispatch_count(GgufKernelKind::EmbedGather), 1);
+        assert_eq!(report.last_gguf(), Some(GgufKernel::EmbedGather));
+        assert_eq!(report.count(GgufKernel::EmbedGather), 1);
 
         let got = gathered.to_vec_f32().unwrap();
         let mut expected = vec![0.0f32; token_ids.len() * dim];
@@ -1388,24 +1389,8 @@ fn test_gguf_realtime_kernels_match_dequant_reference_across_m_and_nax_fallback(
         let rel = relative_l2_err(&yf.to_vec_f32().unwrap(), &y_cat.to_vec_f32().unwrap());
         assert!(rel < 1e-4, "concat_out_features GGUF mismatch: rel={rel}");
 
-        // Verify C++ primitive hard-rejects non-whitelisted Q4_K on INT8 Prefill (mode=3).
-        if let MaybeQuantizedLinear::Gguf(gl) = &ma {
-            let err = rumlx_mlx::gguf_linear_prim(
-                &x4,
-                &gl.plane0,
-                gl.plane1.as_ref(),
-                &gl.meta,
-                gl.bias.as_ref(),
-                64,
-                256,
-                gl.fmt.id(),
-                3,
-            );
-            assert!(
-                err.is_err(),
-                "non-whitelisted Q4_K MUST be rejected by C++ INT8 Prefill guard"
-            );
-        }
+        // Non-whitelisted Q4_K mode=3 rejection is tested directly in `primitives::tests`.
+        let _ = &ma;
     }
 
     // ------------------------------------------------------------------------
@@ -1437,7 +1422,7 @@ fn test_gguf_realtime_kernels_match_dequant_reference_across_m_and_nax_fallback(
             let src_arr =
                 MlxArray::from_slice_u8(&raw, &[rows as i32, (blocks_per_row * bb) as i32])
                     .unwrap();
-            let (p0, p1, meta) = rumlx_mlx::gguf_repack_prim(
+            let (p0, p1, meta) = rumlx_mlx::kernels::gguf::gguf_repack(
                 &src_arr,
                 rows as u32,
                 cols as u32,
@@ -1471,15 +1456,16 @@ fn test_gguf_realtime_kernels_match_dequant_reference_across_m_and_nax_fallback(
                 .unwrap();
             x.eval().unwrap();
 
-            reset_gguf_kernel_dispatch_stats();
+            let probe = DispatchProbe::start();
             let y = MaybeQuantizedLinear::Gguf(gl).forward(&x).unwrap();
             y.eval().unwrap();
+            let report = probe.finish();
             let expected_kind = if nax_enabled {
-                GgufKernelKind::StagedNaxInt8
+                GgufKernel::StagedNaxInt8
             } else {
-                GgufKernelKind::SgMatrix
+                GgufKernel::SgMatrix
             };
-            assert_eq!(gguf_kernel_last_dispatched(), Some(expected_kind));
+            assert_eq!(report.last_gguf(), Some(expected_kind));
             let got = y.astype(Dtype::Float32).unwrap().to_vec_f32().unwrap();
             let expected = ref_gemm_bf16_f32(&x_bf16, &w_ref, m, rows, cols);
             let rel = relative_l2_err(&got, &expected);
@@ -1879,10 +1865,8 @@ fn test_p2_carbon_moe_gguf_sentinel_expert_ids_and_fragmented_indices() {
 #[test]
 fn test_p2_carbon_nvfp4_kv_head_dim_sparse_2d_and_commit_guards() {
     init_embedded_mlx_runtime(None, None).unwrap();
-    use rumlx_mlx::{
-        MlxArray, eval, nvfp4_kv_attend_prim, nvfp4_kv_commit_prim, nvfp4_kv_sdpa,
-        nvfp4_kv_sparse_sdpa, nvfp4_kv_write,
-    };
+    use rumlx_mlx::kernels::{nvfp4_kv_sdpa, nvfp4_kv_sparse_sdpa, nvfp4_kv_write};
+    use rumlx_mlx::{MlxArray, eval};
 
     // 1. Unsupported head_dim in {96, 160, 192, 224} MUST be rejected cleanly by C++ guard
     for bad_d in [96i32, 160, 192, 224] {
@@ -1961,56 +1945,7 @@ fn test_p2_carbon_nvfp4_kv_head_dim_sparse_2d_and_commit_guards() {
             "NVFP4 sparse 2D [B*S, k_sel] must match 3D [B, S, k_sel] for D={valid_d}, rel={rel}"
         );
 
-        // Verify wrong dtypes / undersized ancestors_mask are rejected cleanly
-        let bad_tidx = MlxArray::zeros(&[b, s, 3], Dtype::Float32).unwrap();
-        assert!(
-            nvfp4_kv_attend_prim(
-                &q, &kb.codes, &kb.scales, &vb.codes, &vb.scales,
-                Some(&bad_tidx), None, None, t_cap, 8, scale, false,
-            )
-            .is_err(),
-            "non-int32 token_indices must be rejected"
-        );
-        let bad_anc = MlxArray::zeros(&[1], Dtype::UInt32).unwrap(); // size 1 < S=3
-        assert!(
-            nvfp4_kv_attend_prim(
-                &q, &kb.codes, &kb.scales, &vb.codes, &vb.scales,
-                None, None, Some(&bad_anc), t_cap, 8, scale, true,
-            )
-            .is_err(),
-            "undersized ancestors_mask (< S) must be rejected"
-        );
+        // Primitive-level invalid dtype / undersized ancestors / commit overflow / OOB checks
+        // live directly inside `rumlx_mlx::primitives::tests::test_primitive_boundary_guards`.
     }
-
-    // 3. nvfp4_kv_commit dtype, base_offset + n_accepted <= T_cap, and GPU OOB row guards
-    let k = MlxArray::ones(&[1, 1, 8, 128], Dtype::BFloat16).unwrap();
-    let v = MlxArray::ones(&[1, 1, 8, 128], Dtype::BFloat16).unwrap();
-    let (kb, vb) = nvfp4_kv_write(&k, &v, 8).unwrap();
-    eval(&[&kb.codes, &kb.scales, &vb.codes, &vb.scales]).unwrap();
-
-    // Non-int32 accepted_rows -> Err
-    let bad_acc_dt = MlxArray::zeros(&[2], Dtype::Float32).unwrap();
-    assert!(
-        nvfp4_kv_commit_prim(&kb.codes, &kb.scales, &vb.codes, &vb.scales, &bad_acc_dt, 2, 8)
-            .is_err(),
-        "non-int32 accepted_rows must be rejected"
-    );
-
-    // base_offset + n_accepted > T_cap -> Err (6 + 4 = 10 > 8)
-    let overflow_acc = MlxArray::from_slice_i32(&[0, 1, 2, 3], &[4]).unwrap();
-    assert!(
-        nvfp4_kv_commit_prim(&kb.codes, &kb.scales, &vb.codes, &vb.scales, &overflow_acc, 6, 8)
-            .is_err(),
-        "base_offset + n_accepted > T_cap must be rejected"
-    );
-
-    // Valid length, but GPU-side out-of-range indices (negative and >= T_cap) safely zero-fill
-    let oob_acc = MlxArray::from_slice_i32(&[-10, 999], &[2]).unwrap();
-    let (okc, oks, ovc, ovs) =
-        nvfp4_kv_commit_prim(&kb.codes, &kb.scales, &vb.codes, &vb.scales, &oob_acc, 4, 8).unwrap();
-    eval(&[&okc, &oks, &ovc, &ovs]).unwrap();
-    let kc_bytes = okc.to_vec_u8().unwrap();
-    let row_b = 64usize; // D/2 = 64
-    // Rows 4 and 5 had OOB source indices -> safely zero-filled
-    assert!(kc_bytes[4 * row_b..6 * row_b].iter().all(|&b| b == 0));
 }

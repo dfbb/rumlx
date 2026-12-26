@@ -1,7 +1,157 @@
 //! Unit and real-model E2E tests for `rumlx-llm` (Task 7 + Review Focus #3).
 
+use std::cell::RefCell;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
+
+use rumlx_mlx::telemetry::{DispatchProbe, KernelId, QmmKernel as VerifyQmmKernelKind};
+
+struct TestTelemetry {
+    probe: Option<DispatchProbe>,
+    counts: [u64; KernelId::COUNT],
+}
+
+impl TestTelemetry {
+    const fn new() -> Self {
+        Self {
+            probe: None,
+            counts: [0; KernelId::COUNT],
+        }
+    }
+
+    fn flush(&mut self) {
+        if let Some(p) = self.probe.take() {
+            let r = p.finish();
+            for raw in 0..KernelId::COUNT {
+                if let Some(k) = KernelId::from_u8(raw as u8) {
+                    self.counts[raw] += r.count(k);
+                }
+            }
+        }
+        self.probe = Some(DispatchProbe::start());
+    }
+}
+
+thread_local! {
+    static TEST_TEL: RefCell<TestTelemetry> = const { RefCell::new(TestTelemetry::new()) };
+}
+
+fn reset_verify_qmm_dispatch_stats() {
+    TEST_TEL.with(|t| {
+        let mut st = t.borrow_mut();
+        st.flush();
+        for slot in &mut st.counts[..VerifyQmmKernelKind::COUNT] {
+            *slot = 0;
+        }
+    });
+}
+fn verify_qmm_dispatch_count(k: VerifyQmmKernelKind) -> u64 {
+    TEST_TEL.with(|t| {
+        let mut st = t.borrow_mut();
+        st.flush();
+        st.counts[KernelId::from(k).index()]
+    })
+}
+fn reset_gdn_step_fused_dispatch_count() {
+    TEST_TEL.with(|t| {
+        let mut st = t.borrow_mut();
+        st.flush();
+        st.counts[KernelId::GdnStepFused.index()] = 0;
+    });
+}
+fn gdn_step_fused_dispatch_count() -> u64 {
+    TEST_TEL.with(|t| {
+        let mut st = t.borrow_mut();
+        st.flush();
+        st.counts[KernelId::GdnStepFused.index()]
+    })
+}
+fn reset_qsa_fused_dispatch_counts() {
+    TEST_TEL.with(|t| {
+        let mut st = t.borrow_mut();
+        st.flush();
+        st.counts[KernelId::QsaPrepQkMrope.index()] = 0;
+        st.counts[KernelId::QsaVerifySdpa.index()] = 0;
+    });
+}
+fn qsa_prep_qk_mrope_fused_dispatch_count() -> u64 {
+    TEST_TEL.with(|t| {
+        let mut st = t.borrow_mut();
+        st.flush();
+        st.counts[KernelId::QsaPrepQkMrope.index()]
+    })
+}
+fn qsa_verify_sdpa_fused_dispatch_count() -> u64 {
+    TEST_TEL.with(|t| {
+        let mut st = t.borrow_mut();
+        st.flush();
+        st.counts[KernelId::QsaVerifySdpa.index()]
+    })
+}
+fn reset_dflash_select_fused_dispatch_count() {
+    TEST_TEL.with(|t| {
+        let mut st = t.borrow_mut();
+        st.flush();
+        st.counts[KernelId::DFlashSelectFused.index()] = 0;
+    });
+}
+fn dflash_select_fused_dispatch_count() -> u64 {
+    TEST_TEL.with(|t| {
+        let mut st = t.borrow_mut();
+        st.flush();
+        st.counts[KernelId::DFlashSelectFused.index()]
+    })
+}
+fn reset_dflash_block_attention_dispatch_count() {
+    TEST_TEL.with(|t| {
+        let mut st = t.borrow_mut();
+        st.flush();
+        st.counts[KernelId::DFlashBlockAttn.index()] = 0;
+    });
+}
+fn dflash_block_attention_dispatch_count() -> u64 {
+    TEST_TEL.with(|t| {
+        let mut st = t.borrow_mut();
+        st.flush();
+        st.counts[KernelId::DFlashBlockAttn.index()]
+    })
+}
+fn reset_topk_indices_dispatch_count() {
+    TEST_TEL.with(|t| {
+        let mut st = t.borrow_mut();
+        st.flush();
+        st.counts[KernelId::TopkIndices.index()] = 0;
+    });
+}
+fn topk_indices_dispatch_count() -> u64 {
+    TEST_TEL.with(|t| {
+        let mut st = t.borrow_mut();
+        st.flush();
+        st.counts[KernelId::TopkIndices.index()]
+    })
+}
+fn reset_nvfp4_kv_dispatch_counts() {
+    TEST_TEL.with(|t| {
+        let mut st = t.borrow_mut();
+        st.flush();
+        st.counts[KernelId::Nvfp4KvGqa8.index()] = 0;
+        st.counts[KernelId::Nvfp4KvGqa12.index()] = 0;
+    });
+}
+fn nvfp4_kv_gqa8_dispatch_count() -> u64 {
+    TEST_TEL.with(|t| {
+        let mut st = t.borrow_mut();
+        st.flush();
+        st.counts[KernelId::Nvfp4KvGqa8.index()]
+    })
+}
+fn nvfp4_kv_gqa12_dispatch_count() -> u64 {
+    TEST_TEL.with(|t| {
+        let mut st = t.borrow_mut();
+        st.flush();
+        st.counts[KernelId::Nvfp4KvGqa12.index()]
+    })
+}
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
@@ -53,7 +203,7 @@ fn synthetic_qwen4_entry() -> ModelEntry {
         default_params: json!({
             "language_only": false,
             "ple_mode": "auto",
-            "max_context": 32768,
+            "max_context": 262_144,
             "mtp_enabled": true,
             "kv_bits": null,
             "max_concurrent_requests": 1
@@ -165,7 +315,7 @@ fn test_qwen4_ple_mode_auto_selection_by_wired_limit() {
     let params = json!({
         "ple_mode": "auto",
         "language_only": true,
-        "max_context": 32768,
+        "max_context": 262_144,
         "kv_bits": null,
         "max_concurrent_requests": 1,
         "mtp_enabled": true
@@ -1108,16 +1258,16 @@ async fn test_qwen4_real_model_e2e() {
     drop(listener);
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-    let worker_handle = tokio::spawn(rumlx_llm::run_worker(
+    let worker_handle = tokio::spawn(rumlx_llm::run_worker(rumlx_server::WorkerLaunchConfig {
         entry,
         effective_params,
-        "127.0.0.1".to_string(),
+        host: "127.0.0.1".to_string(),
         port,
-        80 * GIB,
-        96 * GIB,
-        PathBuf::from("/tmp/rumlx-llm-e2e"),
+        memory_cap_bytes: 80 * GIB,
+        metal_wired_cap_bytes: 96 * GIB,
+        data_dir: PathBuf::from("/tmp/rumlx-llm-e2e"),
         shutdown_rx,
-    ));
+    }));
 
     let base_url = format!("http://127.0.0.1:{port}");
     let client = reqwest::Client::new();
@@ -4119,15 +4269,10 @@ fn test_ple_16head_gpu_hash_concat_matches_cpu_with_dedicated_ple_eos() {
     };
     use rumlx_llm::qwen4::qsa::{QsaAttention, QsaCache, QsaIndexer, QsaIndexerProjection, QsaRopeInput};
     use rumlx_llm::qwen4::vision::apply_partial_mrope;
-    use rumlx_mlx::kernels::qsa::{
-        QsaPrepRope, prep_qk_mrope_fused, qsa_prep_qk_mrope_fused_dispatch_count,
-        qsa_verify_sdpa_fused_dispatch_count, reset_qsa_fused_dispatch_counts, verify_sdpa_fused,
-    };
-    use rumlx_mlx::{
-        Dtype, QmmDispatchMode, QuantMode, QuantizedLinear, RmsNorm, RmsNormConfig,
-        VerifyQmmKernelKind, VerifyTree, fast, reset_verify_qmm_dispatch_stats,
-        verify_qmm_dispatch_count, with_qmm_dispatch_mode,
-    };
+    use rumlx_mlx::kernels::VerifyTree;
+    use rumlx_mlx::kernels::qsa::{QsaPrepRope, prep_qk_mrope_fused, verify_sdpa_fused};
+    use rumlx_mlx::telemetry::{QmmDispatchMode, with_qmm_dispatch_mode};
+    use rumlx_mlx::{Dtype, QuantMode, QuantizedLinear, RmsNorm, RmsNormConfig, fast};
 
     ops::random_seed(2026_0302).unwrap();
 
@@ -4760,9 +4905,7 @@ fn test_ple_16head_gpu_hash_concat_matches_cpu_with_dedicated_ple_eos() {
     //    16-head GPU Resident PLE across decode, deferred verify, zero-sync GPU verify, and batched).
     {
         use rumlx_llm::{BatchQwen4Cache, LayerType};
-        use rumlx_mlx::{
-            gdn_step_fused_dispatch_count, reset_gdn_step_fused_dispatch_count,
-        };
+        // GDN fused dispatch counters come from file-top DispatchProbe-backed helpers.
 
         let mut mcfg = tiny_qwen4_config(128);
         mcfg.text_config.hidden_size = 128;
@@ -4932,8 +5075,8 @@ fn test_coarse_draft_head_quantized_rescore_per_request_and_disables_non_affine(
         CoarseDraftHead, coarse_rescore_quantized_dispatch_count,
         reset_coarse_rescore_quantized_dispatch_count,
     };
-    use rumlx_mlx::{
-        Dtype, GpuSamplingConfig, Linear, MaybeQuantizedLinear, QuantMode, QuantizedLinear, eval,
+    use rumlx_mlx::kernels::GpuSamplingConfig;
+    use rumlx_mlx::{Dtype, Linear, MaybeQuantizedLinear, QuantMode, QuantizedLinear, eval,
         ops,
     };
 
@@ -5110,11 +5253,8 @@ fn test_dflash2_turbo_linear_only_q4_vocab_global_id_fused_selector_and_predraft
     use rumlx_llm::speculative::{
         DEFAULT_CAUSAL_DFLASH2_BLOCK, DFlashRingCache, DFlashTurboSession, DraftVocabulary,
     };
-    use rumlx_mlx::{
-        Dtype, GpuSamplingConfig, Linear, MaybeQuantizedLinear, MlxArray,
-        dflash_block_attention_dispatch_count, dflash_select_fused_dispatch_count, eval, ops,
-        reset_dflash_block_attention_dispatch_count, reset_dflash_select_fused_dispatch_count,
-    };
+    use rumlx_mlx::kernels::GpuSamplingConfig;
+    use rumlx_mlx::{Dtype, Linear, MaybeQuantizedLinear, MlxArray, eval, ops};
 
     let _guard = mlx_lock();
     ops::random_seed(4201).unwrap();
@@ -5349,7 +5489,7 @@ fn test_dflash2_turbo_linear_only_q4_vocab_global_id_fused_selector_and_predraft
         }
         let dm = MlxArray::from_slice_bool(&mv, &[1, 1, 4, 36]).unwrap();
         let scale = (32.0f32).sqrt().recip();
-        let po = rumlx_mlx::dflash_block_attention_prim(&dq, &drk, &drv, &dpk, &dpv, &dm, scale)
+        let po = rumlx_mlx::kernels::dflash_block_attention(&dq, &drk, &drv, &dpk, &dpv, &dm, scale)
             .unwrap();
         eval(&[&po, &dq, &drk, &drv, &dpk, &dpv]).unwrap();
         let qv = dq.to_vec_f32().unwrap();
@@ -5747,11 +5887,12 @@ async fn test_context_copy_15_fires_on_warm_mtp_and_dflash() {
 
 #[tokio::test]
 async fn test_lightning_mtp_multi_request_shared_verify_independent_rollback_and_batch_policy() {
-    use rumlx_llm::speculative::{
-        BatchPolicy, LightningMtpCoordinator, LightningMtpVerifyRequest, PARK_COOLDOWN_MAX,
-        PARK_COOLDOWN_MIN, ParkMemory, max_speculative_batch_size,
+    use rumlx_llm::scheduler::{
+        LightningMtpCoordinator, LightningMtpVerifyRequest, max_speculative_batch_size,
     };
-    use rumlx_mlx::{QmmDispatchMode, eval, ops};
+    use rumlx_llm::speculative::{BatchPolicy, PARK_COOLDOWN_MAX, PARK_COOLDOWN_MIN, ParkMemory};
+    use rumlx_mlx::telemetry::QmmDispatchMode;
+    use rumlx_mlx::{eval, ops};
 
     // 1. BatchPolicy + ParkMemory: 4 consecutive clear losses (< 0.9x score(0)) trigger parking
     //    and exponential backoff 128 -> 256 -> ... -> 4096 across cohorts!
@@ -6086,9 +6227,10 @@ async fn test_lightning_mtp_multi_request_shared_verify_independent_rollback_and
 
 #[test]
 fn test_verify_tree_non_contiguous_path_commit_qsa_gdn_ple_exact_parity() {
-    use rumlx_llm::speculative::commit_accepted_path;
+    use rumlx_llm::scheduler::commit_accepted_path;
     use rumlx_llm::{LayerCache, LayerType};
-    use rumlx_mlx::{VerifyTree, eval, ops};
+    use rumlx_mlx::kernels::VerifyTree;
+    use rumlx_mlx::{eval, ops};
 
     let _guard = mlx_lock();
     ops::random_seed(4501).unwrap();
@@ -6342,16 +6484,16 @@ async fn test_qwen4_real_dual_request_concurrent_mtp_and_prefix_cache() {
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let data_dir = PathBuf::from("/tmp/rumlx-llm-dual-mtp-e2e");
     let _ = std::fs::remove_dir_all(&data_dir);
-    let worker_handle = tokio::spawn(rumlx_llm::run_worker(
+    let worker_handle = tokio::spawn(rumlx_llm::run_worker(rumlx_server::WorkerLaunchConfig {
         entry,
         effective_params,
-        "127.0.0.1".to_string(),
+        host: "127.0.0.1".to_string(),
         port,
-        80 * GIB,
-        96 * GIB,
-        data_dir.clone(),
+        memory_cap_bytes: 80 * GIB,
+        metal_wired_cap_bytes: 96 * GIB,
+        data_dir: data_dir.clone(),
         shutdown_rx,
-    ));
+    }));
 
     let base_url = format!("http://127.0.0.1:{port}");
     let client = reqwest::Client::new();
@@ -6482,14 +6624,9 @@ async fn test_qwen4_real_dual_request_concurrent_mtp_and_prefix_cache() {
 // Carbon Phase 1 Audit Regression Tests (All 5 Fatal LLM Issues)
 // ============================================================================
 
-#[test]
-fn test_carbon_p1_cohort_pending_mtp_draft_rollback_truncate_and_no_dup_anchor() {
-    use rumlx_llm::scheduler::{
-        CohortPendingDraftScenario, probe_cohort_pending_draft_transition,
-    };
-
-    let _guard = mlx_lock();
-    ops::random_seed(5101).unwrap();
+#[tokio::test]
+async fn test_lightning_mtp_cohort_warmup_context_copy_and_max_context_clamp() {
+    use rumlx_mlx::ops;
 
     let mut cfg = tiny_qwen4_config(64);
     cfg.text_config.vocab_size = 300;
@@ -6505,165 +6642,136 @@ fn test_carbon_p1_cohort_pending_mtp_draft_rollback_truncate_and_no_dup_anchor()
     cfg.text_config.bos_token_id = Some(256);
     cfg.text_config.eos_token_id = Some(rumlx_llm::EosTokenId::Single(257));
     cfg.eos_token_id = Some(rumlx_llm::EosTokenId::Single(257));
+    let tokenizer = build_synthetic_byte_tokenizer();
 
-    let mut ranks = std::collections::HashMap::new();
-    for b in 0u8..=255 {
-        ranks.insert(vec![b], b as u32);
-    }
-    let mut specials = std::collections::HashMap::new();
-    specials.insert("<|endoftext|>".to_string(), 256);
-    specials.insert("<|im_end|>".to_string(), 257);
-    specials.insert("<|im_start|>".to_string(), 258);
-    let tokenizer = Arc::new(Qwen4Tokenizer::Tiktoken(Box::new(
-        rumlx_llm::TiktokenBpe::from_parts(ranks, specials).unwrap(),
-    )));
-
-    let prompt_a = [10u32, 20, 30, 40, 50, 60];
-    let prompt_b = [15u32, 25, 35, 45];
-
-    let scenarios = [
-        ("warmup", CohortPendingDraftScenario::Warmup),
-        ("context_copy", CohortPendingDraftScenario::ContextCopy),
-        (
-            "max_by_ctx_truncate",
-            CohortPendingDraftScenario::MaxByCtxTruncate { req_k: 2 },
-        ),
-        ("max_by_ctx_zero", CohortPendingDraftScenario::MaxByCtxZero),
-    ];
-
-    for (idx, (label, scenario)) in scenarios.into_iter().enumerate() {
+    let make_engine = |max_conc: usize, mtp: bool, max_context: usize| {
         let executor = MlxGpuExecutor::spawn();
-        let seed = 5110u64 + idx as u64;
-        ops::random_seed(seed).unwrap();
-        let model =
-            Qwen4Model::new_synthetic("cohort-pending-draft-probe", cfg.clone(), true, true)
-                .unwrap();
+        let c = cfg.clone();
+        let model = executor
+            .run(move || {
+                ops::random_seed(5110)?;
+                Qwen4Model::new_synthetic("cohort-observable-test", c, true, true)
+            })
+            .unwrap();
         let trace = Arc::new(TraceRegistry::new(model.graph_spec.clone()));
         let base_state = Arc::new(WorkerServerState::new(synthetic_qwen4_entry(), trace));
-        let params = LlmEffectiveParams {
-            language_only: true,
-            mtp_enabled: true,
-            dflash_enabled: false,
-            num_draft_tokens: 4,
-            max_concurrent_requests: 2,
-            max_context: 256,
-            ..LlmEffectiveParams::default()
-        };
-
-        let res = probe_cohort_pending_draft_transition(
+        Arc::new(LlmEngine::new(
             executor,
             model,
             Arc::clone(&tokenizer),
-            params,
+            LlmEffectiveParams {
+                language_only: true,
+                mtp_enabled: mtp,
+                dflash_enabled: false,
+                num_draft_tokens: 4,
+                max_concurrent_requests: max_conc,
+                row_exact_verify: true,
+                max_context,
+                ..LlmEffectiveParams::default()
+            },
             base_state,
-            &prompt_a,
-            &prompt_b,
-            scenario,
-        )
-        .unwrap_or_else(|e| panic!("scenario {label} failed: {e}"));
+            0,
+        ))
+    };
 
-        // Confirm round 0 actually pre-launched PendingMtpDraft advancing mtp_cache past step0!
-        assert_eq!(
-            res.pre_draft_k, 4,
-            "{label}: expected pre-launched PendingMtpDraft with draft_k=4"
-        );
-        assert_eq!(
-            res.pre_mtp_offset,
-            res.pre_backbone_pos + res.pre_draft_k - 1,
-            "{label}: pre-launched PendingMtpDraft must advance mtp_cache to backbone_pos + draft_k - 1"
-        );
+    let req_a = ChatGenerationRequest {
+        messages: vec![ChatMessage::user(
+            "RepeatPattern1234RepeatPattern1234RepeatPattern1234",
+        )],
+        raw_images: Vec::new(),
+        tools: Vec::new(),
+        chat_options: ChatOptions {
+            enable_thinking: Some(false),
+            ..ChatOptions::default()
+        },
+        sampling: SamplingParams {
+            temperature: 0.0,
+            max_tokens: 24,
+            ..SamplingParams::default()
+        },
+    };
+    let req_b = ChatGenerationRequest {
+        messages: vec![ChatMessage::user("Cohort peer prompt")],
+        raw_images: Vec::new(),
+        tools: Vec::new(),
+        chat_options: ChatOptions {
+            enable_thinking: Some(false),
+            ..ChatOptions::default()
+        },
+        sampling: SamplingParams {
+            temperature: 0.0,
+            max_tokens: 24,
+            ..SamplingParams::default()
+        },
+    };
 
-        match scenario {
-            CohortPendingDraftScenario::Warmup => {
-                assert!(res.survived, "warmup req_a must survive");
-                assert_eq!(
-                    res.mtp_offset_before_flush, res.pre_backbone_pos,
-                    "warmup must roll back mtp_cache to offset_after_step0 (pre_backbone_pos)"
-                );
-                assert_eq!(
-                    res.pending_catchup_len, 0,
-                    "warmup must NOT re-queue duplicate step-0 anchor into pending_catchup"
-                );
-                assert_eq!(
-                    res.mtp_offset_after_flush,
-                    res.post_backbone_pos - 1,
-                    "warmup mtp_cache offset must align exactly with post_backbone_pos - 1"
-                );
-                assert!(
-                    res.mtp_next_step_max_diff < 2e-2 && res.mtp_next_step_argmax_match,
-                    "warmup next-step MTP logits diverged from clean reference: diff={:.4e}",
-                    res.mtp_next_step_max_diff
-                );
-            }
-            CohortPendingDraftScenario::ContextCopy => {
-                assert!(res.survived, "context_copy req_a must survive");
-                assert_eq!(
-                    res.mtp_offset_before_flush, res.pre_backbone_pos,
-                    "ContextCopy hit must roll back mtp_cache to offset_after_step0"
-                );
-                assert_eq!(
-                    res.mtp_offset_before_flush + res.pending_catchup_len,
-                    res.post_backbone_pos - 1,
-                    "ContextCopy must skip duplicate step-0 anchor and queue only 0..accepted slots"
-                );
-                assert_eq!(
-                    res.mtp_offset_after_flush,
-                    res.post_backbone_pos - 1,
-                    "ContextCopy flushed mtp_cache must equal post_backbone_pos - 1"
-                );
-                assert!(
-                    res.mtp_next_step_max_diff < 2e-2 && res.mtp_next_step_argmax_match,
-                    "ContextCopy next-step MTP logits diverged from clean reference: diff={:.4e}",
-                    res.mtp_next_step_max_diff
-                );
-            }
-            CohortPendingDraftScenario::MaxByCtxTruncate { req_k } => {
-                assert_eq!(
-                    res.verified_draft_k, req_k,
-                    "max_by_ctx truncation must truncate PendingMtpDraft from 4 to req_k={req_k}"
-                );
-                if res.survived {
-                    assert_eq!(
-                        res.mtp_offset_before_flush, res.pre_backbone_pos,
-                        "truncated PendingMtpDraft must roll back mtp_cache via preserved step0_snap"
-                    );
-                    assert_eq!(
-                        res.mtp_offset_before_flush + res.pending_catchup_len,
-                        res.post_backbone_pos - 1,
-                        "truncated PendingMtpDraft must align mtp_cache + catchup with backbone - 1"
-                    );
-                    assert_eq!(
-                        res.mtp_offset_after_flush,
-                        res.post_backbone_pos - 1,
-                        "truncated PendingMtpDraft flushed mtp_cache must equal post_backbone_pos - 1"
-                    );
-                    assert!(
-                        res.mtp_next_step_max_diff < 2e-2 && res.mtp_next_step_argmax_match,
-                        "truncated PendingMtpDraft next-step MTP logits diverged: diff={:.4e}",
-                        res.mtp_next_step_max_diff
-                    );
-                }
-            }
-            CohortPendingDraftScenario::MaxByCtxZero => {
-                assert_eq!(
-                    res.verified_draft_k, 0,
-                    "req_k==0 must verify 0 draft tokens without exceeding max_context"
-                );
-                assert_eq!(
-                    res.finish_reason.as_deref(),
-                    Some("length"),
-                    "req_k==0 must finish cleanly at max_context with reason=length"
-                );
+    let drain = |mut rx: tokio::sync::mpsc::UnboundedReceiver<GenerationEvent>| async move {
+        let mut text = String::new();
+        let mut summary = None;
+        while let Some(ev) = rx.recv().await {
+            match ev {
+                GenerationEvent::Delta(d) => text.push_str(&d.content_delta),
+                GenerationEvent::Finished(s) => summary = Some(s),
+                GenerationEvent::Error(e) => panic!("unexpected generation error: {e}"),
             }
         }
-    }
+        (text, summary.expect("expected Finished event"))
+    };
+
+    // 1. Warmup + ContextCopy transition under concurrent MTP cohort vs single greedy reference.
+    let eng_ref = make_engine(1, false, 256);
+    let (ref_a, sum_ra) = drain(eng_ref.submit_chat(req_a.clone()).await.unwrap()).await;
+    let (ref_b, sum_rb) = drain(eng_ref.submit_chat(req_b.clone()).await.unwrap()).await;
+
+    let eng_batch = make_engine(2, true, 256);
+    let (rx_ba, rx_bb) = tokio::join!(
+        async { eng_batch.submit_chat(req_a.clone()).await.unwrap() },
+        async { eng_batch.submit_chat(req_b.clone()).await.unwrap() }
+    );
+    let ((out_a, _), (out_b, _)) = tokio::join!(drain(rx_ba), drain(rx_bb));
+    assert_eq!(out_a, ref_a, "cohort req A must match single greedy 100%");
+    assert_eq!(out_b, ref_b, "cohort req B must match single greedy 100%");
+    assert!(
+        eng_batch.lightning_mtp_shared_verify_steps() >= 1,
+        "concurrent MTP cohort must execute at least 1 shared verify step"
+    );
+
+    // 2. Tight `max_context` clamping forces draft truncation (`req_k < 4`) and `req_k == 0` exit.
+    let clamp_budget = sum_ra
+        .completion_tokens
+        .min(sum_rb.completion_tokens)
+        .saturating_sub(1)
+        .clamp(1, 5);
+    let tight_ctx = sum_ra.prompt_tokens.max(sum_rb.prompt_tokens) + clamp_budget;
+    let eng_ref_tight = make_engine(1, false, tight_ctx);
+    let (tref_a, tref_sum_a) = drain(eng_ref_tight.submit_chat(req_a.clone()).await.unwrap()).await;
+    let (tref_b, tref_sum_b) = drain(eng_ref_tight.submit_chat(req_b.clone()).await.unwrap()).await;
+
+    let eng_batch_tight = make_engine(2, true, tight_ctx);
+    let (rx_ta, rx_tb) = tokio::join!(
+        async { eng_batch_tight.submit_chat(req_a).await.unwrap() },
+        async { eng_batch_tight.submit_chat(req_b).await.unwrap() }
+    );
+    let ((tout_a, tsum_a), (tout_b, tsum_b)) = tokio::join!(drain(rx_ta), drain(rx_tb));
+    assert_eq!(tsum_a.finish_reason, tref_sum_a.finish_reason);
+    assert_eq!(tsum_b.finish_reason, tref_sum_b.finish_reason);
+    assert_eq!(tsum_a.completion_tokens, tref_sum_a.completion_tokens);
+    assert_eq!(tsum_b.completion_tokens, tref_sum_b.completion_tokens);
+    assert!(
+        tsum_a.finish_reason == "length" || tsum_b.finish_reason == "length",
+        "expected tight max_context ({tight_ctx}) to clamp at least one cohort request to length, got a={:?} b={:?}",
+        tsum_a,
+        tsum_b
+    );
+    assert_eq!(tout_a, tref_a, "tight max_context cohort req A must match greedy reference");
+    assert_eq!(tout_b, tref_b, "tight max_context cohort req B must match greedy reference");
 }
 
 #[test]
 fn test_carbon_p1_verify_tree_linear_chain_partial_accept_qsa_kv_rollback() {
     use rumlx_llm::LayerType;
-    use rumlx_llm::speculative::LightningMtpCoordinator;
-    use rumlx_mlx::VerifyTree;
+    use rumlx_llm::scheduler::LightningMtpCoordinator;
+    use rumlx_mlx::kernels::VerifyTree;
 
     let _guard = mlx_lock();
     ops::random_seed(5201).unwrap();
@@ -6814,11 +6922,9 @@ fn test_carbon_p1_verify_tree_linear_chain_partial_accept_qsa_kv_rollback() {
 
 #[test]
 fn test_carbon_p1_verify_tree_sparse_indexer_above_budget_full_and_quantized_kv() {
-    use rumlx_llm::speculative::commit_accepted_path;
+    use rumlx_llm::scheduler::commit_accepted_path;
     use rumlx_llm::{LayerType, QsaKvStorage};
-    use rumlx_mlx::{
-        VerifyTree, qsa_verify_sdpa_fused_dispatch_count, reset_qsa_fused_dispatch_counts,
-    };
+    use rumlx_mlx::kernels::VerifyTree;
 
     let _guard = mlx_lock();
     ops::random_seed(5301).unwrap();
@@ -7267,11 +7373,9 @@ fn test_carbon_p1_batch_qwen4_cache_mixed_ple_gpu_history_indexer_and_max_contex
 fn test_carbon_p1_dflash2_msg_kernel_nvfp4_global_scale_and_mtp_replay_dispatch() {
     use rumlx_llm::speculative::{DFlashTurboSession, DraftVocabulary};
     use rumlx_llm::{LayerType, PendingMtpCatchup};
-    use rumlx_mlx::{
-        Dtype, GpuSamplingConfig, MaybeQuantizedEmbedding, QmmDispatchMode, QuantMode,
-        QuantizedLinear, VerifyQmmKernelKind, reset_verify_qmm_dispatch_stats,
-        verify_qmm_dispatch_count, with_qmm_dispatch_mode,
-    };
+    use rumlx_mlx::kernels::GpuSamplingConfig;
+    use rumlx_mlx::telemetry::{QmmDispatchMode, with_qmm_dispatch_mode};
+    use rumlx_mlx::{Dtype, MaybeQuantizedEmbedding, QuantMode, QuantizedLinear};
 
     let _guard = mlx_lock();
     ops::random_seed(5501).unwrap();
@@ -7650,11 +7754,8 @@ fn test_dflash2_dynamic_ring_block8_conf_sizer_and_metal_topk() {
         CoarseDraftHead, DEFAULT_CAUSAL_DFLASH2_BLOCK, DFlashRingCache, DFlashTurboSession,
     };
     use rumlx_llm::DFlashConfidenceSizer;
-    use rumlx_mlx::{
-        Dtype, GpuSamplingConfig, Linear, MaybeQuantizedEmbedding, MaybeQuantizedLinear,
-        VerifyQmmKernelKind, eval, ops, reset_topk_indices_dispatch_count,
-        reset_verify_qmm_dispatch_stats, topk_indices_dispatch_count, verify_qmm_dispatch_count,
-    };
+    use rumlx_mlx::kernels::GpuSamplingConfig;
+    use rumlx_mlx::{Dtype, Linear, MaybeQuantizedEmbedding, MaybeQuantizedLinear, eval, ops};
 
     let _guard = mlx_lock();
     ops::random_seed(5601).unwrap();
@@ -8059,10 +8160,8 @@ fn test_nvfp4_kv_cache_4_5bpw_gqa8_gqa12_paged_ssd_restore_and_sig_isolation() {
         BlockPagedPrefixCache, DeltaNetSidecarDtype, KvQuantFormat, QsaCache, QsaKvStorage,
         Qwen4Cache, Qwen4TextConfig,
     };
-    use rumlx_mlx::{
-        Dtype, MlxArray, Nvfp4KvCache, eval, fast, nvfp4_kv_gqa8_dispatch_count,
-        nvfp4_kv_gqa12_dispatch_count, ops, reset_nvfp4_kv_dispatch_counts, sparse_gqa_attention,
-    };
+    use rumlx_mlx::kernels::sparse_gqa_attention;
+    use rumlx_mlx::{Dtype, MlxArray, Nvfp4KvCache, eval, fast, ops};
 
     let kv_len = 2560usize; // strictly > 2048 sparse threshold
     let head_dim = 256i32;
@@ -8493,7 +8592,7 @@ fn test_flash_next_gguf_memory_budget_exact_gib_ssd_ple_default_and_qwen4exp_nor
             "ple_mode": "ssd",
             "is_gguf": true,
             "has_ssd_streaming_ple": true,
-            "max_context": 32768,
+            "max_context": 262_144,
             "enable_mtp": false,
             "kv_cache_bits": null
         }),
@@ -8854,16 +8953,16 @@ async fn test_qwen38_flash_next_gguf_real_e2e_under_58gib() {
     let _ = std::fs::create_dir_all(&data_dir);
     let data_dir_w = data_dir.clone();
     let worker_handle = tokio::spawn(async move {
-        run_worker(
+        run_worker(rumlx_server::WorkerLaunchConfig {
             entry,
-            params,
-            "127.0.0.1".to_string(),
+            effective_params: params,
+            host: "127.0.0.1".to_string(),
             port,
-            58 * GIB,
-            0,
-            data_dir_w,
+            memory_cap_bytes: 58 * GIB,
+            metal_wired_cap_bytes: 0,
+            data_dir: data_dir_w,
             shutdown_rx,
-        )
+        })
         .await
     });
 
@@ -9390,9 +9489,10 @@ fn test_qwen4_synthetic_trellis_safetensors_full_forward_and_coarse_head_oqh_pol
         CoarseDraftHead, Qwen4Model, ResolvedPleMode, coarse_rescore_quantized_dispatch_count,
         reset_coarse_rescore_quantized_dispatch_count,
     };
+    use rumlx_mlx::kernels::{TrellisCode, trellis_rot_in_for};
     use rumlx_mlx::{
-        Dtype, MaybeQuantizedLinear, MlxArray, OqhLinear, TrellisCode, TrellisLinear, eval,
-        init_embedded_mlx_runtime, ops, trellis_rot_in_for,
+        Dtype, MaybeQuantizedLinear, MlxArray, OqhLinear, TrellisLinear, eval,
+        init_embedded_mlx_runtime, ops,
     };
 
     init_embedded_mlx_runtime(None, None).unwrap();
@@ -9827,9 +9927,8 @@ fn test_qwen4_synthetic_trellis_safetensors_full_forward_and_coarse_head_oqh_pol
 #[test]
 fn test_p2_carbon_trellis_moe_ungated_fused_shared_and_incompatible_fallback() {
     use rumlx_llm::{Qwen4Model, ResolvedPleMode};
-    use rumlx_mlx::{
-        Dtype, TrellisCode, eval, init_embedded_mlx_runtime, ops, trellis_rot_in_for,
-    };
+    use rumlx_mlx::kernels::{TrellisCode, trellis_rot_in_for};
+    use rumlx_mlx::{Dtype, eval, init_embedded_mlx_runtime, ops};
     use std::collections::HashMap;
     use std::fs;
 
@@ -10930,7 +11029,7 @@ async fn test_llm_model_trait_adapter_removes_hardcoded_qwen4_stops_and_thinking
             disk_bytes: 18 * GIB,
             default_params: json!({
                 "language_only": false,
-                "max_context": 32768,
+                "max_context": 262_144,
                 "enable_mtp": false,
                 "kv_cache_bits": null
             }),
@@ -10944,6 +11043,10 @@ async fn test_llm_model_trait_adapter_removes_hardcoded_qwen4_stops_and_thinking
         assert!(
             hw_params.is_object(),
             "hardware_default_params must produce a JSON object for {arch:?}"
+        );
+        assert_eq!(
+            hw_params["max_context"], 262_144,
+            "hardware_default_params max_context must be 262_144 for {arch:?}"
         );
         let fallback_budget =
             rumlx_ctl::supervisor::fallback_architecture_budget(&entry, &hw_params, &hw_128g)
@@ -11247,4 +11350,76 @@ async fn test_llm_model_trait_adapter_removes_hardcoded_qwen4_stops_and_thinking
     );
     assert_eq!(payload["choices"][0]["finish_reason"], "stop");
     assert_eq!(payload["usage"]["completion_tokens"], 3);
+}
+
+#[test]
+fn test_default_text_max_context_256k_contract_and_128g_admission() {
+    // 1. Default and empty JSON params resolve to 256K (262_144) tokens.
+    assert_eq!(rumlx_llm::DEFAULT_TEXT_MAX_CONTEXT, 262_144);
+    assert_eq!(rumlx_llm::config::DEFAULT_TEXT_MAX_CONTEXT, 262_144);
+    assert_eq!(LlmEffectiveParams::default().max_context, 262_144);
+    assert_eq!(
+        LlmEffectiveParams::from_value(&json!({})).unwrap().max_context,
+        262_144
+    );
+
+    // 2. Generous 80 GiB cap with 45 GiB resident weights preserves full 256K without clamping,
+    //    while tight 34 GiB cap clamps 256K cleanly inside memory_cap_bytes.
+    let mut eff_80 = LlmEffectiveParams::default();
+    let cap_80 = 80 * GIB;
+    let plan_80 = plan_runtime_memory_caps(&mut eff_80, 45 * GIB, cap_80);
+    assert_eq!(plan_80.effective_max_context, 262_144);
+    assert!(plan_80.active_reserve_bytes + plan_80.prefix_cache_max_bytes <= cap_80);
+
+    let mut eff_34 = LlmEffectiveParams::default();
+    let cap_34 = 34 * GIB;
+    let plan_34 = plan_runtime_memory_caps(&mut eff_34, 28 * GIB, cap_34);
+    assert!(
+        plan_34.effective_max_context < 262_144,
+        "tight 34 GiB cap must clamp 256K default, got {}",
+        plan_34.effective_max_context
+    );
+    assert_eq!(plan_34.effective_max_context, eff_34.max_context);
+    assert!(plan_34.active_reserve_bytes + plan_34.prefix_cache_max_bytes <= cap_34);
+
+    // 3. When real local models exist on mac-host, all 4 LLMs discover with 256K and pass
+    //    128 GiB admission with expected PleMode routing.
+    let models_dir = PathBuf::from("/Volumes/DFBBDISK/ai/local/models");
+    if models_dir.is_dir() {
+        let entries = rumlx_core::discover_models(std::slice::from_ref(&models_dir))
+            .expect("discover_models on local models");
+        let factory = LlmFactory::new();
+        let hw_128 = HardwareProfile {
+            chip_name: "Apple M5 Max".into(),
+            total_ram_bytes: 128 * GIB,
+            metal_wired_limit_bytes: 108 * GIB,
+            has_metal4_nax: true,
+        };
+        let expected = [
+            ("Qwen4-35B-A3B-Uncensored-oQ6e-mtp", ResolvedPleMode::InRam),
+            ("Qwen3.8-Flash-Next-Uncensored-GGUF", ResolvedPleMode::Ssd),
+            ("Inkling-2-Mini-Uncensored-MLX-oQ8", ResolvedPleMode::Off),
+            ("Hy-MT3-30B-A3B-abliterated-MLX", ResolvedPleMode::Off),
+        ];
+        for (name, expected_mode) in expected {
+            let entry = entries
+                .iter()
+                .find(|e| e.name == name)
+                .unwrap_or_else(|| panic!("missing real local LLM `{name}`"));
+            assert_eq!(
+                entry.default_params["max_context"], 262_144,
+                "{name} must discover with 256K default max_context"
+            );
+            let hw_params = rumlx_core::hardware_default_params(entry, &hw_128);
+            assert_eq!(hw_params["max_context"], 262_144);
+            let (mode, budget) = factory
+                .resolve_ple_mode_and_budget(entry, &hw_params, &hw_128)
+                .unwrap_or_else(|e| panic!("{name} must admit on 128 GiB at 256K: {e}"));
+            assert_eq!(mode, expected_mode, "unexpected PleMode for {name}");
+            let est = factory
+                .estimate_budget(entry, &hw_params, &hw_128)
+                .unwrap_or_else(|e| panic!("{name} estimate_budget failed at 256K: {e}"));
+            assert_eq!(est.metal_wired_bytes, budget.metal_wired_bytes);
+        }
+    }
 }

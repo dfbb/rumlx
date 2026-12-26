@@ -884,7 +884,7 @@ async fn test_serve_worker_loopback_strict_on_listener_blocks_cross_origin_and_d
         assert_eq!(bad_origin.status(), 403, "path {path} must reject cross-origin");
         assert!(bad_origin.headers().get("access-control-allow-origin").is_none());
         let body: Value = bad_origin.json().await.expect("error json");
-        assert_eq!(body["error"], "forbidden_origin");
+        assert_eq!(body["error"]["code"], "forbidden_origin");
 
         let null_origin = client
             .post(format!("{base_url}{path}"))
@@ -895,7 +895,7 @@ async fn test_serve_worker_loopback_strict_on_listener_blocks_cross_origin_and_d
         assert_eq!(null_origin.status(), 403);
         assert!(null_origin.headers().get("access-control-allow-origin").is_none());
         let body: Value = null_origin.json().await.expect("error json");
-        assert_eq!(body["error"], "forbidden_origin");
+        assert_eq!(body["error"]["code"], "forbidden_origin");
 
         let bad_sfs = client
             .post(format!("{base_url}{path}"))
@@ -906,7 +906,7 @@ async fn test_serve_worker_loopback_strict_on_listener_blocks_cross_origin_and_d
         assert_eq!(bad_sfs.status(), 403);
         assert!(bad_sfs.headers().get("access-control-allow-origin").is_none());
         let body: Value = bad_sfs.json().await.expect("error json");
-        assert_eq!(body["error"], "forbidden_origin");
+        assert_eq!(body["error"]["code"], "forbidden_origin");
     }
     assert!(
         !state.is_cancelled(),
@@ -923,7 +923,7 @@ async fn test_serve_worker_loopback_strict_on_listener_blocks_cross_origin_and_d
     assert_eq!(wrong_port_origin.status(), 403);
     assert!(wrong_port_origin.headers().get("access-control-allow-origin").is_none());
     let body: Value = wrong_port_origin.json().await.expect("error json");
-    assert_eq!(body["error"], "forbidden_origin");
+    assert_eq!(body["error"]["code"], "forbidden_origin");
 
     // 4. Raw TCP DNS-rebinding Host (`Host: evil.example:<port>`) -> 403 forbidden_origin, no ACAO.
     let mut stream = TcpStream::connect(addr).await.expect("raw tcp connect");
@@ -963,5 +963,208 @@ async fn test_serve_worker_loopback_strict_on_listener_blocks_cross_origin_and_d
 
     let _ = shutdown_tx.send(true);
     let _ = handle.await;
+}
+
+#[test]
+fn test_active_slot_guard_drop_order_and_panic_safety() {
+    use rumlx_server::ActiveSlotGuard;
+
+    struct DropOrderProbe {
+        state: Arc<WorkerServerState>,
+        observed: Arc<std::sync::Mutex<Vec<(u64, bool)>>>,
+    }
+
+    impl Drop for DropOrderProbe {
+        fn drop(&mut self) {
+            let active = self.state.stats_snapshot().requests_active;
+            let is_idle = self.state.progress_snapshot() == ProgressSnapshot::idle();
+            self.observed.lock().unwrap().push((active, is_idle));
+        }
+    }
+
+    let state = sample_state();
+    let observed = Arc::new(std::sync::Mutex::new(Vec::new()));
+
+    // Normal drop with reset_progress_on_drop = true.
+    state.set_progress(ProgressSnapshot {
+        active: true,
+        stage: "decode".to_string(),
+        step: 2,
+        total_steps: 4,
+        fraction: 0.5,
+        message: Some("busy".to_string()),
+        elapsed_secs: 1.0,
+        eta_secs: Some(1.0),
+    });
+    {
+        let _guard = ActiveSlotGuard::acquire(
+            Arc::clone(&state),
+            DropOrderProbe {
+                state: Arc::clone(&state),
+                observed: Arc::clone(&observed),
+            },
+            true,
+        );
+        assert_eq!(state.stats_snapshot().requests_active, 1);
+    }
+    assert_eq!(
+        *observed.lock().unwrap(),
+        vec![(0, true)],
+        "requests_active must decrement and progress must reset BEFORE slot drops"
+    );
+
+    // Panic unwind must still decrement and reset progress before releasing the slot.
+    state.set_progress(ProgressSnapshot {
+        active: true,
+        stage: "prefill".to_string(),
+        step: 1,
+        total_steps: 2,
+        fraction: 0.5,
+        message: None,
+        elapsed_secs: 0.2,
+        eta_secs: None,
+    });
+    let panic_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _guard = ActiveSlotGuard::acquire(
+            Arc::clone(&state),
+            DropOrderProbe {
+                state: Arc::clone(&state),
+                observed: Arc::clone(&observed),
+            },
+            true,
+        );
+        assert_eq!(state.stats_snapshot().requests_active, 1);
+        panic!("simulated worker panic");
+    }));
+    assert!(panic_res.is_err());
+    assert_eq!(state.stats_snapshot().requests_active, 0);
+    assert_eq!(state.progress_snapshot(), ProgressSnapshot::idle());
+    assert_eq!(*observed.lock().unwrap(), vec![(0, true), (0, true)]);
+
+    // With reset_progress_on_drop = false, progress stays intact while requests_active still drops first.
+    state.set_progress(ProgressSnapshot {
+        active: true,
+        stage: "keep".to_string(),
+        ..Default::default()
+    });
+    {
+        let _guard = ActiveSlotGuard::acquire(
+            Arc::clone(&state),
+            DropOrderProbe {
+                state: Arc::clone(&state),
+                observed: Arc::clone(&observed),
+            },
+            false,
+        );
+        assert_eq!(state.stats_snapshot().requests_active, 1);
+    }
+    assert_eq!(
+        *observed.lock().unwrap(),
+        vec![(0, true), (0, true), (0, false)]
+    );
+}
+
+#[tokio::test]
+async fn test_loopback_rejection_dynamic_port_and_shared_error_envelopes() {
+    use axum::body::to_bytes;
+    use axum::http::StatusCode;
+    use rumlx_server::{
+        LoopbackRejection, is_protected_restore_or_fs_path, openai_error_response,
+        percent_decode_strict,
+    };
+
+    // Dynamic port guidance must interpolate 9123 and never hardcode :9000.
+    let local_resp = LoopbackRejection::LocalOnly.into_response_for_port(9123);
+    assert_eq!(local_resp.status(), StatusCode::FORBIDDEN);
+    let local_bytes = to_bytes(local_resp.into_body(), usize::MAX).await.unwrap();
+    let local_json: Value = serde_json::from_slice(&local_bytes).unwrap();
+    assert_eq!(local_json["error"]["code"], "local_only");
+    assert_eq!(local_json["error"]["type"], "invalid_request_error");
+    let msg = local_json["error"]["message"].as_str().unwrap();
+    assert!(msg.contains("http://127.0.0.1:9123"), "got: {msg}");
+    assert!(!msg.contains(":9000"), "must not hardcode :9000, got: {msg}");
+
+    let origin_resp = LoopbackRejection::ForbiddenOrigin.into_response_for_port(9123);
+    assert_eq!(origin_resp.status(), StatusCode::FORBIDDEN);
+    let origin_bytes = to_bytes(origin_resp.into_body(), usize::MAX).await.unwrap();
+    let origin_json: Value = serde_json::from_slice(&origin_bytes).unwrap();
+    assert_eq!(origin_json["error"]["code"], "forbidden_origin");
+    assert_eq!(origin_json["error"]["type"], "invalid_request_error");
+
+    // percent_decode_strict
+    assert_eq!(percent_decode_strict("fs").unwrap(), "fs");
+    assert_eq!(percent_decode_strict("%66s").unwrap(), "fs");
+    assert_eq!(percent_decode_strict("video%5frestore").unwrap(), "video_restore");
+    assert!(percent_decode_strict("%2").is_err());
+    assert!(percent_decode_strict("%zz").is_err());
+    assert!(percent_decode_strict("%FF").is_err());
+
+    // is_protected_restore_or_fs_path
+    for protected in [
+        "/api/fs/list",
+        "/api/%66s/video",
+        "/api/%zz/list",
+        "/proxy/restore/v1/restore/jobs",
+        "/proxy/VIDEO_RESTORE/v1/restore/jobs",
+        "/proxy/%72estore/health",
+        "/%FF/anything",
+    ] {
+        assert!(
+            is_protected_restore_or_fs_path(protected),
+            "expected protected: {protected}"
+        );
+    }
+    for public in [
+        "/",
+        "/api/system",
+        "/api/models",
+        "/proxy/llm/health",
+        "/proxy/video/v1/videos/generations",
+    ] {
+        assert!(
+            !is_protected_restore_or_fs_path(public),
+            "expected public: {public}"
+        );
+    }
+
+    // openai_error_response (with and without code)
+    let oai_with_code = openai_error_response(
+        StatusCode::BAD_REQUEST,
+        "invalid_request_error",
+        Some("bad_param"),
+        "invalid step count",
+    );
+    assert_eq!(oai_with_code.status(), StatusCode::BAD_REQUEST);
+    let oai_bytes = to_bytes(oai_with_code.into_body(), usize::MAX).await.unwrap();
+    let oai_json: Value = serde_json::from_slice(&oai_bytes).unwrap();
+    assert_eq!(
+        oai_json,
+        json!({
+            "error": {
+                "message": "invalid step count",
+                "type": "invalid_request_error",
+                "code": "bad_param",
+            }
+        })
+    );
+
+    let oai_no_code = openai_error_response(
+        StatusCode::TOO_MANY_REQUESTS,
+        "rate_limit_error",
+        None,
+        "busy",
+    );
+    assert_eq!(oai_no_code.status(), StatusCode::TOO_MANY_REQUESTS);
+    let oai_nc_bytes = to_bytes(oai_no_code.into_body(), usize::MAX).await.unwrap();
+    let oai_nc_json: Value = serde_json::from_slice(&oai_nc_bytes).unwrap();
+    assert_eq!(
+        oai_nc_json,
+        json!({
+            "error": {
+                "message": "busy",
+                "type": "rate_limit_error",
+            }
+        })
+    );
 }
 

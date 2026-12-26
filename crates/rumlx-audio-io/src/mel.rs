@@ -83,6 +83,39 @@ impl SplitMix64 {
         let v = (self.next_u64() >> 11) as f64 + 0.5;
         v / ((1u64 << 53) as f64)
     }
+
+    /// Standard normal pair `(z0, z1)` via Box-Muller transform.
+    #[inline]
+    fn next_gaussian_pair(&mut self) -> (f64, f64) {
+        let u1 = self.next_unit_open0();
+        let u2 = self.next_unit_open0();
+        let r = (-2.0 * u1.ln()).sqrt();
+        let theta = 2.0 * PI * u2;
+        let (sin_t, cos_t) = theta.sin_cos();
+        (r * cos_t, r * sin_t)
+    }
+}
+
+/// Generate deterministic Gaussian dither samples matching [`CohereMelExtractor`]'s
+/// `SplitMix64` Box-Muller sequence (which seeds with `mono.len() as u64`).
+pub fn generate_gaussian_dither(len: usize, dither: f32, seed: u64) -> Vec<f32> {
+    let mut out = vec![0.0_f32; len];
+    if len == 0 || dither <= 0.0 {
+        return out;
+    }
+    let mut rng = SplitMix64::new(seed);
+    let dither_f64 = f64::from(dither);
+    let mut i = 0usize;
+    while i < len {
+        let (g0, g1) = rng.next_gaussian_pair();
+        out[i] = (g0 * dither_f64) as f32;
+        i += 1;
+        if i < len {
+            out[i] = (g1 * dither_f64) as f32;
+            i += 1;
+        }
+    }
+    out
 }
 
 /// Fill `dst` (same length as `mono`) with dithered and pre-emphasized samples in a single pass,
@@ -102,13 +135,9 @@ fn fill_dither_and_preemph(mono: &[f32], dither: f32, preemph: f32, dst: &mut [f
         let mut i = 0usize;
         let mut prev = 0.0_f32;
         while i < n {
-            let u1 = rng.next_unit_open0();
-            let u2 = rng.next_unit_open0();
-            let r = (-2.0 * u1.ln()).sqrt();
-            let theta = 2.0 * PI * u2;
-            let (sin_t, cos_t) = theta.sin_cos();
+            let (g0, g1) = rng.next_gaussian_pair();
 
-            let z0 = (r * cos_t * dither_f64) as f32;
+            let z0 = (g0 * dither_f64) as f32;
             let cur0 = mono[i] + z0;
             dst[i] = if apply_preemph && i > 0 {
                 cur0 - preemph * prev
@@ -119,7 +148,7 @@ fn fill_dither_and_preemph(mono: &[f32], dither: f32, preemph: f32, dst: &mut [f
             i += 1;
 
             if i < n {
-                let z1 = (r * sin_t * dither_f64) as f32;
+                let z1 = (g1 * dither_f64) as f32;
                 let cur1 = mono[i] + z1;
                 dst[i] = if apply_preemph {
                     cur1 - preemph * prev
@@ -199,11 +228,20 @@ fn mel_to_hz_slaney(mel: f64) -> f64 {
 }
 
 /// Compact CSR span describing a single non-zero triangular Slaney mel filter row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MelFilterSpan {
+    pub start_bin: usize,
+    pub weight_offset: usize,
+    pub len: usize,
+}
+
+/// Borrowed compact CSR representation of a Slaney mel filterbank shared by CPU and GPU Mel frontends.
 #[derive(Debug, Clone, Copy)]
-struct MelFilterSpan {
-    start_bin: usize,
-    weight_offset: usize,
-    len: usize,
+pub struct CsrMelFilterbank<'a> {
+    pub spans: &'a [MelFilterSpan],
+    pub weights: &'a [f32],
+    pub n_mels: usize,
+    pub n_freqs: usize,
 }
 
 /// Build both the dense row-major `[n_mels, n_freqs]` Slaney mel filterbank matrix and a
@@ -305,6 +343,14 @@ fn build_slaney_mel_filterbank_dense_and_csr(
 /// in `f32`, matching `mlx_audio.dsp.mel_filters(..., norm="slaney", mel_scale="slaney")`.
 pub fn slaney_mel_filterbank_f32(cfg: &MelConfig) -> Vec<f32> {
     build_slaney_mel_filterbank_dense_and_csr(cfg).0
+}
+
+/// Build both the dense row-major `[cfg.n_mels, cfg.n_fft / 2 + 1]` Slaney mel filterbank
+/// and its compact CSR span/weight representation in a single pass.
+pub fn slaney_mel_filterbank_dense_and_csr(
+    cfg: &MelConfig,
+) -> (Vec<f32>, Vec<MelFilterSpan>, Vec<f32>) {
+    build_slaney_mel_filterbank_dense_and_csr(cfg)
 }
 
 /// Reusable working buffers for zero-reallocation Mel spectrogram extraction.
@@ -479,6 +525,16 @@ impl CohereMelExtractor {
     /// `cohere_asr_v2`), directly usable for GPU `ops::fft_rfft` + `matmul` Mel frontends.
     pub fn mel_filterbank_f32(&self) -> &[f32] {
         &self.filterbank_dense
+    }
+
+    /// Cached compact CSR Slaney mel filterbank spans and weights shared with GPU Metal kernels.
+    pub fn mel_filterbank_csr(&self) -> CsrMelFilterbank<'_> {
+        CsrMelFilterbank {
+            spans: &self.filterbank_spans,
+            weights: &self.filterbank_weights,
+            n_mels: self.config.n_mels,
+            n_freqs: self.n_freqs,
+        }
     }
 
     /// Number of one-sided FFT frequency bins (`n_fft / 2 + 1`).
@@ -788,10 +844,23 @@ pub fn cohere_hann_window() -> &'static [f32] {
     CohereMelExtractor::global_default().hann_window()
 }
 
+/// Returns `true` when `cfg` matches the standard `cohere_asr_v2` spectral layout
+/// (`16kHz`, `n_fft=512`, `win_length=400`, `n_mels=128`, `fmin=0`, `fmax=8000`).
+#[inline]
+pub fn matches_cohere_spectral_layout(cfg: &MelConfig) -> bool {
+    matches_spectral_layout(cfg, CohereMelExtractor::global_default().config())
+}
+
 /// Cached dense row-major `[128, 257]` Slaney mel filterbank (`f32`) for `cohere_asr_v2`,
 /// suitable for zero-copy GPU `matmul` Mel frontends.
 pub fn cohere_mel_filterbank_f32() -> &'static [f32] {
     CohereMelExtractor::global_default().mel_filterbank_f32()
+}
+
+/// Cached compact CSR Slaney mel filterbank spans and weights for `cohere_asr_v2`,
+/// suitable for zero-copy GPU sparse Metal Mel-Log frontends.
+pub fn cohere_mel_filterbank_csr() -> CsrMelFilterbank<'static> {
+    CohereMelExtractor::global_default().mel_filterbank_csr()
 }
 
 /// Compute per-feature normalized log-Mel spectrogram matching `cohere_asr_v2` preprocessing.

@@ -30,14 +30,16 @@ use std::time::Instant;
 
 use rumlx_core::TraceRegistry;
 use rumlx_metal::{
-    DEFAULT_HADAMARD_SEED, GateResAdalnConfig, GemmEpilogue, GemmOutputDtype, HadamardInputDtype,
+    DEFAULT_HADAMARD_SEED, BufferSlice, GateResAdalnConfig, GemmEpilogue, GemmOutputDtype,
+    HadamardInputDtype,
     HadamardQuantMode, LoraTensorPatch, MetalBuffer, MetalCommandStream, MetalContext, MetalError,
     SafetensorsIndex, SsdBlockStreamer, StorageMode, StreamBlockSpec, StreamerConfig, TensorDtype,
     VsaAttentionDtype, VsaScratch, VsaTilePlan, cast_bf16_to_f32, cast_f16_to_bf16,
     cast_f16_to_f32, cast_f32_to_bf16, cast_f32_to_f16, fc1_swiglu_hadamard_q8_nax,
     fc1_swiglu_int8, flash_attention_dense_bf16, flash_attention_dense_f16,
     gate_residual_adaln_hadamard_q8, gated_residual_f16,
-    gated_residual_f32, gemm_bf16_nax, gemm_bf16_nax_typed, gemm_f32_mps, gemm_fp16_mps,
+    gated_residual_f32, gemm_bf16_nax, gemm_bf16_nax_typed, gemm_bf16_nax_typed_sliced,
+    gemm_f32_mps, gemm_fp16_mps,
     gemm_fp16_to_f32_mps, gemm_w4a8_nax_typed, gemm_w8a8_nax, gemm_w8a8_nax_splitk,
     hadamard_quantize_weights_i8_gpu, hadamard_rotate_quant_i8, hadamard_sign,
     qkv_int8_split_qknorm_rope, qkv_split_rope_vit, quantize_qk_int8, quantize_weights_i4_gpu,
@@ -51,7 +53,7 @@ use crate::config::{
 };
 use crate::modulation::{
     BlockStepModGpu, FastH3SigmaSchedule, Modality, PrecomputedModulation,
-    cast_slot_slice_to_f16_gpu, gemm_bf16_nax_with_weight_offset_typed, read_tensor_as_bf16,
+    cast_slot_slice_to_f16_gpu, read_tensor_as_bf16,
     read_tensor_as_f16, read_tensor_as_f32, view_map,
 };
 use crate::text_encoder::TextEmbedding;
@@ -1875,15 +1877,11 @@ impl FastH3Dit {
 
         // Build RoPE tables (with 256x256 0.5x spatial scale, P2-5), rtype, Hadamard signs, and VSA scratch once!
         let (rope_cos, rope_sin) = layout.build_rope_tables(&self.cfg);
-        let rope_cos_buf = self.ctx.buffer_from_slice(&rope_cos)?;
-        let rope_sin_buf = self.ctx.buffer_from_slice(&rope_sin)?;
-        let rtype_buf = self.ctx.buffer_from_slice(&layout.rtype)?;
         let zero_rtype_video = self.ctx.buffer_from_slice(&vec![0u8; layout.video_rows])?;
         let zero_rtype_audio = self.ctx.buffer_from_slice(&vec![0u8; layout.audio_rows])?;
         let hadamard_signs: Vec<f32> = (0..hidden)
             .map(|c| hadamard_sign(c, DEFAULT_HADAMARD_SEED))
             .collect();
-        let hadamard_signs_buf = self.ctx.buffer_from_slice(&hadamard_signs)?;
         let num_tiles = layout.vsa_plan.num_tiles();
         if num_tiles == 0 || num_tiles > FASTH3_MAX_VSA_TILES {
             return Err(MetalError::InvalidShape(format!(
@@ -1893,17 +1891,6 @@ impl FastH3Dit {
         }
         let vsa_scratch = VsaScratch::new(&self.ctx, &layout.vsa_plan, heads, head_dim)?;
 
-        // Reusable pooled GPU activations across all 50 blocks x 4 steps!
-        let mut hidden_buf = self.ctx.alloc_shared_uninit(seq_len * hidden * 4)?;
-        let branch_f32_buf = pool.acquire(seq_len * hidden * 4, StorageMode::Private)?;
-        let q_raw = pool.acquire(seq_len * inner * 2, StorageMode::Private)?;
-        let k_raw = pool.acquire(seq_len * inner * 2, StorageMode::Private)?;
-        let v_buf = pool.acquire(seq_len * inner * 2, StorageMode::Private)?;
-        let gate_buf = pool.acquire(seq_len * inner * 2, StorageMode::Private)?;
-        let q_rot = pool.acquire(seq_len * inner * 2, StorageMode::Private)?;
-        let k_rot = pool.acquire(seq_len * inner * 2, StorageMode::Private)?;
-        let attn_out = pool.acquire(seq_len * inner * 2, StorageMode::Private)?;
-
         let has_nax_quant = matches!(
             self.storage,
             DitCoreStorage::NaxQuantResident(_) | DitCoreStorage::NaxQuantHybrid { .. }
@@ -1912,36 +1899,9 @@ impl FastH3Dit {
         let has_online_lora = self.online_lora.is_some();
         let use_qk8_vsa =
             self.use_qk8_vsa && self.ctx.has_metal4_nax() && self.ctx.has_nax_library();
-
-        let act_i8_buf = if has_nax_quant {
-            Some(pool.acquire(seq_len * ffn, StorageMode::Private)?) // covers K = 5376, 7168, 14336
-        } else {
-            None
-        };
-        let act_scales_buf = if has_nax_quant {
-            Some(pool.acquire(seq_len * 4, StorageMode::Private)?)
-        } else {
-            None
-        };
-        // Fused `fc1_swiglu_hadamard_q8_nax` scratch (half the size of `[seq_len, 2*ffn]`!)
-        let rot_bf16_buf = if has_nax_quant {
-            Some(pool.acquire(seq_len * ffn * 2, StorageMode::Private)?)
-        } else {
-            None
-        };
-        let row_amax_u32_buf = if has_nax_quant {
-            Some(pool.acquire(seq_len * 4, StorageMode::Private)?)
-        } else {
-            None
-        };
         // Split-K partial F32 scratch for `out_proj` (K=7168) and `fc2` (K=14336) when `recommended_split_k > 1`.
         let max_sk = recommended_split_k(seq_len, hidden, inner)
             .max(recommended_split_k(seq_len, hidden, ffn));
-        let splitk_partial_buf = if has_nax_quant && max_sk > 1 {
-            Some(pool.acquire(max_sk * seq_len * hidden * 4, StorageMode::Private)?)
-        } else {
-            None
-        };
         // Needed for INT4-MLP / W4A8 or FC1 LoRA fallback or streamed BF16/FP16 paths.
         let need_ff1_lowp = has_non_quant
             || has_online_lora
@@ -1949,50 +1909,7 @@ impl FastH3Dit {
                 self.precision,
                 DitComputePrecision::Metal4NaxInt4Mlp | DitComputePrecision::Metal4NaxW4A8
             );
-        let ff1_lowp_buf = if need_ff1_lowp {
-            Some(pool.acquire(seq_len * ffn * 2 * 2, StorageMode::Private)?)
-        } else {
-            None
-        };
-        // Optional QK8 VSA buffers (`quantize_qk_int8` + `vsa_attention_forward_qk8`).
-        let qk8_q_i8 = if use_qk8_vsa {
-            Some(pool.acquire(seq_len * inner, StorageMode::Private)?)
-        } else {
-            None
-        };
-        let qk8_k_i8 = if use_qk8_vsa {
-            Some(pool.acquire(seq_len * inner, StorageMode::Private)?)
-        } else {
-            None
-        };
-        let qk8_q_sc = if use_qk8_vsa {
-            Some(pool.acquire(seq_len * heads * 4, StorageMode::Private)?)
-        } else {
-            None
-        };
-        let qk8_k_sc = if use_qk8_vsa {
-            Some(pool.acquire(seq_len * heads * 4, StorageMode::Private)?)
-        } else {
-            None
-        };
-
-        // Scratch for non-quantized paths (Hybrid tail, M1-M4 MPS FP16, TwoBlockStream) + online LoRA
-        let norm_f32_buf = if has_non_quant || has_online_lora {
-            Some(pool.acquire(seq_len * ffn * 4, StorageMode::Private)?) // large enough for hidden, inner, and ffn!
-        } else {
-            None
-        };
-        let act_lowp_buf = if has_non_quant {
-            Some(pool.acquire(seq_len * ffn * 2, StorageMode::Private)?)
-        } else {
-            None
-        };
         let need_mps_qkv_buf = matches!(self.storage, DitCoreStorage::MpsFp16Hybrid { .. });
-        let mps_qkv_f16_buf = if need_mps_qkv_buf {
-            Some(pool.acquire(seq_len * 3 * inner * 2, StorageMode::Private)?)
-        } else {
-            None
-        };
         let need_mps_w_scratch = matches!(
             self.storage,
             DitCoreStorage::MpsFp16Hybrid {
@@ -2006,28 +1923,126 @@ impl FastH3Dit {
                 ..
             }
         );
-        let mut mps_w_f16 = if need_mps_w_scratch {
-            Some(pool.acquire(ffn * 2 * hidden * 2, StorageMode::Shared)?)
-        } else {
-            None
-        };
 
-        // Online LoRA scratch (zero per-block allocation!)
-        let lora_t_buf = self
-            .online_lora
-            .as_ref()
-            .filter(|l| l.max_rank > 0)
-            .map(|l| pool.acquire(seq_len * l.max_rank * 4, StorageMode::Private))
-            .transpose()?;
-        let lora_delta_f32_buf = if has_online_lora {
-            Some(pool.acquire(seq_len * (ffn * 2) * 4, StorageMode::Private)?)
-        } else {
-            None
-        };
-        let lora_delta_f16_buf = if has_online_lora {
-            Some(pool.acquire(seq_len * (ffn * 2) * 2, StorageMode::Private)?)
-        } else {
-            None
+        // Reusable pooled GPU activations bundled across all 50 blocks x 4 steps.
+        let mut scratch = DenoiseScratch {
+            dims: DenoiseDims {
+                seq_len,
+                hidden,
+                inner,
+                ffn,
+                heads,
+                head_dim,
+                rot_dim,
+                attn_scale,
+                norm_eps: self.cfg.norm_eps,
+                qk_norm_eps: self.cfg.qk_norm_eps,
+            },
+            hidden_buf: self.ctx.alloc_shared_uninit(seq_len * hidden * 4)?,
+            branch_f32: pool.acquire(seq_len * hidden * 4, StorageMode::Private)?,
+            rtype_buf: self.ctx.buffer_from_slice(&layout.rtype)?,
+            hadamard_signs: self.ctx.buffer_from_slice(&hadamard_signs)?,
+            rope_cos: self.ctx.buffer_from_slice(&rope_cos)?,
+            rope_sin: self.ctx.buffer_from_slice(&rope_sin)?,
+            act_i8: if has_nax_quant {
+                Some(pool.acquire(seq_len * ffn, StorageMode::Private)?) // covers K = 5376, 7168, 14336
+            } else {
+                None
+            },
+            act_scales: if has_nax_quant {
+                Some(pool.acquire(seq_len * 4, StorageMode::Private)?)
+            } else {
+                None
+            },
+            // Fused `fc1_swiglu_hadamard_q8_nax` scratch (half the size of `[seq_len, 2*ffn]`!)
+            rot_bf16: if has_nax_quant {
+                Some(pool.acquire(seq_len * ffn * 2, StorageMode::Private)?)
+            } else {
+                None
+            },
+            row_amax_u32: if has_nax_quant {
+                Some(pool.acquire(seq_len * 4, StorageMode::Private)?)
+            } else {
+                None
+            },
+            splitk_partial: if has_nax_quant && max_sk > 1 {
+                Some(pool.acquire(max_sk * seq_len * hidden * 4, StorageMode::Private)?)
+            } else {
+                None
+            },
+            ff1_lowp: if need_ff1_lowp {
+                Some(pool.acquire(seq_len * ffn * 2 * 2, StorageMode::Private)?)
+            } else {
+                None
+            },
+            // Scratch for non-quantized paths (Hybrid tail, M1-M4 MPS FP16, TwoBlockStream) + online LoRA
+            norm_f32: if has_non_quant || has_online_lora {
+                Some(pool.acquire(seq_len * ffn * 4, StorageMode::Private)?) // large enough for hidden, inner, and ffn!
+            } else {
+                None
+            },
+            act_lowp: if has_non_quant {
+                Some(pool.acquire(seq_len * ffn * 2, StorageMode::Private)?)
+            } else {
+                None
+            },
+            mps_qkv_f16: if need_mps_qkv_buf {
+                Some(pool.acquire(seq_len * 3 * inner * 2, StorageMode::Private)?)
+            } else {
+                None
+            },
+            mps_w_f16: if need_mps_w_scratch {
+                Some(pool.acquire(ffn * 2 * hidden * 2, StorageMode::Shared)?)
+            } else {
+                None
+            },
+            // Online LoRA scratch (zero per-block allocation!)
+            lora_t: self
+                .online_lora
+                .as_ref()
+                .filter(|l| l.max_rank > 0)
+                .map(|l| pool.acquire(seq_len * l.max_rank * 4, StorageMode::Private))
+                .transpose()?,
+            lora_delta_f32: if has_online_lora {
+                Some(pool.acquire(seq_len * (ffn * 2) * 4, StorageMode::Private)?)
+            } else {
+                None
+            },
+            lora_delta_f16: if has_online_lora {
+                Some(pool.acquire(seq_len * (ffn * 2) * 2, StorageMode::Private)?)
+            } else {
+                None
+            },
+            q_raw: pool.acquire(seq_len * inner * 2, StorageMode::Private)?,
+            k_raw: pool.acquire(seq_len * inner * 2, StorageMode::Private)?,
+            v_buf: pool.acquire(seq_len * inner * 2, StorageMode::Private)?,
+            gate_buf: pool.acquire(seq_len * inner * 2, StorageMode::Private)?,
+            q_rot: pool.acquire(seq_len * inner * 2, StorageMode::Private)?,
+            k_rot: pool.acquire(seq_len * inner * 2, StorageMode::Private)?,
+            attn_out: pool.acquire(seq_len * inner * 2, StorageMode::Private)?,
+            // Optional QK8 VSA buffers (`quantize_qk_int8` + `vsa_attention_forward_qk8`).
+            qk8_q_i8: if use_qk8_vsa {
+                Some(pool.acquire(seq_len * inner, StorageMode::Private)?)
+            } else {
+                None
+            },
+            qk8_k_i8: if use_qk8_vsa {
+                Some(pool.acquire(seq_len * inner, StorageMode::Private)?)
+            } else {
+                None
+            },
+            qk8_q_sc: if use_qk8_vsa {
+                Some(pool.acquire(seq_len * heads * 4, StorageMode::Private)?)
+            } else {
+                None
+            },
+            qk8_k_sc: if use_qk8_vsa {
+                Some(pool.acquire(seq_len * heads * 4, StorageMode::Private)?)
+            } else {
+                None
+            },
+            vsa_plan: &layout.vsa_plan,
+            vsa_scratch,
         };
 
         // Input/output small staging buffers
@@ -2164,7 +2179,7 @@ impl FastH3Dit {
 
             // Assemble packed hidden sequence [text | audio | video]
             {
-                let dst = hidden_buf.as_mut_slice::<f32>()?;
+                let dst = scratch.hidden_buf.as_mut_slice::<f32>()?;
                 let text_elems = layout.text_tokens * hidden;
                 let audio_elems = layout.audio_rows * hidden;
                 let video_elems = layout.video_rows * hidden;
@@ -2183,7 +2198,7 @@ impl FastH3Dit {
                 }
             }
 
-            // Track whether previous NAX block left its MLP output in `branch_f32_buf` for
+            // Track whether previous NAX block left its MLP output in `scratch.branch_f32` for
             // cross-block `gate_residual_adaln_hadamard_q8` fusion!
             let mut pending_prev_mlp_gate: Option<&MetalBuffer> = None;
 
@@ -2199,54 +2214,18 @@ impl FastH3Dit {
                 match &self.storage {
                     DitCoreStorage::NaxQuantResident(blocks) => {
                         let fuse_next_block = blk + 1 < self.cfg.num_layers;
-                        run_nax_quantized_dit_block(
+                        run_dit_block(
                             &mut stream,
                             blk,
-                            &blocks[blk],
+                            DitBlockBackend::NaxQuant {
+                                weights: &blocks[blk],
+                                prev_mlp_gate: pending_prev_mlp_gate,
+                                fuse_next_block,
+                            },
                             blk_mod,
-                            pending_prev_mlp_gate,
-                            fuse_next_block,
                             self.online_lora.as_ref(),
-                            &hidden_buf,
-                            &branch_f32_buf,
-                            &rtype_buf,
-                            &hadamard_signs_buf,
-                            &rope_cos_buf,
-                            &rope_sin_buf,
-                            act_i8_buf.as_ref().expect("act_i8"),
-                            act_scales_buf.as_ref().expect("act_scales"),
-                            rot_bf16_buf.as_ref().expect("rot_bf16"),
-                            row_amax_u32_buf.as_ref().expect("row_amax_u32"),
-                            splitk_partial_buf.as_ref(),
-                            ff1_lowp_buf.as_ref(),
-                            norm_f32_buf.as_ref(),
-                            lora_t_buf.as_ref(),
-                            lora_delta_f32_buf.as_ref(),
-                            lora_delta_f16_buf.as_ref(),
-                            &q_raw,
-                            &k_raw,
-                            &v_buf,
-                            &gate_buf,
-                            &q_rot,
-                            &k_rot,
-                            &attn_out,
-                            qk8_q_i8.as_ref(),
-                            qk8_k_i8.as_ref(),
-                            qk8_q_sc.as_ref(),
-                            qk8_k_sc.as_ref(),
-                            &layout.vsa_plan,
-                            &vsa_scratch,
-                            seq_len,
-                            hidden,
-                            inner,
-                            ffn,
-                            heads,
-                            head_dim,
-                            rot_dim,
-                            attn_scale,
+                            &mut scratch,
                             step_sparsity,
-                            self.cfg.norm_eps,
-                            self.cfg.qk_norm_eps,
                         )?;
                         pending_prev_mlp_gate = if fuse_next_block {
                             Some(&blk_mod.mlp_gate)
@@ -2265,54 +2244,18 @@ impl FastH3Dit {
                     } => {
                         if blk < *stream_start_layer {
                             let fuse_next_block = blk + 1 < *stream_start_layer;
-                            run_nax_quantized_dit_block(
+                            run_dit_block(
                                 &mut stream,
                                 blk,
-                                &resident[blk],
+                                DitBlockBackend::NaxQuant {
+                                    weights: &resident[blk],
+                                    prev_mlp_gate: pending_prev_mlp_gate,
+                                    fuse_next_block,
+                                },
                                 blk_mod,
-                                pending_prev_mlp_gate,
-                                fuse_next_block,
                                 self.online_lora.as_ref(),
-                                &hidden_buf,
-                                &branch_f32_buf,
-                                &rtype_buf,
-                                &hadamard_signs_buf,
-                                &rope_cos_buf,
-                                &rope_sin_buf,
-                                act_i8_buf.as_ref().expect("act_i8"),
-                                act_scales_buf.as_ref().expect("act_scales"),
-                                rot_bf16_buf.as_ref().expect("rot_bf16"),
-                                row_amax_u32_buf.as_ref().expect("row_amax_u32"),
-                                splitk_partial_buf.as_ref(),
-                                ff1_lowp_buf.as_ref(),
-                                norm_f32_buf.as_ref(),
-                                lora_t_buf.as_ref(),
-                                lora_delta_f32_buf.as_ref(),
-                                lora_delta_f16_buf.as_ref(),
-                                &q_raw,
-                                &k_raw,
-                                &v_buf,
-                                &gate_buf,
-                                &q_rot,
-                                &k_rot,
-                                &attn_out,
-                                qk8_q_i8.as_ref(),
-                                qk8_k_i8.as_ref(),
-                                qk8_q_sc.as_ref(),
-                                qk8_k_sc.as_ref(),
-                                &layout.vsa_plan,
-                                &vsa_scratch,
-                                seq_len,
-                                hidden,
-                                inner,
-                                ffn,
-                                heads,
-                                head_dim,
-                                rot_dim,
-                                attn_scale,
+                                &mut scratch,
                                 step_sparsity,
-                                self.cfg.norm_eps,
-                                self.cfg.qk_norm_eps,
                             )?;
                             pending_prev_mlp_gate = if fuse_next_block {
                                 Some(&blk_mod.mlp_gate)
@@ -2332,47 +2275,19 @@ impl FastH3Dit {
                                 s.prefetch(0)?;
                             }
                             let (norm_q, norm_k) = &streamed_qk_norms[s_idx];
-                            run_streamed_dit_block(
+                            run_dit_block(
                                 &mut stream,
-                                true,
                                 blk,
-                                &guard,
-                                norm_q,
-                                norm_k,
+                                DitBlockBackend::Streamed {
+                                    use_nax_bf16: true,
+                                    guard: &guard,
+                                    norm_q,
+                                    norm_k,
+                                },
                                 blk_mod,
                                 self.online_lora.as_ref(),
-                                &hidden_buf,
-                                &rtype_buf,
-                                &rope_cos_buf,
-                                &rope_sin_buf,
-                                norm_f32_buf.as_ref().expect("norm_f32"),
-                                act_lowp_buf.as_ref().expect("act_lowp"),
-                                &q_raw,
-                                &k_raw,
-                                &v_buf,
-                                &gate_buf,
-                                &q_rot,
-                                &k_rot,
-                                &attn_out,
-                                ff1_lowp_buf.as_ref().expect("ff1_lowp"),
-                                &branch_f32_buf,
-                                None,
-                                lora_t_buf.as_ref(),
-                                lora_delta_f32_buf.as_ref(),
-                                lora_delta_f16_buf.as_ref(),
-                                &layout.vsa_plan,
-                                &vsa_scratch,
-                                seq_len,
-                                hidden,
-                                inner,
-                                ffn,
-                                heads,
-                                head_dim,
-                                rot_dim,
-                                attn_scale,
+                                &mut scratch,
                                 step_sparsity,
-                                self.cfg.norm_eps,
-                                self.cfg.qk_norm_eps,
                             )?;
                             // Async completion-handler release (ZERO blocking `stream.sync()`, P0-3!)
                             guard.release_after_stream(&mut stream, true)?;
@@ -2385,44 +2300,16 @@ impl FastH3Dit {
                         ..
                     } => {
                         if blk < *stream_start_layer {
-                            run_mps_fp16_dit_block(
+                            run_dit_block(
                                 &mut stream,
                                 blk,
-                                &resident[blk],
+                                DitBlockBackend::MpsFp16 {
+                                    weights: &resident[blk],
+                                },
                                 blk_mod,
                                 self.online_lora.as_ref(),
-                                &hidden_buf,
-                                &rtype_buf,
-                                &rope_cos_buf,
-                                &rope_sin_buf,
-                                norm_f32_buf.as_ref().expect("norm_f32"),
-                                act_lowp_buf.as_ref().expect("act_lowp"),
-                                mps_qkv_f16_buf.as_ref().expect("mps_qkv_f16"),
-                                &q_raw,
-                                &k_raw,
-                                &v_buf,
-                                &gate_buf,
-                                &q_rot,
-                                &k_rot,
-                                &attn_out,
-                                ff1_lowp_buf.as_ref().expect("ff1_lowp"),
-                                &branch_f32_buf,
-                                lora_t_buf.as_ref(),
-                                lora_delta_f32_buf.as_ref(),
-                                lora_delta_f16_buf.as_ref(),
-                                &layout.vsa_plan,
-                                &vsa_scratch,
-                                seq_len,
-                                hidden,
-                                inner,
-                                ffn,
-                                heads,
-                                head_dim,
-                                rot_dim,
-                                attn_scale,
+                                &mut scratch,
                                 step_sparsity,
-                                self.cfg.norm_eps,
-                                self.cfg.qk_norm_eps,
                             )?;
                             if (blk + 1).is_multiple_of(8) {
                                 stream.commit()?;
@@ -2437,47 +2324,19 @@ impl FastH3Dit {
                                 s.prefetch(0)?;
                             }
                             let (norm_q, norm_k) = &streamed_qk_norms[s_idx];
-                            run_streamed_dit_block(
+                            run_dit_block(
                                 &mut stream,
-                                false,
                                 blk,
-                                &guard,
-                                norm_q,
-                                norm_k,
+                                DitBlockBackend::Streamed {
+                                    use_nax_bf16: false,
+                                    guard: &guard,
+                                    norm_q,
+                                    norm_k,
+                                },
                                 blk_mod,
                                 self.online_lora.as_ref(),
-                                &hidden_buf,
-                                &rtype_buf,
-                                &rope_cos_buf,
-                                &rope_sin_buf,
-                                norm_f32_buf.as_ref().expect("norm_f32"),
-                                act_lowp_buf.as_ref().expect("act_lowp"),
-                                &q_raw,
-                                &k_raw,
-                                &v_buf,
-                                &gate_buf,
-                                &q_rot,
-                                &k_rot,
-                                &attn_out,
-                                ff1_lowp_buf.as_ref().expect("ff1_lowp"),
-                                &branch_f32_buf,
-                                mps_w_f16.as_mut(),
-                                lora_t_buf.as_ref(),
-                                lora_delta_f32_buf.as_ref(),
-                                lora_delta_f16_buf.as_ref(),
-                                &layout.vsa_plan,
-                                &vsa_scratch,
-                                seq_len,
-                                hidden,
-                                inner,
-                                ffn,
-                                heads,
-                                head_dim,
-                                rot_dim,
-                                attn_scale,
+                                &mut scratch,
                                 step_sparsity,
-                                self.cfg.norm_eps,
-                                self.cfg.qk_norm_eps,
                             )?;
                             guard.release_after_stream(&mut stream, true)?;
                         }
@@ -2495,47 +2354,19 @@ impl FastH3Dit {
                             s.prefetch(0)?;
                         }
                         let (norm_q, norm_k) = &streamed_qk_norms[blk];
-                        run_streamed_dit_block(
+                        run_dit_block(
                             &mut stream,
-                            *use_nax_bf16,
                             blk,
-                            &guard,
-                            norm_q,
-                            norm_k,
+                            DitBlockBackend::Streamed {
+                                use_nax_bf16: *use_nax_bf16,
+                                guard: &guard,
+                                norm_q,
+                                norm_k,
+                            },
                             blk_mod,
                             self.online_lora.as_ref(),
-                            &hidden_buf,
-                            &rtype_buf,
-                            &rope_cos_buf,
-                            &rope_sin_buf,
-                            norm_f32_buf.as_ref().expect("norm_f32"),
-                            act_lowp_buf.as_ref().expect("act_lowp"),
-                            &q_raw,
-                            &k_raw,
-                            &v_buf,
-                            &gate_buf,
-                            &q_rot,
-                            &k_rot,
-                            &attn_out,
-                            ff1_lowp_buf.as_ref().expect("ff1_lowp"),
-                            &branch_f32_buf,
-                            mps_w_f16.as_mut(),
-                            lora_t_buf.as_ref(),
-                            lora_delta_f32_buf.as_ref(),
-                            lora_delta_f16_buf.as_ref(),
-                            &layout.vsa_plan,
-                            &vsa_scratch,
-                            seq_len,
-                            hidden,
-                            inner,
-                            ffn,
-                            heads,
-                            head_dim,
-                            rot_dim,
-                            attn_scale,
+                            &mut scratch,
                             step_sparsity,
-                            self.cfg.norm_eps,
-                            self.cfg.qk_norm_eps,
                         )?;
                         guard.release_after_stream(&mut stream, true)?;
                     }
@@ -2545,7 +2376,7 @@ impl FastH3Dit {
             // 3. Final modulated RMSNorm + video/audio velocity output heads
             stream.sync()?;
             {
-                let h_all = hidden_buf.as_slice::<f32>()?;
+                let h_all = scratch.hidden_buf.as_slice::<f32>()?;
                 let a0 = layout.audio_start * hidden;
                 let a1 = a0 + layout.audio_rows * hidden;
                 let v0 = layout.video_start * hidden;
@@ -2638,46 +2469,9 @@ impl FastH3Dit {
         }
 
         // Return pooled scratch buffers to `MetalBufferPool` (and mark volatile on release, P0-8).
-        let mut to_recycle = vec![
-            branch_f32_buf,
-            q_raw,
-            k_raw,
-            v_buf,
-            gate_buf,
-            q_rot,
-            k_rot,
-            attn_out,
-            final_video_norm,
-            final_audio_norm,
-        ];
-        for b in [
-            act_i8_buf,
-            act_scales_buf,
-            rot_bf16_buf,
-            row_amax_u32_buf,
-            splitk_partial_buf,
-            ff1_lowp_buf,
-            qk8_q_i8,
-            qk8_k_i8,
-            qk8_q_sc,
-            qk8_k_sc,
-            norm_f32_buf,
-            act_lowp_buf,
-            mps_qkv_f16_buf,
-            mps_w_f16,
-            lora_t_buf,
-            lora_delta_f32_buf,
-            lora_delta_f16_buf,
-        ]
-        .into_iter()
-        .flatten()
-        {
-            to_recycle.push(b);
-        }
-        for buf in to_recycle {
-            pool.release(buf);
-        }
-        pool.mark_all_volatile();
+        pool.release(final_video_norm);
+        pool.release(final_audio_norm);
+        scratch.recycle(pool);
 
         let total_dit_secs = t_start.elapsed().as_secs_f64();
         let sec_per_dit_step = if steps_executed > 0 {
@@ -3166,47 +2960,9 @@ fn dispatch_quant_matrix(
     }
 }
 
-/// Pure-GPU Metal 4 NAX quantized DiT block execution (INT8 / INT4-MLP / W4A8) with all 3 fused
-/// kernels (`qkv_int8_split_qknorm_rope`, `fc1_swiglu_hadamard_q8_nax`, `gate_residual_adaln_hadamard_q8`),
-/// Split-K, optional QK8 VSA, and online NAX multi-LoRA (`P0-1`, `P0-2`, `P0-9`, `P1-1`).
-#[allow(clippy::too_many_arguments)]
-fn run_nax_quantized_dit_block(
-    stream: &mut MetalCommandStream,
-    blk_idx: usize,
-    w: &NaxQuantDitBlock,
-    m: &BlockStepModGpu,
-    prev_mlp_gate: Option<&MetalBuffer>,
-    fuse_next_block: bool,
-    online_lora: Option<&OnlineLoraGpu>,
-    hidden_buf: &MetalBuffer,
-    branch_f32: &MetalBuffer,
-    rtype_buf: &MetalBuffer,
-    hadamard_signs: &MetalBuffer,
-    rope_cos: &MetalBuffer,
-    rope_sin: &MetalBuffer,
-    act_i8: &MetalBuffer,
-    act_scales: &MetalBuffer,
-    rot_bf16: &MetalBuffer,
-    row_amax_u32: &MetalBuffer,
-    splitk_partial: Option<&MetalBuffer>,
-    ff1_lowp: Option<&MetalBuffer>,
-    norm_f32: Option<&MetalBuffer>,
-    lora_t: Option<&MetalBuffer>,
-    lora_delta_f32: Option<&MetalBuffer>,
-    lora_delta_f16: Option<&MetalBuffer>,
-    q_raw: &MetalBuffer,
-    k_raw: &MetalBuffer,
-    v_buf: &MetalBuffer,
-    gate_buf: &MetalBuffer,
-    q_rot: &MetalBuffer,
-    k_rot: &MetalBuffer,
-    attn_out: &MetalBuffer,
-    qk8_q_i8: Option<&MetalBuffer>,
-    qk8_k_i8: Option<&MetalBuffer>,
-    qk8_q_sc: Option<&MetalBuffer>,
-    qk8_k_sc: Option<&MetalBuffer>,
-    vsa_plan: &VsaTilePlan,
-    vsa_scratch: &VsaScratch,
+/// Immutable shape/hyperparameter bundle shared across all FastH3 DiT blocks in one denoise call.
+#[derive(Clone, Copy)]
+struct DenoiseDims {
     seq_len: usize,
     hidden: usize,
     inner: usize,
@@ -3215,222 +2971,654 @@ fn run_nax_quantized_dit_block(
     head_dim: usize,
     rot_dim: usize,
     attn_scale: f32,
-    vsa_sparsity: f64,
     norm_eps: f32,
     qk_norm_eps: f32,
+}
+
+/// Reusable GPU scratch bundle for [`FastH3Dit::denoise_t2av`], collapsing 32–38 positional
+/// block-runner arguments into one structured parameter.
+struct DenoiseScratch<'a> {
+    dims: DenoiseDims,
+    hidden_buf: MetalBuffer,
+    branch_f32: MetalBuffer,
+    rtype_buf: MetalBuffer,
+    hadamard_signs: MetalBuffer,
+    rope_cos: MetalBuffer,
+    rope_sin: MetalBuffer,
+    act_i8: Option<MetalBuffer>,
+    act_scales: Option<MetalBuffer>,
+    rot_bf16: Option<MetalBuffer>,
+    row_amax_u32: Option<MetalBuffer>,
+    splitk_partial: Option<MetalBuffer>,
+    ff1_lowp: Option<MetalBuffer>,
+    norm_f32: Option<MetalBuffer>,
+    act_lowp: Option<MetalBuffer>,
+    mps_qkv_f16: Option<MetalBuffer>,
+    mps_w_f16: Option<MetalBuffer>,
+    lora_t: Option<MetalBuffer>,
+    lora_delta_f32: Option<MetalBuffer>,
+    lora_delta_f16: Option<MetalBuffer>,
+    q_raw: MetalBuffer,
+    k_raw: MetalBuffer,
+    v_buf: MetalBuffer,
+    gate_buf: MetalBuffer,
+    q_rot: MetalBuffer,
+    k_rot: MetalBuffer,
+    attn_out: MetalBuffer,
+    qk8_q_i8: Option<MetalBuffer>,
+    qk8_k_i8: Option<MetalBuffer>,
+    qk8_q_sc: Option<MetalBuffer>,
+    qk8_k_sc: Option<MetalBuffer>,
+    vsa_plan: &'a VsaTilePlan,
+    vsa_scratch: VsaScratch,
+}
+
+impl DenoiseScratch<'_> {
+    fn recycle(self, pool: &rumlx_metal::MetalBufferPool) {
+        let to_recycle = [
+            Some(self.branch_f32),
+            Some(self.q_raw),
+            Some(self.k_raw),
+            Some(self.v_buf),
+            Some(self.gate_buf),
+            Some(self.q_rot),
+            Some(self.k_rot),
+            Some(self.attn_out),
+            self.act_i8,
+            self.act_scales,
+            self.rot_bf16,
+            self.row_amax_u32,
+            self.splitk_partial,
+            self.ff1_lowp,
+            self.qk8_q_i8,
+            self.qk8_k_i8,
+            self.qk8_q_sc,
+            self.qk8_k_sc,
+            self.norm_f32,
+            self.act_lowp,
+            self.mps_qkv_f16,
+            self.mps_w_f16,
+            self.lora_t,
+            self.lora_delta_f32,
+            self.lora_delta_f16,
+        ];
+        for buf in to_recycle.into_iter().flatten() {
+            pool.release(buf);
+        }
+        pool.mark_all_volatile();
+    }
+}
+
+/// Canonical 7 LoRA-patchable linear slots inside every FastH3 DiT transformer block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(usize)]
+enum BlockLoraSlot {
+    Q = 0,
+    K = 1,
+    V = 2,
+    Gate = 3,
+    Out = 4,
+    Fc1 = 5,
+    Fc2 = 6,
+}
+
+const BLOCK_LORA_SLOTS: [(BlockLoraSlot, &str); 7] = [
+    (BlockLoraSlot::Q, "attn.to_q.weight"),
+    (BlockLoraSlot::K, "attn.to_k.weight"),
+    (BlockLoraSlot::V, "attn.to_v.weight"),
+    (BlockLoraSlot::Gate, "attn.to_gate_compress.weight"),
+    (BlockLoraSlot::Out, "attn.to_out.0.weight"),
+    (BlockLoraSlot::Fc1, "ff.net.0.proj.weight"),
+    (BlockLoraSlot::Fc2, "ff.net.2.weight"),
+];
+
+fn block_lora_key(blk_idx: usize, suffix: &str) -> String {
+    format!("transformer_blocks.{blk_idx}.{suffix}")
+}
+
+struct BlockLoraTargets<'a> {
+    names: [String; 7],
+    targets: [Option<&'a GpuLoraTarget>; 7],
+}
+
+impl<'a> BlockLoraTargets<'a> {
+    fn resolve(
+        online_lora: Option<&'a OnlineLoraGpu>,
+        blk_idx: usize,
+        dims: &DenoiseDims,
+    ) -> Self {
+        let expected_dims = [
+            (dims.inner, dims.hidden),
+            (dims.inner, dims.hidden),
+            (dims.inner, dims.hidden),
+            (dims.inner, dims.hidden),
+            (dims.hidden, dims.inner),
+            (dims.ffn * 2, dims.hidden),
+            (dims.hidden, dims.ffn),
+        ];
+        let names: [String; 7] =
+            std::array::from_fn(|i| block_lora_key(blk_idx, BLOCK_LORA_SLOTS[i].1));
+        let targets: [Option<&'a GpuLoraTarget>; 7] = std::array::from_fn(|i| {
+            let (out_dim, in_dim) = expected_dims[i];
+            online_lora.and_then(|l| l.get(&names[i], out_dim, in_dim))
+        });
+        Self { names, targets }
+    }
+
+    fn get(&self, slot: BlockLoraSlot) -> Option<&'a GpuLoraTarget> {
+        self.targets[slot as usize]
+    }
+
+    fn name(&self, slot: BlockLoraSlot) -> &str {
+        &self.names[slot as usize]
+    }
+
+    fn has_qkvg(&self) -> bool {
+        self.get(BlockLoraSlot::Q).is_some()
+            || self.get(BlockLoraSlot::K).is_some()
+            || self.get(BlockLoraSlot::V).is_some()
+            || self.get(BlockLoraSlot::Gate).is_some()
+    }
+}
+
+/// Internal storage adapter for the three FastH3 DiT execution backends:
+/// resident NAX quantized (INT8 / INT4-MLP / W4A8), resident MPS FP16, and SSD-streamed blocks.
+#[derive(Clone, Copy)]
+enum DitBlockBackend<'a> {
+    NaxQuant {
+        weights: &'a NaxQuantDitBlock,
+        prev_mlp_gate: Option<&'a MetalBuffer>,
+        fuse_next_block: bool,
+    },
+    MpsFp16 {
+        weights: &'a MpsFp16DitBlock,
+    },
+    Streamed {
+        use_nax_bf16: bool,
+        guard: &'a rumlx_metal::StreamedBlockGuard,
+        norm_q: &'a MetalBuffer,
+        norm_k: &'a MetalBuffer,
+    },
+}
+
+fn apply_qk_norm_rope_f16(
+    stream: &mut MetalCommandStream,
+    norm_q: &MetalBuffer,
+    norm_k: &MetalBuffer,
+    scratch: &DenoiseScratch<'_>,
 ) -> Result<(), MetalError> {
-    let pfx = format!("transformer_blocks.{blk_idx}.");
-    let q_lora = online_lora.and_then(|l| l.get(&format!("{pfx}attn.to_q.weight"), inner, hidden));
-    let k_lora = online_lora.and_then(|l| l.get(&format!("{pfx}attn.to_k.weight"), inner, hidden));
-    let v_lora = online_lora.and_then(|l| l.get(&format!("{pfx}attn.to_v.weight"), inner, hidden));
-    let g_lora = online_lora
-        .and_then(|l| l.get(&format!("{pfx}attn.to_gate_compress.weight"), inner, hidden));
-    let o_lora =
-        online_lora.and_then(|l| l.get(&format!("{pfx}attn.to_out.0.weight"), hidden, inner));
-    let f1_lora =
-        online_lora.and_then(|l| l.get(&format!("{pfx}ff.net.0.proj.weight"), ffn * 2, hidden));
-    let f2_lora = online_lora.and_then(|l| l.get(&format!("{pfx}ff.net.2.weight"), hidden, ffn));
+    let d = &scratch.dims;
+    for (src, norm_w, dst) in [
+        (&scratch.q_raw, norm_q, &scratch.q_rot),
+        (&scratch.k_raw, norm_k, &scratch.k_rot),
+    ] {
+        rope_f16(
+            stream,
+            src,
+            Some(norm_w),
+            &scratch.rope_cos,
+            &scratch.rope_sin,
+            dst,
+            d.seq_len,
+            d.heads,
+            d.head_dim,
+            d.rot_dim,
+            d.qk_norm_eps,
+        )?;
+    }
+    Ok(())
+}
 
-    let has_qkvg_lora = q_lora.is_some() || k_lora.is_some() || v_lora.is_some() || g_lora.is_some();
+fn norm_mod_to_lowp(
+    stream: &mut MetalCommandStream,
+    use_bf16: bool,
+    need_f32_for_lora: bool,
+    mod_table: &MetalBuffer,
+    scratch: &DenoiseScratch<'_>,
+) -> Result<(), MetalError> {
+    let d = &scratch.dims;
+    let act_lowp = scratch.act_lowp.as_ref().expect("act_lowp");
+    if need_f32_for_lora {
+        let norm_f32 = scratch.norm_f32.as_ref().expect("norm_f32");
+        rms_norm_f32(
+            stream,
+            &scratch.hidden_buf,
+            None,
+            Some((mod_table, &scratch.rtype_buf, 2 * d.hidden)),
+            norm_f32,
+            d.seq_len,
+            d.hidden,
+            d.norm_eps,
+        )?;
+        if use_bf16 {
+            cast_f32_to_bf16(stream, norm_f32, act_lowp, d.seq_len * d.hidden)
+        } else {
+            cast_f32_to_f16(stream, norm_f32, act_lowp, d.seq_len * d.hidden)
+        }
+    } else if use_bf16 {
+        rms_norm_f32_to_bf16(
+            stream,
+            &scratch.hidden_buf,
+            None,
+            Some((mod_table, &scratch.rtype_buf, 2 * d.hidden)),
+            act_lowp,
+            d.seq_len,
+            d.hidden,
+            d.norm_eps,
+        )
+    } else {
+        rms_norm_f32_to_f16(
+            stream,
+            &scratch.hidden_buf,
+            None,
+            Some((mod_table, &scratch.rtype_buf, 2 * d.hidden)),
+            act_lowp,
+            d.seq_len,
+            d.hidden,
+            d.norm_eps,
+        )
+    }
+}
 
-    // 1. Fused [prev MLP gated residual ->] Attn RMSNorm + folded AdaLN + WHT + INT8 quant!
-    gate_residual_adaln_hadamard_q8(
-        stream,
-        HadamardInputDtype::F32,
-        hidden_buf,
-        act_i8,
-        act_scales,
+#[allow(clippy::too_many_arguments)]
+fn quantize_fc1_bf16_to_act_i8(
+    stream: &mut MetalCommandStream,
+    ff1_bf16: &MetalBuffer,
+    has_fc2_lora: bool,
+    scratch: &DenoiseScratch<'_>,
+) -> Result<(), MetalError> {
+    let d = &scratch.dims;
+    let act_i8 = scratch.act_i8.as_ref().expect("act_i8");
+    let act_scales = scratch.act_scales.as_ref().expect("act_scales");
+    if has_fc2_lora {
+        let rot_bf16 = scratch.rot_bf16.as_ref().expect("rot_bf16");
+        let xf32 = scratch.norm_f32.as_ref().expect("norm_f32 for fc2 lora");
+        swiglu_bf16(stream, ff1_bf16, rot_bf16, d.seq_len, d.ffn)?;
+        cast_bf16_to_f32(stream, rot_bf16, xf32, d.seq_len * d.ffn)?;
+        hadamard_rotate_quant_i8(
+            stream,
+            xf32,
+            HadamardInputDtype::F32,
+            act_i8,
+            act_scales,
+            d.seq_len,
+            d.ffn,
+            DEFAULT_HADAMARD_SEED,
+            HadamardQuantMode::Plain,
+        )
+    } else {
+        hadamard_rotate_quant_i8(
+            stream,
+            ff1_bf16,
+            HadamardInputDtype::Bf16,
+            act_i8,
+            act_scales,
+            d.seq_len,
+            d.ffn,
+            DEFAULT_HADAMARD_SEED,
+            HadamardQuantMode::SwiGlu,
+        )
+    }
+}
+
+/// Unified FastH3 DiT block runner encapsulating the invariant 7-stage topology (7 LoRA slot
+/// lookups, AdaLN modulation, QK-Norm/3D RoPE, VSA attention, MLP gating, and residual adds)
+/// while preserving every NAX/MPS/streamed fused fast path via [`DitBlockBackend`].
+#[allow(clippy::too_many_arguments)]
+fn run_dit_block(
+    stream: &mut MetalCommandStream,
+    blk_idx: usize,
+    backend: DitBlockBackend<'_>,
+    m: &BlockStepModGpu,
+    online_lora: Option<&OnlineLoraGpu>,
+    scratch: &mut DenoiseScratch<'_>,
+    vsa_sparsity: f64,
+) -> Result<(), MetalError> {
+    let dims = scratch.dims;
+    let DenoiseDims {
         seq_len,
         hidden,
-        &GateResAdalnConfig {
-            delta: prev_mlp_gate.map(|_| branch_f32),
-            gate: prev_mlp_gate.map(|g| (g, hidden)),
-            out_residual: prev_mlp_gate.map(|_| hidden_buf),
-            norm_w: None,
-            mod_table: Some((&m.attn_mod_folded, 2 * hidden)),
-            rtype: Some(rtype_buf),
-            signs_buf: Some(hadamard_signs),
-            out_normed: if has_qkvg_lora { norm_f32 } else { None },
-            mod_add_one: false,
-            seed: 0,
-            eps: norm_eps,
-        },
-    )?;
+        inner,
+        ffn,
+        heads,
+        head_dim,
+        rot_dim,
+        attn_scale,
+        norm_eps,
+        qk_norm_eps,
+    } = dims;
 
-    // 2. Q, K, V, Gate + QK-Norm + 3D RoPE
-    match &w.qkv {
-        QuantQkvWeights::FusedInt8 { w_qkvg, sw_qkvg } => {
+    let loras = BlockLoraTargets::resolve(online_lora, blk_idx, &dims);
+    let q_lora = loras.get(BlockLoraSlot::Q);
+    let k_lora = loras.get(BlockLoraSlot::K);
+    let v_lora = loras.get(BlockLoraSlot::V);
+    let g_lora = loras.get(BlockLoraSlot::Gate);
+    let o_lora = loras.get(BlockLoraSlot::Out);
+    let f1_lora = loras.get(BlockLoraSlot::Fc1);
+    let f2_lora = loras.get(BlockLoraSlot::Fc2);
+    let has_qkvg_lora = loras.has_qkvg();
+
+    // 1. Attention RMSNorm + AdaLN modulation (+ fused WHT/Q8 on NAX quantized)
+    match backend {
+        DitBlockBackend::NaxQuant { prev_mlp_gate, .. } => {
+            gate_residual_adaln_hadamard_q8(
+                stream,
+                HadamardInputDtype::F32,
+                &scratch.hidden_buf,
+                scratch.act_i8.as_ref().expect("act_i8"),
+                scratch.act_scales.as_ref().expect("act_scales"),
+                seq_len,
+                hidden,
+                &GateResAdalnConfig {
+                    delta: prev_mlp_gate.map(|_| &scratch.branch_f32),
+                    gate: prev_mlp_gate.map(|g| (g, hidden)),
+                    out_residual: prev_mlp_gate.map(|_| &scratch.hidden_buf),
+                    norm_w: None,
+                    mod_table: Some((&m.attn_mod_folded, 2 * hidden)),
+                    rtype: Some(&scratch.rtype_buf),
+                    signs_buf: Some(&scratch.hadamard_signs),
+                    out_normed: if has_qkvg_lora {
+                        scratch.norm_f32.as_ref()
+                    } else {
+                        None
+                    },
+                    mod_add_one: false,
+                    seed: 0,
+                    eps: norm_eps,
+                },
+            )?;
+        }
+        DitBlockBackend::MpsFp16 { .. } => {
+            norm_mod_to_lowp(stream, false, has_qkvg_lora, &m.attn_mod_rmsnorm, scratch)?;
+        }
+        DitBlockBackend::Streamed { use_nax_bf16, .. } => {
+            norm_mod_to_lowp(
+                stream,
+                use_nax_bf16,
+                has_qkvg_lora,
+                &m.attn_mod_rmsnorm,
+                scratch,
+            )?;
+        }
+    }
+
+    // 2. Q, K, V, Gate projections (returns QK-Norm weights if fused kernel did not apply RoPE)
+    let pending_rope: Option<(&MetalBuffer, &MetalBuffer)> = match backend {
+        DitBlockBackend::NaxQuant { weights, .. } => {
+            let act_i8 = scratch.act_i8.as_ref().expect("act_i8");
+            let act_scales = scratch.act_scales.as_ref().expect("act_scales");
+            match &weights.qkv {
+                QuantQkvWeights::FusedInt8 { w_qkvg, sw_qkvg } => {
+                    if !has_qkvg_lora {
+                        // FAST PATH: single fused kernel reads `act_i8` ONCE, computes Q/K/V/Gate + QK-Norm + RoPE!
+                        qkv_int8_split_qknorm_rope(
+                            stream,
+                            act_i8,
+                            act_scales,
+                            w_qkvg,
+                            sw_qkvg,
+                            None,
+                            Some(&weights.norm_q),
+                            Some(&weights.norm_k),
+                            &scratch.rope_cos,
+                            &scratch.rope_sin,
+                            &scratch.q_rot,
+                            &scratch.k_rot,
+                            &scratch.v_buf,
+                            Some((&scratch.gate_buf, inner)),
+                            GemmOutputDtype::F16,
+                            seq_len,
+                            hidden,
+                            heads,
+                            head_dim,
+                            rot_dim,
+                            qk_norm_eps,
+                            false,
+                        )?;
+                        None
+                    } else {
+                        qkv_int8_split_qknorm_rope(
+                            stream,
+                            act_i8,
+                            act_scales,
+                            w_qkvg,
+                            sw_qkvg,
+                            None,
+                            None,
+                            None,
+                            &scratch.rope_cos,
+                            &scratch.rope_sin,
+                            &scratch.q_raw,
+                            &scratch.k_raw,
+                            &scratch.v_buf,
+                            Some((&scratch.gate_buf, inner)),
+                            GemmOutputDtype::F16,
+                            seq_len,
+                            hidden,
+                            heads,
+                            head_dim,
+                            0,
+                            qk_norm_eps,
+                            false,
+                        )?;
+                        let xf32 = scratch.norm_f32.as_ref().expect("norm_f32 for qkv lora");
+                        let tbuf = scratch.lora_t.as_ref().expect("lora_t");
+                        let df32 = scratch.lora_delta_f32.as_ref().expect("lora_delta_f32");
+                        let df16 = scratch.lora_delta_f16.as_ref().expect("lora_delta_f16");
+                        for (lt_opt, dst) in [
+                            (q_lora, &scratch.q_raw),
+                            (k_lora, &scratch.k_raw),
+                            (v_lora, &scratch.v_buf),
+                            (g_lora, &scratch.gate_buf),
+                        ] {
+                            if let Some(lt) = lt_opt {
+                                apply_online_lora_f16(
+                                    stream, xf32, lt, tbuf, df32, df16, dst, seq_len,
+                                )?;
+                            }
+                        }
+                        Some((&weights.norm_q, &weights.norm_k))
+                    }
+                }
+                QuantQkvWeights::SplitInt4 {
+                    w_q,
+                    sw_q,
+                    w_k,
+                    sw_k,
+                    w_v,
+                    sw_v,
+                    w_gate,
+                    sw_gate,
+                } => {
+                    for (wm, swm, lt_opt, dst) in [
+                        (w_q, sw_q, q_lora, &scratch.q_raw),
+                        (w_k, sw_k, k_lora, &scratch.k_raw),
+                        (w_v, sw_v, v_lora, &scratch.v_buf),
+                        (w_gate, sw_gate, g_lora, &scratch.gate_buf),
+                    ] {
+                        let lora_epi = if let (Some(lt), Some(xf32), Some(tbuf)) = (
+                            lt_opt,
+                            scratch.norm_f32.as_ref(),
+                            scratch.lora_t.as_ref(),
+                        ) {
+                            gemm_f32_mps(
+                                stream,
+                                xf32,
+                                &lt.lora_a,
+                                tbuf,
+                                seq_len,
+                                lt.rank,
+                                hidden,
+                                None,
+                            )?;
+                            Some((tbuf, &lt.lora_b, lt.rank, lt.scale))
+                        } else {
+                            None
+                        };
+                        gemm_w4a8_nax_typed(
+                            stream,
+                            act_i8,
+                            act_scales,
+                            wm,
+                            swm,
+                            dst,
+                            GemmOutputDtype::F16,
+                            seq_len,
+                            inner,
+                            hidden,
+                            INT4_GROUP_SIZE,
+                            &GemmEpilogue {
+                                lora: lora_epi,
+                                ..Default::default()
+                            },
+                        )?;
+                    }
+                    Some((&weights.norm_q, &weights.norm_k))
+                }
+            }
+        }
+        DitBlockBackend::MpsFp16 { weights } => {
+            let act_f16 = scratch.act_lowp.as_ref().expect("act_lowp");
+            let qkv_f16 = scratch.mps_qkv_f16.as_ref().expect("mps_qkv_f16");
+            gemm_fp16_mps(
+                stream,
+                act_f16,
+                &weights.w_qkv,
+                qkv_f16,
+                seq_len,
+                3 * inner,
+                hidden,
+                None,
+            )?;
+            gemm_fp16_mps(
+                stream,
+                act_f16,
+                &weights.w_gate,
+                &scratch.gate_buf,
+                seq_len,
+                inner,
+                hidden,
+                None,
+            )?;
             if !has_qkvg_lora {
-                // FAST PATH: single fused kernel reads `act_i8` ONCE, computes Q/K/V/Gate + QK-Norm + RoPE!
-                qkv_int8_split_qknorm_rope(
+                qkv_split_rope_vit(
                     stream,
-                    act_i8,
-                    act_scales,
-                    w_qkvg,
-                    sw_qkvg,
+                    qkv_f16,
                     None,
-                    Some(&w.norm_q),
-                    Some(&w.norm_k),
-                    rope_cos,
-                    rope_sin,
-                    q_rot,
-                    k_rot,
-                    v_buf,
-                    Some((gate_buf, inner)),
-                    GemmOutputDtype::F16,
+                    Some(&weights.norm_q),
+                    Some(&weights.norm_k),
+                    &scratch.rope_cos,
+                    &scratch.rope_sin,
+                    &scratch.q_rot,
+                    &scratch.k_rot,
+                    &scratch.v_buf,
+                    VsaAttentionDtype::F16,
                     seq_len,
-                    hidden,
                     heads,
                     head_dim,
                     rot_dim,
                     qk_norm_eps,
-                    false, // token-major: direct input to VSA & downstream out_proj (zero transpose!)
+                    false,
                 )?;
+                None
             } else {
-                // Online LoRA active on Q/K/V/Gate: run fused projection without QK-Norm/RoPE,
-                // add GPU LoRA deltas, then apply QK-Norm + 3D RoPE.
-                qkv_int8_split_qknorm_rope(
+                qkv_split_rope_vit(
                     stream,
-                    act_i8,
-                    act_scales,
-                    w_qkvg,
-                    sw_qkvg,
+                    qkv_f16,
                     None,
                     None,
                     None,
-                    rope_cos,
-                    rope_sin,
-                    q_raw,
-                    k_raw,
-                    v_buf,
-                    Some((gate_buf, inner)),
-                    GemmOutputDtype::F16,
+                    &scratch.rope_cos,
+                    &scratch.rope_sin,
+                    &scratch.q_raw,
+                    &scratch.k_raw,
+                    &scratch.v_buf,
+                    VsaAttentionDtype::F16,
                     seq_len,
-                    hidden,
                     heads,
                     head_dim,
                     0,
                     qk_norm_eps,
                     false,
                 )?;
-                let xf32 = norm_f32.expect("norm_f32 for qkv lora");
-                let tbuf = lora_t.expect("lora_t");
-                let df32 = lora_delta_f32.expect("lora_delta_f32");
-                let df16 = lora_delta_f16.expect("lora_delta_f16");
+                let xf32 = scratch.norm_f32.as_ref().expect("norm_f32");
+                let tbuf = scratch.lora_t.as_ref().expect("lora_t");
+                let df32 = scratch.lora_delta_f32.as_ref().expect("lora_delta_f32");
+                let df16 = scratch.lora_delta_f16.as_ref().expect("lora_delta_f16");
                 for (lt_opt, dst) in [
-                    (q_lora, q_raw),
-                    (k_lora, k_raw),
-                    (v_lora, v_buf),
-                    (g_lora, gate_buf),
+                    (q_lora, &scratch.q_raw),
+                    (k_lora, &scratch.k_raw),
+                    (v_lora, &scratch.v_buf),
+                    (g_lora, &scratch.gate_buf),
                 ] {
                     if let Some(lt) = lt_opt {
                         apply_online_lora_f16(stream, xf32, lt, tbuf, df32, df16, dst, seq_len)?;
                     }
                 }
-                rope_f16(
-                    stream,
-                    q_raw,
-                    Some(&w.norm_q),
-                    rope_cos,
-                    rope_sin,
-                    q_rot,
-                    seq_len,
-                    heads,
-                    head_dim,
-                    rot_dim,
-                    qk_norm_eps,
-                )?;
-                rope_f16(
-                    stream,
-                    k_raw,
-                    Some(&w.norm_k),
-                    rope_cos,
-                    rope_sin,
-                    k_rot,
-                    seq_len,
-                    heads,
-                    head_dim,
-                    rot_dim,
-                    qk_norm_eps,
-                )?;
+                Some((&weights.norm_q, &weights.norm_k))
             }
         }
-        QuantQkvWeights::SplitInt4 {
-            w_q,
-            sw_q,
-            w_k,
-            sw_k,
-            w_v,
-            sw_v,
-            w_gate,
-            sw_gate,
+        DitBlockBackend::Streamed {
+            use_nax_bf16,
+            guard,
+            norm_q,
+            norm_k,
         } => {
-            for (wm, swm, lt_opt, dst) in [
-                (w_q, sw_q, q_lora, q_raw),
-                (w_k, sw_k, k_lora, k_raw),
-                (w_v, sw_v, v_lora, v_buf),
-                (w_gate, sw_gate, g_lora, gate_buf),
-            ] {
-                let lora_epi = if let (Some(lt), Some(xf32), Some(tbuf)) = (lt_opt, norm_f32, lora_t)
-                {
-                    gemm_f32_mps(stream, xf32, &lt.lora_a, tbuf, seq_len, lt.rank, hidden, None)?;
-                    Some((tbuf, &lt.lora_b, lt.rank, lt.scale))
-                } else {
-                    None
-                };
-                gemm_w4a8_nax_typed(
-                    stream,
-                    act_i8,
-                    act_scales,
-                    wm,
-                    swm,
-                    dst,
-                    GemmOutputDtype::F16,
-                    seq_len,
-                    inner,
-                    hidden,
-                    INT4_GROUP_SIZE,
-                    &GemmEpilogue {
-                        lora: lora_epi,
-                        ..Default::default()
-                    },
-                )?;
-            }
-            rope_f16(
-                stream,
-                q_raw,
-                Some(&w.norm_q),
-                rope_cos,
-                rope_sin,
-                q_rot,
-                seq_len,
-                heads,
-                head_dim,
-                rot_dim,
-                qk_norm_eps,
-            )?;
-            rope_f16(
-                stream,
-                k_raw,
-                Some(&w.norm_k),
-                rope_cos,
-                rope_sin,
-                k_rot,
-                seq_len,
-                heads,
-                head_dim,
-                rot_dim,
-                qk_norm_eps,
-            )?;
+            let act_lowp = scratch.act_lowp.as_ref().expect("act_lowp");
+            let norm_f32 = scratch.norm_f32.as_ref().expect("norm_f32");
+            guard.with_slot(|slot_buf, views, _| -> Result<(), MetalError> {
+                let vmap = view_map(views);
+                let mut mps_w = scratch.mps_w_f16.as_mut();
+                for (slot, dst) in [
+                    (BlockLoraSlot::Q, &scratch.q_raw),
+                    (BlockLoraSlot::K, &scratch.k_raw),
+                    (BlockLoraSlot::V, &scratch.v_buf),
+                    (BlockLoraSlot::Gate, &scratch.gate_buf),
+                ] {
+                    streamed_dit_linear(
+                        stream,
+                        use_nax_bf16,
+                        act_lowp,
+                        norm_f32,
+                        slot_buf,
+                        &vmap,
+                        loras.name(slot),
+                        dst,
+                        GemmOutputDtype::F16,
+                        seq_len,
+                        inner,
+                        hidden,
+                        None,
+                        loras.get(slot),
+                        mps_w.as_deref_mut(),
+                        scratch.lora_t.as_ref(),
+                        scratch.lora_delta_f32.as_ref(),
+                        scratch.lora_delta_f16.as_ref(),
+                    )?;
+                }
+                Ok(())
+            })?;
+            Some((norm_q, norm_k))
         }
+    };
+
+    if let Some((norm_q, norm_k)) = pending_rope {
+        apply_qk_norm_rope_f16(stream, norm_q, norm_k, scratch)?;
     }
 
-    // 3. NAX VSA sparse fine + coarse gated attention (FP16 NAX or optional INT8-QK NAX)
-    if let (Some(qi8), Some(ki8), Some(qsc), Some(ksc)) = (qk8_q_i8, qk8_k_i8, qk8_q_sc, qk8_k_sc)
+    // 3. VSA sparse fine + coarse gated attention (INT8-QK optional on NAX quantized only)
+    let use_qk8 = matches!(backend, DitBlockBackend::NaxQuant { .. });
+    if use_qk8
+        && let (Some(qi8), Some(ki8), Some(qsc), Some(ksc)) = (
+            scratch.qk8_q_i8.as_ref(),
+            scratch.qk8_k_i8.as_ref(),
+            scratch.qk8_q_sc.as_ref(),
+            scratch.qk8_k_sc.as_ref(),
+        )
     {
         quantize_qk_int8(
             stream,
-            q_rot,
+            &scratch.q_rot,
             VsaAttentionDtype::F16,
             qi8,
             qsc,
@@ -3442,7 +3630,7 @@ fn run_nax_quantized_dit_block(
         )?;
         quantize_qk_int8(
             stream,
-            k_rot,
+            &scratch.k_rot,
             VsaAttentionDtype::F16,
             ki8,
             ksc,
@@ -3454,944 +3642,571 @@ fn run_nax_quantized_dit_block(
         )?;
         vsa_attention_forward_qk8(
             stream,
-            q_rot,
-            k_rot,
+            &scratch.q_rot,
+            &scratch.k_rot,
             qi8,
             ki8,
             qsc,
             ksc,
-            v_buf,
-            Some(gate_buf),
-            attn_out,
-            vsa_plan,
+            &scratch.v_buf,
+            Some(&scratch.gate_buf),
+            &scratch.attn_out,
+            scratch.vsa_plan,
             heads,
             head_dim,
             attn_scale,
             vsa_sparsity,
             VsaAttentionDtype::F16,
             false,
-            Some(vsa_scratch),
+            Some(&scratch.vsa_scratch),
         )?;
     } else {
         vsa_attention_forward_f16(
             stream,
-            q_rot,
-            k_rot,
-            v_buf,
-            Some(gate_buf),
-            attn_out,
-            vsa_plan,
+            &scratch.q_rot,
+            &scratch.k_rot,
+            &scratch.v_buf,
+            Some(&scratch.gate_buf),
+            &scratch.attn_out,
+            scratch.vsa_plan,
             heads,
             head_dim,
             attn_scale,
             vsa_sparsity,
-            Some(vsa_scratch),
+            Some(&scratch.vsa_scratch),
         )?;
     }
 
-    // 4. Hadamard-256 + INT8 quant on `attn_out` -> O-proj (`branch_f32`, Split-K / Auto / W4A8 + LoRA)
-    hadamard_rotate_quant_i8(
-        stream,
-        attn_out,
-        HadamardInputDtype::F16,
-        act_i8,
-        act_scales,
-        seq_len,
-        inner,
-        DEFAULT_HADAMARD_SEED,
-        HadamardQuantMode::Plain,
-    )?;
-    let o_lora_epi = if let (Some(lt), Some(xf32), Some(tbuf)) = (o_lora, norm_f32, lora_t) {
-        cast_f16_to_f32(stream, attn_out, xf32, seq_len * inner)?;
-        gemm_f32_mps(stream, xf32, &lt.lora_a, tbuf, seq_len, lt.rank, inner, None)?;
-        Some((tbuf, &lt.lora_b, lt.rank, lt.scale))
-    } else {
-        None
-    };
-    dispatch_quant_matrix(
-        stream,
-        act_i8,
-        act_scales,
-        &w.out_proj,
-        branch_f32,
-        GemmOutputDtype::F32,
-        seq_len,
-        hidden,
-        inner,
-        &GemmEpilogue {
-            lora: o_lora_epi,
-            ..Default::default()
-        },
-        splitk_partial,
-    )?;
-
-    // 5. Fused Attn gated residual (`hidden += attn_gate * branch_f32`) + MLP RMSNorm + AdaLN + WHT + Q8!
-    gate_residual_adaln_hadamard_q8(
-        stream,
-        HadamardInputDtype::F32,
-        hidden_buf,
-        act_i8,
-        act_scales,
-        seq_len,
-        hidden,
-        &GateResAdalnConfig {
-            delta: Some(branch_f32),
-            gate: Some((&m.attn_gate, hidden)),
-            out_residual: Some(hidden_buf),
-            norm_w: None,
-            mod_table: Some((&m.mlp_mod_folded, 2 * hidden)),
-            rtype: Some(rtype_buf),
-            signs_buf: Some(hadamard_signs),
-            out_normed: if f1_lora.is_some() { norm_f32 } else { None },
-            mod_add_one: false,
-            seed: 0,
-            eps: norm_eps,
-        },
-    )?;
-
-    // 6. FC1 + SwiGLU + Hadamard-256 + Q8
-    match &w.fc1 {
-        QuantMatrix::Int8 { w: w_fc1, sw: sw_fc1 } => {
-            if f1_lora.is_none() && f2_lora.is_none() {
-                // FAST PATH: fused `fc1_swiglu_hadamard_q8_nax` eliminates `[S, 28672]` BF16 AND standalone WHT!
-                fc1_swiglu_hadamard_q8_nax(
-                    stream,
-                    act_i8,
-                    act_scales,
-                    w_fc1,
-                    sw_fc1,
-                    None,
-                    rot_bf16,
-                    row_amax_u32,
-                    act_i8,
-                    act_scales,
-                    seq_len,
-                    ffn,
-                    hidden,
-                    DEFAULT_HADAMARD_SEED,
-                    true,
-                )?;
-            } else if f1_lora.is_none() {
-                // Only `fc2` has LoRA: `fc1_swiglu_int8` still eliminates `[S, 28672]` AND yields F32 `norm_f32`!
-                let xf32 = norm_f32.expect("norm_f32 for fc2 lora");
-                fc1_swiglu_int8(
-                    stream,
-                    act_i8,
-                    act_scales,
-                    w_fc1,
-                    sw_fc1,
-                    None,
-                    xf32,
-                    GemmOutputDtype::F32,
-                    seq_len,
-                    ffn,
-                    hidden,
-                )?;
-                hadamard_rotate_quant_i8(
-                    stream,
-                    xf32,
-                    HadamardInputDtype::F32,
-                    act_i8,
-                    act_scales,
-                    seq_len,
-                    ffn,
-                    DEFAULT_HADAMARD_SEED,
-                    HadamardQuantMode::Plain,
-                )?;
-            } else {
-                // `fc1` has online LoRA: use hardware NAX LoRA epilogue on `gemm_w8a8_nax` -> SwiGLU + WHT + Q8
-                let ff1_bf16 = ff1_lowp.expect("ff1_lowp for fc1 lora");
-                let xf32 = norm_f32.expect("norm_f32 for fc1 lora");
-                let tbuf = lora_t.expect("lora_t");
-                let lt = f1_lora.expect("f1_lora");
-                gemm_f32_mps(stream, xf32, &lt.lora_a, tbuf, seq_len, lt.rank, hidden, None)?;
-                gemm_w8a8_nax(
-                    stream,
-                    act_i8,
-                    act_scales,
-                    w_fc1,
-                    sw_fc1,
-                    ff1_bf16,
-                    GemmOutputDtype::Bf16,
-                    seq_len,
-                    ffn * 2,
-                    hidden,
-                    &GemmEpilogue {
-                        lora: Some((tbuf, &lt.lora_b, lt.rank, lt.scale)),
-                        ..Default::default()
-                    },
-                )?;
-                if f2_lora.is_some() {
-                    swiglu_bf16(stream, ff1_bf16, rot_bf16, seq_len, ffn)?;
-                    cast_bf16_to_f32(stream, rot_bf16, xf32, seq_len * ffn)?;
-                    hadamard_rotate_quant_i8(
-                        stream,
-                        xf32,
-                        HadamardInputDtype::F32,
-                        act_i8,
-                        act_scales,
-                        seq_len,
-                        ffn,
-                        DEFAULT_HADAMARD_SEED,
-                        HadamardQuantMode::Plain,
-                    )?;
-                } else {
-                    hadamard_rotate_quant_i8(
-                        stream,
-                        ff1_bf16,
-                        HadamardInputDtype::Bf16,
-                        act_i8,
-                        act_scales,
-                        seq_len,
-                        ffn,
-                        DEFAULT_HADAMARD_SEED,
-                        HadamardQuantMode::SwiGlu,
-                    )?;
-                }
-            }
-        }
-        QuantMatrix::Int4 {
-            w: w_fc1,
-            sw: sw_fc1,
-            group_size,
-        } => {
-            let ff1_bf16 = ff1_lowp.expect("ff1_lowp for int4 mlp");
-            let f1_epi = if let (Some(lt), Some(xf32), Some(tbuf)) = (f1_lora, norm_f32, lora_t) {
-                gemm_f32_mps(stream, xf32, &lt.lora_a, tbuf, seq_len, lt.rank, hidden, None)?;
+    // 4. Out-proj (+ gated residual when not fused by Stage 5 or NAX epilogue)
+    let need_attn_gated_residual = match backend {
+        DitBlockBackend::NaxQuant { weights, .. } => {
+            let act_i8 = scratch.act_i8.as_ref().expect("act_i8");
+            let act_scales = scratch.act_scales.as_ref().expect("act_scales");
+            hadamard_rotate_quant_i8(
+                stream,
+                &scratch.attn_out,
+                HadamardInputDtype::F16,
+                act_i8,
+                act_scales,
+                seq_len,
+                inner,
+                DEFAULT_HADAMARD_SEED,
+                HadamardQuantMode::Plain,
+            )?;
+            let o_lora_epi = if let (Some(lt), Some(xf32), Some(tbuf)) = (
+                o_lora,
+                scratch.norm_f32.as_ref(),
+                scratch.lora_t.as_ref(),
+            ) {
+                cast_f16_to_f32(stream, &scratch.attn_out, xf32, seq_len * inner)?;
+                gemm_f32_mps(stream, xf32, &lt.lora_a, tbuf, seq_len, lt.rank, inner, None)?;
                 Some((tbuf, &lt.lora_b, lt.rank, lt.scale))
             } else {
                 None
             };
-            gemm_w4a8_nax_typed(
+            dispatch_quant_matrix(
                 stream,
                 act_i8,
                 act_scales,
-                w_fc1,
-                sw_fc1,
-                ff1_bf16,
-                GemmOutputDtype::Bf16,
+                &weights.out_proj,
+                &scratch.branch_f32,
+                GemmOutputDtype::F32,
+                seq_len,
+                hidden,
+                inner,
+                &GemmEpilogue {
+                    lora: o_lora_epi,
+                    ..Default::default()
+                },
+                scratch.splitk_partial.as_ref(),
+            )?;
+            false // fused into Stage 5 `gate_residual_adaln_hadamard_q8`
+        }
+        DitBlockBackend::MpsFp16 { weights } => {
+            gemm_fp16_to_f32_mps(
+                stream,
+                &scratch.attn_out,
+                &weights.w_out,
+                &scratch.branch_f32,
+                seq_len,
+                hidden,
+                inner,
+                None,
+            )?;
+            if let (Some(lt), Some(xf32), Some(tbuf), Some(df32)) = (
+                o_lora,
+                scratch.norm_f32.as_ref(),
+                scratch.lora_t.as_ref(),
+                scratch.lora_delta_f32.as_ref(),
+            ) {
+                cast_f16_to_f32(stream, &scratch.attn_out, xf32, seq_len * inner)?;
+                apply_online_lora_f32(
+                    stream,
+                    xf32,
+                    lt,
+                    tbuf,
+                    df32,
+                    &scratch.branch_f32,
+                    seq_len,
+                )?;
+            }
+            true
+        }
+        DitBlockBackend::Streamed {
+            use_nax_bf16,
+            guard,
+            ..
+        } => {
+            let norm_f32 = scratch.norm_f32.as_ref().expect("norm_f32");
+            if use_nax_bf16 {
+                let act_lowp = scratch.act_lowp.as_ref().expect("act_lowp");
+                cast_f16_to_bf16(stream, &scratch.attn_out, act_lowp, seq_len * inner)?;
+                if o_lora.is_some() {
+                    cast_f16_to_f32(stream, &scratch.attn_out, norm_f32, seq_len * inner)?;
+                }
+                guard.with_slot(|slot_buf, views, _| -> Result<(), MetalError> {
+                    let vmap = view_map(views);
+                    streamed_dit_linear(
+                        stream,
+                        true,
+                        act_lowp,
+                        norm_f32,
+                        slot_buf,
+                        &vmap,
+                        loras.name(BlockLoraSlot::Out),
+                        &scratch.hidden_buf,
+                        GemmOutputDtype::F32,
+                        seq_len,
+                        hidden,
+                        inner,
+                        Some((&scratch.rtype_buf, &m.attn_gate, hidden)),
+                        o_lora,
+                        None,
+                        scratch.lora_t.as_ref(),
+                        scratch.lora_delta_f32.as_ref(),
+                        scratch.lora_delta_f16.as_ref(),
+                    )
+                })?;
+                false
+            } else {
+                if o_lora.is_some() {
+                    cast_f16_to_f32(stream, &scratch.attn_out, norm_f32, seq_len * inner)?;
+                }
+                guard.with_slot(|slot_buf, views, _| -> Result<(), MetalError> {
+                    let vmap = view_map(views);
+                    streamed_dit_linear(
+                        stream,
+                        false,
+                        &scratch.attn_out,
+                        norm_f32,
+                        slot_buf,
+                        &vmap,
+                        loras.name(BlockLoraSlot::Out),
+                        &scratch.branch_f32,
+                        GemmOutputDtype::F32,
+                        seq_len,
+                        hidden,
+                        inner,
+                        None,
+                        o_lora,
+                        scratch.mps_w_f16.as_mut(),
+                        scratch.lora_t.as_ref(),
+                        scratch.lora_delta_f32.as_ref(),
+                        scratch.lora_delta_f16.as_ref(),
+                    )
+                })?;
+                true
+            }
+        }
+    };
+    if need_attn_gated_residual {
+        gated_residual_f32(
+            stream,
+            &scratch.hidden_buf,
+            &scratch.branch_f32,
+            Some(&m.attn_gate),
+            Some(&scratch.rtype_buf),
+            hidden,
+            1.0,
+            seq_len,
+            hidden,
+        )?;
+    }
+
+    // 5. MLP RMSNorm + AdaLN modulation (+ fused Attn gated residual & WHT/Q8 on NAX quantized)
+    match backend {
+        DitBlockBackend::NaxQuant { .. } => {
+            gate_residual_adaln_hadamard_q8(
+                stream,
+                HadamardInputDtype::F32,
+                &scratch.hidden_buf,
+                scratch.act_i8.as_ref().expect("act_i8"),
+                scratch.act_scales.as_ref().expect("act_scales"),
+                seq_len,
+                hidden,
+                &GateResAdalnConfig {
+                    delta: Some(&scratch.branch_f32),
+                    gate: Some((&m.attn_gate, hidden)),
+                    out_residual: Some(&scratch.hidden_buf),
+                    norm_w: None,
+                    mod_table: Some((&m.mlp_mod_folded, 2 * hidden)),
+                    rtype: Some(&scratch.rtype_buf),
+                    signs_buf: Some(&scratch.hadamard_signs),
+                    out_normed: if f1_lora.is_some() {
+                        scratch.norm_f32.as_ref()
+                    } else {
+                        None
+                    },
+                    mod_add_one: false,
+                    seed: 0,
+                    eps: norm_eps,
+                },
+            )?;
+        }
+        DitBlockBackend::MpsFp16 { .. } => {
+            norm_mod_to_lowp(
+                stream,
+                false,
+                f1_lora.is_some(),
+                &m.mlp_mod_rmsnorm,
+                scratch,
+            )?;
+        }
+        DitBlockBackend::Streamed { use_nax_bf16, .. } => {
+            norm_mod_to_lowp(
+                stream,
+                use_nax_bf16,
+                f1_lora.is_some(),
+                &m.mlp_mod_rmsnorm,
+                scratch,
+            )?;
+        }
+    }
+
+    // 6–7. FC1 -> SwiGLU -> FC2 (+ gated residual when not fused into epilogue or next block)
+    let need_mlp_gated_residual = match backend {
+        DitBlockBackend::NaxQuant {
+            weights,
+            fuse_next_block,
+            ..
+        } => {
+            let act_i8 = scratch.act_i8.as_ref().expect("act_i8");
+            let act_scales = scratch.act_scales.as_ref().expect("act_scales");
+            match &weights.fc1 {
+                QuantMatrix::Int8 {
+                    w: w_fc1,
+                    sw: sw_fc1,
+                } => {
+                    if f1_lora.is_none() && f2_lora.is_none() {
+                        fc1_swiglu_hadamard_q8_nax(
+                            stream,
+                            act_i8,
+                            act_scales,
+                            w_fc1,
+                            sw_fc1,
+                            None,
+                            scratch.rot_bf16.as_ref().expect("rot_bf16"),
+                            scratch.row_amax_u32.as_ref().expect("row_amax_u32"),
+                            act_i8,
+                            act_scales,
+                            seq_len,
+                            ffn,
+                            hidden,
+                            DEFAULT_HADAMARD_SEED,
+                            true,
+                        )?;
+                    } else if f1_lora.is_none() {
+                        let xf32 = scratch.norm_f32.as_ref().expect("norm_f32 for fc2 lora");
+                        fc1_swiglu_int8(
+                            stream,
+                            act_i8,
+                            act_scales,
+                            w_fc1,
+                            sw_fc1,
+                            None,
+                            xf32,
+                            GemmOutputDtype::F32,
+                            seq_len,
+                            ffn,
+                            hidden,
+                        )?;
+                        hadamard_rotate_quant_i8(
+                            stream,
+                            xf32,
+                            HadamardInputDtype::F32,
+                            act_i8,
+                            act_scales,
+                            seq_len,
+                            ffn,
+                            DEFAULT_HADAMARD_SEED,
+                            HadamardQuantMode::Plain,
+                        )?;
+                    } else {
+                        let ff1_bf16 = scratch.ff1_lowp.as_ref().expect("ff1_lowp for fc1 lora");
+                        let xf32 = scratch.norm_f32.as_ref().expect("norm_f32 for fc1 lora");
+                        let tbuf = scratch.lora_t.as_ref().expect("lora_t");
+                        let lt = f1_lora.expect("f1_lora");
+                        gemm_f32_mps(stream, xf32, &lt.lora_a, tbuf, seq_len, lt.rank, hidden, None)?;
+                        gemm_w8a8_nax(
+                            stream,
+                            act_i8,
+                            act_scales,
+                            w_fc1,
+                            sw_fc1,
+                            ff1_bf16,
+                            GemmOutputDtype::Bf16,
+                            seq_len,
+                            ffn * 2,
+                            hidden,
+                            &GemmEpilogue {
+                                lora: Some((tbuf, &lt.lora_b, lt.rank, lt.scale)),
+                                ..Default::default()
+                            },
+                        )?;
+                        quantize_fc1_bf16_to_act_i8(stream, ff1_bf16, f2_lora.is_some(), scratch)?;
+                    }
+                }
+                QuantMatrix::Int4 {
+                    w: w_fc1,
+                    sw: sw_fc1,
+                    group_size,
+                } => {
+                    let ff1_bf16 = scratch.ff1_lowp.as_ref().expect("ff1_lowp for int4 mlp");
+                    let f1_epi = if let (Some(lt), Some(xf32), Some(tbuf)) = (
+                        f1_lora,
+                        scratch.norm_f32.as_ref(),
+                        scratch.lora_t.as_ref(),
+                    ) {
+                        gemm_f32_mps(stream, xf32, &lt.lora_a, tbuf, seq_len, lt.rank, hidden, None)?;
+                        Some((tbuf, &lt.lora_b, lt.rank, lt.scale))
+                    } else {
+                        None
+                    };
+                    gemm_w4a8_nax_typed(
+                        stream,
+                        act_i8,
+                        act_scales,
+                        w_fc1,
+                        sw_fc1,
+                        ff1_bf16,
+                        GemmOutputDtype::Bf16,
+                        seq_len,
+                        ffn * 2,
+                        hidden,
+                        *group_size,
+                        &GemmEpilogue {
+                            lora: f1_epi,
+                            ..Default::default()
+                        },
+                    )?;
+                    quantize_fc1_bf16_to_act_i8(stream, ff1_bf16, f2_lora.is_some(), scratch)?;
+                }
+            }
+
+            let f2_lora_epi = if let (Some(lt), Some(xf32), Some(tbuf)) = (
+                f2_lora,
+                scratch.norm_f32.as_ref(),
+                scratch.lora_t.as_ref(),
+            ) {
+                gemm_f32_mps(stream, xf32, &lt.lora_a, tbuf, seq_len, lt.rank, ffn, None)?;
+                Some((tbuf, &lt.lora_b, lt.rank, lt.scale))
+            } else {
+                None
+            };
+            let (out_buf, residual_add, gate) = if fuse_next_block {
+                (&scratch.branch_f32, false, None)
+            } else {
+                (
+                    &scratch.hidden_buf,
+                    true,
+                    Some((&scratch.rtype_buf, &m.mlp_gate, hidden)),
+                )
+            };
+            dispatch_quant_matrix(
+                stream,
+                act_i8,
+                act_scales,
+                &weights.fc2,
+                out_buf,
+                GemmOutputDtype::F32,
+                seq_len,
+                hidden,
+                ffn,
+                &GemmEpilogue {
+                    residual_add,
+                    gate,
+                    lora: f2_lora_epi,
+                    ..Default::default()
+                },
+                scratch.splitk_partial.as_ref(),
+            )?;
+            false
+        }
+        DitBlockBackend::MpsFp16 { weights } => {
+            let act_f16 = scratch.act_lowp.as_ref().expect("act_lowp");
+            let ff1_f16 = scratch.ff1_lowp.as_ref().expect("ff1_lowp");
+            gemm_fp16_mps(
+                stream,
+                act_f16,
+                &weights.w_fc1,
+                ff1_f16,
                 seq_len,
                 ffn * 2,
                 hidden,
-                *group_size,
-                &GemmEpilogue {
-                    lora: f1_epi,
-                    ..Default::default()
-                },
+                None,
             )?;
-            if f2_lora.is_some() {
-                let xf32 = norm_f32.expect("norm_f32 for int4 fc2 lora");
-                swiglu_bf16(stream, ff1_bf16, rot_bf16, seq_len, ffn)?;
-                cast_bf16_to_f32(stream, rot_bf16, xf32, seq_len * ffn)?;
-                hadamard_rotate_quant_i8(
+            if let (Some(lt), Some(xf32), Some(tbuf), Some(df32), Some(df16)) = (
+                f1_lora,
+                scratch.norm_f32.as_ref(),
+                scratch.lora_t.as_ref(),
+                scratch.lora_delta_f32.as_ref(),
+                scratch.lora_delta_f16.as_ref(),
+            ) {
+                apply_online_lora_f16(stream, xf32, lt, tbuf, df32, df16, ff1_f16, seq_len)?;
+            }
+            swiglu_f16(stream, ff1_f16, act_f16, seq_len, ffn)?;
+            gemm_fp16_to_f32_mps(
+                stream,
+                act_f16,
+                &weights.w_fc2,
+                &scratch.branch_f32,
+                seq_len,
+                hidden,
+                ffn,
+                None,
+            )?;
+            if let (Some(lt), Some(xf32), Some(tbuf), Some(df32)) = (
+                f2_lora,
+                scratch.norm_f32.as_ref(),
+                scratch.lora_t.as_ref(),
+                scratch.lora_delta_f32.as_ref(),
+            ) {
+                cast_f16_to_f32(stream, act_f16, xf32, seq_len * ffn)?;
+                apply_online_lora_f32(
                     stream,
                     xf32,
-                    HadamardInputDtype::F32,
-                    act_i8,
-                    act_scales,
+                    lt,
+                    tbuf,
+                    df32,
+                    &scratch.branch_f32,
                     seq_len,
-                    ffn,
-                    DEFAULT_HADAMARD_SEED,
-                    HadamardQuantMode::Plain,
-                )?;
-            } else {
-                hadamard_rotate_quant_i8(
-                    stream,
-                    ff1_bf16,
-                    HadamardInputDtype::Bf16,
-                    act_i8,
-                    act_scales,
-                    seq_len,
-                    ffn,
-                    DEFAULT_HADAMARD_SEED,
-                    HadamardQuantMode::SwiGlu,
                 )?;
             }
+            true
         }
-    }
-
-    // 7. FC2 (`K=14336`, Split-K / Auto / W4A8 + optional online LoRA)
-    let f2_lora_epi = if let (Some(lt), Some(xf32), Some(tbuf)) = (f2_lora, norm_f32, lora_t) {
-        gemm_f32_mps(stream, xf32, &lt.lora_a, tbuf, seq_len, lt.rank, ffn, None)?;
-        Some((tbuf, &lt.lora_b, lt.rank, lt.scale))
-    } else {
-        None
-    };
-
-    if fuse_next_block {
-        // Leave FC2 output in `branch_f32`; next block's `gate_residual_adaln_hadamard_q8` fuses it!
-        dispatch_quant_matrix(
-            stream,
-            act_i8,
-            act_scales,
-            &w.fc2,
-            branch_f32,
-            GemmOutputDtype::F32,
-            seq_len,
-            hidden,
-            ffn,
-            &GemmEpilogue {
-                lora: f2_lora_epi,
-                ..Default::default()
-            },
-            splitk_partial,
-        )
-    } else {
-        // Last quantized block: fuse gated residual directly into `hidden_buf`.
-        dispatch_quant_matrix(
-            stream,
-            act_i8,
-            act_scales,
-            &w.fc2,
-            hidden_buf,
-            GemmOutputDtype::F32,
-            seq_len,
-            hidden,
-            ffn,
-            &GemmEpilogue {
-                residual_add: true,
-                gate: Some((rtype_buf, &m.mlp_gate, hidden)),
-                lora: f2_lora_epi,
-                ..Default::default()
-            },
-            splitk_partial,
-        )
-    }
-}
-
-/// Zero-sync full-GPU M1–M4 MPS FP16 DiT block (`P0-4`): uses fused `rms_norm_f32_to_f16`,
-/// concatenated QKV + `qkv_split_rope_vit`, `swiglu_f16`, `gemm_fp16_to_f32_mps`, `gated_residual_f32`,
-/// and online GPU LoRA!
-#[allow(clippy::too_many_arguments)]
-fn run_mps_fp16_dit_block(
-    stream: &mut MetalCommandStream,
-    blk_idx: usize,
-    w: &MpsFp16DitBlock,
-    m: &BlockStepModGpu,
-    online_lora: Option<&OnlineLoraGpu>,
-    hidden_buf: &MetalBuffer,
-    rtype_buf: &MetalBuffer,
-    rope_cos: &MetalBuffer,
-    rope_sin: &MetalBuffer,
-    norm_f32: &MetalBuffer,
-    act_f16: &MetalBuffer,
-    qkv_f16: &MetalBuffer,
-    q_raw: &MetalBuffer,
-    k_raw: &MetalBuffer,
-    v_buf: &MetalBuffer,
-    gate_buf: &MetalBuffer,
-    q_rot: &MetalBuffer,
-    k_rot: &MetalBuffer,
-    attn_out: &MetalBuffer,
-    ff1_f16: &MetalBuffer,
-    branch_f32: &MetalBuffer,
-    lora_t: Option<&MetalBuffer>,
-    lora_delta_f32: Option<&MetalBuffer>,
-    lora_delta_f16: Option<&MetalBuffer>,
-    vsa_plan: &VsaTilePlan,
-    vsa_scratch: &VsaScratch,
-    seq_len: usize,
-    hidden: usize,
-    inner: usize,
-    ffn: usize,
-    heads: usize,
-    head_dim: usize,
-    rot_dim: usize,
-    attn_scale: f32,
-    vsa_sparsity: f64,
-    norm_eps: f32,
-    qk_norm_eps: f32,
-) -> Result<(), MetalError> {
-    let pfx = format!("transformer_blocks.{blk_idx}.");
-    let q_lora = online_lora.and_then(|l| l.get(&format!("{pfx}attn.to_q.weight"), inner, hidden));
-    let k_lora = online_lora.and_then(|l| l.get(&format!("{pfx}attn.to_k.weight"), inner, hidden));
-    let v_lora = online_lora.and_then(|l| l.get(&format!("{pfx}attn.to_v.weight"), inner, hidden));
-    let g_lora = online_lora
-        .and_then(|l| l.get(&format!("{pfx}attn.to_gate_compress.weight"), inner, hidden));
-    let o_lora =
-        online_lora.and_then(|l| l.get(&format!("{pfx}attn.to_out.0.weight"), hidden, inner));
-    let f1_lora =
-        online_lora.and_then(|l| l.get(&format!("{pfx}ff.net.0.proj.weight"), ffn * 2, hidden));
-    let f2_lora = online_lora.and_then(|l| l.get(&format!("{pfx}ff.net.2.weight"), hidden, ffn));
-
-    let has_qkvg_lora = q_lora.is_some() || k_lora.is_some() || v_lora.is_some() || g_lora.is_some();
-
-    if has_qkvg_lora {
-        rms_norm_f32(
-            stream,
-            hidden_buf,
-            None,
-            Some((&m.attn_mod_rmsnorm, rtype_buf, 2 * hidden)),
-            norm_f32,
-            seq_len,
-            hidden,
-            norm_eps,
-        )?;
-        cast_f32_to_f16(stream, norm_f32, act_f16, seq_len * hidden)?;
-    } else {
-        rms_norm_f32_to_f16(
-            stream,
-            hidden_buf,
-            None,
-            Some((&m.attn_mod_rmsnorm, rtype_buf, 2 * hidden)),
-            act_f16,
-            seq_len,
-            hidden,
-            norm_eps,
-        )?;
-    }
-
-    // Concatenated QKV + Gate projections
-    gemm_fp16_mps(stream, act_f16, &w.w_qkv, qkv_f16, seq_len, 3 * inner, hidden, None)?;
-    gemm_fp16_mps(stream, act_f16, &w.w_gate, gate_buf, seq_len, inner, hidden, None)?;
-
-    if !has_qkvg_lora {
-        qkv_split_rope_vit(
-            stream,
-            qkv_f16,
-            None,
-            Some(&w.norm_q),
-            Some(&w.norm_k),
-            rope_cos,
-            rope_sin,
-            q_rot,
-            k_rot,
-            v_buf,
-            VsaAttentionDtype::F16,
-            seq_len,
-            heads,
-            head_dim,
-            rot_dim,
-            qk_norm_eps,
-            false,
-        )?;
-    } else {
-        qkv_split_rope_vit(
-            stream,
-            qkv_f16,
-            None,
-            None,
-            None,
-            rope_cos,
-            rope_sin,
-            q_raw,
-            k_raw,
-            v_buf,
-            VsaAttentionDtype::F16,
-            seq_len,
-            heads,
-            head_dim,
-            0,
-            qk_norm_eps,
-            false,
-        )?;
-        let tbuf = lora_t.expect("lora_t");
-        let df32 = lora_delta_f32.expect("lora_delta_f32");
-        let df16 = lora_delta_f16.expect("lora_delta_f16");
-        for (lt_opt, dst) in [
-            (q_lora, q_raw),
-            (k_lora, k_raw),
-            (v_lora, v_buf),
-            (g_lora, gate_buf),
-        ] {
-            if let Some(lt) = lt_opt {
-                apply_online_lora_f16(stream, norm_f32, lt, tbuf, df32, df16, dst, seq_len)?;
-            }
-        }
-        rope_f16(
-            stream,
-            q_raw,
-            Some(&w.norm_q),
-            rope_cos,
-            rope_sin,
-            q_rot,
-            seq_len,
-            heads,
-            head_dim,
-            rot_dim,
-            qk_norm_eps,
-        )?;
-        rope_f16(
-            stream,
-            k_raw,
-            Some(&w.norm_k),
-            rope_cos,
-            rope_sin,
-            k_rot,
-            seq_len,
-            heads,
-            head_dim,
-            rot_dim,
-            qk_norm_eps,
-        )?;
-    }
-
-    vsa_attention_forward_f16(
-        stream,
-        q_rot,
-        k_rot,
-        v_buf,
-        Some(gate_buf),
-        attn_out,
-        vsa_plan,
-        heads,
-        head_dim,
-        attn_scale,
-        vsa_sparsity,
-        Some(vsa_scratch),
-    )?;
-
-    // Out-proj FP16 -> F32 + GPU `gated_residual_f32` (ZERO sync, ZERO CPU!)
-    gemm_fp16_to_f32_mps(stream, attn_out, &w.w_out, branch_f32, seq_len, hidden, inner, None)?;
-    if let (Some(lt), Some(tbuf), Some(df32)) = (o_lora, lora_t, lora_delta_f32) {
-        cast_f16_to_f32(stream, attn_out, norm_f32, seq_len * inner)?;
-        apply_online_lora_f32(stream, norm_f32, lt, tbuf, df32, branch_f32, seq_len)?;
-    }
-    gated_residual_f32(
-        stream,
-        hidden_buf,
-        branch_f32,
-        Some(&m.attn_gate),
-        Some(rtype_buf),
-        hidden,
-        1.0,
-        seq_len,
-        hidden,
-    )?;
-
-    // MLP: fused RMSNorm -> FC1 -> GPU `swiglu_f16` -> FC2 FP16->F32 + GPU `gated_residual_f32`!
-    if f1_lora.is_some() {
-        rms_norm_f32(
-            stream,
-            hidden_buf,
-            None,
-            Some((&m.mlp_mod_rmsnorm, rtype_buf, 2 * hidden)),
-            norm_f32,
-            seq_len,
-            hidden,
-            norm_eps,
-        )?;
-        cast_f32_to_f16(stream, norm_f32, act_f16, seq_len * hidden)?;
-    } else {
-        rms_norm_f32_to_f16(
-            stream,
-            hidden_buf,
-            None,
-            Some((&m.mlp_mod_rmsnorm, rtype_buf, 2 * hidden)),
-            act_f16,
-            seq_len,
-            hidden,
-            norm_eps,
-        )?;
-    }
-    gemm_fp16_mps(stream, act_f16, &w.w_fc1, ff1_f16, seq_len, ffn * 2, hidden, None)?;
-    if let (Some(lt), Some(tbuf), Some(df32), Some(df16)) =
-        (f1_lora, lora_t, lora_delta_f32, lora_delta_f16)
-    {
-        apply_online_lora_f16(stream, norm_f32, lt, tbuf, df32, df16, ff1_f16, seq_len)?;
-    }
-    swiglu_f16(stream, ff1_f16, act_f16, seq_len, ffn)?;
-    gemm_fp16_to_f32_mps(stream, act_f16, &w.w_fc2, branch_f32, seq_len, hidden, ffn, None)?;
-    if let (Some(lt), Some(tbuf), Some(df32)) = (f2_lora, lora_t, lora_delta_f32) {
-        cast_f16_to_f32(stream, act_f16, norm_f32, seq_len * ffn)?;
-        apply_online_lora_f32(stream, norm_f32, lt, tbuf, df32, branch_f32, seq_len)?;
-    }
-    gated_residual_f32(
-        stream,
-        hidden_buf,
-        branch_f32,
-        Some(&m.mlp_gate),
-        Some(rtype_buf),
-        hidden,
-        1.0,
-        seq_len,
-        hidden,
-    )
-}
-
-/// Zero-sync streamed DiT block (`P0-3`, `P0-4`, `P0-9`):
-/// - Runs both Metal 4 NAX BF16 (direct `slot_buf + byte_offset` reads) and M1–M4 MPS FP16
-///   (GPU `cast_slot_slice_to_f16_gpu`, zero CPU `bytes_to_f16`!) completely on GPU with ZERO
-///   mid-block `stream.sync()`, ZERO CPU SwiGLU, ZERO CPU `gated_residual`, and full multi-LoRA!
-/// - Caller releases `guard` asynchronously via `guard.release_after_stream(&mut stream, true)`.
-#[allow(clippy::too_many_arguments)]
-fn run_streamed_dit_block(
-    stream: &mut MetalCommandStream,
-    use_nax_bf16: bool,
-    layer: usize,
-    guard: &rumlx_metal::StreamedBlockGuard,
-    norm_q: &MetalBuffer,
-    norm_k: &MetalBuffer,
-    m: &BlockStepModGpu,
-    online_lora: Option<&OnlineLoraGpu>,
-    hidden_buf: &MetalBuffer,
-    rtype_buf: &MetalBuffer,
-    rope_cos: &MetalBuffer,
-    rope_sin: &MetalBuffer,
-    norm_f32: &MetalBuffer,
-    act_lowp: &MetalBuffer,
-    q_raw: &MetalBuffer,
-    k_raw: &MetalBuffer,
-    v_buf: &MetalBuffer,
-    gate_buf: &MetalBuffer,
-    q_rot: &MetalBuffer,
-    k_rot: &MetalBuffer,
-    attn_out: &MetalBuffer,
-    ff1_lowp: &MetalBuffer,
-    branch_f32: &MetalBuffer,
-    mut mps_w_f16: Option<&mut MetalBuffer>,
-    lora_t: Option<&MetalBuffer>,
-    lora_delta_f32: Option<&MetalBuffer>,
-    lora_delta_f16: Option<&MetalBuffer>,
-    vsa_plan: &VsaTilePlan,
-    vsa_scratch: &VsaScratch,
-    seq_len: usize,
-    hidden: usize,
-    inner: usize,
-    ffn: usize,
-    heads: usize,
-    head_dim: usize,
-    rot_dim: usize,
-    attn_scale: f32,
-    vsa_sparsity: f64,
-    norm_eps: f32,
-    qk_norm_eps: f32,
-) -> Result<(), MetalError> {
-    let p = format!("transformer_blocks.{layer}.");
-    let q_name = format!("{p}attn.to_q.weight");
-    let k_name = format!("{p}attn.to_k.weight");
-    let v_name = format!("{p}attn.to_v.weight");
-    let g_name = format!("{p}attn.to_gate_compress.weight");
-    let o_name = format!("{p}attn.to_out.0.weight");
-    let f1_name = format!("{p}ff.net.0.proj.weight");
-    let f2_name = format!("{p}ff.net.2.weight");
-
-    let has_qkvg_lora =
-        online_lora.is_some_and(|l| l.has_any(&[&q_name, &k_name, &v_name, &g_name]));
-    let o_lora = online_lora.and_then(|l| l.get(&o_name, hidden, inner));
-    let f1_lora = online_lora.and_then(|l| l.get(&f1_name, ffn * 2, hidden));
-    let f2_lora = online_lora.and_then(|l| l.get(&f2_name, hidden, ffn));
-
-    // 1. Attention RMSNorm + modulation (fused F32->BF16/F16 when no QKV LoRA!)
-    if has_qkvg_lora {
-        rms_norm_f32(
-            stream,
-            hidden_buf,
-            None,
-            Some((&m.attn_mod_rmsnorm, rtype_buf, 2 * hidden)),
-            norm_f32,
-            seq_len,
-            hidden,
-            norm_eps,
-        )?;
-        if use_nax_bf16 {
-            cast_f32_to_bf16(stream, norm_f32, act_lowp, seq_len * hidden)?;
-        } else {
-            cast_f32_to_f16(stream, norm_f32, act_lowp, seq_len * hidden)?;
-        }
-    } else if use_nax_bf16 {
-        rms_norm_f32_to_bf16(
-            stream,
-            hidden_buf,
-            None,
-            Some((&m.attn_mod_rmsnorm, rtype_buf, 2 * hidden)),
-            act_lowp,
-            seq_len,
-            hidden,
-            norm_eps,
-        )?;
-    } else {
-        rms_norm_f32_to_f16(
-            stream,
-            hidden_buf,
-            None,
-            Some((&m.attn_mod_rmsnorm, rtype_buf, 2 * hidden)),
-            act_lowp,
-            seq_len,
-            hidden,
-            norm_eps,
-        )?;
-    }
-
-    // 2. Q, K, V, Gate projections directly from streamed slot (0 syncs!)
-    guard.with_slot(|slot_buf, views, _| -> Result<(), MetalError> {
-        let vmap = view_map(views);
-        for (name, dst) in [(&q_name, q_raw), (&k_name, k_raw), (&v_name, v_buf), (&g_name, gate_buf)]
-        {
-            let lt = online_lora.and_then(|l| l.get(name, inner, hidden));
-            streamed_dit_linear(
-                stream,
-                use_nax_bf16,
-                act_lowp,
-                norm_f32,
-                slot_buf,
-                &vmap,
-                name,
-                dst,
-                GemmOutputDtype::F16,
-                seq_len,
-                inner,
-                hidden,
-                None,
-                lt,
-                mps_w_f16.as_deref_mut(),
-                lora_t,
-                lora_delta_f32,
-                lora_delta_f16,
-            )?;
-        }
-        Ok(())
-    })?;
-
-    // 3. QK-Norm + 3D RoPE + VSA Attention
-    rope_f16(
-        stream,
-        q_raw,
-        Some(norm_q),
-        rope_cos,
-        rope_sin,
-        q_rot,
-        seq_len,
-        heads,
-        head_dim,
-        rot_dim,
-        qk_norm_eps,
-    )?;
-    rope_f16(
-        stream,
-        k_raw,
-        Some(norm_k),
-        rope_cos,
-        rope_sin,
-        k_rot,
-        seq_len,
-        heads,
-        head_dim,
-        rot_dim,
-        qk_norm_eps,
-    )?;
-    vsa_attention_forward_f16(
-        stream,
-        q_rot,
-        k_rot,
-        v_buf,
-        Some(gate_buf),
-        attn_out,
-        vsa_plan,
-        heads,
-        head_dim,
-        attn_scale,
-        vsa_sparsity,
-        Some(vsa_scratch),
-    )?;
-
-    // 4. Out-proj + gated residual (0 syncs!)
-    if use_nax_bf16 {
-        cast_f16_to_bf16(stream, attn_out, act_lowp, seq_len * inner)?;
-        if o_lora.is_some() {
-            cast_f16_to_f32(stream, attn_out, norm_f32, seq_len * inner)?;
-        }
-        guard.with_slot(|slot_buf, views, _| -> Result<(), MetalError> {
-            let vmap = view_map(views);
-            streamed_dit_linear(
-                stream,
-                true,
-                act_lowp,
-                norm_f32,
-                slot_buf,
-                &vmap,
-                &o_name,
-                hidden_buf,
-                GemmOutputDtype::F32,
-                seq_len,
-                hidden,
-                inner,
-                Some((rtype_buf, &m.attn_gate, hidden)),
-                o_lora,
-                None,
-                lora_t,
-                lora_delta_f32,
-                lora_delta_f16,
-            )
-        })?;
-    } else {
-        if o_lora.is_some() {
-            cast_f16_to_f32(stream, attn_out, norm_f32, seq_len * inner)?;
-        }
-        guard.with_slot(|slot_buf, views, _| -> Result<(), MetalError> {
-            let vmap = view_map(views);
-            streamed_dit_linear(
-                stream,
-                false,
-                attn_out,
-                norm_f32,
-                slot_buf,
-                &vmap,
-                &o_name,
-                branch_f32,
-                GemmOutputDtype::F32,
-                seq_len,
-                hidden,
-                inner,
-                None,
-                o_lora,
-                mps_w_f16.as_deref_mut(),
-                lora_t,
-                lora_delta_f32,
-                lora_delta_f16,
-            )
-        })?;
-        gated_residual_f32(
-            stream,
-            hidden_buf,
-            branch_f32,
-            Some(&m.attn_gate),
-            Some(rtype_buf),
-            hidden,
-            1.0,
-            seq_len,
-            hidden,
-        )?;
-    }
-
-    // 5. MLP RMSNorm + modulation -> FC1 -> GPU SwiGLU -> FC2 + gated residual (0 syncs!)
-    if f1_lora.is_some() {
-        rms_norm_f32(
-            stream,
-            hidden_buf,
-            None,
-            Some((&m.mlp_mod_rmsnorm, rtype_buf, 2 * hidden)),
-            norm_f32,
-            seq_len,
-            hidden,
-            norm_eps,
-        )?;
-        if use_nax_bf16 {
-            cast_f32_to_bf16(stream, norm_f32, act_lowp, seq_len * hidden)?;
-        } else {
-            cast_f32_to_f16(stream, norm_f32, act_lowp, seq_len * hidden)?;
-        }
-    } else if use_nax_bf16 {
-        rms_norm_f32_to_bf16(
-            stream,
-            hidden_buf,
-            None,
-            Some((&m.mlp_mod_rmsnorm, rtype_buf, 2 * hidden)),
-            act_lowp,
-            seq_len,
-            hidden,
-            norm_eps,
-        )?;
-    } else {
-        rms_norm_f32_to_f16(
-            stream,
-            hidden_buf,
-            None,
-            Some((&m.mlp_mod_rmsnorm, rtype_buf, 2 * hidden)),
-            act_lowp,
-            seq_len,
-            hidden,
-            norm_eps,
-        )?;
-    }
-
-    let fc1_out_dtype = if use_nax_bf16 {
-        GemmOutputDtype::Bf16
-    } else {
-        GemmOutputDtype::F16
-    };
-    guard.with_slot(|slot_buf, views, _| -> Result<(), MetalError> {
-        let vmap = view_map(views);
-        streamed_dit_linear(
-            stream,
+        DitBlockBackend::Streamed {
             use_nax_bf16,
-            act_lowp,
-            norm_f32,
-            slot_buf,
-            &vmap,
-            &f1_name,
-            ff1_lowp,
-            fc1_out_dtype,
-            seq_len,
-            ffn * 2,
-            hidden,
-            None,
-            f1_lora,
-            mps_w_f16.as_deref_mut(),
-            lora_t,
-            lora_delta_f32,
-            lora_delta_f16,
-        )
-    })?;
+            guard,
+            ..
+        } => {
+            let act_lowp = scratch.act_lowp.as_ref().expect("act_lowp");
+            let ff1_lowp = scratch.ff1_lowp.as_ref().expect("ff1_lowp");
+            let norm_f32 = scratch.norm_f32.as_ref().expect("norm_f32");
+            let fc1_out_dtype = if use_nax_bf16 {
+                GemmOutputDtype::Bf16
+            } else {
+                GemmOutputDtype::F16
+            };
+            guard.with_slot(|slot_buf, views, _| -> Result<(), MetalError> {
+                let vmap = view_map(views);
+                streamed_dit_linear(
+                    stream,
+                    use_nax_bf16,
+                    act_lowp,
+                    norm_f32,
+                    slot_buf,
+                    &vmap,
+                    loras.name(BlockLoraSlot::Fc1),
+                    ff1_lowp,
+                    fc1_out_dtype,
+                    seq_len,
+                    ffn * 2,
+                    hidden,
+                    None,
+                    f1_lora,
+                    scratch.mps_w_f16.as_mut(),
+                    scratch.lora_t.as_ref(),
+                    scratch.lora_delta_f32.as_ref(),
+                    scratch.lora_delta_f16.as_ref(),
+                )
+            })?;
 
-    // Full-GPU SwiGLU directly from BF16/FP16 `ff1_lowp` -> `act_lowp` (ZERO CPU loop, ZERO sync!)
-    if use_nax_bf16 {
-        swiglu_bf16(stream, ff1_lowp, act_lowp, seq_len, ffn)?;
-        if f2_lora.is_some() {
-            cast_bf16_to_f32(stream, act_lowp, norm_f32, seq_len * ffn)?;
+            if use_nax_bf16 {
+                swiglu_bf16(stream, ff1_lowp, act_lowp, seq_len, ffn)?;
+                if f2_lora.is_some() {
+                    cast_bf16_to_f32(stream, act_lowp, norm_f32, seq_len * ffn)?;
+                }
+                guard.with_slot(|slot_buf, views, _| -> Result<(), MetalError> {
+                    let vmap = view_map(views);
+                    streamed_dit_linear(
+                        stream,
+                        true,
+                        act_lowp,
+                        norm_f32,
+                        slot_buf,
+                        &vmap,
+                        loras.name(BlockLoraSlot::Fc2),
+                        &scratch.hidden_buf,
+                        GemmOutputDtype::F32,
+                        seq_len,
+                        hidden,
+                        ffn,
+                        Some((&scratch.rtype_buf, &m.mlp_gate, hidden)),
+                        f2_lora,
+                        None,
+                        scratch.lora_t.as_ref(),
+                        scratch.lora_delta_f32.as_ref(),
+                        scratch.lora_delta_f16.as_ref(),
+                    )
+                })?;
+                false
+            } else {
+                swiglu_f16(stream, ff1_lowp, act_lowp, seq_len, ffn)?;
+                if f2_lora.is_some() {
+                    cast_f16_to_f32(stream, act_lowp, norm_f32, seq_len * ffn)?;
+                }
+                guard.with_slot(|slot_buf, views, _| -> Result<(), MetalError> {
+                    let vmap = view_map(views);
+                    streamed_dit_linear(
+                        stream,
+                        false,
+                        act_lowp,
+                        norm_f32,
+                        slot_buf,
+                        &vmap,
+                        loras.name(BlockLoraSlot::Fc2),
+                        &scratch.branch_f32,
+                        GemmOutputDtype::F32,
+                        seq_len,
+                        hidden,
+                        ffn,
+                        None,
+                        f2_lora,
+                        scratch.mps_w_f16.as_mut(),
+                        scratch.lora_t.as_ref(),
+                        scratch.lora_delta_f32.as_ref(),
+                        scratch.lora_delta_f16.as_ref(),
+                    )
+                })?;
+                true
+            }
         }
-        guard.with_slot(|slot_buf, views, _| -> Result<(), MetalError> {
-            let vmap = view_map(views);
-            streamed_dit_linear(
-                stream,
-                true,
-                act_lowp,
-                norm_f32,
-                slot_buf,
-                &vmap,
-                &f2_name,
-                hidden_buf,
-                GemmOutputDtype::F32,
-                seq_len,
-                hidden,
-                ffn,
-                Some((rtype_buf, &m.mlp_gate, hidden)),
-                f2_lora,
-                None,
-                lora_t,
-                lora_delta_f32,
-                lora_delta_f16,
-            )
-        })
-    } else {
-        swiglu_f16(stream, ff1_lowp, act_lowp, seq_len, ffn)?;
-        if f2_lora.is_some() {
-            cast_f16_to_f32(stream, act_lowp, norm_f32, seq_len * ffn)?;
-        }
-        guard.with_slot(|slot_buf, views, _| -> Result<(), MetalError> {
-            let vmap = view_map(views);
-            streamed_dit_linear(
-                stream,
-                false,
-                act_lowp,
-                norm_f32,
-                slot_buf,
-                &vmap,
-                &f2_name,
-                branch_f32,
-                GemmOutputDtype::F32,
-                seq_len,
-                hidden,
-                ffn,
-                None,
-                f2_lora,
-                mps_w_f16,
-                lora_t,
-                lora_delta_f32,
-                lora_delta_f16,
-            )
-        })?;
+    };
+
+    if need_mlp_gated_residual {
         gated_residual_f32(
             stream,
-            hidden_buf,
-            branch_f32,
+            &scratch.hidden_buf,
+            &scratch.branch_f32,
             Some(&m.mlp_gate),
-            Some(rtype_buf),
+            Some(&scratch.rtype_buf),
             hidden,
             1.0,
             seq_len,
             hidden,
         )
+    } else {
+        Ok(())
     }
 }
 
@@ -4433,11 +4248,10 @@ fn streamed_dit_linear(
             lora: lora_epi,
             ..Default::default()
         };
-        gemm_bf16_nax_with_weight_offset_typed(
+        gemm_bf16_nax_typed_sliced(
             stream,
-            a_lowp,
-            slot_buf,
-            view.byte_offset,
+            BufferSlice::whole(a_lowp),
+            BufferSlice::offset(slot_buf, view.byte_offset),
             out_buf,
             out_dtype,
             m,
@@ -4819,4 +4633,41 @@ pub fn run_online_multi_lora_nax_probe_gpu(
     )?;
     stream.sync()?;
     Ok(out_buf.as_slice::<f32>()?.to_vec())
+}
+
+#[cfg(test)]
+mod block_runner_tests {
+    use super::*;
+
+    #[test]
+    fn block_lora_slot_table_matches_enum_indices_and_keys() {
+        assert_eq!(BLOCK_LORA_SLOTS.len(), 7);
+        let expected = [
+            (BlockLoraSlot::Q, "transformer_blocks.12.attn.to_q.weight"),
+            (BlockLoraSlot::K, "transformer_blocks.12.attn.to_k.weight"),
+            (BlockLoraSlot::V, "transformer_blocks.12.attn.to_v.weight"),
+            (
+                BlockLoraSlot::Gate,
+                "transformer_blocks.12.attn.to_gate_compress.weight",
+            ),
+            (
+                BlockLoraSlot::Out,
+                "transformer_blocks.12.attn.to_out.0.weight",
+            ),
+            (
+                BlockLoraSlot::Fc1,
+                "transformer_blocks.12.ff.net.0.proj.weight",
+            ),
+            (BlockLoraSlot::Fc2, "transformer_blocks.12.ff.net.2.weight"),
+        ];
+        for (idx, ((slot, suffix), (exp_slot, exp_key))) in BLOCK_LORA_SLOTS
+            .iter()
+            .zip(expected.iter())
+            .enumerate()
+        {
+            assert_eq!(*slot, *exp_slot);
+            assert_eq!(*slot as usize, idx);
+            assert_eq!(block_lora_key(12, suffix), *exp_key);
+        }
+    }
 }

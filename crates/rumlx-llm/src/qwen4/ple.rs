@@ -25,10 +25,11 @@ use std::thread::JoinHandle;
 
 use memmap2::Mmap;
 use parking_lot::Mutex;
+use rumlx_mlx::kernels::VerifyTree;
 use rumlx_mlx::{
     CompiledFn, Dtype, GgufArchive, GgufQuantFormat, GgufSsdTableHandle, GgufTensorClass, Linear,
     MaybeQuantizedLinear, MlxArray, MlxError, QuantMode, RmsNorm, RmsNormConfig,
-    SafetensorsLoader, VerifyTree, metal_is_available, normalize_conv1d_weight, ops, primitives,
+    SafetensorsLoader, kernels, metal_is_available, normalize_conv1d_weight, ops,
 };
 use safetensors::SafeTensors;
 
@@ -2486,27 +2487,26 @@ pub fn gpu_hash_and_gather_16head(
                     _ => unreachable!(),
                 })
                 .collect();
+            let ple_view = kernels::PleShardedTableView {
+                layer_multipliers: &mults_i64,
+                head_vocab_sizes: &sizes_i64,
+                head_offsets: &offs_i64,
+                weight_scale: &w_scale_f32,
+                shard_weights: &weights,
+                shard_scales: None,
+                shard_biases: None,
+                shard_offsets: &shard_offsets_i64,
+                ngram_size: ngram_size as i32,
+                heads_per_ngram: heads_per_ngram as i32,
+                head_dim: table.head_dim as i32,
+                ple_eos_token_id,
+                bits: 0,
+                group_size: 0,
+                has_biases: false,
+                has_weight_scale,
+            };
             let (mut embeddings, row_indices, next_history) =
-                primitives::ple_hash_gather_16head_prim(
-                    &prev_i64,
-                    &ids_c,
-                    &mults_i64,
-                    &sizes_i64,
-                    &offs_i64,
-                    &w_scale_f32,
-                    &weights,
-                    None,
-                    None,
-                    &shard_offsets_i64,
-                    ngram_size as i32,
-                    heads_per_ngram as i32,
-                    table.head_dim as i32,
-                    ple_eos_token_id,
-                    0,
-                    0,
-                    false,
-                    has_weight_scale,
-                )?;
+                kernels::ple_hash_gather_16head(&ple_view, &prev_i64, &ids_c)?;
             if let Some(sc) = &table.weight_scale
                 && embeddings.dtype() != sc.dtype()
             {
@@ -2573,27 +2573,26 @@ pub fn gpu_hash_and_gather_16head(
                         biases.push(bi.as_ref().unwrap_or(sc));
                     }
                 }
+                let ple_view = kernels::PleShardedTableView {
+                    layer_multipliers: &mults_i64,
+                    head_vocab_sizes: &sizes_i64,
+                    head_offsets: &offs_i64,
+                    weight_scale: &w_scale_f32,
+                    shard_weights: &weights,
+                    shard_scales: Some(&scales),
+                    shard_biases: Some(&biases),
+                    shard_offsets: &shard_offsets_i64,
+                    ngram_size: ngram_size as i32,
+                    heads_per_ngram: heads_per_ngram as i32,
+                    head_dim: table.head_dim as i32,
+                    ple_eos_token_id,
+                    bits: *bits,
+                    group_size: *group_size,
+                    has_biases,
+                    has_weight_scale,
+                };
                 let (mut embeddings, row_indices, next_history) =
-                    primitives::ple_hash_gather_16head_prim(
-                        &prev_i64,
-                        &ids_c,
-                        &mults_i64,
-                        &sizes_i64,
-                        &offs_i64,
-                        &w_scale_f32,
-                        &weights,
-                        Some(&scales),
-                        Some(&biases),
-                        &shard_offsets_i64,
-                        ngram_size as i32,
-                        heads_per_ngram as i32,
-                        table.head_dim as i32,
-                        ple_eos_token_id,
-                        *bits,
-                        *group_size,
-                        has_biases,
-                        has_weight_scale,
-                    )?;
+                    kernels::ple_hash_gather_16head(&ple_view, &prev_i64, &ids_c)?;
                 if let Some(sc) = &table.weight_scale
                     && embeddings.dtype() != sc.dtype()
                 {

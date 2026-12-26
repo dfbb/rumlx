@@ -14,12 +14,14 @@ use rumlx_core::{
     ArchitectureId, CoreError, GgmlType, GgufValue, GraphEdge, GraphNode, ModelGraphSpec,
     TraceRegistry,
 };
-use rumlx_mlx::kernels::{GpuSamplingConfig, TrellisActivation};
+use rumlx_mlx::kernels::{
+    GpuSamplingConfig, TrellisActivation, inkling2 as model_kernels, make_one_expert_view,
+};
+use rumlx_mlx::telemetry::{QmmDispatchMode, with_qmm_dispatch_mode};
 use rumlx_mlx::{
     Dtype, GgufArchive, GgufEmbedding, LayerNorm, Linear, MaybeQuantizedEmbedding,
-    MaybeQuantizedLinear, MlxArray, MlxError, QmmDispatchMode, QuantMode, QuantizedLinear,
-    RmsNorm, RmsNormConfig, SafetensorsLoader, SwitchLinear, TrellisExperts, async_eval, eval,
-    fast, grouped_linear_forward, make_one_expert_view, ops, primitives, with_qmm_dispatch_mode,
+    MaybeQuantizedLinear, MlxArray, MlxError, QuantMode, QuantizedLinear, RmsNorm, RmsNormConfig,
+    SafetensorsLoader, SwitchLinear, TrellisExperts, async_eval, eval, fast, ops,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -1911,7 +1913,7 @@ impl Inkling2Attention {
                             if let (Some(qv), Some(kv), Some(vv), Some(tv)) =
                                 (q_view, k_view, v_view, tail_view)
                             {
-                                let mut qt = grouped_linear_forward(&[qv, tv], xq)?;
+                                let mut qt = MaybeQuantizedLinear::grouped_forward(&[qv, tv], xq)?;
                                 let tail = qt.pop().unwrap();
                                 let q = qt.pop().unwrap();
                                 let k = kv.forward(xk_in)?;
@@ -1976,9 +1978,9 @@ impl Inkling2Attention {
                     }
                 };
                 let (k, k_xp) =
-                    primitives::inkling2_short_conv(&k_raw, k_conv, ks, None, self.sconv_scale, false)?;
+                    model_kernels::inkling2_short_conv(&k_raw, k_conv, ks, None, self.sconv_scale, false)?;
                 let (v_f32, v_xp) =
-                    primitives::inkling2_short_conv(&v_raw, v_conv, vs, None, self.sconv_scale, true)?;
+                    model_kernels::inkling2_short_conv(&v_raw, v_conv, vs, None, self.sconv_scale, true)?;
                 (q, k, v_f32, r, gate, sink, k_xp, v_xp)
             }
             Inkling2AttnProj::Global {
@@ -2033,7 +2035,7 @@ impl Inkling2Attention {
                         v_conv_proj.forward(xv_eff)?,
                     ),
                 };
-                let (k, k_xp) = primitives::inkling2_dynamic_conv(
+                let (k, k_xp) = model_kernels::inkling2_dynamic_conv(
                     &k_raw,
                     &k_dyn,
                     k_static,
@@ -2042,7 +2044,7 @@ impl Inkling2Attention {
                     self.dconv_scale,
                     false,
                 )?;
-                let (v_f32, v_xp) = primitives::inkling2_dynamic_conv(
+                let (v_f32, v_xp) = model_kernels::inkling2_dynamic_conv(
                     &v_raw,
                     &v_dyn,
                     v_static,
@@ -2055,7 +2057,7 @@ impl Inkling2Attention {
             }
         };
 
-        let (q_h, k_h, v_h, r_h) = primitives::inkling2_qkv_post(
+        let (q_h, k_h, v_h, r_h) = model_kernels::inkling2_qkv_post(
             &q,
             &k,
             &v_f32,
@@ -2079,7 +2081,7 @@ impl Inkling2Attention {
 
         let (k_all, v_all) =
             visit_cache.update_and_fetch(&k_bhld, &v_bhld, is_speculative_verify)?;
-        let attended = primitives::inkling2_banded_sink_attn(
+        let attended = model_kernels::inkling2_banded_sink_attn(
             &q_bhld,
             &k_all,
             &v_all,
@@ -2088,7 +2090,7 @@ impl Inkling2Attention {
             self.scale,
             self.window,
         )?; // [B, Hq, L, D]
-        let gated = primitives::inkling2_output_gate(&attended, &gate)?;
+        let gated = model_kernels::inkling2_output_gate(&attended, &gate)?;
         let out = self.o_proj.forward(&gated)?;
         Ok((out, k_xp, v_xp))
     }
@@ -2281,9 +2283,9 @@ impl Inkling2MoE {
                 &flat_f32_owned
             }
         };
-        let logits = primitives::inkling2_router_gemv(flat_f32, &self.router_weight)?; // [N, E] F32
+        let logits = model_kernels::inkling2_router_gemv(flat_f32, &self.router_weight)?; // [N, E] F32
         let (inds, mut weights) =
-            primitives::inkling2_route_topk(&logits, &self.router_bias, self.top_k, self.route_scale)?;
+            model_kernels::inkling2_route_topk(&logits, &self.router_bias, self.top_k, self.route_scale)?;
 
         let out_f32 = match &self.backend {
             Inkling2ExpertBackend::Trellis(trellis) => trellis
@@ -2303,7 +2305,7 @@ impl Inkling2MoE {
                 let n_routes = n_tok * self.top_k;
                 let y13_2d = y13.reshape(&[n_routes, two_i])?;
                 let inds_flat = inds.reshape(&[n_routes])?;
-                let act = primitives::inkling2_situ_interleaved(
+                let act = model_kernels::inkling2_situ_interleaved(
                     &y13_2d,
                     gs13,
                     Some(&inds_flat),
@@ -2375,14 +2377,14 @@ impl Inkling2MoE {
                     &flat_f32_owned
                 }
             };
-            let logits = primitives::inkling2_router_gemv(flat_f32, &self.router_weight)?;
-            let (inds, weights) = primitives::inkling2_route_topk(
+            let logits = model_kernels::inkling2_router_gemv(flat_f32, &self.router_weight)?;
+            let (inds, weights) = model_kernels::inkling2_route_topk(
                 &logits,
                 &self.router_bias,
                 self.top_k,
                 self.route_scale,
             )?;
-            let act = primitives::inkling2_fp_experts(
+            let act = model_kernels::inkling2_fp_experts(
                 &flat,
                 w13_v1,
                 s13_v1,
@@ -2398,7 +2400,7 @@ impl Inkling2MoE {
                 *gcap,
                 *ucap,
             )?;
-            let z = primitives::inkling2_fp_experts(
+            let z = model_kernels::inkling2_fp_experts(
                 &act,
                 w2_v1,
                 s2_v1,
@@ -2414,7 +2416,7 @@ impl Inkling2MoE {
                 0.0,
                 0.0,
             )?;
-            let (next_h, xp3) = primitives::inkling2_moe_short_conv(
+            let (next_h, xp3) = model_kernels::inkling2_moe_short_conv(
                 &z,
                 &weights,
                 None,
@@ -2431,7 +2433,7 @@ impl Inkling2MoE {
 
         let (moe_f32, inds) = self.forward_inner(x, x_f32_flat)?;
         let moe_dt = moe_f32.astype(x.dtype())?;
-        let (next_h, xp3) = primitives::inkling2_short_conv(
+        let (next_h, xp3) = model_kernels::inkling2_short_conv(
             &moe_dt,
             mlp_conv,
             state,
@@ -2595,7 +2597,7 @@ impl Inkling2Layer {
         let messages = match (bank, &self.loop_ctrl) {
             (Some((bank_blocks, bank_partial)), Some(ctrl)) => {
                 if bank_blocks.len() <= 6 && hidden <= 4096 {
-                    let (msg, _, _) = primitives::inkling2_attn_res_fused(
+                    let (msg, _, _) = model_kernels::inkling2_attn_res_fused(
                         bank_partial,
                         &ctrl.message_query,
                         None,
@@ -2628,7 +2630,7 @@ impl Inkling2Layer {
         {
             let q_arr = self.attn_input_query.as_ref().unwrap();
             if let (Some(msg), Some(ctrl)) = (&messages, &self.loop_ctrl) {
-                let (attn_mixed, _, pn_opt) = primitives::inkling2_attn_res_fused(
+                let (attn_mixed, _, pn_opt) = model_kernels::inkling2_attn_res_fused(
                     h,
                     q_arr,
                     None,
@@ -2642,7 +2644,7 @@ impl Inkling2Layer {
                     false,
                 )?;
                 if let Some((ref d_pre, ref gf_pre, _, _)) = ctrl.bf16_packed {
-                    let (out3, _) = primitives::inkling2_loop_mix(
+                    let (out3, _) = model_kernels::inkling2_loop_mix(
                         &attn_mixed,
                         msg,
                         d_pre,
@@ -2693,7 +2695,7 @@ impl Inkling2Layer {
                     (xq, Some(xk), Some(xv), pn_opt)
                 }
             } else {
-                let (out_q, _, pn_opt) = primitives::inkling2_attn_res_fused(
+                let (out_q, _, pn_opt) = model_kernels::inkling2_attn_res_fused(
                     h,
                     q_arr,
                     Some(anw),
@@ -2798,7 +2800,7 @@ impl Inkling2Layer {
         } else {
             Some(h.astype(Dtype::Float32)?)
         };
-        let (residual_f32, xp2) = primitives::inkling2_short_conv(
+        let (residual_f32, xp2) = model_kernels::inkling2_short_conv(
             &a_out,
             &self.attn_conv,
             &s2,
@@ -2812,7 +2814,7 @@ impl Inkling2Layer {
             && let Some(ref mnw) = self.mlp_norm_w_f32
         {
             if let (Some(msg), Some(ctrl)) = (&messages, &self.loop_ctrl) {
-                let (mlp_mixed, _, _) = primitives::inkling2_attn_res_fused(
+                let (mlp_mixed, _, _) = model_kernels::inkling2_attn_res_fused(
                     &residual_f32,
                     &self.mlp_input_query,
                     None,
@@ -2826,7 +2828,7 @@ impl Inkling2Layer {
                     false,
                 )?;
                 if let Some((_, _, ref d_post, ref gf_post)) = ctrl.bf16_packed {
-                    let (m_out, m_f32) = primitives::inkling2_loop_mix(
+                    let (m_out, m_f32) = model_kernels::inkling2_loop_mix(
                         &mlp_mixed,
                         msg,
                         d_post,
@@ -2852,7 +2854,7 @@ impl Inkling2Layer {
                     (self.mlp_norm.forward(&mlp_y)?.astype(dt)?, None)
                 }
             } else {
-                let (m_out, m_f32, _) = primitives::inkling2_attn_res_fused(
+                let (m_out, m_f32, _) = model_kernels::inkling2_attn_res_fused(
                     &residual_f32,
                     &self.mlp_input_query,
                     Some(mnw),
@@ -4051,7 +4053,7 @@ impl Inkling2Model {
 
         // Final Attention-Residuals readout + final RMSNorm
         let post_final = if blocks.len() <= 6 && h.dim(2) <= 4096 {
-            let (out_f, _, _) = primitives::inkling2_attn_res_fused(
+            let (out_f, _, _) = model_kernels::inkling2_attn_res_fused(
                 &h,
                 &self.final_input_query,
                 Some(&self.final_norm_w_f32),

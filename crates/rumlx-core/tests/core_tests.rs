@@ -449,7 +449,8 @@ fn test_state_store_roundtrip_and_param_merge() {
     let loaded = store.load().expect("reload");
     assert_eq!(loaded, state);
 
-    let defaults = serde_json::json!({ "language_only": false, "max_context": 32768, "enable_mtp": true });
+    let defaults =
+        serde_json::json!({ "language_only": false, "max_context": 262_144, "enable_mtp": true });
     let merged = merge_params(
         &defaults,
         loaded.model_params.get("Qwen4-35B-A3B-Uncensored-oQ6e-mtp"),
@@ -503,6 +504,7 @@ fn test_discovery_v2_real_all_local_models_2level_gguf_and_drafter_filter() {
     assert_eq!(qwen4.arch, ArchitectureId::Qwen4Moe);
     assert!(qwen4.capabilities.chat);
     assert!(qwen4.capabilities.vision_input);
+    assert_eq!(qwen4.default_params["max_context"], 262_144);
 
     let flash_next = find("Qwen3.8-Flash-Next-Uncensored-GGUF");
     assert_eq!(flash_next.kind, ModelKind::Llm);
@@ -511,12 +513,14 @@ fn test_discovery_v2_real_all_local_models_2level_gguf_and_drafter_filter() {
     assert!(flash_next.capabilities.vision_input);
     assert_eq!(flash_next.default_params["is_gguf"], true);
     assert_eq!(flash_next.default_params["has_ssd_streaming_ple"], true);
+    assert_eq!(flash_next.default_params["max_context"], 262_144);
 
     let inkling2 = find("Inkling-2-Mini-Uncensored-MLX-oQ8");
     assert_eq!(inkling2.kind, ModelKind::Llm);
     assert_eq!(inkling2.arch, ArchitectureId::Inkling2Loop);
     assert!(inkling2.capabilities.chat);
     assert!(inkling2.capabilities.vision_input);
+    assert_eq!(inkling2.default_params["max_context"], 262_144);
     let quant_modes = inkling2.default_params["quantization_summary"]["modes"]
         .as_array()
         .expect("inkling2 quantization_summary.modes");
@@ -529,6 +533,7 @@ fn test_discovery_v2_real_all_local_models_2level_gguf_and_drafter_filter() {
     assert_eq!(hy_mt3.kind, ModelKind::Llm);
     assert_eq!(hy_mt3.arch, ArchitectureId::Glm4MoeHyV3);
     assert!(hy_mt3.capabilities.chat);
+    assert_eq!(hy_mt3.default_params["max_context"], 262_144);
     assert!(
         hy_mt3
             .path
@@ -685,22 +690,19 @@ fn test_discovery_v2_real_all_local_models_2level_gguf_and_drafter_filter() {
     let q35 = inspect_model_dir(&qwen35_dir).unwrap().expect("qwen3_5_moe");
     assert_eq!(q35.arch, ArchitectureId::Qwen35);
     assert_eq!(q35.default_params["oqh_version"], 2);
-    assert_eq!(
-        inspect_model_dir(&qwen3_next_dir).unwrap().unwrap().arch,
-        ArchitectureId::Qwen35
-    );
-    assert_eq!(
-        inspect_model_dir(&inkling_small_dir).unwrap().unwrap().arch,
-        ArchitectureId::InklingSmall
-    );
-    assert_eq!(
-        inspect_model_dir(&gemma4_dir).unwrap().unwrap().arch,
-        ArchitectureId::Gemma4
-    );
-    assert_eq!(
-        inspect_model_dir(&ds_flash_dir).unwrap().unwrap().arch,
-        ArchitectureId::DeepSeekV41Flash
-    );
+    assert_eq!(q35.default_params["max_context"], 262_144);
+    let q3_next = inspect_model_dir(&qwen3_next_dir).unwrap().unwrap();
+    assert_eq!(q3_next.arch, ArchitectureId::Qwen35);
+    assert_eq!(q3_next.default_params["max_context"], 262_144);
+    let ink_small = inspect_model_dir(&inkling_small_dir).unwrap().unwrap();
+    assert_eq!(ink_small.arch, ArchitectureId::InklingSmall);
+    assert_eq!(ink_small.default_params["max_context"], 262_144);
+    let g4 = inspect_model_dir(&gemma4_dir).unwrap().unwrap();
+    assert_eq!(g4.arch, ArchitectureId::Gemma4);
+    assert_eq!(g4.default_params["max_context"], 262_144);
+    let dsf = inspect_model_dir(&ds_flash_dir).unwrap().unwrap();
+    assert_eq!(dsf.arch, ArchitectureId::DeepSeekV41Flash);
+    assert_eq!(dsf.default_params["max_context"], 262_144);
 
     // Verify draft/aux rejections
     for d in [&aux_mtp, &aux_asst, &aux_tok] {
@@ -783,6 +785,7 @@ fn test_discovery_v2_real_all_local_models_2level_gguf_and_drafter_filter() {
     let q35_entry = inspect_model_dir(&gguf_q35).unwrap().expect("qwen35moe gguf");
     assert_eq!(q35_entry.arch, ArchitectureId::Qwen35);
     assert_eq!(q35_entry.default_params["is_gguf"], true);
+    assert_eq!(q35_entry.default_params["max_context"], 262_144);
 
     assert!(inspect_model_dir(&gguf_legacy_q3).unwrap().is_none());
     assert!(matches!(
@@ -929,6 +932,7 @@ fn test_pass_a_discovery_gguf_whitelist_deepseek_543b_and_honest_vision() {
         let p = write_min_gguf(fname, arch, 24);
         let entry = inspect_model_dir(&p).unwrap().expect(fname);
         assert_eq!(entry.arch, expected_arch);
+        assert_eq!(entry.default_params["max_context"], 262_144, "GGUF {fname}");
     }
 
     for (fname, arch) in [
@@ -1068,4 +1072,336 @@ fn test_hardware_default_params_topaz_slp() {
     assert_eq!(params_16["steps"], 50);
     assert_eq!(params_16["cfg_scale"], 7.5);
     assert_eq!(params_16["cfg_cache"], false);
+}
+
+#[test]
+fn test_hardware_default_params_all_modern_llm_default_to_256k() {
+    use rumlx_core::{ModelCapabilities, ModelEntry};
+
+    assert_eq!(rumlx_core::DEFAULT_TEXT_MAX_CONTEXT, 262_144);
+
+    let hw_128g = HardwareProfile {
+        chip_name: "Apple M5 Max".into(),
+        total_ram_bytes: 128 * GIB,
+        metal_wired_limit_bytes: 108 * GIB,
+        has_metal4_nax: true,
+    };
+    let hw_16g = HardwareProfile {
+        chip_name: "Apple M3".into(),
+        total_ram_bytes: 16 * GIB,
+        metal_wired_limit_bytes: 12 * GIB,
+        has_metal4_nax: false,
+    };
+
+    for arch in ArchitectureId::all_modern_llm() {
+        let empty_entry = ModelEntry {
+            id: format!("synth-empty-{}", arch.as_str()),
+            name: format!("synth-empty-{}", arch.as_str()),
+            path: PathBuf::from(format!("/nonexistent/synth-empty-{}", arch.as_str())),
+            kind: ModelKind::Llm,
+            arch: arch.clone(),
+            capabilities: ModelCapabilities {
+                chat: true,
+                ..Default::default()
+            },
+            disk_bytes: 18 * GIB,
+            default_params: serde_json::json!({}),
+        };
+
+        for (label, hw) in [("128G", &hw_128g), ("16G", &hw_16g)] {
+            let params = hardware_default_params(&empty_entry, hw);
+            assert_eq!(
+                params["max_context"], 262_144,
+                "{arch:?} on {label} must default empty default_params max_context to 262_144"
+            );
+        }
+
+        let explicit_entry = ModelEntry {
+            default_params: serde_json::json!({ "max_context": 65536 }),
+            ..empty_entry
+        };
+        for (label, hw) in [("128G", &hw_128g), ("16G", &hw_16g)] {
+            let params = hardware_default_params(&explicit_entry, hw);
+            assert_eq!(
+                params["max_context"], 65536,
+                "{arch:?} on {label} must preserve explicit max_context override"
+            );
+        }
+    }
+}
+
+#[test]
+fn test_arch_default_params_all_12_architectures_and_unknown() {
+    use rumlx_core::{
+        DEFAULT_TEXT_MAX_CONTEXT, TOPAZ_SLP_DEFAULT_DECODER, TOPAZ_SLP_DEFAULT_STEP_CACHE,
+        arch_default_params,
+    };
+
+    let cases: &[(ArchitectureId, &[(&str, serde_json::Value)])] = &[
+        (
+            ArchitectureId::Qwen4Moe,
+            &[
+                ("max_context", serde_json::json!(DEFAULT_TEXT_MAX_CONTEXT)),
+                ("ple_mode", serde_json::json!("ssd")),
+                ("kv_cache_bits", serde_json::json!(8)),
+                ("dflash_enabled", serde_json::json!(true)),
+            ],
+        ),
+        (
+            ArchitectureId::Qwen35,
+            &[
+                ("max_context", serde_json::json!(DEFAULT_TEXT_MAX_CONTEXT)),
+                ("kv_cache_bits", serde_json::Value::Null),
+            ],
+        ),
+        (
+            ArchitectureId::Inkling2Loop,
+            &[("max_context", serde_json::json!(DEFAULT_TEXT_MAX_CONTEXT))],
+        ),
+        (
+            ArchitectureId::InklingSmall,
+            &[("max_context", serde_json::json!(DEFAULT_TEXT_MAX_CONTEXT))],
+        ),
+        (
+            ArchitectureId::Glm4MoeHyV3,
+            &[("max_context", serde_json::json!(DEFAULT_TEXT_MAX_CONTEXT))],
+        ),
+        (
+            ArchitectureId::Gemma4,
+            &[("max_context", serde_json::json!(DEFAULT_TEXT_MAX_CONTEXT))],
+        ),
+        (
+            ArchitectureId::DeepSeekV41Flash,
+            &[
+                ("max_context", serde_json::json!(DEFAULT_TEXT_MAX_CONTEXT)),
+                ("engram_mode", serde_json::json!("ssd")),
+            ],
+        ),
+        (
+            ArchitectureId::QwenImage21,
+            &[
+                ("width", serde_json::json!(1024)),
+                ("height", serde_json::json!(1024)),
+                ("steps", serde_json::json!(40)),
+                ("text_encoder_policy", serde_json::json!("unload_after_encode")),
+            ],
+        ),
+        (
+            ArchitectureId::FishDrama3,
+            &[
+                ("temperature", serde_json::json!(0.8)),
+                ("max_new_tokens", serde_json::json!(2048)),
+            ],
+        ),
+        (
+            ArchitectureId::CohereAsrV2,
+            &[
+                ("language", serde_json::json!("auto")),
+                ("word_timestamps", serde_json::json!(true)),
+            ],
+        ),
+        (
+            ArchitectureId::MiniMaxH3Fast,
+            &[
+                ("width", serde_json::json!(1280)),
+                ("height", serde_json::json!(720)),
+                ("num_frames", serde_json::json!(81)),
+                ("residency", serde_json::json!("adaptive_block_stream")),
+            ],
+        ),
+        (
+            ArchitectureId::TopazStarLightPrecise,
+            &[
+                ("block_residency", serde_json::json!("resident")),
+                ("precision", serde_json::json!("bf16")),
+                ("decoder", serde_json::json!(TOPAZ_SLP_DEFAULT_DECODER)),
+                ("step_cache_mode", serde_json::json!(TOPAZ_SLP_DEFAULT_STEP_CACHE)),
+                ("steps", serde_json::json!(50)),
+                ("cfg_scale", serde_json::json!(7.5)),
+            ],
+        ),
+    ];
+
+    assert_eq!(cases.len(), 12);
+    for (arch, expected_fields) in cases {
+        let params = arch_default_params(arch);
+        assert!(params.is_object(), "{arch:?} defaults must be a JSON object");
+        for (key, expected_val) in *expected_fields {
+            assert_eq!(
+                &params[*key], expected_val,
+                "{arch:?} field `{key}` mismatch"
+            );
+        }
+    }
+
+    assert_eq!(
+        arch_default_params(&ArchitectureId::Unknown("custom_arch".to_string())),
+        serde_json::json!({})
+    );
+}
+
+#[test]
+fn test_model_kind_metadata_all_six_kinds() {
+    let cases = [
+        (
+            ModelKind::Llm,
+            "LLM",
+            "LLM",
+            1,
+            9001,
+            ArchitectureId::Qwen4Moe,
+            "/v1/chat/completions",
+            false,
+        ),
+        (
+            ModelKind::Image,
+            "Image",
+            "IMG",
+            2,
+            9002,
+            ArchitectureId::QwenImage21,
+            "/v1/images/generations",
+            false,
+        ),
+        (
+            ModelKind::Tts,
+            "TTS",
+            "TTS",
+            3,
+            9003,
+            ArchitectureId::FishDrama3,
+            "/v1/audio/speech",
+            false,
+        ),
+        (
+            ModelKind::Asr,
+            "ASR",
+            "ASR",
+            4,
+            9004,
+            ArchitectureId::CohereAsrV2,
+            "/v1/audio/transcriptions",
+            false,
+        ),
+        (
+            ModelKind::Video,
+            "Video",
+            "VID",
+            5,
+            9005,
+            ArchitectureId::MiniMaxH3Fast,
+            "/v1/videos/generations",
+            false,
+        ),
+        (
+            ModelKind::Restore,
+            "Restore",
+            "SLP",
+            6,
+            9006,
+            ArchitectureId::TopazStarLightPrecise,
+            "/v1/restore/jobs",
+            true,
+        ),
+    ];
+
+    assert_eq!(ModelKind::ALL.len(), cases.len());
+    for (kind, label, badge, offset, default_port, arch, endpoint, local_only) in cases {
+        let meta = kind.metadata();
+        assert_eq!(meta.kind, kind);
+        assert_eq!(meta.label, label);
+        assert_eq!(meta.badge, badge);
+        assert_eq!(meta.port_offset, offset);
+        assert_eq!(meta.default_port, default_port);
+        assert_eq!(meta.default_arch, arch);
+        assert_eq!(meta.primary_endpoint, endpoint);
+        assert_eq!(meta.local_only, local_only);
+    }
+}
+
+#[test]
+fn test_param_enums_schema_contains_canonical_keys() {
+    use rumlx_core::param_enums_schema;
+
+    let schema = param_enums_schema();
+    let obj = schema.as_object().expect("param_enums_schema must be object");
+    for key in [
+        "ple_mode",
+        "engram_mode",
+        "kv_cache_bits",
+        "text_encoder_policy",
+        "compute_mode",
+        "residency",
+        "block_residency",
+        "precision",
+        "resolution_mode",
+        "decoder",
+        "step_cache_mode",
+    ] {
+        let arr = obj
+            .get(key)
+            .and_then(|v| v.as_array())
+            .unwrap_or_else(|| panic!("missing array enum key `{key}`"));
+        assert!(!arr.is_empty(), "enum key `{key}` must be non-empty");
+    }
+    assert!(obj["step_cache_mode"].as_array().unwrap().contains(&serde_json::json!("tea_cache")));
+    assert!(obj["kv_cache_bits"].as_array().unwrap().contains(&serde_json::json!(8)));
+}
+
+#[test]
+fn test_load_models_toml_and_collect_scan_dirs_precedence() {
+    use rumlx_core::{ModelsToml, collect_scan_dirs, load_models_toml};
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+
+    // Missing file returns default.
+    assert_eq!(load_models_toml(tmp.path()), ModelsToml::default());
+
+    // Invalid TOML returns default without panicking.
+    let toml_path = tmp.path().join("models.toml");
+    std::fs::write(&toml_path, "models_dirs = [unclosed").unwrap();
+    assert_eq!(load_models_toml(tmp.path()), ModelsToml::default());
+
+    // Valid TOML parses dirs, aliases, and params.
+    std::fs::write(
+        &toml_path,
+        r#"
+models_dirs = ["/toml/dir-a", "/shared/dir"]
+
+[aliases]
+fast = "mock-fast"
+
+[params.mock-fast]
+steps = 12
+"#,
+    )
+    .unwrap();
+    let parsed = load_models_toml(tmp.path());
+    assert_eq!(
+        parsed.models_dirs,
+        vec![PathBuf::from("/toml/dir-a"), PathBuf::from("/shared/dir")]
+    );
+    assert_eq!(parsed.aliases.get("fast").map(String::as_str), Some("mock-fast"));
+    assert_eq!(parsed.params["mock-fast"]["steps"], 12);
+
+    // Precedence: cli_dirs -> persisted.models_dirs -> toml_cfg.models_dirs, deduplicated.
+    let cli_dirs = vec![PathBuf::from("/cli/dir"), PathBuf::from("/shared/dir")];
+    let persisted = PersistedState {
+        models_dirs: vec![
+            PathBuf::from("/persisted/dir"),
+            PathBuf::from("/cli/dir"),
+            PathBuf::from("/toml/dir-a"),
+        ],
+        ..Default::default()
+    };
+    let merged = collect_scan_dirs(&cli_dirs, &persisted, &parsed);
+    assert_eq!(
+        merged,
+        vec![
+            PathBuf::from("/cli/dir"),
+            PathBuf::from("/shared/dir"),
+            PathBuf::from("/persisted/dir"),
+            PathBuf::from("/toml/dir-a"),
+        ]
+    );
 }

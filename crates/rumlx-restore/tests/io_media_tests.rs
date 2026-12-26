@@ -1,16 +1,20 @@
 use std::fs;
 use std::path::Path;
 use std::process::Command;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use half::bf16;
 use rumlx_mlx::{Dtype, init_embedded_mlx_runtime, ops};
 use rumlx_restore::media::{
-    StreamingVideoReader, StreamingVideoWriter, crop_width_rgb24, discover_ffmpeg_bins,
-    pad_width_symmetric_rgb24, probe_video, rgb24_to_bf16_normalized_bytes,
+    MediaError, StreamingVideoReader, StreamingVideoWriter, crop_width_rgb24, discover_ffmpeg_bins,
+    pad_width_symmetric_rgb24, probe_video, probe_video_cancellable,
+    rgb24_to_bf16_normalized_bytes,
 };
 use rumlx_restore::pt_loader::{PtLoadError, load_pt_bf16_tensor, parse_pt_bf16_bytes};
-use rumlx_restore::{ResolutionMode, compute_geometry, resolve_same_dir_output_path};
+use rumlx_restore::{
+    JobCancelState, ResolutionMode, compute_geometry, resolve_same_dir_output_path,
+};
 
 const REAL_MODEL_DIR: &str = "/Volumes/DFBBDISK/ai/local/models/Topaz-StarLightPrecise";
 const REAL_TEST_MP4: &str = "/Volumes/DFBBDISK/ai/topaz/videomod/test/test.mp4";
@@ -1171,5 +1175,389 @@ fn test_streaming_reader_bf16_and_mlx_conversion() {
             .expect("arr all finite")
             .item_bool()
             .expect("item_bool")
+    );
+}
+
+#[test]
+fn test_probe_and_reader_rotation_90_and_nonsquare_sar() {
+    let bins = discover_ffmpeg_bins().expect("discover ffmpeg/ffprobe");
+    let tmp = tempfile::tempdir().expect("tempdir");
+
+    // ------------------------------------------------------------------------
+    // (a) Synthetic 160x96 video (top half red, bottom half blue) with 90°
+    //     display rotation metadata -> probe_video reports portrait 96x160
+    //     and StreamingVideoReader produces portrait unstretched frames.
+    // ------------------------------------------------------------------------
+    let base_mp4 = tmp.path().join("base_160x96.mp4");
+    let st_base = Command::new(&bins.ffmpeg)
+        .args([
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=red:size=160x48:rate=25,pad=160:96:0:0:color=blue",
+            "-frames:v",
+            "4",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+        ])
+        .arg(&base_mp4)
+        .status()
+        .expect("spawn base 160x96");
+    assert!(st_base.success(), "creating base 160x96 mp4 failed");
+
+    let rot90_mp4 = tmp.path().join("rot90_160x96.mp4");
+    let st_rot = Command::new(&bins.ffmpeg)
+        .args(["-y", "-v", "error", "-display_rotation", "90", "-i"])
+        .arg(&base_mp4)
+        .args(["-c", "copy"])
+        .arg(&rot90_mp4)
+        .status()
+        .expect("spawn display_rotation 90 remux");
+    assert!(st_rot.success(), "remuxing with display_rotation 90 failed");
+
+    let rot_probe = probe_video(&bins, &rot90_mp4).expect("probe rotated mp4");
+    assert_eq!(rot_probe.width, 96, "90° rotation must swap display width");
+    assert_eq!(
+        rot_probe.height, 160,
+        "90° rotation must swap display height"
+    );
+    assert_eq!(rot_probe.frame_count, 4);
+
+    // Auto mode -> target_h = 480, scaled_w = 96 * 480 / 160 = 288 (portrait, unstretched).
+    let rot_geom = compute_geometry(
+        rot_probe.width,
+        rot_probe.height,
+        rot_probe.frame_count,
+        ResolutionMode::Auto,
+    )
+    .expect("geometry for rotated portrait video");
+    assert_eq!(rot_geom.target_h, 480);
+    assert_eq!(rot_geom.scaled_w, 288);
+    assert_eq!(rot_geom.padded_w, 288);
+    assert_eq!(rot_geom.padded_frames, 5);
+
+    let mut reader = StreamingVideoReader::open_with_stream(
+        &bins,
+        &rot90_mp4,
+        &rot_geom,
+        rot_probe.video_stream_index,
+        None,
+    )
+    .expect("open rotated reader");
+    let (buf, n_frames) = reader
+        .next_slice_rgb_u8(5)
+        .expect("read rotated slice")
+        .expect("expected 5 padded frames");
+    assert_eq!(n_frames, 5);
+    assert!(reader.next_slice_rgb_u8(4).expect("eof").is_none());
+
+    // After 90° CCW auto-rotation of a top-red / bottom-blue landscape frame,
+    // left/right halves of the portrait frame must carry distinct red vs blue colors.
+    let w = rot_geom.padded_w;
+    let px = |x: usize, y: usize| -> (u8, u8, u8) {
+        let off = (y * w + x) * 3;
+        (buf[off], buf[off + 1], buf[off + 2])
+    };
+    let left_px = px(30, 240);
+    let right_px = px(250, 240);
+    let left_is_red = left_px.0 > 180 && left_px.2 < 60;
+    let right_is_blue = right_px.2 > 180 && right_px.0 < 60;
+    let left_is_blue = left_px.2 > 180 && left_px.0 < 60;
+    let right_is_red = right_px.0 > 180 && right_px.2 < 60;
+    assert!(
+        (left_is_red && right_is_blue) || (left_is_blue && right_is_red),
+        "expected rotated portrait frame to split red/blue horizontally, got left={left_px:?}, right={right_px:?}"
+    );
+
+    // Round-trip through writer and verify explicit 1:1 SAR portrait output with no rotation.
+    let rot_out = tmp.path().join("rot90_out.mp4");
+    let mut writer =
+        StreamingVideoWriter::open(&bins, &rot90_mp4, &rot_out, &rot_geom, &rot_probe, false)
+            .expect("open writer for rotated clip");
+    writer
+        .write_frames_rgb24(&buf, n_frames)
+        .expect("write rotated frames");
+    let committed = writer.finish().expect("finish rotated clip");
+    let out_probe = probe_video(&bins, &committed).expect("re-probe rotated output");
+    assert_eq!(out_probe.width, 288);
+    assert_eq!(out_probe.height, 480);
+    assert_eq!(out_probe.frame_count, 4);
+
+    // ------------------------------------------------------------------------
+    // (b) Non-square SAR (4:3 SAR on 120x96 coded video -> effective display 160x96)
+    // ------------------------------------------------------------------------
+    let sar_mp4 = tmp.path().join("sar43_120x96.mp4");
+    let st_sar = Command::new(&bins.ffmpeg)
+        .args([
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=120x96:rate=25",
+            "-vf",
+            "setsar=4/3",
+            "-frames:v",
+            "4",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+        ])
+        .arg(&sar_mp4)
+        .status()
+        .expect("spawn sar 4:3 mp4");
+    assert!(st_sar.success(), "creating 4:3 SAR mp4 failed");
+
+    let sar_probe = probe_video(&bins, &sar_mp4).expect("probe 4:3 SAR mp4");
+    assert_eq!(
+        sar_probe.width, 160,
+        "4:3 SAR on 120px coded width must yield 160px square display width"
+    );
+    assert_eq!(sar_probe.height, 96);
+    assert_eq!(sar_probe.frame_count, 4);
+
+    let sar_geom = compute_geometry(
+        sar_probe.width,
+        sar_probe.height,
+        sar_probe.frame_count,
+        ResolutionMode::Auto,
+    )
+    .expect("geometry for 4:3 SAR clip");
+    assert_eq!(sar_geom.scaled_w, 800);
+    assert_eq!(sar_geom.target_h, 480);
+}
+
+#[test]
+fn test_multi_video_track_stream_consistency() {
+    let bins = discover_ffmpeg_bins().expect("discover ffmpeg/ffprobe");
+    let tmp = tempfile::tempdir().expect("tempdir");
+
+    // Track 0: 4 frames 64x48; Track 1: 8 frames 128x96 (marked default).
+    let t0 = tmp.path().join("track0_64x48_4f.mp4");
+    let t1 = tmp.path().join("track1_128x96_8f.mp4");
+    let multi = tmp.path().join("multi_track.mp4");
+
+    assert!(
+        Command::new(&bins.ffmpeg)
+            .args([
+                "-y",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=64x48:rate=25",
+                "-frames:v",
+                "4",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+            ])
+            .arg(&t0)
+            .status()
+            .expect("spawn track 0")
+            .success()
+    );
+    assert!(
+        Command::new(&bins.ffmpeg)
+            .args([
+                "-y",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=128x96:rate=25",
+                "-frames:v",
+                "8",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+            ])
+            .arg(&t1)
+            .status()
+            .expect("spawn track 1")
+            .success()
+    );
+    assert!(
+        Command::new(&bins.ffmpeg)
+            .args(["-y", "-v", "error", "-i"])
+            .arg(&t0)
+            .arg("-i")
+            .arg(&t1)
+            .args([
+                "-map",
+                "0:v:0",
+                "-map",
+                "1:v:0",
+                "-c",
+                "copy",
+                "-disposition:v:0",
+                "0",
+                "-disposition:v:1",
+                "default",
+            ])
+            .arg(&multi)
+            .status()
+            .expect("mux multi-track mp4")
+            .success()
+    );
+
+    let probe = probe_video(&bins, &multi).expect("probe 2-video-track mp4");
+    assert_eq!(
+        probe.video_stream_index, 1,
+        "must select default video track 1"
+    );
+    assert_eq!(probe.width, 128);
+    assert_eq!(probe.height, 96);
+    assert_eq!(probe.frame_count, 8);
+
+    let geom = compute_geometry(
+        probe.width,
+        probe.height,
+        probe.frame_count,
+        ResolutionMode::Auto,
+    )
+    .expect("compute_geometry for track 1");
+    assert_eq!(geom.orig_frames, 8);
+    assert_eq!(geom.padded_frames, 9);
+
+    let mut reader = StreamingVideoReader::open_with_stream(
+        &bins,
+        &multi,
+        &geom,
+        probe.video_stream_index,
+        None,
+    )
+    .expect("open reader for probed stream index 1");
+
+    let mut total_read = 0usize;
+    while let Some((buf, n)) = reader
+        .next_slice_rgb_u8(5)
+        .expect("must decode probed track 1 with zero FrameCountMismatch")
+    {
+        assert_eq!(buf.len(), n * geom.padded_w * geom.target_h * 3);
+        total_read += n;
+    }
+    assert_eq!(total_read, 9);
+}
+
+#[test]
+fn test_media_cancellable_and_hardlink_refusal() {
+    let bins = discover_ffmpeg_bins().expect("discover ffmpeg/ffprobe");
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let src = tmp.path().join("clip.mp4");
+    assert!(
+        Command::new(&bins.ffmpeg)
+            .args([
+                "-y",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=64x48:rate=25",
+                "-frames:v",
+                "5",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+            ])
+            .arg(&src)
+            .status()
+            .expect("spawn clip.mp4")
+            .success()
+    );
+
+    // 1. Pre-cancelled probe returns MediaError::Cancelled.
+    let cancelled_flag = AtomicBool::new(true);
+    let err_probe = probe_video_cancellable(&bins, &src, &cancelled_flag)
+        .expect_err("cancelled probe must fail with MediaError::Cancelled");
+    assert!(matches!(err_probe, MediaError::Cancelled));
+
+    let probe = probe_video(&bins, &src).expect("probe clip");
+    let geom = compute_geometry(
+        probe.width,
+        probe.height,
+        probe.frame_count,
+        ResolutionMode::Auto,
+    )
+    .expect("geom");
+
+    // 2. StreamingVideoWriter refuses a hard-link alias of input even with allow_overwrite=true.
+    let hardlink = tmp.path().join("clip_hardlink.mp4");
+    fs::hard_link(&src, &hardlink).expect("create hard link");
+    let err_hl = StreamingVideoWriter::open(&bins, &src, &hardlink, &geom, &probe, true);
+    assert!(
+        err_hl.is_err(),
+        "writer must refuse hard-link alias of input even when allow_overwrite=true"
+    );
+
+    // 3. StreamingVideoReader cancels mid-stream cleanly.
+    let reader_cancel = Arc::new(AtomicBool::new(false));
+    let mut reader = StreamingVideoReader::open_with_stream(
+        &bins,
+        &src,
+        &geom,
+        probe.video_stream_index,
+        Some(Arc::clone(&reader_cancel)),
+    )
+    .expect("open cancellable reader");
+    let (first_slice, n1) = reader
+        .next_slice_rgb_u8(2)
+        .expect("read first 2 frames")
+        .expect("slice");
+    assert_eq!(n1, 2);
+    reader_cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+    let err_r = reader
+        .next_slice_rgb_u8(3)
+        .expect_err("cancelled reader must return MediaError::Cancelled");
+    assert!(matches!(err_r, MediaError::Cancelled));
+
+    // 4. StreamingVideoWriter::finish_cancellable aborts and deletes temp file if JobCancelState
+    //    is cancelled before commit.
+    let out_cancelled = tmp.path().join("never_committed.mp4");
+    let mut writer = StreamingVideoWriter::open_cancellable(
+        &bins,
+        &src,
+        &out_cancelled,
+        &geom,
+        &probe,
+        false,
+        None,
+    )
+    .expect("open cancellable writer");
+    let tmp_path = writer.temp_path().to_path_buf();
+    let frame_bytes = geom.padded_w * geom.target_h * 3;
+    writer
+        .write_frames_rgb24(&first_slice[..2 * frame_bytes], 2)
+        .expect("write 2 frames");
+    let dummy_3 = vec![0u8; 3 * frame_bytes];
+    writer
+        .write_frames_rgb24(&dummy_3, 3)
+        .expect("write remaining 3 frames");
+    let cancel_state = JobCancelState::new();
+    assert!(cancel_state.request_cancel());
+    let err_fin = writer
+        .finish_cancellable(&cancel_state)
+        .expect_err("cancelled JobCancelState must prevent commit");
+    assert!(matches!(err_fin, MediaError::Cancelled));
+    assert!(
+        !tmp_path.exists(),
+        "temp file must be unlinked when finish_cancellable is cancelled"
+    );
+    assert!(
+        !out_cancelled.exists(),
+        "final output must not exist when finish_cancellable is cancelled"
     );
 }

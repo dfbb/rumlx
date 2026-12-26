@@ -9,23 +9,7 @@ const KIND_META = {
   restore: { label: '视频修复 · Restore', offset: 6 },
 };
 
-const PARAM_ENUMS = {
-  ple_mode: ['auto', 'in_ram', 'ssd', 'off'],
-  quantize: [4, 8, 'none'],
-  text_encoder_policy: ['resident', 'unload_after_encode', 'ssd_layer_stream'],
-  transcript_mode: ['clean', 'verbatim'],
-  compute_mode: ['metal4_nax_int8', 'mps_fp16'],
-  residency: ['resident', 'staged', 'adaptive_block_stream'],
-  block_residency: ['resident', 'streaming'],
-  precision: ['bf16', 'q8_mixed'],
-  resolution_mode: ['auto', '480', '720'],
-  decoder: [
-    'vae_decoder_bf16.safetensors',
-    'vae_decoder_m05_bf16.safetensors',
-    'vae_decoder_m10_bf16.safetensors',
-  ],
-  step_cache_mode: ['off', 'fb_cache', 'taylor_seer', 'tea_cache', 'mag_cache', 'velocity_guard'],
-};
+const PARAM_ENUMS = {};
 
 const state = {
   tab: 'dashboard',
@@ -34,6 +18,7 @@ const state = {
   chatHistory: [],
   chatImageDataUrl: null,
   chatAbort: null,
+  chatRequestId: null,
   asrAudioFile: null,
   asrRecording: null,
   ttsPlayUrl: null,
@@ -41,6 +26,9 @@ const state = {
   videoDefaultsKey: null,
   restoreDefaultsKey: null,
   restoreActiveJobId: null,
+  restoreCancelPending: false,
+  restoreSubmitSeq: 0,
+  restoreSubmitting: false,
   restorePollTimer: null,
   restoreLastDir: '',
   fsBrowserParent: null,
@@ -289,7 +277,7 @@ async function apiJson(url, opts = {}) {
     data = { raw: text };
   }
   if (!resp.ok) {
-    const msg = data?.error?.message || data?.message || text || `HTTP ${resp.status}`;
+    const msg = data?.error?.message || text || `HTTP ${resp.status}`;
     throw new Error(msg);
   }
   return data;
@@ -308,6 +296,48 @@ function slotStatusForKind(kind) {
 
 /* ==================== Polling & Rendering ==================== */
 
+function hydrateSystemMetadata(sys) {
+  if (!sys || typeof sys !== 'object') return;
+  if (sys.param_enums && typeof sys.param_enums === 'object') {
+    for (const [key, values] of Object.entries(sys.param_enums)) {
+      if (Array.isArray(values) && values.length > 0) {
+        PARAM_ENUMS[key] = values;
+      }
+    }
+  }
+  if (Array.isArray(sys.modalities)) {
+    for (const mod of sys.modalities) {
+      if (!mod || !mod.kind) continue;
+      const existing = KIND_META[mod.kind] || {};
+      const serverLabel = typeof mod.label === 'string' && mod.label ? mod.label : null;
+      KIND_META[mod.kind] = {
+        ...existing,
+        label: existing.label || serverLabel || mod.kind,
+        serverLabel: serverLabel || existing.serverLabel || mod.kind,
+        badge: mod.badge || existing.badge,
+        offset: Number.isInteger(mod.port_offset) ? mod.port_offset : existing.offset,
+        defaultPort: Number.isInteger(mod.default_port) ? mod.default_port : existing.defaultPort,
+        endpoint: mod.primary_endpoint || existing.endpoint,
+        localOnly: Boolean(mod.local_only),
+      };
+    }
+  }
+}
+
+function controlPlanePort() {
+  if (state.system?.serve_port) return state.system.serve_port;
+  if (window.location.port) return window.location.port;
+  return window.location.protocol === 'https:' ? 443 : 9000;
+}
+
+function localLoopbackUrl() {
+  return `http://127.0.0.1:${controlPlanePort()}`;
+}
+
+function restoreWorkerPort() {
+  return Number(controlPlanePort()) + (KIND_META.restore?.offset ?? 6);
+}
+
 async function refreshSystemAndModels(forceRenderCards = false) {
   try {
     const [sys, modResp] = await Promise.all([
@@ -316,6 +346,7 @@ async function refreshSystemAndModels(forceRenderCards = false) {
     ]);
     const prevRunning = state.tab !== 'dashboard' ? activeModelForKind(state.tab)?.id : null;
     state.system = sys;
+    hydrateSystemMetadata(sys);
     state.models = modResp.models || [];
     renderTopTelemetry();
     if (state.tab === 'dashboard' || forceRenderCards) {
@@ -355,9 +386,10 @@ function renderTopTelemetry() {
     `可用 ${fmtGiB(sys.effective_available_bytes, 1)} / ${fmtGiB(sys.total_ram_bytes, 0)}`;
 
   // Dynamic ports and live status dots on tabs
+  const basePort = Number(sys.serve_port || window.location.port || 9000);
   for (const [kind, meta] of Object.entries(KIND_META)) {
     const portEl = document.querySelector(`[data-kind-port="${kind}"]`);
-    if (portEl) portEl.textContent = String((sys.serve_port || 9000) + meta.offset);
+    if (portEl) portEl.textContent = String(basePort + meta.offset);
     const dotEl = document.querySelector(`[data-kind-dot="${kind}"]`);
     if (dotEl) {
       dotEl.className = `status-dot ${slotStatusForKind(kind)}`;
@@ -463,7 +495,7 @@ function renderDashboardCards() {
     .map(([kind, meta]) => {
       const group = state.models.filter((m) => m.kind === kind);
       if (!group.length) return '';
-      const port = (state.system?.serve_port || 9000) + meta.offset;
+      const port = Number(state.system?.serve_port || window.location.port || 9000) + meta.offset;
       const cardsHtml = group.map((m) => renderModelCard(m)).join('');
       return `
         <div class="modality-group">
@@ -756,6 +788,11 @@ function syncWorkbenchHeaderAndCapabilities(kind) {
       running?.capabilities?.vision_input && !running?.effective_params?.language_only
     );
     document.getElementById('chat-vision-wrap').classList.toggle('hidden', !allowVision);
+    const chatMaxInput = document.getElementById('chat-max-tokens');
+    if (chatMaxInput) {
+      const ctx = running?.effective_params?.max_context;
+      chatMaxInput.placeholder = ctx ? `自动 (≤${ctx})` : '自动 (随上下文)';
+    }
   } else if (kind === 'tts') {
     const asrOnline = Boolean(activeModelForKind('asr'));
     const hint = document.getElementById('tts-asr-hint');
@@ -858,7 +895,25 @@ function stripDataUrlPrefix(dataUrl) {
 
 /* ==================== Studio 1: LLM Chat ==================== */
 
+let chatRenderRafId = null;
+
+function scheduleRenderChatMessages() {
+  if (chatRenderRafId !== null) return;
+  if (typeof requestAnimationFrame !== 'function') {
+    renderChatMessages();
+    return;
+  }
+  chatRenderRafId = requestAnimationFrame(() => {
+    chatRenderRafId = null;
+    renderChatMessages();
+  });
+}
+
 function renderChatMessages() {
+  if (chatRenderRafId !== null && typeof cancelAnimationFrame === 'function') {
+    cancelAnimationFrame(chatRenderRafId);
+    chatRenderRafId = null;
+  }
   const box = document.getElementById('chat-messages');
   if (!state.chatHistory.length) {
     box.innerHTML = '<div class="chat-empty">发送消息开始多轮流式对话（支持推理过程折叠与可选图像输入）。</div>';
@@ -872,19 +927,118 @@ function renderChatMessages() {
       const imgHtml = m.imageUrl
         ? `<img src="${m.imageUrl}" style="max-width:220px;border-radius:6px;display:block;margin-bottom:6px" />`
         : '';
+      const noticeHtml = m.notice
+        ? `<div class="chat-msg-notice ${m.notice.kind === 'err' ? 'err' : 'warn'}">${escapeHtml(m.notice.text)}</div>`
+        : '';
       return `
         <div class="chat-msg ${m.role}">
           <div class="chat-msg-role">${m.role === 'user' ? '你' : 'rumlx LLM'}</div>
           ${reasoningHtml}
           ${imgHtml}
           <div>${escapeHtml(m.content || '')}</div>
+          ${noticeHtml}
         </div>`;
     })
     .join('');
   box.scrollTop = box.scrollHeight;
 }
 
+function processChatSsePayload(payload, streamState, onRequestId) {
+  if (payload === '[DONE]') {
+    streamState.sawDone = true;
+    return;
+  }
+  let chunk;
+  try {
+    chunk = JSON.parse(payload);
+  } catch (e) {
+    streamState.parseErrorCount += 1;
+    console.warn('Invalid chat SSE payload', e);
+    return;
+  }
+  if (chunk.id && !streamState.requestId) {
+    streamState.requestId = chunk.id;
+    if (onRequestId) onRequestId(chunk.id);
+  }
+  if (chunk.error) {
+    streamState.streamError = chunk.error.message || (typeof chunk.error === 'object' ? JSON.stringify(chunk.error) : String(chunk.error));
+  }
+  const choice = chunk.choices?.[0];
+  const delta = choice?.delta;
+  if (delta?.reasoning_content) {
+    streamState.assistantMsg.reasoning += delta.reasoning_content;
+  }
+  if (delta?.content) {
+    streamState.assistantMsg.content += delta.content;
+  }
+  if (typeof choice?.finish_reason === 'string' && choice.finish_reason) {
+    streamState.finishReason = choice.finish_reason;
+  }
+}
+
+function finalizeChatStreamState(streamState) {
+  if (streamState.streamError) {
+    streamState.assistantMsg.notice = {
+      kind: 'err',
+      text: `生成中断 (服务端错误): ${streamState.streamError}`,
+    };
+  } else if (streamState.finishReason === 'length') {
+    streamState.assistantMsg.notice = {
+      kind: 'warn',
+      text: '已达到最大生成 Token 限制 (finish_reason: length)，回复被截断；可调大或留空 Max Tokens 后重试。',
+    };
+  } else if (streamState.finishReason === 'content_filter') {
+    streamState.assistantMsg.notice = {
+      kind: 'warn',
+      text: '生成因内容过滤提前结束 (finish_reason: content_filter)。',
+    };
+  } else if (streamState.finishReason === 'cancelled') {
+    streamState.assistantMsg.notice = {
+      kind: 'warn',
+      text: '生成已取消。',
+    };
+  } else if (!streamState.sawDone && !streamState.finishReason) {
+    streamState.assistantMsg.notice = {
+      kind: 'err',
+      text: '流式连接在完成前意外断开（未收到 [DONE] / finish_reason），内容可能不完整。',
+    };
+  }
+}
+
+async function consumeChatSseStream(reader, streamState, onRender, onRequestId) {
+  const decoder = new TextDecoder();
+  let buffer = '';
+
+  while (true) {
+    const { value, done } = await reader.read();
+    buffer += done ? decoder.decode() : decoder.decode(value, { stream: true });
+    const lines = buffer.split('\n');
+    buffer = done ? '' : (lines.pop() || '');
+    for (const raw of lines) {
+      const line = raw.trim();
+      if (!line.startsWith('data:')) continue;
+      const payload = line.slice(5).trim();
+      if (!payload) continue;
+      processChatSsePayload(payload, streamState, onRequestId);
+    }
+    if (onRender) onRender();
+    if (done) break;
+  }
+}
+
+function stopChatGeneration() {
+  const reqId = state.chatRequestId;
+  const ctrl = state.chatAbort;
+  if (reqId) {
+    fetch(`/proxy/llm/api/cancel/${encodeURIComponent(reqId)}`, { method: 'POST' }).catch(() => {});
+  } else if (ctrl) {
+    fetch('/proxy/llm/api/cancel', { method: 'POST' }).catch(() => {});
+  }
+  if (ctrl) ctrl.abort();
+}
+
 async function sendChatMessage() {
+  if (state.chatAbort) return;
   const input = document.getElementById('chat-input');
   const text = input.value.trim();
   if (!text && !state.chatImageDataUrl) return;
@@ -920,69 +1074,71 @@ async function sendChatMessage() {
     }
   }
 
+  const rawMaxTokens = document.getElementById('chat-max-tokens').value.trim();
+  const explicitMaxTokens = rawMaxTokens === '' ? null : parsePositiveNumber(rawMaxTokens, null);
+  const reqBody = {
+    model: active.id,
+    stream: true,
+    messages: messagesPayload,
+    temperature: parseFiniteNumber(document.getElementById('chat-temp').value, 0.7),
+    top_p: parseFiniteNumber(document.getElementById('chat-top-p').value, 0.9),
+  };
+  if (explicitMaxTokens !== null) {
+    reqBody.max_tokens = Math.max(1, Math.round(explicitMaxTokens));
+  }
+
   const sendBtn = document.getElementById('chat-send-btn');
   const stopBtn = document.getElementById('chat-stop-btn');
+  const localAbort = new AbortController();
+  state.chatAbort = localAbort;
+  state.chatRequestId = null;
   sendBtn.disabled = true;
   stopBtn.classList.remove('hidden');
-  state.chatAbort = new AbortController();
+
+  const streamState = {
+    assistantMsg,
+    requestId: null,
+    sawDone: false,
+    finishReason: null,
+    streamError: null,
+    parseErrorCount: 0,
+  };
 
   try {
     const resp = await fetch('/proxy/llm/v1/chat/completions', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      signal: state.chatAbort.signal,
-      body: JSON.stringify({
-        model: active.id,
-        stream: true,
-        messages: messagesPayload,
-        temperature: parseFiniteNumber(document.getElementById('chat-temp').value, 0.7),
-        top_p: parseFiniteNumber(document.getElementById('chat-top-p').value, 0.9),
-        max_tokens: parsePositiveNumber(document.getElementById('chat-max-tokens').value, 1024),
-      }),
+      signal: localAbort.signal,
+      body: JSON.stringify(reqBody),
     });
     if (!resp.ok) {
       throw new Error(await resp.text());
     }
 
-    const reader = resp.body.getReader();
-    const decoder = new TextDecoder();
-    let buffer = '';
-
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      buffer += decoder.decode(value, { stream: true });
-      const lines = buffer.split('\n');
-      buffer = lines.pop() || '';
-      for (const raw of lines) {
-        const line = raw.trim();
-        if (!line.startsWith('data:')) continue;
-        const payload = line.slice(5).trim();
-        if (!payload || payload === '[DONE]') continue;
-        try {
-          const chunk = JSON.parse(payload);
-          const delta = chunk.choices?.[0]?.delta;
-          if (delta?.reasoning_content) {
-            assistantMsg.reasoning += delta.reasoning_content;
-          }
-          if (delta?.content) {
-            assistantMsg.content += delta.content;
-          }
-          renderChatMessages();
-        } catch {
-          // ignore partial
-        }
+    await consumeChatSseStream(
+      resp.body.getReader(),
+      streamState,
+      scheduleRenderChatMessages,
+      (reqId) => {
+        if (state.chatAbort === localAbort) state.chatRequestId = reqId;
       }
+    );
+    if (!localAbort.signal.aborted) {
+      finalizeChatStreamState(streamState);
+      renderChatMessages();
     }
   } catch (err) {
-    if (err.name !== 'AbortError') {
+    if (err.name !== 'AbortError' && !localAbort.signal.aborted) {
       assistantMsg.content += `\n[错误: ${err.message}]`;
       renderChatMessages();
     }
   } finally {
-    state.chatAbort = null;
-    sendBtn.disabled = false;
-    stopBtn.classList.add('hidden');
+    if (state.chatAbort === localAbort) {
+      state.chatAbort = null;
+      state.chatRequestId = null;
+      sendBtn.disabled = false;
+      stopBtn.classList.add('hidden');
+    }
   }
 }
 
@@ -1487,8 +1643,7 @@ function showRestoreLocalOnlyBanner(show) {
   const banner = document.getElementById('restore-local-only-banner');
   const msgEl = document.getElementById('restore-local-only-msg');
   if (!banner || !msgEl) return;
-  const port = state.system?.serve_port || window.location.port || 9000;
-  msgEl.innerHTML = `请在本机通过 <code>http://127.0.0.1:${escapeHtml(String(port))}</code> 打开以使用本地视频修复。`;
+  msgEl.innerHTML = `请在本机通过 <code>${escapeHtml(localLoopbackUrl())}</code> 打开以使用本地视频修复。`;
   banner.classList.toggle('hidden', !show);
 }
 
@@ -1500,7 +1655,7 @@ function updateRestoreLocalOnlyHint() {
 
 function isLocalOnlyHttpError(status, data) {
   if (status !== 403) return false;
-  const code = typeof data?.error === 'string' ? data.error : data?.error?.code;
+  const code = data?.error?.code;
   return code === 'local_only' || code === 'forbidden_origin';
 }
 
@@ -1603,13 +1758,13 @@ async function pickLocalVideo() {
       toast('本地文件选择仅限本机 127.0.0.1 访问', 'err');
       return;
     }
-    if (res.status === 409 && res.data?.error === 'gui_unavailable') {
+    if (res.status === 409 && res.data?.error?.code === 'gui_unavailable') {
       toast('当前无 GUI 会话，已自动切换内置目录浏览器');
       await openFsBrowser(state.restoreLastDir);
       return;
     }
     if (!res.ok) {
-      throw new Error(res.data?.message || res.data?.error || `HTTP ${res.status}`);
+      throw new Error(res.data?.error?.message || `HTTP ${res.status}`);
     }
     showRestoreLocalOnlyBanner(false);
     if (res.data?.cancelled) {
@@ -1658,14 +1813,13 @@ async function loadFsDirectory(dir = '') {
     const res = await fetchJsonWithStatus(`/api/fs/list${query}`);
     if (isLocalOnlyHttpError(res.status, res.data)) {
       showRestoreLocalOnlyBanner(true);
-      const port = state.system?.serve_port || window.location.port || 9000;
-      errEl.textContent = `请在本机通过 http://127.0.0.1:${port} 打开以浏览本地目录 (403 local_only)`;
+      errEl.textContent = `请在本机通过 ${localLoopbackUrl()} 打开以浏览本地目录 (403 local_only)`;
       errEl.classList.remove('hidden');
       listEl.innerHTML = '';
       return;
     }
     if (!res.ok) {
-      throw new Error(res.data?.message || res.data?.error || `HTTP ${res.status}`);
+      throw new Error(res.data?.error?.message || `HTTP ${res.status}`);
     }
     showRestoreLocalOnlyBanner(false);
     const currentDir = res.data?.dir || dir || '/';
@@ -1724,9 +1878,19 @@ function stopRestorePolling() {
   }
 }
 
+function resetRestoreUiState(startBtn, cancelBtn) {
+  stopRestorePolling();
+  state.restoreActiveJobId = null;
+  state.restoreCancelPending = false;
+  state.restoreSubmitting = false;
+  startBtn.disabled = false;
+  cancelBtn.disabled = false;
+  cancelBtn.classList.add('hidden');
+}
+
 async function startRestoreJob() {
   const active = activeModelForKind('restore');
-  if (!active) return toast('请先启动视频修复模型 (:9006)', 'err');
+  if (!active) return toast(`请先启动视频修复模型 (:${restoreWorkerPort()})`, 'err');
 
   const inputPath = document.getElementById('restore-input-path').value.trim();
   if (!inputPath) return toast('请先选择或输入本地视频路径', 'err');
@@ -1742,6 +1906,12 @@ async function startRestoreJob() {
 
   errBox.classList.add('hidden');
   stopRestorePolling();
+
+  const mySeq = (state.restoreSubmitSeq || 0) + 1;
+  state.restoreSubmitSeq = mySeq;
+  state.restoreActiveJobId = null;
+  state.restoreCancelPending = false;
+  state.restoreSubmitting = true;
 
   // Strictly adhere to `HttpRestoreJobRequest` (`#[serde(deny_unknown_fields)]`):
   // NEVER send `output_path`, `overwrite`, or `model`.
@@ -1759,6 +1929,7 @@ async function startRestoreJob() {
   };
 
   startBtn.disabled = true;
+  cancelBtn.disabled = false;
   cancelBtn.classList.remove('hidden');
   progressBox.classList.remove('hidden');
   stageEl.textContent = '正在提交视频修复任务...';
@@ -1774,21 +1945,20 @@ async function startRestoreJob() {
       body: JSON.stringify(payload),
     });
 
+    if (state.restoreSubmitSeq !== mySeq) {
+      return;
+    }
+    state.restoreSubmitting = false;
+
     if (isLocalOnlyHttpError(res.status, res.data)) {
       showRestoreLocalOnlyBanner(true);
-      const port = state.system?.serve_port || window.location.port || 9000;
-      throw new Error(`请在本机通过 http://127.0.0.1:${port} 打开以使用本地视频修复 (403 local_only)`);
+      throw new Error(`请在本机通过 ${localLoopbackUrl()} 打开以使用本地视频修复 (403 local_only)`);
     }
     if (res.status === 429) {
-      throw new Error('视频修复 Worker (:9006) 正在执行其他任务（单槽互斥），请等待完成或先取消当前任务。');
+      throw new Error(`视频修复 Worker (:${restoreWorkerPort()}) 正在执行其他任务（单槽互斥），请等待完成或先取消当前任务。`);
     }
     if (!res.ok) {
-      const msg =
-        res.data?.error?.message ||
-        res.data?.message ||
-        (typeof res.data?.error === 'string' ? res.data.error : null) ||
-        res.text ||
-        `HTTP ${res.status}`;
+      const msg = res.data?.error?.message || res.text || `HTTP ${res.status}`;
       throw new Error(msg);
     }
 
@@ -1799,28 +1969,41 @@ async function startRestoreJob() {
       throw new Error('Worker 响应缺少 job_id');
     }
 
+    const shouldCancelImmediately = state.restoreCancelPending && state.restoreSubmitSeq === mySeq;
+    state.restoreCancelPending = false;
     state.restoreActiveJobId = jobId;
     stageEl.textContent = `任务已启动 (${jobId.slice(0, 8)}) · 目标 ${basenameOfPath(initialOutPath)}`;
 
+    if (shouldCancelImmediately) {
+      cancelBtn.disabled = true;
+      stageEl.textContent = `正在取消任务 (${jobId.slice(0, 8)})...`;
+      try {
+        await sendScopedRestoreCancel(jobId);
+      } catch (cancelErr) {
+        toast(`取消请求失败: ${cancelErr.message}`, 'err');
+      } finally {
+        if (state.restoreActiveJobId === jobId && state.restoreSubmitSeq === mySeq) {
+          cancelBtn.disabled = false;
+        }
+      }
+    }
+
     const pollOnce = async () => {
-      if (state.restoreActiveJobId !== jobId) return;
+      if (state.restoreActiveJobId !== jobId || state.restoreSubmitSeq !== mySeq) return;
       try {
         const pollRes = await fetchJsonWithStatus(
           `/proxy/restore/v1/restore/jobs/${encodeURIComponent(jobId)}`
         );
+        if (state.restoreActiveJobId !== jobId || state.restoreSubmitSeq !== mySeq) return;
         if (isLocalOnlyHttpError(pollRes.status, pollRes.data)) {
           showRestoreLocalOnlyBanner(true);
-          stopRestorePolling();
-          state.restoreActiveJobId = null;
-          startBtn.disabled = false;
-          cancelBtn.classList.add('hidden');
-          const port = state.system?.serve_port || window.location.port || 9000;
-          errBox.textContent = `请在本机通过 http://127.0.0.1:${port} 打开以使用本地视频修复 (403 local_only)`;
+          resetRestoreUiState(startBtn, cancelBtn);
+          errBox.textContent = `请在本机通过 ${localLoopbackUrl()} 打开以使用本地视频修复 (403 local_only)`;
           errBox.classList.remove('hidden');
           return;
         }
         if (!pollRes.ok) {
-          throw new Error(pollRes.data?.message || pollRes.data?.error || `HTTP ${pollRes.status}`);
+          throw new Error(pollRes.data?.error?.message || `HTTP ${pollRes.status}`);
         }
 
         const job = pollRes.data || {};
@@ -1840,10 +2023,7 @@ async function startRestoreJob() {
         }
 
         if (job.status === 'completed') {
-          stopRestorePolling();
-          state.restoreActiveJobId = null;
-          startBtn.disabled = false;
-          cancelBtn.classList.add('hidden');
+          resetRestoreUiState(startBtn, cancelBtn);
           barEl.style.width = '100%';
           pctEl.textContent = `100% · ${elapsedSec}s`;
           stageEl.textContent = '视频修复完成';
@@ -1852,19 +2032,13 @@ async function startRestoreJob() {
           renderRestoreComparison(inputPath, finalOutputPath, timings, elapsedSec);
           toast(`修复完成: ${basenameOfPath(finalOutputPath)}`);
         } else if (job.status === 'cancelled') {
-          stopRestorePolling();
-          state.restoreActiveJobId = null;
-          startBtn.disabled = false;
-          cancelBtn.classList.add('hidden');
+          resetRestoreUiState(startBtn, cancelBtn);
           stageEl.textContent = '任务已取消';
           toast('视频修复任务已取消');
         } else if (job.status === 'failed') {
-          stopRestorePolling();
-          state.restoreActiveJobId = null;
-          startBtn.disabled = false;
-          cancelBtn.classList.add('hidden');
+          resetRestoreUiState(startBtn, cancelBtn);
           stageEl.textContent = '任务失败';
-          errBox.textContent = job.error || '视频修复执行失败，请查看 :9006 Worker 日志。';
+          errBox.textContent = job.error || `视频修复执行失败，请查看 :${restoreWorkerPort()} Worker 日志。`;
           errBox.classList.remove('hidden');
         }
       } catch (pollErr) {
@@ -1873,37 +2047,63 @@ async function startRestoreJob() {
     };
 
     await pollOnce();
-    if (state.restoreActiveJobId === jobId) {
+    if (state.restoreActiveJobId === jobId && state.restoreSubmitSeq === mySeq) {
       state.restorePollTimer = setInterval(pollOnce, 500);
     }
   } catch (err) {
-    stopRestorePolling();
-    state.restoreActiveJobId = null;
-    startBtn.disabled = false;
-    cancelBtn.classList.add('hidden');
+    if (state.restoreSubmitSeq !== mySeq) {
+      return;
+    }
+    resetRestoreUiState(startBtn, cancelBtn);
     progressBox.classList.add('hidden');
     errBox.textContent = err.message;
     errBox.classList.remove('hidden');
   }
 }
 
+async function sendScopedRestoreCancel(jobId) {
+  const res = await fetchJsonWithStatus(
+    `/proxy/restore/v1/restore/jobs/${encodeURIComponent(jobId)}/cancel`,
+    { method: 'POST' }
+  );
+  if (isLocalOnlyHttpError(res.status, res.data)) {
+    showRestoreLocalOnlyBanner(true);
+    toast('取消本地修复任务仅限本机 127.0.0.1 访问', 'err');
+    return;
+  }
+  if (!res.ok) {
+    const msg = res.data?.error?.message || res.text || `HTTP ${res.status}`;
+    throw new Error(msg);
+  }
+  if (res.data?.cancelled === false) {
+    toast('任务已进入最终提交或已结束，无法取消', 'err');
+  } else {
+    toast('已发送取消请求');
+  }
+}
+
 async function cancelRestoreJob() {
   const jobId = state.restoreActiveJobId;
   const cancelBtn = document.getElementById('restore-cancel-btn');
+  if (!jobId) {
+    if (state.restoreSubmitting) {
+      state.restoreCancelPending = true;
+      cancelBtn.disabled = true;
+      const stageEl = document.getElementById('restore-progress-stage');
+      if (stageEl) stageEl.textContent = '等待任务创建完成后自动取消...';
+      toast('已标记取消：任务创建后将立即取消该任务');
+    }
+    return;
+  }
   cancelBtn.disabled = true;
   try {
-    if (jobId) {
-      await fetch(`/proxy/restore/v1/restore/jobs/${encodeURIComponent(jobId)}/cancel`, {
-        method: 'POST',
-      });
-    } else {
-      await fetch('/proxy/restore/api/cancel', { method: 'POST' });
-    }
-    toast('已发送取消请求');
+    await sendScopedRestoreCancel(jobId);
   } catch (err) {
     toast(`取消请求失败: ${err.message}`, 'err');
   } finally {
-    cancelBtn.disabled = false;
+    if (state.restoreActiveJobId === jobId) {
+      cancelBtn.disabled = false;
+    }
   }
 }
 
@@ -1968,17 +2168,16 @@ function bindEvents() {
 
   // Chat controls
   document.getElementById('chat-send-btn').addEventListener('click', sendChatMessage);
-  document.getElementById('chat-stop-btn').addEventListener('click', () => {
-    if (state.chatAbort) state.chatAbort.abort();
-  });
+  document.getElementById('chat-stop-btn').addEventListener('click', stopChatGeneration);
   document.getElementById('chat-clear-btn').addEventListener('click', () => {
+    stopChatGeneration();
     state.chatHistory = [];
     renderChatMessages();
   });
   document.getElementById('chat-input').addEventListener('keydown', (e) => {
-    if (e.key === 'Enter' && !e.shiftKey) {
+    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
       e.preventDefault();
-      sendChatMessage();
+      if (!state.chatAbort) sendChatMessage();
     }
   });
   document.getElementById('chat-image-input').addEventListener('change', async (e) => {

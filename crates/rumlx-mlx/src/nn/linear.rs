@@ -1,12 +1,12 @@
-use crate::array::{Dtype, MlxArray, eval};
+use crate::array::{Dtype, MlxArray, QuantMode, eval};
 use crate::error::MlxError;
 use crate::gguf::{GgufEmbedding, GgufLinear};
 use crate::kernels::verify_qmm::{
-    grouped_linear_forward, quantized_linear_forward_dispatched, swiglu_mlp_forward_dispatched,
+    DenseLinearView, LinearProject, QuantLinearView, grouped_linear_forward,
+    quantized_linear_forward_dispatched, swiglu_mlp_forward_dispatched,
 };
 use crate::ops;
 use crate::oqh::{OqhLinear, TrellisLinear};
-use crate::quant::QuantMode;
 
 /// Dense linear projection `y = x @ weight^T + bias`.
 #[derive(Debug, Clone)]
@@ -428,7 +428,9 @@ impl MaybeQuantizedLinear {
         layers: &[&MaybeQuantizedLinear],
         x: &MlxArray,
     ) -> Result<Vec<MlxArray>, MlxError> {
-        grouped_linear_forward(layers, x)
+        let dyn_layers: Vec<&dyn LinearProject> =
+            layers.iter().map(|&l| l as &dyn LinearProject).collect();
+        grouped_linear_forward(&dyn_layers, x)
     }
 
     /// Computes fused SwiGLU `silu(gate(x)) * up(x)` using single-launch
@@ -723,6 +725,106 @@ impl QuantizedEmbedding {
             self.mode,
         );
         quantized_linear_forward_dispatched(&ql, x)
+    }
+}
+
+impl<'a> From<&'a QuantizedLinear> for QuantLinearView<'a> {
+    #[inline]
+    fn from(ql: &'a QuantizedLinear) -> Self {
+        Self {
+            weight: &ql.weight,
+            scales: &ql.scales,
+            biases: ql.biases.as_ref(),
+            bias: ql.bias.as_ref(),
+            global_scale: ql.global_scale.as_ref(),
+            group_size: ql.group_size,
+            bits: ql.bits,
+            mode: ql.mode,
+        }
+    }
+}
+
+impl<'a> From<&'a Linear> for DenseLinearView<'a> {
+    #[inline]
+    fn from(lin: &'a Linear) -> Self {
+        Self {
+            weight: &lin.weight,
+            bias: lin.bias.as_ref(),
+        }
+    }
+}
+
+impl LinearProject for Linear {
+    fn as_quant_view(&self) -> Option<QuantLinearView<'_>> {
+        None
+    }
+
+    fn as_dense_view(&self) -> Option<DenseLinearView<'_>> {
+        Some(self.into())
+    }
+
+    fn project(&self, x: &MlxArray) -> Result<MlxArray, MlxError> {
+        self.forward(x)
+    }
+}
+
+impl LinearProject for QuantizedLinear {
+    fn as_quant_view(&self) -> Option<QuantLinearView<'_>> {
+        Some(self.into())
+    }
+
+    fn project(&self, x: &MlxArray) -> Result<MlxArray, MlxError> {
+        self.forward(x)
+    }
+}
+
+impl LinearProject for GgufLinear {
+    fn as_quant_view(&self) -> Option<QuantLinearView<'_>> {
+        None
+    }
+
+    fn project(&self, x: &MlxArray) -> Result<MlxArray, MlxError> {
+        self.forward(x)
+    }
+}
+
+impl LinearProject for OqhLinear {
+    fn as_quant_view(&self) -> Option<QuantLinearView<'_>> {
+        None
+    }
+
+    fn project(&self, x: &MlxArray) -> Result<MlxArray, MlxError> {
+        self.forward(x)
+    }
+}
+
+impl LinearProject for TrellisLinear {
+    fn as_quant_view(&self) -> Option<QuantLinearView<'_>> {
+        None
+    }
+
+    fn project(&self, x: &MlxArray) -> Result<MlxArray, MlxError> {
+        self.forward(x)
+    }
+}
+
+impl LinearProject for MaybeQuantizedLinear {
+    fn as_quant_view(&self) -> Option<QuantLinearView<'_>> {
+        match self {
+            Self::Quantized(ql) => Some(ql.into()),
+            _ => None,
+        }
+    }
+
+    fn as_dense_view(&self) -> Option<DenseLinearView<'_>> {
+        match self {
+            Self::Dense(lin) => Some(lin.into()),
+            _ => None,
+        }
+    }
+
+    fn project(&self, x: &MlxArray) -> Result<MlxArray, MlxError> {
+        self.forward(x)
     }
 }
 

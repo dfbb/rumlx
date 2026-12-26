@@ -93,7 +93,10 @@ set(mlxc-src
     ${CMAKE_CURRENT_LIST_DIR}/mlx/c/vector.cpp
     ${CMAKE_CURRENT_LIST_DIR}/mlx/c/version.cpp
     ${CMAKE_CURRENT_LIST_DIR}/../metallib_shim.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/../rumlx_primitives.cpp)
+    ${CMAKE_CURRENT_LIST_DIR}/../rumlx_primitives_core.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/../rumlx_primitives_llm_ops.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/../rumlx_primitives_oqh_trellis.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/../rumlx_primitives_models.cpp)
 
 add_library(mlxc ${mlxc-src})
 

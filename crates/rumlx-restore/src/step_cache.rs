@@ -12,19 +12,12 @@
 
 use rumlx_mlx::{Dtype, MlxArray, ops};
 
-use crate::config::StepCacheMode;
+pub use crate::config::{
+    DEFAULT_FB_THRESH, DEFAULT_MAG_THRESH, DEFAULT_TAYLOR_THRESH, DEFAULT_TEA_THRESH,
+    DEFAULT_VEL_THRESH, StepCacheMode, StepCacheThresholds,
+};
 use crate::dit::DitError;
 
-/// Default relative-L1 threshold for `FirstBlockCache` (`RUMLX_RESTORE_FB_THRESH`).
-pub const DEFAULT_FB_THRESH: f32 = 0.06;
-/// Default relative-L1 threshold for `TaylorSeerCache` (`RUMLX_RESTORE_TAYLOR_THRESH`).
-pub const DEFAULT_TAYLOR_THRESH: f32 = 0.08;
-/// Default cumulative relative-L1 threshold for `TeaCache` (`RUMLX_RESTORE_TEA_THRESH`).
-pub const DEFAULT_TEA_THRESH: f32 = 0.08;
-/// Default cumulative magnitude-ratio threshold for `MagCache` (`RUMLX_RESTORE_MAG_THRESH`).
-pub const DEFAULT_MAG_THRESH: f32 = 0.05;
-/// Default relative-L1 probe threshold for `ErrorGuardedVelocityCache` (`RUMLX_RESTORE_VEL_THRESH`).
-pub const DEFAULT_VEL_THRESH: f32 = 0.05;
 /// Maximum consecutive cached steps permitted across all Tier 2 controllers.
 pub const DEFAULT_MAX_CONSEC: usize = 2;
 
@@ -53,6 +46,16 @@ pub struct StepCacheStats {
     pub total_steps: usize,
 }
 
+/// Activations recorded from a fully computed diffusion step (`Blocks 0..32` + `finish_output`).
+pub struct ComputedStepOutputs<'a> {
+    pub delta0_pos: &'a MlxArray,
+    pub delta0_neg: Option<&'a MlxArray>,
+    pub residual_pos: &'a MlxArray,
+    pub residual_neg: Option<&'a MlxArray>,
+    pub vel_pos: &'a MlxArray,
+    pub vel_neg: Option<&'a MlxArray>,
+}
+
 /// Strategy interface for Tier 2 diffusion step-caching controllers.
 pub trait StepCacheController: Send {
     /// Resets per-chunk cached activations and consecutive-hit counters at the start of a new
@@ -70,31 +73,50 @@ pub trait StepCacheController: Send {
     ) -> Result<CacheDecision, DitError>;
 
     /// Records activations from a fully computed diffusion step (`Blocks 0..32` + `finish_output`).
-    #[allow(clippy::too_many_arguments)]
     fn record_computed(
         &mut self,
         step_idx: usize,
-        delta0_pos: &MlxArray,
-        delta0_neg: Option<&MlxArray>,
-        residual_pos: &MlxArray,
-        residual_neg: Option<&MlxArray>,
-        vel_pos: &MlxArray,
-        vel_neg: Option<&MlxArray>,
+        outputs: &ComputedStepOutputs<'_>,
     ) -> Result<(), DitError>;
 
     /// Returns cumulative hit and total-step statistics.
     fn stats(&self) -> StepCacheStats;
 }
 
-/// Builds the [`StepCacheController`] corresponding to `mode` (`None` for [`StepCacheMode::Off`]).
+/// Builds the [`StepCacheController`] corresponding to `mode` using default thresholds
+/// (`None` for [`StepCacheMode::Off`]).
 pub fn build_step_cache(mode: StepCacheMode) -> Option<Box<dyn StepCacheController>> {
+    build_step_cache_with_thresholds(mode, StepCacheThresholds::default())
+}
+
+/// Builds the [`StepCacheController`] corresponding to `mode` with explicit pre-resolved
+/// [`StepCacheThresholds`] (`None` for [`StepCacheMode::Off`]).
+pub fn build_step_cache_with_thresholds(
+    mode: StepCacheMode,
+    thresholds: StepCacheThresholds,
+) -> Option<Box<dyn StepCacheController>> {
     match mode {
         StepCacheMode::Off => None,
-        StepCacheMode::FbCache => Some(Box::new(FirstBlockCache::from_env())),
-        StepCacheMode::TaylorSeer => Some(Box::new(TaylorSeerCache::from_env())),
-        StepCacheMode::TeaCache => Some(Box::new(TeaMagCache::new_tea_from_env())),
-        StepCacheMode::MagCache => Some(Box::new(TeaMagCache::new_mag_from_env())),
-        StepCacheMode::VelocityGuard => Some(Box::new(ErrorGuardedVelocityCache::from_env())),
+        StepCacheMode::FbCache => Some(Box::new(FirstBlockCache::new(
+            thresholds.fb,
+            DEFAULT_MAX_CONSEC,
+        ))),
+        StepCacheMode::TaylorSeer => Some(Box::new(TaylorSeerCache::new(
+            thresholds.taylor,
+            DEFAULT_MAX_CONSEC,
+        ))),
+        StepCacheMode::TeaCache => Some(Box::new(TeaMagCache::new_tea(
+            thresholds.tea,
+            DEFAULT_MAX_CONSEC,
+        ))),
+        StepCacheMode::MagCache => Some(Box::new(TeaMagCache::new_mag(
+            thresholds.mag,
+            DEFAULT_MAX_CONSEC,
+        ))),
+        StepCacheMode::VelocityGuard => Some(Box::new(ErrorGuardedVelocityCache::new(
+            thresholds.vel,
+            DEFAULT_MAX_CONSEC,
+        ))),
     }
 }
 
@@ -129,14 +151,6 @@ pub fn velocity_guard_protection_window(total_steps: usize) -> (usize, usize) {
 #[inline]
 fn is_protected(step_idx: usize, early_end: usize, late_start: usize) -> bool {
     step_idx <= early_end || step_idx >= late_start
-}
-
-fn env_f32(name: &str, default: f32) -> f32 {
-    std::env::var(name)
-        .ok()
-        .and_then(|v| v.trim().parse::<f32>().ok())
-        .filter(|v| v.is_finite() && *v >= 0.0)
-        .unwrap_or(default)
 }
 
 /// Relative L1 distance `mean(|curr - prev|) / (mean(|prev|) + 1e-6)` evaluated in FP32.
@@ -290,13 +304,6 @@ impl FirstBlockCache {
             stats: StepCacheStats::default(),
         }
     }
-
-    pub fn from_env() -> Self {
-        Self::new(
-            env_f32("RUMLX_RESTORE_FB_THRESH", DEFAULT_FB_THRESH),
-            DEFAULT_MAX_CONSEC,
-        )
-    }
 }
 
 impl StepCacheController for FirstBlockCache {
@@ -357,18 +364,15 @@ impl StepCacheController for FirstBlockCache {
     fn record_computed(
         &mut self,
         _step_idx: usize,
-        delta0_pos: &MlxArray,
-        delta0_neg: Option<&MlxArray>,
-        residual_pos: &MlxArray,
-        residual_neg: Option<&MlxArray>,
-        _vel_pos: &MlxArray,
-        _vel_neg: Option<&MlxArray>,
+        outputs: &ComputedStepOutputs<'_>,
     ) -> Result<(), DitError> {
         self.consec_hits = 0;
-        self.prev_delta0_pos = Some(delta0_pos.clone());
-        self.prev_delta0_neg = delta0_neg.cloned();
-        self.cached_residual_pos = Some(residual_pos.clone());
-        self.cached_residual_neg = residual_neg.cloned();
+        self.prev_delta0_pos = Some(outputs.delta0_pos.clone());
+        self.cached_residual_pos = Some(outputs.residual_pos.clone());
+        if let (Some(d0_neg), Some(res_neg)) = (outputs.delta0_neg, outputs.residual_neg) {
+            self.prev_delta0_neg = Some(d0_neg.clone());
+            self.cached_residual_neg = Some(res_neg.clone());
+        }
         Ok(())
     }
 
@@ -401,13 +405,6 @@ impl TaylorSeerCache {
             neg_history: Vec::with_capacity(3),
             stats: StepCacheStats::default(),
         }
-    }
-
-    pub fn from_env() -> Self {
-        Self::new(
-            env_f32("RUMLX_RESTORE_TAYLOR_THRESH", DEFAULT_TAYLOR_THRESH),
-            DEFAULT_MAX_CONSEC,
-        )
     }
 }
 
@@ -473,29 +470,22 @@ impl StepCacheController for TaylorSeerCache {
     fn record_computed(
         &mut self,
         step_idx: usize,
-        delta0_pos: &MlxArray,
-        delta0_neg: Option<&MlxArray>,
-        residual_pos: &MlxArray,
-        residual_neg: Option<&MlxArray>,
-        _vel_pos: &MlxArray,
-        _vel_neg: Option<&MlxArray>,
+        outputs: &ComputedStepOutputs<'_>,
     ) -> Result<(), DitError> {
         self.consec_hits = 0;
-        self.prev_delta0_pos = Some(delta0_pos.clone());
-        self.prev_delta0_neg = delta0_neg.cloned();
+        self.prev_delta0_pos = Some(outputs.delta0_pos.clone());
 
         if self.pos_history.len() == 3 {
             self.pos_history.remove(0);
         }
-        self.pos_history.push((step_idx, residual_pos.clone()));
+        self.pos_history.push((step_idx, outputs.residual_pos.clone()));
 
-        if let Some(rn) = residual_neg {
+        if let (Some(d0_neg), Some(rn)) = (outputs.delta0_neg, outputs.residual_neg) {
+            self.prev_delta0_neg = Some(d0_neg.clone());
             if self.neg_history.len() == 3 {
                 self.neg_history.remove(0);
             }
             self.neg_history.push((step_idx, rn.clone()));
-        } else {
-            self.neg_history.clear();
         }
         Ok(())
     }
@@ -535,20 +525,6 @@ impl TeaMagCache {
 
     pub fn new_mag(threshold: f32, max_consec: usize) -> Self {
         Self::new(DriftMetric::MagRatioDecay, threshold, max_consec)
-    }
-
-    pub fn new_tea_from_env() -> Self {
-        Self::new_tea(
-            env_f32("RUMLX_RESTORE_TEA_THRESH", DEFAULT_TEA_THRESH),
-            DEFAULT_MAX_CONSEC,
-        )
-    }
-
-    pub fn new_mag_from_env() -> Self {
-        Self::new_mag(
-            env_f32("RUMLX_RESTORE_MAG_THRESH", DEFAULT_MAG_THRESH),
-            DEFAULT_MAX_CONSEC,
-        )
     }
 
     fn new(metric: DriftMetric, threshold: f32, max_consec: usize) -> Self {
@@ -644,7 +620,7 @@ impl StepCacheController for TeaMagCache {
             }
             (Some(res_neg.clone()), accum_n, Some(nmag))
         } else {
-            (None, 0.0, None)
+            (None, self.accum_err_neg, self.prev_mag_neg)
         };
 
         self.accum_err_pos = next_accum_pos;
@@ -668,27 +644,24 @@ impl StepCacheController for TeaMagCache {
     fn record_computed(
         &mut self,
         _step_idx: usize,
-        delta0_pos: &MlxArray,
-        delta0_neg: Option<&MlxArray>,
-        residual_pos: &MlxArray,
-        residual_neg: Option<&MlxArray>,
-        _vel_pos: &MlxArray,
-        _vel_neg: Option<&MlxArray>,
+        outputs: &ComputedStepOutputs<'_>,
     ) -> Result<(), DitError> {
         self.consec_hits = 0;
         self.accum_err_pos = 0.0;
-        self.accum_err_neg = 0.0;
-        self.prev_delta0_pos = Some(delta0_pos.clone());
-        self.prev_delta0_neg = delta0_neg.cloned();
+        self.prev_delta0_pos = Some(outputs.delta0_pos.clone());
         if self.metric == DriftMetric::MagRatioDecay {
-            self.prev_mag_pos = Some(mean_abs_f32(delta0_pos)?);
-            self.prev_mag_neg = match delta0_neg {
-                Some(d) => Some(mean_abs_f32(d)?),
-                None => None,
-            };
+            self.prev_mag_pos = Some(mean_abs_f32(outputs.delta0_pos)?);
         }
-        self.cached_residual_pos = Some(residual_pos.clone());
-        self.cached_residual_neg = residual_neg.cloned();
+        self.cached_residual_pos = Some(outputs.residual_pos.clone());
+
+        if let (Some(d0_neg), Some(res_neg)) = (outputs.delta0_neg, outputs.residual_neg) {
+            self.accum_err_neg = 0.0;
+            self.prev_delta0_neg = Some(d0_neg.clone());
+            if self.metric == DriftMetric::MagRatioDecay {
+                self.prev_mag_neg = Some(mean_abs_f32(d0_neg)?);
+            }
+            self.cached_residual_neg = Some(res_neg.clone());
+        }
         Ok(())
     }
 
@@ -721,13 +694,6 @@ impl ErrorGuardedVelocityCache {
             cached_vel_neg: None,
             stats: StepCacheStats::default(),
         }
-    }
-
-    pub fn from_env() -> Self {
-        Self::new(
-            env_f32("RUMLX_RESTORE_VEL_THRESH", DEFAULT_VEL_THRESH),
-            DEFAULT_MAX_CONSEC,
-        )
     }
 }
 
@@ -787,18 +753,15 @@ impl StepCacheController for ErrorGuardedVelocityCache {
     fn record_computed(
         &mut self,
         _step_idx: usize,
-        delta0_pos: &MlxArray,
-        delta0_neg: Option<&MlxArray>,
-        _residual_pos: &MlxArray,
-        _residual_neg: Option<&MlxArray>,
-        vel_pos: &MlxArray,
-        vel_neg: Option<&MlxArray>,
+        outputs: &ComputedStepOutputs<'_>,
     ) -> Result<(), DitError> {
         self.consec_hits = 0;
-        self.prev_delta0_pos = Some(delta0_pos.clone());
-        self.prev_delta0_neg = delta0_neg.cloned();
-        self.cached_vel_pos = Some(vel_pos.clone());
-        self.cached_vel_neg = vel_neg.cloned();
+        self.prev_delta0_pos = Some(outputs.delta0_pos.clone());
+        self.cached_vel_pos = Some(outputs.vel_pos.clone());
+        if let (Some(d0_neg), Some(v_neg)) = (outputs.delta0_neg, outputs.vel_neg) {
+            self.prev_delta0_neg = Some(d0_neg.clone());
+            self.cached_vel_neg = Some(v_neg.clone());
+        }
         Ok(())
     }
 

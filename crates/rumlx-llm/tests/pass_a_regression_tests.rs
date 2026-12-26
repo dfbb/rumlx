@@ -1032,7 +1032,8 @@ async fn test_pass_a_d10a_qwen4_warm_context_copy_fires_during_pipelined_standar
 #[test]
 fn test_pass_a_d4_dflash_turbo_stochastic_fallback_emits_exact_full_log_densities() {
     use rumlx_llm::{DFlash2Config, DFlash2DraftModel, DFlashTurboSession};
-    use rumlx_mlx::{Embedding, GpuSamplingConfig, MaybeQuantizedEmbedding, ops};
+    use rumlx_mlx::kernels::GpuSamplingConfig;
+    use rumlx_mlx::{Embedding, MaybeQuantizedEmbedding, ops};
 
     init_mlx();
     let hidden = 64i32;

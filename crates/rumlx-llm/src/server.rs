@@ -2,7 +2,6 @@
 //! [`run_worker`] for `rumlx-llm` (port `9001`).
 
 use std::convert::Infallible;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -14,19 +13,17 @@ use axum::routing::post;
 use axum::{Json, Router};
 use base64::Engine as _;
 use futures::stream::Stream;
-use rumlx_core::{ArchitectureId, ModelEntry, TraceRegistry};
+use rumlx_core::TraceRegistry;
 use rumlx_mlx::MlxGpuExecutor;
-use rumlx_server::{WorkerServerState, build_base_router, serve_worker};
+use rumlx_server::{
+    WorkerLaunchConfig, WorkerServerState, build_base_router, openai_error_response, serve_worker,
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::sync::watch;
 use uuid::Uuid;
 
-use crate::config::{
-    LlmEffectiveParams, LlmFactory, LlmWeightBreakdown, Qwen4MoeConfig,
-    plan_runtime_memory_caps_for_breakdown, plan_runtime_memory_caps_for_config,
-};
-use crate::models::load_llm_model;
+use crate::config::{LlmEffectiveParams, LlmFactory};
+use crate::models::{load_llm_model, plan_runtime_memory_caps_for_entry};
 use crate::scheduler::{ChatGenerationRequest, GenerationEvent, LlmEngine, SamplingParams};
 use crate::tokenizer::{
     ChatMessage, ChatOptions, ChatPart, ChatRole, ChatToolCall, ParsedToolCall, Qwen4Tokenizer,
@@ -60,8 +57,10 @@ pub struct ChatCompletionRequest {
     pub frequency_penalty: Option<f32>,
     #[serde(default)]
     pub repetition_context_size: Option<usize>,
-    #[serde(default, alias = "max_completion_tokens")]
+    #[serde(default)]
     pub max_tokens: Option<usize>,
+    #[serde(default)]
+    pub max_completion_tokens: Option<usize>,
     #[serde(default)]
     pub seed: Option<u64>,
     #[serde(default)]
@@ -145,17 +144,12 @@ fn unix_timestamp() -> u64 {
         .unwrap_or(0)
 }
 
-fn error_response(status: StatusCode, msg: impl Into<String>) -> Response {
-    (
-        status,
-        Json(json!({
-            "error": {
-                "message": msg.into(),
-                "type": "invalid_request_error",
-            }
-        })),
-    )
-        .into_response()
+fn resolve_openai_finish_reason(raw_reason: &str, has_tool_calls: bool) -> String {
+    if has_tool_calls && raw_reason == "stop" {
+        "tool_calls".to_string()
+    } else {
+        raw_reason.to_string()
+    }
 }
 
 fn decode_image_url(url: &str) -> Result<Vec<u8>, String> {
@@ -302,6 +296,11 @@ fn parse_openai_request(
             .and_then(Value::as_bool)
     });
 
+    let requested_max = req.max_completion_tokens.or(req.max_tokens);
+    if requested_max == Some(0) {
+        return Err("max_tokens / max_completion_tokens must be at least 1".into());
+    }
+
     let sampling = SamplingParams {
         temperature: req.temperature.unwrap_or(0.7).max(0.0),
         top_p: req.top_p.unwrap_or(0.95).clamp(0.0, 1.0),
@@ -311,7 +310,7 @@ fn parse_openai_request(
         presence_penalty: req.presence_penalty.unwrap_or(0.0),
         frequency_penalty: req.frequency_penalty.unwrap_or(0.0),
         repetition_context_size: req.repetition_context_size.unwrap_or(0),
-        max_tokens: req.max_tokens.unwrap_or(2048).min(max_context),
+        max_tokens: requested_max.unwrap_or(max_context).min(max_context),
         seed: req.seed,
         // Stop tokens are supplied by the active model's `ModelChatAdapter::stop_token_ids()`
         // in the scheduler — never hardcode Qwen4 IDs (`248046`/`248044`) in the HTTP layer.
@@ -364,12 +363,21 @@ async fn chat_completions_handler(
 
     let parsed = match parse_openai_request(req, engine.params.max_context) {
         Ok(p) => p,
-        Err(msg) => return error_response(StatusCode::BAD_REQUEST, msg),
+        Err(msg) => {
+            return openai_error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                None,
+                msg,
+            );
+        }
     };
 
     if !parsed.raw_images.is_empty() && !engine.has_vision() {
-        return error_response(
+        return openai_error_response(
             StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            None,
             "Vision image inputs are not supported when language_only=true or vision_tower is absent",
         );
     }
@@ -377,98 +385,167 @@ async fn chat_completions_handler(
     let completion_id = format!("chatcmpl-{}", Uuid::new_v4().simple());
     let created = unix_timestamp();
 
-    let mut rx = match engine.submit_chat_with_id(completion_id.clone(), parsed).await {
+    let rx = match engine.submit_chat_with_id(completion_id.clone(), parsed).await {
         Ok(rx) => rx,
-        Err(msg) => return error_response(StatusCode::BAD_REQUEST, msg),
+        Err(msg) => {
+            return openai_error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                None,
+                msg,
+            );
+        }
     };
+    let cancel_guard = CancelOnDrop::new(Arc::clone(&engine), completion_id.clone());
 
     if stream_mode {
-        let sse_stream = build_sse_stream(rx, completion_id, created, model_name);
+        let sse_stream =
+            build_sse_stream_with_cancel(rx, completion_id, created, model_name, Some(cancel_guard));
         Sse::new(sse_stream)
             .keep_alive(KeepAlive::default())
             .into_response()
     } else {
-        let mut reasoning = String::new();
-        let mut content = String::new();
-        let mut tool_calls = Vec::new();
-        let mut summary = None;
-
-        while let Some(ev) = rx.recv().await {
-            match ev {
-                GenerationEvent::Delta(d) => {
-                    reasoning.push_str(&d.reasoning_delta);
-                    content.push_str(&d.content_delta);
-                    tool_calls.extend(d.tool_calls);
-                }
-                GenerationEvent::Finished(s) => {
-                    summary = Some(s);
-                    break;
-                }
-                GenerationEvent::Error(err) => {
-                    return error_response(StatusCode::INTERNAL_SERVER_ERROR, err);
-                }
-            }
-        }
-
-        let finish_reason = if !tool_calls.is_empty() {
-            "tool_calls".to_string()
-        } else {
-            summary
-                .as_ref()
-                .map(|s| s.finish_reason.clone())
-                .unwrap_or_else(|| "stop".to_string())
-        };
-
-        let mut msg_obj = serde_json::Map::new();
-        msg_obj.insert("role".into(), json!("assistant"));
-        msg_obj.insert(
-            "content".into(),
-            if content.is_empty() && !tool_calls.is_empty() {
-                Value::Null
-            } else {
-                json!(content)
-            },
-        );
-        if !reasoning.is_empty() {
-            msg_obj.insert("reasoning_content".into(), json!(reasoning));
-        }
-        if !tool_calls.is_empty() {
-            msg_obj.insert("tool_calls".into(), json!(format_tool_calls_openai(&tool_calls)));
-        }
-
-        let (prompt_tokens, cached_tokens, completion_tokens) = summary
-            .as_ref()
-            .map(|s| (s.prompt_tokens, s.cached_tokens, s.completion_tokens))
-            .unwrap_or((0, 0, 0));
-
-        Json(json!({
-            "id": completion_id,
-            "object": "chat.completion",
-            "created": created,
-            "model": model_name,
-            "choices": [{
-                "index": 0,
-                "message": Value::Object(msg_obj),
-                "finish_reason": finish_reason,
-            }],
-            "usage": {
-                "prompt_tokens": prompt_tokens,
-                "completion_tokens": completion_tokens,
-                "total_tokens": prompt_tokens + completion_tokens,
-                "prompt_tokens_details": {
-                    "cached_tokens": cached_tokens,
-                }
-            }
-        }))
-        .into_response()
+        collect_non_streaming_response(rx, completion_id, created, model_name, Some(cancel_guard))
+            .await
     }
 }
 
+async fn collect_non_streaming_response(
+    mut rx: tokio::sync::mpsc::UnboundedReceiver<GenerationEvent>,
+    completion_id: String,
+    created: u64,
+    model_name: String,
+    mut cancel_guard: Option<CancelOnDrop>,
+) -> Response {
+    let mut reasoning = String::new();
+    let mut content = String::new();
+    let mut tool_calls = Vec::new();
+    let mut summary = None;
+
+    while let Some(ev) = rx.recv().await {
+        match ev {
+            GenerationEvent::Delta(d) => {
+                reasoning.push_str(&d.reasoning_delta);
+                content.push_str(&d.content_delta);
+                tool_calls.extend(d.tool_calls);
+            }
+            GenerationEvent::Finished(s) => {
+                if let Some(guard) = cancel_guard.as_mut() {
+                    guard.disarm();
+                }
+                summary = Some(s);
+                break;
+            }
+            GenerationEvent::Error(err) => {
+                if let Some(guard) = cancel_guard.as_mut() {
+                    guard.disarm();
+                }
+                return openai_error_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "server_error",
+                    None,
+                    err,
+                );
+            }
+        }
+    }
+
+    let Some(summary) = summary else {
+        return openai_error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "server_error",
+            None,
+            "generation terminated unexpectedly before completion",
+        );
+    };
+    let finish_reason = resolve_openai_finish_reason(&summary.finish_reason, !tool_calls.is_empty());
+
+    let mut msg_obj = serde_json::Map::new();
+    msg_obj.insert("role".into(), json!("assistant"));
+    msg_obj.insert(
+        "content".into(),
+        if content.is_empty() && !tool_calls.is_empty() {
+            Value::Null
+        } else {
+            json!(content)
+        },
+    );
+    if !reasoning.is_empty() {
+        msg_obj.insert("reasoning_content".into(), json!(reasoning));
+    }
+    if !tool_calls.is_empty() {
+        msg_obj.insert("tool_calls".into(), json!(format_tool_calls_openai(&tool_calls)));
+    }
+
+    let (prompt_tokens, cached_tokens, completion_tokens) =
+        (summary.prompt_tokens, summary.cached_tokens, summary.completion_tokens);
+
+    Json(json!({
+        "id": completion_id,
+        "object": "chat.completion",
+        "created": created,
+        "model": model_name,
+        "choices": [{
+            "index": 0,
+            "message": Value::Object(msg_obj),
+            "finish_reason": finish_reason,
+        }],
+        "usage": {
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
+            "total_tokens": prompt_tokens + completion_tokens,
+            "prompt_tokens_details": {
+                "cached_tokens": cached_tokens,
+            }
+        }
+    }))
+    .into_response()
+}
+
+struct CancelOnDrop {
+    engine: Arc<LlmEngine>,
+    request_id: String,
+    armed: bool,
+}
+
+impl CancelOnDrop {
+    fn new(engine: Arc<LlmEngine>, request_id: String) -> Self {
+        Self {
+            engine,
+            request_id,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        if self.armed {
+            self.engine.cancel_request(&self.request_id);
+        }
+    }
+}
+
+#[cfg(test)]
 fn build_sse_stream(
+    rx: tokio::sync::mpsc::UnboundedReceiver<GenerationEvent>,
+    id: String,
+    created: u64,
+    model: String,
+) -> impl Stream<Item = Result<Event, Infallible>> {
+    build_sse_stream_with_cancel(rx, id, created, model, None)
+}
+
+fn build_sse_stream_with_cancel(
     mut rx: tokio::sync::mpsc::UnboundedReceiver<GenerationEvent>,
     id: String,
     created: u64,
     model: String,
+    mut cancel_guard: Option<CancelOnDrop>,
 ) -> impl Stream<Item = Result<Event, Infallible>> {
     async_stream(move |tx| async move {
         // Initial role chunk
@@ -483,11 +560,24 @@ fn build_sse_stream(
                 "finish_reason": Value::Null,
             }]
         });
-        let _ = tx.send(Ok(Event::default().data(init_chunk.to_string())));
+        if tx
+            .send(Ok(Event::default().data(init_chunk.to_string())))
+            .is_err()
+        {
+            return;
+        }
 
         let mut had_tool_calls = false;
 
-        while let Some(ev) = rx.recv().await {
+        loop {
+            let next_ev = tokio::select! {
+                biased;
+                _ = tx.closed() => return,
+                ev = rx.recv() => ev,
+            };
+            let Some(ev) = next_ev else {
+                break;
+            };
             match ev {
                 GenerationEvent::Delta(d) => {
                     let mut delta_obj = serde_json::Map::new();
@@ -522,11 +612,11 @@ fn build_sse_stream(
                     }
                 }
                 GenerationEvent::Finished(s) => {
-                    let finish_reason = if had_tool_calls {
-                        "tool_calls".to_string()
-                    } else {
-                        s.finish_reason
-                    };
+                    if let Some(guard) = cancel_guard.as_mut() {
+                        guard.disarm();
+                    }
+                    let finish_reason =
+                        resolve_openai_finish_reason(&s.finish_reason, had_tool_calls);
                     let final_chunk = json!({
                         "id": id,
                         "object": "chat.completion.chunk",
@@ -551,6 +641,9 @@ fn build_sse_stream(
                     return;
                 }
                 GenerationEvent::Error(err) => {
+                    if let Some(guard) = cancel_guard.as_mut() {
+                        guard.disarm();
+                    }
                     let err_chunk = json!({
                         "error": { "message": err, "type": "server_error" }
                     });
@@ -560,6 +653,19 @@ fn build_sse_stream(
                 }
             }
         }
+
+        let err_chunk = json!({
+            "id": id,
+            "object": "chat.completion.chunk",
+            "created": created,
+            "model": model,
+            "error": {
+                "message": "generation stream terminated unexpectedly before completion",
+                "type": "server_error",
+            }
+        });
+        let _ = tx.send(Ok(Event::default().data(err_chunk.to_string())));
+        let _ = tx.send(Ok(Event::default().data("[DONE]")));
     })
 }
 
@@ -580,39 +686,26 @@ where
 /// Launches the `rumlx-llm` OS-isolated worker process on `host:port`.
 ///
 /// **Hard invariants**:
-/// 1. Invokes `rumlx_mlx::init_embedded_mlx_runtime((memory_cap_bytes > 0).then_some(memory_cap_bytes), None)?`
+/// 1. Invokes `rumlx_mlx::bootstrap_mlx_worker(memory_cap_bytes, metal_wired_cap_bytes)?`
 ///    as its very first operation before touching any MLX symbol.
 /// 2. Computes `ResolvedPleMode` & `MemoryBudget` via [`LlmFactory`] and caps the
 ///    prefix cache pool strictly inside `memory_cap_bytes`.
 /// 3. Loads the model on the dedicated single-thread [`MlxGpuExecutor`] and serves
 ///    OpenAI + shared observability routes via [`rumlx_server::serve_worker`].
-#[allow(clippy::too_many_arguments)]
-pub async fn run_worker(
-    entry: ModelEntry,
-    effective_params: Value,
-    host: String,
-    port: u16,
-    memory_cap_bytes: u64,
-    metal_wired_cap_bytes: u64,
-    data_dir: PathBuf,
-    shutdown_rx: watch::Receiver<bool>,
-) -> anyhow::Result<()> {
+pub async fn run_worker(cfg: WorkerLaunchConfig) -> anyhow::Result<()> {
+    let WorkerLaunchConfig {
+        entry,
+        effective_params,
+        host,
+        port,
+        memory_cap_bytes,
+        metal_wired_cap_bytes,
+        data_dir,
+        shutdown_rx,
+    } = cfg;
     // 1. MUST be first MLX call: extract embedded `mlx.metallib` by SHA-256 and inject path.
-    //    Never pass `Some(0)` to `mlx_set_memory_limit`, which would evict MLX's Metal buffer cache on every allocation.
-    let mem_cap_opt = (memory_cap_bytes > 0).then_some(memory_cap_bytes);
-    let metallib_path = rumlx_mlx::init_embedded_mlx_runtime(mem_cap_opt, None)?;
-    let hw = rumlx_mlx::probe_hardware_profile()?;
-    // Bound MLX free-buffer cache & clamp Metal wired limit to macOS safe ceiling (P0-8).
-    let _ = rumlx_mlx::set_cache_limit(hw.total_ram_bytes);
-    if metal_wired_cap_bytes > 0 {
-        let safe_wired = rumlx_mlx::recommended_safe_wired_limit(hw.total_ram_bytes);
-        let target_wired = if safe_wired > 0 {
-            metal_wired_cap_bytes.min(safe_wired)
-        } else {
-            metal_wired_cap_bytes
-        };
-        let _ = rumlx_mlx::set_wired_limit(target_wired);
-    }
+    let (metallib_path, hw) =
+        rumlx_mlx::bootstrap_mlx_worker(memory_cap_bytes, metal_wired_cap_bytes)?;
 
     let mut eff = LlmEffectiveParams::from_value(&effective_params)?;
     let (resolved_ple_mode, budget) =
@@ -621,26 +714,13 @@ pub async fn run_worker(
     // Enforce application-level memory hard cap dynamically using actual checkpoint
     // geometry (and safe non-zero Prefix Cache default when `memory_cap_bytes == 0`, P2-6).
     let requested_max_context = eff.max_context;
-    let mem_plan = if entry.arch == ArchitectureId::Qwen4Moe
-        && let Ok(cfg) = Qwen4MoeConfig::from_model_dir(&entry.path)
-    {
-        plan_runtime_memory_caps_for_config(
-            &mut eff,
-            &cfg.text_config,
-            budget.resident_weights_bytes,
-            memory_cap_bytes,
-            Some(&hw),
-        )
-    } else {
-        let breakdown = LlmWeightBreakdown::inspect_entry(&entry);
-        plan_runtime_memory_caps_for_breakdown(
-            &mut eff,
-            &breakdown,
-            budget.resident_weights_bytes,
-            memory_cap_bytes,
-            Some(&hw),
-        )
-    };
+    let mem_plan = plan_runtime_memory_caps_for_entry(
+        &entry,
+        &mut eff,
+        budget.resident_weights_bytes,
+        memory_cap_bytes,
+        Some(&hw),
+    );
     if eff.max_context < requested_max_context {
         tracing::warn!(
             requested_max_context,
@@ -717,4 +797,303 @@ pub async fn run_worker(
     let router = build_llm_router(engine, base_state);
     serve_worker(&host, port, router, shutdown_rx).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use crate::config::Qwen4MoeConfig;
+    use crate::scheduler::GenerationSummary;
+    use crate::tokenizer::StreamingDelta;
+    use rumlx_core::{ArchitectureId, ModelEntry};
+    use http_body_util::BodyExt;
+
+    fn sample_req_json(extra: &str) -> ChatCompletionRequest {
+        let raw = if extra.is_empty() {
+            r#"{"messages":[{"role":"user","content":"hi"}]}"#.to_string()
+        } else {
+            format!(r#"{{"messages":[{{"role":"user","content":"hi"}}],{extra}}}"#)
+        };
+        serde_json::from_str(&raw).expect("valid ChatCompletionRequest JSON")
+    }
+
+    async fn collect_sse_data_lines(
+        stream: impl Stream<Item = Result<Event, Infallible>> + Send + 'static,
+    ) -> Vec<String> {
+        let resp = Sse::new(stream).into_response();
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let body = String::from_utf8(bytes.to_vec()).unwrap();
+        body.lines()
+            .filter_map(|line| line.strip_prefix("data:").map(|s| s.trim().to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn test_parse_openai_request_omitted_and_completion_tokens_policy() {
+        let max_ctx = 327_680;
+
+        let omitted = parse_openai_request(sample_req_json(""), max_ctx).unwrap();
+        assert_eq!(omitted.sampling.max_tokens, max_ctx);
+
+        let null_and_completion = parse_openai_request(
+            sample_req_json(r#""max_tokens":null,"max_completion_tokens":8192"#),
+            max_ctx,
+        )
+        .unwrap();
+        assert_eq!(null_and_completion.sampling.max_tokens, 8192);
+
+        let both_fields = parse_openai_request(
+            sample_req_json(r#""max_tokens":1024,"max_completion_tokens":8192"#),
+            max_ctx,
+        )
+        .unwrap();
+        assert_eq!(both_fields.sampling.max_tokens, 8192);
+
+        let clamped = parse_openai_request(sample_req_json(r#""max_tokens":500000"#), max_ctx)
+            .unwrap();
+        assert_eq!(clamped.sampling.max_tokens, max_ctx);
+
+        assert!(parse_openai_request(sample_req_json(r#""max_tokens":0"#), max_ctx).is_err());
+        assert!(
+            parse_openai_request(sample_req_json(r#""max_completion_tokens":0"#), max_ctx).is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_resolve_openai_finish_reason_does_not_mask_truncation() {
+        assert_eq!(resolve_openai_finish_reason("stop", true), "tool_calls");
+        assert_eq!(resolve_openai_finish_reason("length", true), "length");
+        assert_eq!(resolve_openai_finish_reason("cancelled", true), "cancelled");
+        assert_eq!(resolve_openai_finish_reason("stop", false), "stop");
+
+        let err_resp = openai_error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "server_error",
+            None,
+            "boom",
+        );
+        assert_eq!(err_resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let err_bytes = err_resp.into_body().collect().await.unwrap().to_bytes();
+        let err_json: Value = serde_json::from_slice(&err_bytes).unwrap();
+        assert_eq!(err_json["error"]["type"], "server_error");
+
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        tx.send(GenerationEvent::Delta(StreamingDelta {
+            reasoning_delta: String::new(),
+            content_delta: String::new(),
+            tool_calls: vec![ParsedToolCall {
+                name: "lookup".to_string(),
+                arguments: serde_json::Map::from_iter([("q".to_string(), json!("x"))]),
+            }],
+        }))
+        .unwrap();
+        tx.send(GenerationEvent::Finished(GenerationSummary {
+            finish_reason: "length".to_string(),
+            prompt_tokens: 10,
+            cached_tokens: 0,
+            completion_tokens: 16,
+            prefill_tok_s: 0.0,
+            decode_tok_s: 0.0,
+            ttft_ms: 0.0,
+            mtp_drafted: 0,
+            mtp_accepted: 0,
+        }))
+        .unwrap();
+        drop(tx);
+
+        let lines =
+            collect_sse_data_lines(build_sse_stream(rx, "id-1".into(), 1, "model-1".into())).await;
+        assert_eq!(lines.last().map(String::as_str), Some("[DONE]"));
+        let final_chunk: Value = serde_json::from_str(&lines[lines.len() - 2]).unwrap();
+        assert_eq!(final_chunk["choices"][0]["finish_reason"], "length");
+    }
+
+    #[tokio::test]
+    async fn test_sse_and_non_stream_premature_channel_eof_surfaces_error() {
+        let (tx_sse, rx_sse) = tokio::sync::mpsc::unbounded_channel();
+        tx_sse
+            .send(GenerationEvent::Delta(StreamingDelta {
+                reasoning_delta: String::new(),
+                content_delta: "partial".to_string(),
+                tool_calls: Vec::new(),
+            }))
+            .unwrap();
+        drop(tx_sse);
+
+        let lines =
+            collect_sse_data_lines(build_sse_stream(rx_sse, "id-eof".into(), 1, "m".into())).await;
+        assert_eq!(lines.last().map(String::as_str), Some("[DONE]"));
+        let err_chunk: Value = serde_json::from_str(&lines[lines.len() - 2]).unwrap();
+        assert_eq!(err_chunk["error"]["type"], "server_error");
+
+        let (tx_ns, rx_ns) = tokio::sync::mpsc::unbounded_channel();
+        tx_ns
+            .send(GenerationEvent::Delta(StreamingDelta {
+                reasoning_delta: String::new(),
+                content_delta: "partial".to_string(),
+                tool_calls: Vec::new(),
+            }))
+            .unwrap();
+        drop(tx_ns);
+
+        let resp =
+            collect_non_streaming_response(rx_ns, "id-eof-ns".into(), 1, "m".into(), None).await;
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["error"]["type"], "server_error");
+    }
+
+    #[tokio::test]
+    async fn test_sse_client_disconnect_triggers_cancel_on_drop() {
+        use crate::config::{EosTokenId, Qwen4TextConfig, RopeParameters};
+        use crate::qwen4::model::Qwen4Model;
+        use rumlx_core::{ModelCapabilities, ModelKind};
+        use std::sync::atomic::Ordering;
+        use std::time::Duration;
+
+        let _ = rumlx_mlx::init_embedded_mlx_runtime(None, None);
+        let text_config = Qwen4TextConfig {
+            hidden_size: 32,
+            num_hidden_layers: 4,
+            num_attention_heads: 4,
+            num_key_value_heads: 2,
+            head_dim: 16,
+            vocab_size: 64,
+            max_position_embeddings: 256,
+            rms_norm_eps: 1e-6,
+            attention_bias: false,
+            tie_word_embeddings: false,
+            hc_count: 4,
+            hc_lowrank: 16,
+            full_attention_interval: 4,
+            layer_types: Vec::new(),
+            linear_conv_kernel_dim: 4,
+            linear_num_key_heads: 2,
+            linear_num_value_heads: 4,
+            linear_key_head_dim: 8,
+            linear_value_head_dim: 8,
+            output_gate_type: "sigmoid".to_string(),
+            indexer_n_heads: 2,
+            indexer_kv_heads: 1,
+            indexer_head_dim: 8,
+            indexer_budget: 16,
+            indexer_compress_ratio: 4,
+            partial_rotary_factor: 0.25,
+            rope_parameters: RopeParameters {
+                rope_theta: 10_000_000.0,
+                partial_rotary_factor: 0.25,
+                rope_type: Some("default".to_string()),
+                mrope_interleaved: true,
+                mrope_section: vec![1, 1, 0],
+            },
+            num_experts: 4,
+            num_experts_per_tok: 2,
+            moe_intermediate_size: 16,
+            shared_expert_intermediate_size: 16,
+            norm_topk_prob: true,
+            ple_layer_ids: Vec::new(),
+            ple_embed_dim: None,
+            ple_conv_kernel_size: 4,
+            ngram_size: 3,
+            heads_per_ngram: 2,
+            ngram_vocab_size_base: 16,
+            make_ngram_vocab_size_divisible_by: 16,
+            split_ngram_parts: 2,
+            seed: 42,
+            ple_eos_token_id: None,
+            mtp: None,
+            mtp_num_hidden_layers: None,
+            bos_token_id: Some(62),
+            eos_token_id: Some(EosTokenId::Single(63)),
+        };
+        let cfg = Qwen4MoeConfig {
+            model_type: "qwen4_moe".to_string(),
+            text_config,
+            vision_config: None,
+            tie_word_embeddings: false,
+            language_model_only: true,
+            image_token_id: 248_056,
+            video_token_id: 248_057,
+            vision_start_token_id: 248_053,
+            vision_end_token_id: 248_054,
+            eos_token_id: Some(EosTokenId::Single(63)),
+        };
+        let executor = MlxGpuExecutor::spawn();
+        let model = executor
+            .run(move || Qwen4Model::new_synthetic("tiny-cancel", cfg, false, false))
+            .unwrap();
+        let trace = Arc::new(TraceRegistry::new(model.graph_spec.clone()));
+        let entry = ModelEntry {
+            id: "tiny-cancel".to_string(),
+            name: "tiny-cancel".to_string(),
+            path: PathBuf::from("/nonexistent/tiny-cancel"),
+            kind: ModelKind::Llm,
+            arch: ArchitectureId::Qwen4Moe,
+            capabilities: ModelCapabilities {
+                chat: true,
+                ..Default::default()
+            },
+            disk_bytes: 0,
+            default_params: json!({}),
+        };
+        let base_state = Arc::new(WorkerServerState::new(entry, trace));
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(
+            tmp.path().join("tokenizer.json"),
+            serde_json::to_string(&json!({
+                "version": "1.0",
+                "truncation": null,
+                "padding": null,
+                "added_tokens": [],
+                "normalizer": null,
+                "pre_tokenizer": {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": false},
+                "post_processor": null,
+                "decoder": {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": false},
+                "model": {"type": "BPE", "dropout": null, "unk_token": null, "continuing_subword_prefix": null, "end_of_word_suffix": null, "fuse_unk": false, "byte_fallback": false, "vocab": {"a": 0}, "merges": []}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let tokenizer = Arc::new(Qwen4Tokenizer::from_dir(tmp.path()).unwrap());
+        let engine = Arc::new(LlmEngine::new(
+            executor,
+            model,
+            tokenizer,
+            LlmEffectiveParams {
+                language_only: true,
+                max_context: 128,
+                mtp_enabled: false,
+                ..LlmEffectiveParams::default()
+            },
+            base_state,
+            0,
+        ));
+
+        let req_id = "chatcmpl-disconnect-test".to_string();
+        let flag = engine.insert_cancel_token_for_test(&req_id);
+        let (_tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let stream = build_sse_stream_with_cancel(
+            rx,
+            req_id.clone(),
+            1,
+            "tiny-cancel".into(),
+            Some(CancelOnDrop::new(Arc::clone(&engine), req_id)),
+        );
+        // Simulate SSE client disconnect while `_tx` is still open (long prefill / silent phase).
+        drop(stream);
+
+        let cancelled = tokio::time::timeout(Duration::from_millis(500), async {
+            while !flag.load(Ordering::Acquire) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .is_ok();
+        assert!(
+            cancelled,
+            "dropping SSE stream while rx is open must trigger CancelOnDrop immediately"
+        );
+    }
 }

@@ -1,16 +1,15 @@
-use std::collections::HashMap;
 use std::convert::Infallible;
 use std::io::Cursor;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use async_trait::async_trait;
 use axum::Json;
 use axum::Router;
-use axum::body::Body;
-use axum::extract::{FromRequest, Multipart, Path as AxumPath, Request, State};
-use axum::http::{HeaderName, HeaderValue, StatusCode, header};
+use axum::extract::{Multipart, Request, State};
+use axum::http::{HeaderName, HeaderValue, StatusCode};
+use axum::middleware;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -18,23 +17,30 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use futures_util::stream;
 use image::{ImageBuffer, Rgb};
-use rumlx_audio_io::{encode_pcm16_chunk, encode_wav_pcm16};
 use rumlx_core::{
-    ArchitectureId, GraphEdge, GraphNode, ModelEntry, ModelGraphSpec, ModelKind, ProgressSnapshot,
+    GraphEdge, GraphNode, ModelEntry, ModelGraphSpec, ModelKind, ProgressSnapshot,
     TraceRegistry,
 };
+use rumlx_image::{
+    GenerateImageParams, GeneratedImageResult, ImageAdmissionLimits, ImageBackend, ImageError,
+    ImageGenerationDefaults, TextEncoderPolicy, build_image_router,
+};
 use rumlx_restore::{
-    GeometryPlan, HttpRestoreJobRequest, HttpRestoreProbeRequest, NODE_FFMPEG_DECODE,
-    NODE_FFMPEG_ENCODE, NODE_NADIT_3B, NODE_VAE_DECODE, NODE_VAE_ENCODE, ResolutionMode,
-    RestoreEffectiveParams, RestoreJobRecord, RestoreJobStatus, StageTimings, compute_geometry,
-    resolve_same_dir_output_path,
+    GeometryPlan, JobCancelState, NODE_FFMPEG_DECODE, NODE_FFMPEG_ENCODE, NODE_NADIT_3B,
+    NODE_VAE_DECODE, NODE_VAE_ENCODE, PipelineError, ResolutionMode, RestoreBackend,
+    RestoreEffectiveParams, RestoreJobParams, RestoreProgress, RestoreRouterState,
+    RestoreRunResult, StageTimings, VideoProbe, build_restore_routes, compute_geometry,
 };
 use rumlx_server::{
     WorkerServerState, build_base_router, is_loopback_bind_host, serve_worker,
     serve_worker_loopback_strict,
 };
+use rumlx_tts::{
+    SynthesisStats, TtsBackend, TtsError, TtsRouterState, TtsRuntimeParams, ValidatedSpeechRequest,
+    build_tts_router,
+};
 use serde_json::{Value, json};
-use tokio::sync::{Mutex as AsyncMutex, watch};
+use tokio::sync::{OwnedSemaphorePermit, mpsc};
 
 /// Runtime metadata passed to a mock worker process so integration tests can inspect it.
 #[derive(Clone)]
@@ -49,18 +55,18 @@ pub struct MockWorkerContext {
 /// Runs a complete mock worker HTTP server for `kind`, serving OpenAI endpoints,
 /// realistic static architecture DAGs, live trace activation/expert updates, progress,
 /// cancelation, and strict capability / `ref_text` validations.
-#[allow(clippy::too_many_arguments)]
-pub async fn run_mock_worker(
-    kind: ModelKind,
-    entry: ModelEntry,
-    params_json: Value,
-    host: String,
-    port: u16,
-    memory_cap_bytes: u64,
-    metal_wired_cap_bytes: u64,
-    data_dir: PathBuf,
-    shutdown_rx: watch::Receiver<bool>,
-) -> anyhow::Result<()> {
+pub async fn run_mock_worker(cfg: rumlx_server::WorkerLaunchConfig) -> anyhow::Result<()> {
+    let rumlx_server::WorkerLaunchConfig {
+        entry,
+        effective_params: params_json,
+        host,
+        port,
+        memory_cap_bytes,
+        metal_wired_cap_bytes,
+        data_dir,
+        shutdown_rx,
+    } = cfg;
+    let kind = entry.kind;
     let spec = build_mock_graph(kind, &entry);
     let trace = Arc::new(TraceRegistry::new(spec));
     let base = Arc::new(WorkerServerState::new(entry, trace));
@@ -72,31 +78,29 @@ pub async fn run_mock_worker(
         data_dir,
     });
 
-    let modality_router = match kind {
-        ModelKind::Llm => Router::new()
-            .route("/v1/chat/completions", post(mock_chat_completions))
-            .route("/api/mock/params", get(mock_params_handler))
-            .with_state(ctx),
-        ModelKind::Image => Router::new()
-            .route("/v1/images/generations", post(mock_image_generations))
-            .route("/api/mock/params", get(mock_params_handler))
-            .with_state(ctx),
-        ModelKind::Tts => Router::new()
-            .route("/v1/audio/speech", post(mock_tts_speech))
-            .route("/api/mock/params", get(mock_params_handler))
-            .with_state(ctx),
-        ModelKind::Asr => Router::new()
-            .route("/v1/audio/transcriptions", post(mock_asr_transcriptions))
-            .route("/api/mock/params", get(mock_params_handler))
-            .with_state(ctx),
-        ModelKind::Video => Router::new()
-            .route("/v1/videos/generations", post(mock_video_generations))
-            .route("/api/mock/params", get(mock_params_handler))
-            .with_state(ctx),
-        ModelKind::Restore => build_mock_restore_router(ctx),
+    let router = match kind {
+        ModelKind::Llm => build_base_router(base).merge(
+            Router::new()
+                .route("/v1/chat/completions", post(mock_chat_completions))
+                .route("/api/mock/params", get(mock_params_handler))
+                .with_state(ctx),
+        ),
+        ModelKind::Image => build_mock_image_router(ctx),
+        ModelKind::Tts => build_mock_tts_router(ctx),
+        ModelKind::Asr => build_base_router(base).merge(
+            Router::new()
+                .route("/v1/audio/transcriptions", post(mock_asr_transcriptions))
+                .route("/api/mock/params", get(mock_params_handler))
+                .with_state(ctx),
+        ),
+        ModelKind::Video => build_base_router(base).merge(
+            Router::new()
+                .route("/v1/videos/generations", post(mock_video_generations))
+                .route("/api/mock/params", get(mock_params_handler))
+                .with_state(ctx),
+        ),
+        ModelKind::Restore => build_base_router(base).merge(build_mock_restore_router(ctx)),
     };
-
-    let router = build_base_router(base).merge(modality_router);
     if kind == ModelKind::Restore {
         let bind_host = if is_loopback_bind_host(&host) {
             host.trim().to_string()
@@ -471,11 +475,12 @@ async fn mock_chat_completions(
                 if done {
                     return None;
                 }
-                if idx >= chunks.len() {
+                if idx == chunks.len() {
+                    let completion_tokens = chunks.len() as u64;
                     base.update_stats(|st| {
                         st.requests_completed += 1;
                         st.prompt_tokens += prompt_tokens;
-                        st.completion_tokens += chunks.len() as u64;
+                        st.completion_tokens += completion_tokens;
                         st.total_tokens = st.prompt_tokens + st.completion_tokens;
                         st.decode_tok_s = Some(84.2);
                         st.prefill_tok_s = Some(1420.0);
@@ -483,6 +488,28 @@ async fn mock_chat_completions(
                         st.mtp_acceptance_rate = Some(0.78);
                         st.prefix_cache_hit_rate = Some(0.86);
                     });
+                    let final_payload = json!({
+                        "id": format!("chatcmpl-mock-{created}"),
+                        "object": "chat.completion.chunk",
+                        "created": created,
+                        "model": model,
+                        "choices": [{
+                            "index": 0,
+                            "delta": {},
+                            "finish_reason": "stop"
+                        }],
+                        "usage": {
+                            "prompt_tokens": prompt_tokens,
+                            "completion_tokens": completion_tokens,
+                            "total_tokens": prompt_tokens + completion_tokens
+                        }
+                    });
+                    return Some((
+                        Ok::<Event, Infallible>(Event::default().data(final_payload.to_string())),
+                        (idx + 1, chunks, false),
+                    ));
+                }
+                if idx > chunks.len() {
                     return Some((
                         Ok::<Event, Infallible>(Event::default().data("[DONE]")),
                         (idx, chunks, true),
@@ -582,273 +609,216 @@ fn record_llm_step(base: &WorkerServerState, total_nodes: usize, step: u32) {
 
 /* ==================== 2. Mock Image ==================== */
 
-async fn mock_image_generations(
-    State(ctx): State<Arc<MockWorkerContext>>,
-    Json(body): Json<Value>,
-) -> Response {
-    let steps = body
-        .get("steps")
-        .and_then(Value::as_u64)
-        .unwrap_or(4)
-        .clamp(1, 50) as usize;
-    let width = body
-        .get("width")
-        .and_then(Value::as_u64)
-        .unwrap_or(256)
-        .clamp(64, 512) as u32;
-    let height = body
-        .get("height")
-        .and_then(Value::as_u64)
-        .unwrap_or(256)
-        .clamp(64, 512) as u32;
+/// Deterministic mock [`ImageBackend`] adapter plugged directly into `rumlx_image`'s
+/// production router (`build_image_router`).
+struct MockImageAdapter;
 
-    ctx.base.reset_cancel();
-    let started = Instant::now();
-    ctx.base.trace.inc_node(0); // TextEnc
-
-    for step in 1..=steps {
-        if ctx.base.is_cancelled() {
-            ctx.base.set_progress(ProgressSnapshot::idle());
-            return (
-                StatusCode::CONFLICT,
-                Json(json!({ "error": { "message": "image generation cancelled" } })),
-            )
-                .into_response();
+#[async_trait]
+impl ImageBackend for MockImageAdapter {
+    fn defaults(&self) -> ImageGenerationDefaults {
+        ImageGenerationDefaults {
+            width: 256,
+            height: 256,
+            steps: 4,
+            guidance: 1.0,
         }
-        ctx.base.set_progress(ProgressSnapshot::in_progress(
-            "denoise",
-            step,
-            steps,
-            Some(format!("DiT 去噪第 {step}/{steps} 步")),
-        ));
-        for layer in 1..=32 {
-            ctx.base.trace.inc_node(layer);
-        }
-        tokio::time::sleep(Duration::from_millis(30)).await;
     }
 
-    ctx.base.trace.inc_node(33); // VAE
-    ctx.base.set_progress(ProgressSnapshot::idle());
+    fn admission_limits(&self) -> ImageAdmissionLimits {
+        ImageAdmissionLimits::for_dimensions(TextEncoderPolicy::Resident, 1024, 1024, 1)
+    }
 
-    // Render a pleasant synthetic gradient PNG (64x64 preview scaled cleanly).
-    let w = width.min(128);
-    let h = height.min(128);
-    let img: ImageBuffer<Rgb<u8>, Vec<u8>> = ImageBuffer::from_fn(w, h, |x, y| {
-        let r = ((x * 255) / w.max(1)) as u8;
-        let g = ((y * 255) / h.max(1)) as u8;
-        let b = 180u8.saturating_sub(((x + y) / 2) as u8 / 2);
-        Rgb([r, g, b])
-    });
-    let mut png_bytes = Vec::new();
-    let mut cursor = Cursor::new(&mut png_bytes);
-    let _ = img.write_to(&mut cursor, image::ImageFormat::Png);
+    async fn generate(
+        &self,
+        params: GenerateImageParams,
+        state: Arc<WorkerServerState>,
+        permit: OwnedSemaphorePermit,
+    ) -> (
+        Result<GeneratedImageResult, ImageError>,
+        Option<OwnedSemaphorePermit>,
+    ) {
+        let started = Instant::now();
+        state.trace.inc_node(0); // TextEnc
 
-    let elapsed = started.elapsed().as_secs_f64().max(0.01);
-    ctx.base.update_stats(|st| {
-        st.requests_completed += 1;
-        st.total_images += 1;
-        st.last_generation_secs = Some(elapsed);
-        st.steps_per_sec = Some(steps as f64 / elapsed);
-    });
+        for step in 1..=params.steps {
+            if state.is_cancelled() {
+                return (
+                    Err(ImageError::Cancelled {
+                        step,
+                        total_steps: params.steps,
+                    }),
+                    Some(permit),
+                );
+            }
+            state.set_progress(ProgressSnapshot::in_progress(
+                "denoise",
+                step,
+                params.steps,
+                Some(format!("DiT 去噪第 {step}/{} 步", params.steps)),
+            ));
+            for layer in 1..=32 {
+                state.trace.inc_node(layer);
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
 
-    Json(json!({
-        "created": chrono::Utc::now().timestamp(),
-        "data": [{
-            "b64_json": BASE64_STD.encode(&png_bytes),
-            "revised_prompt": body.get("prompt").and_then(Value::as_str).unwrap_or("")
-        }]
-    }))
-    .into_response()
+        state.trace.inc_node(33); // VAE
+
+        // Render a synthetic gradient PNG (capped at 128x128 preview for mock speed).
+        let w = params.width.min(128);
+        let h = params.height.min(128);
+        let img: ImageBuffer<Rgb<u8>, Vec<u8>> = ImageBuffer::from_fn(w, h, |x, y| {
+            let r = ((x * 255) / w.max(1)) as u8;
+            let g = ((y * 255) / h.max(1)) as u8;
+            let b = 180u8.saturating_sub(((x + y) / 2) as u8 / 2);
+            Rgb([r, g, b])
+        });
+        let mut png_bytes = Vec::new();
+        let mut cursor = Cursor::new(&mut png_bytes);
+        if let Err(err) = img.write_to(&mut cursor, image::ImageFormat::Png) {
+            return (
+                Err(ImageError::Other(format!("mock PNG encode failed: {err}"))),
+                Some(permit),
+            );
+        }
+
+        let elapsed = started.elapsed().as_secs_f64().max(0.01);
+        (
+            Ok(GeneratedImageResult {
+                png_bytes,
+                width: w,
+                height: h,
+                seed: params.seed,
+                steps_executed: params.steps,
+                elapsed_secs: elapsed,
+                steps_per_sec: params.steps as f64 / elapsed,
+                prompt_cache_hit: false,
+            }),
+            Some(permit),
+        )
+    }
+}
+
+fn build_mock_image_router(ctx: Arc<MockWorkerContext>) -> Router {
+    let base = Arc::clone(&ctx.base);
+    let backend: Arc<dyn ImageBackend> = Arc::new(MockImageAdapter);
+    let params_route = Router::new()
+        .route("/api/mock/params", get(mock_params_handler))
+        .with_state(ctx);
+    build_image_router(base, backend).merge(params_route)
 }
 
 /* ==================== 3. Mock TTS ==================== */
 
-async fn mock_tts_speech(State(ctx): State<Arc<MockWorkerContext>>, req: Request) -> Response {
-    let content_type = req
-        .headers()
-        .get(header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or_default()
-        .to_ascii_lowercase();
+/// Deterministic mock [`TtsBackend`] adapter plugged directly into `rumlx_tts`'s
+/// production router (`build_tts_router`) so `--mock-workers` exercises real JSON/multipart
+/// parsing, `ref_text` validation, `speed == 1.0` gating, and streaming WAV/PCM framing.
+struct MockTtsAdapter {
+    sample_rate: u32,
+    last_ref_text: Arc<std::sync::Mutex<Option<String>>>,
+}
 
-    let (input_text, has_ref_audio, ref_text, response_format, speed) = if content_type
-        .starts_with("multipart/form-data")
-    {
-        let mut mp = match Multipart::from_request(req, &()).await {
-            Ok(m) => m,
-            Err(e) => {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    Json(json!({ "error": { "message": format!("invalid multipart: {e}") } })),
-                )
-                    .into_response();
-            }
-        };
-        let mut input = String::new();
-        let mut has_audio = false;
-        let mut rtext = String::new();
-        let mut fmt = "wav".to_string();
-        let mut spd: Option<f32> = None;
-        while let Ok(Some(field)) = mp.next_field().await {
-            let name = field.name().unwrap_or_default().to_string();
-            let bytes = field.bytes().await.unwrap_or_default();
-            match name.as_str() {
-                "input" | "text" => {
-                    input = String::from_utf8_lossy(&bytes).to_string();
-                }
-                "ref_audio" | "reference_audio" | "ref_audio_b64" => {
-                    if !bytes.is_empty() {
-                        has_audio = true;
-                    }
-                }
-                "ref_text" => {
-                    rtext = String::from_utf8_lossy(&bytes).to_string();
-                }
-                "response_format" => {
-                    let s = String::from_utf8_lossy(&bytes).trim().to_ascii_lowercase();
-                    if !s.is_empty() {
-                        fmt = s;
-                    }
-                }
-                "speed" => {
-                    if let Ok(v) = String::from_utf8_lossy(&bytes).trim().parse::<f32>() {
-                        spd = Some(v);
-                    }
-                }
-                _ => {}
-            }
+impl TtsBackend for MockTtsAdapter {
+    fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+
+    fn synthesize(
+        &self,
+        req: ValidatedSpeechRequest,
+        server_state: Arc<WorkerServerState>,
+        chunk_tx: mpsc::UnboundedSender<Result<Vec<f32>, TtsError>>,
+    ) -> tokio::task::JoinHandle<Result<SynthesisStats, TtsError>> {
+        let sr = self.sample_rate;
+        let captured_ref_text = req
+            .options
+            .references
+            .first()
+            .map(|r| r.ref_text.trim().to_string())
+            .filter(|s| !s.is_empty());
+        if let Ok(mut guard) = self.last_ref_text.lock() {
+            *guard = captured_ref_text;
         }
-        (input, has_audio, rtext, fmt, spd)
-    } else {
-        let body_bytes = match axum::body::to_bytes(req.into_body(), 32 * 1024 * 1024).await {
-            Ok(b) => b,
-            Err(e) => {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    Json(json!({ "error": { "message": format!("failed to read body: {e}") } })),
-                )
-                    .into_response();
+
+        tokio::spawn(async move {
+            let total_nodes = server_state.trace.spec().nodes.len();
+            for step in 0..4u32 {
+                record_llm_step(&server_state, total_nodes, step);
             }
-        };
-        let val: Value = match serde_json::from_slice(&body_bytes) {
-            Ok(v) => v,
-            Err(e) => {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    Json(json!({ "error": { "message": format!("invalid JSON: {e}") } })),
-                )
-                    .into_response();
-            }
-        };
-        let input = val
-            .get("input")
-            .or_else(|| val.get("text"))
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string();
-        let has_audio = val
-            .get("ref_audio")
-            .or_else(|| val.get("ref_audio_b64"))
-            .or_else(|| val.get("reference_audio"))
-            .and_then(Value::as_str)
-            .is_some_and(|s| !s.trim().is_empty());
-        let rtext = val
-            .get("ref_text")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string();
-        let fmt = val
-            .get("response_format")
-            .and_then(Value::as_str)
-            .map(|s| s.trim().to_ascii_lowercase())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "wav".to_string());
-        let spd = val.get("speed").and_then(Value::as_f64).map(|v| v as f32);
-        (input, has_audio, rtext, fmt, spd)
-    };
 
-    if ctx.base.entry.arch == ArchitectureId::FishDrama3
-        && let Some(sp) = speed
-        && (sp - 1.0).abs() > 1e-3
-    {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({
-                "error": {
-                    "message": "Fish Audio Drama 3 does not support speed control (speed must be 1.0)",
-                    "code": "unsupported_speed"
-                }
-            })),
-        )
-            .into_response();
-    }
+            // Synthesize a valid 0.5s 440 Hz sine wave (24 kHz mono f32 PCM).
+            let num_samples = (sr / 2) as usize;
+            let samples: Vec<f32> = (0..num_samples)
+                .map(|i| {
+                    let t = i as f32 / sr as f32;
+                    (2.0 * std::f32::consts::PI * 440.0 * t).sin() * 0.25
+                })
+                .collect();
+            let _ = chunk_tx.send(Ok(samples));
 
-    if input_text.trim().is_empty() {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "error": { "message": "input text must not be empty" } })),
-        )
-            .into_response();
-    }
+            server_state.update_stats(|st| {
+                st.requests_completed += 1;
+                st.total_audio_secs += 0.5;
+                st.rtf = Some(0.18);
+                st.audio_speedup = Some(5.5);
+            });
 
-    // Strict Review Focus #4 validation: ref_audio requires non-empty ref_text!
-    if has_ref_audio && ref_text.trim().is_empty() {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({
-                "error": {
-                    "message": "ref_text is required when ref_audio is provided",
-                    "code": "missing_ref_text"
-                }
-            })),
-        )
-            .into_response();
-    }
-
-    let total_nodes = ctx.base.trace.spec().nodes.len();
-    for step in 0..4u32 {
-        record_llm_step(&ctx.base, total_nodes, step);
-    }
-
-    // Synthesize a valid 0.5s 440 Hz sine wave WAV (24 kHz PCM16).
-    let sr = 24_000u32;
-    let num_samples = (sr / 2) as usize;
-    let samples: Vec<f32> = (0..num_samples)
-        .map(|i| {
-            let t = i as f32 / sr as f32;
-            (2.0 * std::f32::consts::PI * 440.0 * t).sin() * 0.25
+            Ok(SynthesisStats {
+                sample_rate: sr,
+                total_frames: 1,
+                total_samples: num_samples,
+                audio_secs: 0.5,
+                elapsed_secs: 0.5 / 5.5,
+                rtf: 0.18,
+                audio_speedup: 5.5,
+            })
         })
-        .collect();
-    let (payload_bytes, out_content_type) = if response_format == "pcm" {
-        (encode_pcm16_chunk(&samples), "audio/pcm")
-    } else {
-        (encode_wav_pcm16(&samples, sr), "audio/wav")
-    };
+    }
+}
 
-    ctx.base.update_stats(|st| {
-        st.requests_completed += 1;
-        st.total_audio_secs += 0.5;
-        st.rtf = Some(0.18);
-        st.audio_speedup = Some(5.5);
-    });
-
-    let mut resp = Response::new(Body::from(payload_bytes));
-    *resp.status_mut() = StatusCode::OK;
-    resp.headers_mut().insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static(out_content_type),
-    );
-    resp.headers_mut().insert(
-        HeaderName::from_static("x-audio-sample-rate"),
-        HeaderValue::from_static("24000"),
-    );
-    if !ref_text.trim().is_empty()
-        && let Ok(val) = HeaderValue::from_str(ref_text.trim())
+async fn inject_mock_ref_text(
+    State(captured): State<Arc<std::sync::Mutex<Option<String>>>>,
+    req: Request,
+    next: middleware::Next,
+) -> Response {
+    let is_speech = req.method() == axum::http::Method::POST
+        && req.uri().path() == "/v1/audio/speech";
+    if is_speech && let Ok(mut guard) = captured.lock() {
+        *guard = None;
+    }
+    let mut resp = next.run(req).await;
+    if is_speech
+        && resp.status().is_success()
+        && let Ok(mut guard) = captured.lock()
+        && let Some(ref_text) = guard.take()
+        && let Ok(val) = HeaderValue::from_str(&ref_text)
     {
         resp.headers_mut()
             .insert(HeaderName::from_static("x-mock-ref-text"), val);
     }
     resp
+}
+
+fn build_mock_tts_router(ctx: Arc<MockWorkerContext>) -> Router {
+    let last_ref_text = Arc::new(std::sync::Mutex::new(None));
+    let backend: Arc<dyn TtsBackend> = Arc::new(MockTtsAdapter {
+        sample_rate: 24_000,
+        last_ref_text: Arc::clone(&last_ref_text),
+    });
+    let defaults = TtsRuntimeParams::from_json(&ctx.params_json);
+    let router_state = Arc::new(TtsRouterState::new(
+        Arc::clone(&ctx.base),
+        backend,
+        defaults,
+    ));
+    let tts_router = build_tts_router(router_state).layer(middleware::from_fn_with_state(
+        last_ref_text,
+        inject_mock_ref_text,
+    ));
+    let params_route = Router::new()
+        .route("/api/mock/params", get(mock_params_handler))
+        .with_state(ctx);
+    tts_router.merge(params_route)
 }
 
 /* ==================== 4. Mock ASR ==================== */
@@ -1005,190 +975,50 @@ async fn mock_video_generations(
 
 /* ==================== 6. Mock Restore (:9006) ==================== */
 
-struct MockRestoreState {
-    ctx: Arc<MockWorkerContext>,
-    defaults: RestoreEffectiveParams,
-    slot_lock: Arc<AsyncMutex<()>>,
-    jobs: Arc<RwLock<HashMap<String, RestoreJobRecord>>>,
-    active_cancel: Arc<RwLock<Option<(String, Arc<AtomicBool>)>>>,
-    next_id: std::sync::atomic::AtomicU64,
+/// Deterministic mock [`RestoreBackend`] adapter plugged directly into `rumlx_restore`'s
+/// production router (`build_restore_routes`) so `--mock-workers` exercises real single-slot
+/// locking, `JobStore` eviction, `ActiveRestoreGuard`, and `JobCancelState` cancellation.
+struct MockRestoreBackend {
+    base: Arc<WorkerServerState>,
 }
 
-pub(crate) fn build_mock_restore_router(ctx: Arc<MockWorkerContext>) -> Router {
-    let defaults = RestoreEffectiveParams::from_json(&ctx.params_json, None).unwrap_or_default();
-    let active_cancel: Arc<RwLock<Option<(String, Arc<AtomicBool>)>>> = Arc::new(RwLock::new(None));
-    let hook_cancel = Arc::clone(&active_cancel);
-    ctx.base.register_cancel_hook(Arc::new(move || {
-        if let Ok(guard) = hook_cancel.read()
-            && let Some((_, ref flag)) = *guard
-        {
-            flag.store(true, Ordering::SeqCst);
-        }
-    }));
-
-    let restore_state = Arc::new(MockRestoreState {
-        ctx: Arc::clone(&ctx),
-        defaults,
-        slot_lock: Arc::new(AsyncMutex::new(())),
-        jobs: Arc::new(RwLock::new(HashMap::new())),
-        active_cancel,
-        next_id: std::sync::atomic::AtomicU64::new(1),
-    });
-
-    let restore_routes = Router::new()
-        .route("/v1/restore/probe", post(mock_restore_probe))
-        .route("/v1/restore/jobs", post(mock_restore_create_job))
-        .route("/v1/restore/jobs/{id}", get(mock_restore_get_job))
-        .route("/v1/restore/jobs/{id}/events", get(mock_restore_job_events))
-        .route(
-            "/v1/restore/jobs/{id}/cancel",
-            post(mock_restore_cancel_job),
-        )
-        .with_state(restore_state);
-
-    let params_route = Router::new()
-        .route("/api/mock/params", get(mock_params_handler))
-        .with_state(ctx);
-
-    restore_routes.merge(params_route)
-}
-
-async fn mock_restore_probe(
-    State(state): State<Arc<MockRestoreState>>,
-    Json(req): Json<HttpRestoreProbeRequest>,
-) -> Response {
-    let trimmed = req.input_path.trim();
-    if trimmed.is_empty() {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "error": "invalid_request", "message": "input_path must not be empty" })),
-        )
-            .into_response();
-    }
-    let input_path = PathBuf::from(trimmed);
-    let out_path = match resolve_same_dir_output_path(&input_path) {
-        Ok(p) => p,
-        Err(err) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({ "error": "invalid_input_path", "message": err.to_string() })),
-            )
-                .into_response();
-        }
-    };
-    let mode = req
-        .resolution_mode
-        .unwrap_or(state.defaults.resolution_mode);
-    let geom = compute_geometry(640, 360, 46, mode).unwrap_or(GeometryPlan {
-        orig_w: 640,
-        orig_h: 360,
-        target_h: 480,
-        scaled_w: 852,
-        padded_w: 864,
-        pad_right: 12,
-        orig_frames: 46,
-        padded_frames: 49,
-    });
-
-    (
-        StatusCode::OK,
-        Json(json!({
-            "input_path": trimmed,
-            "output_path": out_path.to_string_lossy(),
-            "width": geom.orig_w,
-            "height": geom.orig_h,
-            "fps": 30.0,
-            "fps_expr": "30/1",
-            "frame_count": geom.orig_frames,
-            "has_audio": true,
-            "geometry": geom,
-        })),
-    )
-        .into_response()
-}
-
-async fn mock_restore_create_job(
-    State(state): State<Arc<MockRestoreState>>,
-    Json(req): Json<HttpRestoreJobRequest>,
-) -> Response {
-    let trimmed = req.input_path.trim();
-    if trimmed.is_empty() {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "error": "invalid_request", "message": "input_path must not be empty" })),
-        )
-            .into_response();
+#[async_trait]
+impl RestoreBackend for MockRestoreBackend {
+    async fn probe_input(
+        &self,
+        _input_path: PathBuf,
+        mode: ResolutionMode,
+    ) -> Result<(VideoProbe, GeometryPlan), PipelineError> {
+        let geom = compute_geometry(640, 360, 46, mode).unwrap_or(GeometryPlan {
+            orig_w: 640,
+            orig_h: 360,
+            target_h: if mode == ResolutionMode::P720 { 720 } else { 480 },
+            scaled_w: 852,
+            padded_w: 864,
+            pad_right: 12,
+            orig_frames: 46,
+            padded_frames: 49,
+        });
+        let probe = VideoProbe {
+            width: geom.orig_w,
+            height: geom.orig_h,
+            fps_expr: "30/1".to_string(),
+            fps_f64: 30.0,
+            frame_count: geom.orig_frames,
+            has_audio: true,
+            video_stream_index: 0,
+        };
+        Ok((probe, geom))
     }
 
-    let params = match req.into_job_params(&state.defaults) {
-        Ok(p) => p,
-        Err(msg) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({ "error": "invalid_params", "message": msg })),
-            )
-                .into_response();
-        }
-    };
-
-    let Ok(slot_guard) = Arc::clone(&state.slot_lock).try_lock_owned() else {
-        return (
-            StatusCode::TOO_MANY_REQUESTS,
-            Json(json!({
-                "error": "restore_worker_busy",
-                "message": "restore worker is already processing an active job",
-            })),
-        )
-            .into_response();
-    };
-
-    let input_path = PathBuf::from(trimmed);
-    let output_path = match resolve_same_dir_output_path(&input_path) {
-        Ok(p) => p,
-        Err(err) => {
-            drop(slot_guard);
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({ "error": "invalid_input_path", "message": err.to_string() })),
-            )
-                .into_response();
-        }
-    };
-
-    let seq = state.next_id.fetch_add(1, Ordering::Relaxed);
-    let job_id = format!("mock-restore-{seq}");
-    let out_str = output_path.to_string_lossy().to_string();
-    let cancel_flag = Arc::new(AtomicBool::new(false));
-
-    let record = RestoreJobRecord {
-        job_id: job_id.clone(),
-        id: job_id.clone(),
-        status: RestoreJobStatus::Running,
-        stage: "queued".to_string(),
-        progress: 0.0,
-        message: Some("mock restore queued".to_string()),
-        input_path: trimmed.to_string(),
-        output_path: out_str.clone(),
-        geometry: None,
-        timings: None,
-        error: None,
-    };
-
-    if let Ok(mut jobs) = state.jobs.write() {
-        jobs.insert(job_id.clone(), record);
-    }
-    if let Ok(mut active) = state.active_cancel.write() {
-        *active = Some((job_id.clone(), Arc::clone(&cancel_flag)));
-    }
-    state.ctx.base.reset_cancel();
-
-    let bg_state = Arc::clone(&state);
-    let bg_job_id = job_id.clone();
-    let resolution_mode = params.resolution_mode;
-    let total_steps = params.steps;
-
-    tokio::spawn(async move {
-        let _guard = slot_guard;
+    async fn run_job(
+        &self,
+        input_path: PathBuf,
+        output_path: PathBuf,
+        params: RestoreJobParams,
+        cancel_state: Arc<JobCancelState>,
+        on_progress: Arc<dyn Fn(RestoreProgress) + Send + Sync>,
+    ) -> Result<RestoreRunResult, PipelineError> {
         let started = Instant::now();
         let stages: [(&str, usize, f32); 5] = [
             ("ffmpeg_decode", NODE_FFMPEG_DECODE, 0.10),
@@ -1199,43 +1029,26 @@ async fn mock_restore_create_job(
         ];
 
         for (idx, (stage_name, node_id, frac)) in stages.iter().enumerate() {
-            if cancel_flag.load(Ordering::Relaxed) || bg_state.ctx.base.is_cancelled() {
-                if let Ok(mut jobs) = bg_state.jobs.write()
-                    && let Some(rec) = jobs.get_mut(&bg_job_id)
-                {
-                    rec.status = RestoreJobStatus::Cancelled;
-                    rec.stage = "cancelled".to_string();
-                    rec.message = Some("mock job cancelled".to_string());
-                }
-                bg_state.ctx.base.set_progress(ProgressSnapshot::idle());
-                if let Ok(mut active) = bg_state.active_cancel.write()
-                    && active.as_ref().is_some_and(|(id, _)| id == &bg_job_id)
-                {
-                    *active = None;
-                }
-                return;
+            if cancel_state.is_cancelled() {
+                return Err(PipelineError::Cancelled);
             }
-            bg_state.ctx.base.trace.inc_node(*node_id);
-            bg_state.ctx.base.set_progress(ProgressSnapshot {
-                active: true,
+            self.base.trace.inc_node(*node_id);
+            on_progress(RestoreProgress {
                 stage: (*stage_name).to_string(),
                 step: idx + 1,
                 total_steps: stages.len(),
                 fraction: *frac,
                 message: Some(format!("mock {stage_name}")),
-                elapsed_secs: started.elapsed().as_secs_f64(),
-                eta_secs: None,
+                node_id: Some(*node_id),
             });
-            if let Ok(mut jobs) = bg_state.jobs.write()
-                && let Some(rec) = jobs.get_mut(&bg_job_id)
-            {
-                rec.stage = (*stage_name).to_string();
-                rec.progress = *frac;
-                rec.message = Some(format!("mock {stage_name}"));
-            }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
 
+        if !cancel_state.try_begin_commit() {
+            return Err(PipelineError::Cancelled);
+        }
+
+        let resolution_mode = params.resolution_mode;
         let geom = compute_geometry(640, 360, 46, resolution_mode).unwrap_or(GeometryPlan {
             orig_w: 640,
             orig_h: 360,
@@ -1260,130 +1073,94 @@ async fn mock_restore_create_job(
             total_ms,
             peak_memory_bytes: 512 * 1024 * 1024,
             cache_hit_steps: 0,
-            total_diffusion_steps: total_steps,
+            total_diffusion_steps: params.steps,
         };
 
-        if let Ok(mut jobs) = bg_state.jobs.write()
-            && let Some(rec) = jobs.get_mut(&bg_job_id)
-        {
-            rec.status = RestoreJobStatus::Completed;
-            rec.stage = "completed".to_string();
-            rec.progress = 1.0;
-            rec.message = Some("mock restoration completed".to_string());
-            rec.geometry = Some(geom);
-            rec.timings = Some(timings);
-        }
-        bg_state.ctx.base.set_progress(ProgressSnapshot::idle());
-        bg_state.ctx.base.update_stats(|st| {
-            st.requests_completed += 1;
-        });
-        if let Ok(mut active) = bg_state.active_cancel.write()
-            && active.as_ref().is_some_and(|(id, _)| id == &bg_job_id)
-        {
-            *active = None;
-        }
+        Ok(RestoreRunResult {
+            input_path,
+            output_path,
+            geometry: geom,
+            timings,
+        })
+    }
+}
+
+pub(crate) fn build_mock_restore_router(ctx: Arc<MockWorkerContext>) -> Router {
+    let defaults = RestoreEffectiveParams::from_json(&ctx.params_json, None).unwrap_or_default();
+    let backend: Arc<dyn RestoreBackend> = Arc::new(MockRestoreBackend {
+        base: Arc::clone(&ctx.base),
     });
+    let restore_state = Arc::new(RestoreRouterState::new(
+        Arc::clone(&ctx.base),
+        defaults,
+        backend,
+    ));
 
-    (
-        StatusCode::ACCEPTED,
-        Json(json!({
-            "job_id": job_id,
-            "id": job_id,
-            "status": "running",
-            "stage": "queued",
-            "progress": 0.0,
-            "output_path": out_str,
-        })),
-    )
-        .into_response()
+    let params_route = Router::new()
+        .route("/api/mock/params", get(mock_params_handler))
+        .with_state(ctx);
+
+    build_restore_routes(restore_state).merge(params_route)
 }
 
-async fn mock_restore_get_job(
-    State(state): State<Arc<MockRestoreState>>,
-    AxumPath(job_id): AxumPath<String>,
-) -> Response {
-    let rec = state
-        .jobs
-        .read()
-        .ok()
-        .and_then(|jobs| jobs.get(&job_id).cloned());
-    match rec {
-        Some(record) => (StatusCode::OK, Json(record)).into_response(),
-        None => (
-            StatusCode::NOT_FOUND,
-            Json(
-                json!({ "error": "job_not_found", "message": format!("job `{job_id}` not found") }),
-            ),
-        )
-            .into_response(),
-    }
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rumlx_core::{ArchitectureId, ModelCapabilities};
 
-async fn mock_restore_job_events(
-    State(state): State<Arc<MockRestoreState>>,
-    AxumPath(job_id): AxumPath<String>,
-) -> Response {
-    let rec = state
-        .jobs
-        .read()
-        .ok()
-        .and_then(|jobs| jobs.get(&job_id).cloned());
-    let Some(record) = rec else {
-        return (
-            StatusCode::NOT_FOUND,
-            Json(
-                json!({ "error": "job_not_found", "message": format!("job `{job_id}` not found") }),
-            ),
-        )
-            .into_response();
-    };
-    let event_name = if record.status.is_terminal() {
-        record.status.as_str().to_string()
-    } else {
-        "progress".to_string()
-    };
-    let payload = serde_json::to_string(&record).unwrap_or_else(|_| "{}".to_string());
-    let event = Event::default().event(event_name).data(payload);
-    Sse::new(stream::iter(vec![Ok::<Event, Infallible>(event)]))
-        .keep_alive(KeepAlive::default())
-        .into_response()
-}
+    #[tokio::test]
+    async fn test_mock_llm_stream_emits_terminal_finish_reason_and_usage_before_done() {
+        let entry = ModelEntry {
+            id: "Mock-Qwen4-Alpha".to_string(),
+            name: "Mock-Qwen4-Alpha".to_string(),
+            path: PathBuf::from("/nonexistent/mock-qwen4"),
+            kind: ModelKind::Llm,
+            arch: ArchitectureId::Qwen4Moe,
+            capabilities: ModelCapabilities {
+                chat: true,
+                ..Default::default()
+            },
+            disk_bytes: 0,
+            default_params: json!({}),
+        };
+        let trace = Arc::new(TraceRegistry::new(build_mock_graph(ModelKind::Llm, &entry)));
+        let base = Arc::new(WorkerServerState::new(entry, trace));
+        let ctx = Arc::new(MockWorkerContext {
+            base,
+            params_json: json!({}),
+            memory_cap_bytes: 0,
+            metal_wired_cap_bytes: 0,
+            data_dir: PathBuf::from("/tmp"),
+        });
 
-async fn mock_restore_cancel_job(
-    State(state): State<Arc<MockRestoreState>>,
-    AxumPath(job_id): AxumPath<String>,
-) -> Response {
-    let rec = state
-        .jobs
-        .read()
-        .ok()
-        .and_then(|jobs| jobs.get(&job_id).cloned());
-    let Some(record) = rec else {
-        return (
-            StatusCode::NOT_FOUND,
-            Json(
-                json!({ "error": "job_not_found", "message": format!("job `{job_id}` not found") }),
-            ),
+        let resp = mock_chat_completions(
+            State(ctx),
+            Json(json!({
+                "model": "Mock-Qwen4-Alpha",
+                "stream": true,
+                "messages": [{ "role": "user", "content": "ping" }]
+            })),
         )
-            .into_response();
-    };
-    if record.status.is_terminal() {
-        return (
-            StatusCode::OK,
-            Json(json!({ "job_id": job_id, "cancelled": false, "status": record.status })),
-        )
-            .into_response();
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let body = String::from_utf8(bytes.to_vec()).unwrap();
+        let data_lines: Vec<&str> = body
+            .lines()
+            .filter_map(|line| line.strip_prefix("data:").map(str::trim))
+            .collect();
+        assert!(data_lines.len() >= 2, "expected delta + terminal + [DONE] SSE lines");
+        assert_eq!(data_lines.last().copied(), Some("[DONE]"));
+
+        let terminal: Value = serde_json::from_str(data_lines[data_lines.len() - 2]).unwrap();
+        assert_eq!(terminal["choices"][0]["finish_reason"], "stop");
+        assert_eq!(terminal["choices"][0]["delta"], json!({}));
+        let prompt_tokens = terminal["usage"]["prompt_tokens"].as_u64().unwrap();
+        let completion_tokens = terminal["usage"]["completion_tokens"].as_u64().unwrap();
+        let total_tokens = terminal["usage"]["total_tokens"].as_u64().unwrap();
+        assert!(completion_tokens > 0);
+        assert_eq!(total_tokens, prompt_tokens + completion_tokens);
     }
-    if let Ok(guard) = state.active_cancel.read()
-        && let Some((ref active_id, ref flag)) = *guard
-        && active_id == &job_id
-    {
-        flag.store(true, Ordering::SeqCst);
-    }
-    state.ctx.base.request_cancel();
-    (
-        StatusCode::OK,
-        Json(json!({ "job_id": job_id, "cancelled": true, "status": "cancelling" })),
-    )
-        .into_response()
 }

@@ -5,21 +5,63 @@ pub mod sse;
 pub mod watchdog;
 
 pub use parking_lot::RwLock;
-pub use routes::{WorkerServerState, build_base_router};
+pub use routes::{ActiveSlotGuard, WorkerServerState, build_base_router};
 pub use sse::{SseSubscriberGuard, TRACE_STREAM_HZ, TRACE_STREAM_INTERVAL, TraceStreamEvent};
-pub use watchdog::spawn_parent_watchdog;
+pub use watchdog::{ParentWatchdogExit, spawn_parent_watchdog, spawn_parent_watchdog_owned};
 
 use std::net::{IpAddr, SocketAddr};
+use std::str::FromStr;
 
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Request};
 use axum::http::{HeaderMap, StatusCode, Version, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json, Router};
+use rumlx_core::ModelKind;
 use thiserror::Error;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tower_http::cors::CorsLayer;
+
+/// Unified launch configuration passed to every Modality Worker entrypoint (`run_worker`).
+#[derive(Debug, Clone)]
+pub struct WorkerLaunchConfig {
+    pub entry: rumlx_core::ModelEntry,
+    pub effective_params: serde_json::Value,
+    pub host: String,
+    pub port: u16,
+    pub memory_cap_bytes: u64,
+    pub metal_wired_cap_bytes: u64,
+    pub data_dir: std::path::PathBuf,
+    pub shutdown_rx: tokio::sync::watch::Receiver<bool>,
+}
+
+/// Standard OpenAI-compatible nested JSON error envelope (`{"error": {"message", "type", "code"}}`)
+/// shared across all OpenAI modality endpoints, loopback guard rejections, `/api/fs/*`, and control-plane APIs.
+pub fn openai_error_response(
+    status: StatusCode,
+    error_type: &str,
+    code: Option<&str>,
+    message: impl Into<String>,
+) -> Response {
+    let message = message.into();
+    let body = match code {
+        Some(c) => serde_json::json!({
+            "error": {
+                "message": message,
+                "type": error_type,
+                "code": c,
+            }
+        }),
+        None => serde_json::json!({
+            "error": {
+                "message": message,
+                "type": error_type,
+            }
+        }),
+    };
+    (status, Json(body)).into_response()
+}
 
 /// Maximum request body size (128 MiB) applied to every worker's merged router
 /// so large audio, image, and video uploads bypass Axum's default 2 MiB limit.
@@ -140,15 +182,111 @@ impl LoopbackRejection {
     }
 
     pub fn into_response(self) -> Response {
-        (
+        openai_error_response(
             StatusCode::FORBIDDEN,
-            Json(serde_json::json!({
-                "error": self.error_code(),
-                "message": self.default_message(),
-            })),
+            "invalid_request_error",
+            Some(self.error_code()),
+            self.default_message(),
         )
-            .into_response()
     }
+
+    /// Formats the rejection with the actual bound `expected_port` interpolated for local-only
+    /// user guidance (avoiding hardcoded `:9000` messages).
+    pub fn into_response_for_port(self, expected_port: u16) -> Response {
+        match self {
+            Self::LocalOnly => openai_error_response(
+                StatusCode::FORBIDDEN,
+                "invalid_request_error",
+                Some(self.error_code()),
+                format!(
+                    "local video restore and filesystem routes only accept loopback connections (127.0.0.1 or ::1); please open http://127.0.0.1:{expected_port} locally"
+                ),
+            ),
+            Self::ForbiddenOrigin => self.into_response(),
+        }
+    }
+}
+
+/// Removes all CORS response headers so loopback-only routes never advertise cross-origin access.
+pub fn strip_cors_response_headers(headers: &mut HeaderMap) {
+    for name in [
+        header::ACCESS_CONTROL_ALLOW_ORIGIN,
+        header::ACCESS_CONTROL_ALLOW_CREDENTIALS,
+        header::ACCESS_CONTROL_ALLOW_METHODS,
+        header::ACCESS_CONTROL_ALLOW_HEADERS,
+        header::ACCESS_CONTROL_EXPOSE_HEADERS,
+        header::ACCESS_CONTROL_MAX_AGE,
+    ] {
+        headers.remove(name);
+    }
+}
+
+/// Strictly percent-decodes a single URL path segment, failing closed on malformed `%XX`
+/// sequences or invalid UTF-8.
+pub fn percent_decode_strict(segment: &str) -> Result<String, ()> {
+    let bytes = segment.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return Err(());
+            }
+            let hi = hex_nibble(bytes[i + 1]).ok_or(())?;
+            let lo = hex_nibble(bytes[i + 2]).ok_or(())?;
+            out.push((hi << 4) | lo);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).map_err(|_| ())
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Returns `true` if `raw_path` targets a local-only filesystem (`/api/fs/*`) or video
+/// restoration proxy (`/proxy/restore/*`, `/proxy/video_restore/*`) route, failing closed
+/// on malformed percent-encoding.
+pub fn is_protected_restore_or_fs_path(raw_path: &str) -> bool {
+    let mut segs = raw_path.split('/').filter(|s| !s.is_empty());
+    let Some(raw_seg0) = segs.next() else {
+        return false;
+    };
+
+    let Ok(seg0) = percent_decode_strict(raw_seg0) else {
+        return true;
+    };
+
+    if seg0.eq_ignore_ascii_case("api") {
+        let Some(raw_seg1) = segs.next() else {
+            return false;
+        };
+        return match percent_decode_strict(raw_seg1) {
+            Ok(seg1) => seg1.eq_ignore_ascii_case("fs"),
+            Err(()) => true,
+        };
+    }
+
+    if seg0.eq_ignore_ascii_case("proxy") {
+        let Some(raw_seg1) = segs.next() else {
+            return false;
+        };
+        return match percent_decode_strict(raw_seg1) {
+            Ok(seg1) => matches!(ModelKind::from_str(&seg1), Ok(ModelKind::Restore)),
+            Err(()) => true,
+        };
+    }
+
+    false
 }
 
 /// Returns `true` iff `host` is an explicit loopback bind address (`127.0.0.1` or `::1`).
@@ -319,7 +457,13 @@ pub fn validate_loopback_request(
     Ok(())
 }
 
-async fn strict_loopback_middleware(bound_port: u16, req: Request, next: Next) -> Response {
+/// Full fail-closed validation of an incoming Axum [`Request`]: extracts `ConnectInfo<SocketAddr>`,
+/// synthesizes `Host` from HTTP/2 `:authority` when `Host` is absent, and enforces loopback peer IP,
+/// `Host` (matching `expected_port`), `Origin`, and `Sec-Fetch-Site`.
+pub fn validate_http_loopback_request(
+    req: &Request,
+    expected_port: u16,
+) -> Result<(), LoopbackRejection> {
     let peer_addr = req
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
@@ -327,19 +471,21 @@ async fn strict_loopback_middleware(bound_port: u16, req: Request, next: Next) -
 
     // For HTTP/2 requests where `:authority` is populated instead of a `Host` header, synthesize
     // a header map view only when `Host` is absent and HTTP/2 authority is present.
-    let result = if req.headers().contains_key(header::HOST) || req.version() != Version::HTTP_2 {
-        validate_loopback_request(peer_addr, req.headers(), bound_port)
+    if req.headers().contains_key(header::HOST) || req.version() != Version::HTTP_2 {
+        validate_loopback_request(peer_addr, req.headers(), expected_port)
     } else if let Some(auth) = req.uri().authority() {
         let mut headers = req.headers().clone();
         if let Ok(val) = axum::http::HeaderValue::from_str(auth.as_str()) {
             headers.insert(header::HOST, val);
         }
-        validate_loopback_request(peer_addr, &headers, bound_port)
+        validate_loopback_request(peer_addr, &headers, expected_port)
     } else {
-        validate_loopback_request(peer_addr, req.headers(), bound_port)
-    };
+        validate_loopback_request(peer_addr, req.headers(), expected_port)
+    }
+}
 
-    if let Err(rejection) = result {
+async fn strict_loopback_middleware(bound_port: u16, req: Request, next: Next) -> Response {
+    if let Err(rejection) = validate_http_loopback_request(&req, bound_port) {
         return rejection.into_response();
     }
 
@@ -423,7 +569,8 @@ pub async fn serve_worker_loopback_strict_on_listener(
     result
 }
 
-async fn shutdown_signal(shutdown_rx: watch::Receiver<bool>) {
+/// Resolves when either `shutdown_rx` becomes `true` or the process receives `SIGINT`/`SIGTERM`.
+pub async fn shutdown_signal(shutdown_rx: watch::Receiver<bool>) {
     tokio::select! {
         () = wait_for_watch_shutdown(shutdown_rx) => {
             tracing::info!("watchdog/shutdown channel triggered; starting graceful worker shutdown");
@@ -432,7 +579,9 @@ async fn shutdown_signal(shutdown_rx: watch::Receiver<bool>) {
     }
 }
 
-async fn wait_for_watch_shutdown(mut shutdown_rx: watch::Receiver<bool>) {
+/// Resolves when `shutdown_rx` becomes `true`; stays pending forever if all senders drop
+/// while the value is still `false` (so OS signals remain the active trigger).
+pub async fn wait_for_watch_shutdown(mut shutdown_rx: watch::Receiver<bool>) {
     loop {
         if *shutdown_rx.borrow_and_update() {
             return;

@@ -1,6 +1,6 @@
 # rumlx
 
-纯 Rust 单二进制 Apple Silicon 本地多模态推理引擎与控制台。编译产物仅为单个独立 Mach-O 可执行文件 `rumlx`（`minos = 15.0`，约 `54 MiB`），内置零构建 Web 控制台与全部 **5 份 GPU 着色器库**（`mlx.metallib`、`rumlx_mlx_base.metallib`、`rumlx_mlx_nax.metallib`、`rumlx_base.metallib`、`rumlx_nax.metallib`），运行时**零 Python、零 venv、零 Node、零 `ffmpeg`、零 Swift 外部依赖**，拷贝到任意空目录在 `env -i` 下即可独立运行全部模态。
+纯 Rust 单二进制 Apple Silicon 本地多模态推理引擎与控制台。编译产物仅为单个独立 Mach-O 可执行文件 `rumlx`（`minos = 15.0`，约 `54 MiB`），内置零构建 Web 控制台与全部 **5 份 GPU 着色器库**（`mlx.metallib`、`rumlx_mlx_base.metallib`、`rumlx_mlx_nax.metallib`、`rumlx_base.metallib`、`rumlx_nax.metallib`）；五大核心推理模态（`llm`、`image`、`tts`、`asr`、`video`）运行时**零 Python、零 venv、零 Node、零 `ffmpeg`、零 Swift 外部依赖**，拷贝到任意空目录在 `env -i` 下即可独立运行。可选的 `:9006` 本地视频修复模态（`rumlx-restore`）仅在容器解码/封装阶段调用系统 `ffmpeg`/`ffprobe`。
 
 ## 核心架构与 v2.0 特性
 
@@ -21,7 +21,7 @@
 
 ## 端口分配（默认 `--port 9000`）
 
-若指定 `--port <P>`，各模态 Worker 自动映射到 `P+1` 至 `P+5`（同类模型单实例互斥，冲突返回 `409 Conflict`）：
+若指定 `--port <P>`，各模态 Worker 自动映射到 `P+1` 至 `P+6`（同类模型单实例互斥，冲突返回 `409 Conflict`）：
 
 | 端口 | 组件 / 模态 | 兼容 API 路由 | 说明 |
 | --- | --- | --- | --- |
@@ -31,6 +31,7 @@
 | `:9003` | 语音合成 (`tts`) | `POST /v1/audio/speech` | 64 帧流式因果 DAC（WAV/PCM）、多参考声音克隆 |
 | `:9004` | 语音识别 (`asr`) | `POST /v1/audio/transcriptions` | 多语种转写、`verbatim`/`clean` 模式、词级时间戳、SRT/VTT |
 | `:9005` | 视频生成 (`video`) | `POST /v1/videos/generations` | 音画同步 T2AV（H.264 + AAC MP4）、按权重能力自动门控 |
+| `:9006` | 视频修复 (`restore`) | `POST /v1/restore/jobs` | 仅限本机回环；Topaz-StarLightPrecise 本地视频修复（调用系统 `ffmpeg`/`ffprobe`） |
 
 每个运行中的 Worker 均直接提供 `/health`、`/v1/models`、`/api/stats`、`/api/progress`、`/api/cancel`、`/api/graph`、`/api/trace`、`/api/trace/stream` 与 `/api/trace/reset`。
 
@@ -132,6 +133,7 @@ curl -s http://127.0.0.1:9005/v1/videos/generations \
 - `crates/rumlx-metal`：原生 Metal 4 NAX + MPS 引擎、`rumlx_{base,nax}.metallib`、`SsdBlockStreamer` 与 `AVAssetWriter` MP4 封装
 - `crates/rumlx-audio-io`：纯 Rust 音频解码（`symphonia`）、重采样（`rubato`）、STFT/Mel 与流式 WAV 编码
 - `crates/rumlx-server`：共享 Worker HTTP 基础路由、父死子灭看门狗、SSE 实时追踪与取消机制
-- `crates/rumlx-llm` / `rumlx-image` / `rumlx-tts` / `rumlx-asr` / `rumlx-video`：五大模态推理引擎（LLM 覆盖 7 组现代模型族与统一投机解码）
+- `crates/rumlx-llm` / `rumlx-image` / `rumlx-tts` / `rumlx-asr` / `rumlx-video`：五大核心零外部依赖模态推理引擎（LLM 覆盖 7 组现代模型族与统一投机解码）
+- `crates/rumlx-restore`：可选本地视频修复模态引擎（`:9006`，Topaz-StarLightPrecise，仅限回环访问，容器解码/封装调用系统 `ffmpeg`/`ffprobe`）
 - `crates/rumlx-ctl` & `web/`：控制面监督器、流式反代与内嵌零构建 Web SPA
 - `crates/rumlx-cli`：`rumlx` 单二进制入口（`serve` / `worker` / `models` / `doctor`）

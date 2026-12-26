@@ -14,10 +14,13 @@
 
 use std::sync::OnceLock;
 
+use rumlx_mlx::kernels::{
+    fused_hc_grouped_norm_inject, fused_hc_post_combine, fused_hc_pre_mix,
+    fused_hc_quantized_decode,
+};
 use rumlx_mlx::{
     CompiledFn, Dtype, GgufArchive, GgufQuantFormat, GgufTensorClass, Linear, MaybeQuantizedLinear,
-    MlxArray, MlxError, RmsNorm, RmsNormConfig, SafetensorsLoader, fused_hc_grouped_norm_inject,
-    fused_hc_post_combine, fused_hc_pre_mix, fused_hc_quantized_decode, ops,
+    MlxArray, MlxError, RmsNorm, RmsNormConfig, SafetensorsLoader, ops,
 };
 
 use crate::config::Qwen4TextConfig;
@@ -424,9 +427,9 @@ impl GatedResidual {
                 && let Some((mixed, inject_out, updated_opt)) = fused_hc_quantized_decode(
                     hyper_input,
                     &self.hc_norm.weight,
-                    down_q,
-                    up_q,
-                    inj_opt,
+                    down_q.into(),
+                    up_q.into(),
+                    inj_opt.map(Into::into),
                     self.hc_norm.config.eps,
                     // `RmsNorm.weight` already folds `+1.0` when `zero_centered_unshifted` is true.
                     false,

@@ -35,12 +35,12 @@ pub use config::{
 pub use model::{
     FishDrama3Model, PromptTokenizer, ReferenceAudioInput, SynthesisOptions, SynthesisStats,
     TtsGraphLayout, build_fish_drama3_graph, decode_reference_audio_bounded,
-    validate_reference_audio_limits,
+    resolve_voice_cache_key,
 };
 pub use sampling::{sample_main_token_ras, sample_top_k_top_p};
 pub use server::{
-    AudioResponseFormat, FishDrama3Backend, MockTtsBackend, TtsBackend, TtsFactory,
-    TtsRouterState, ValidatedSpeechRequest, build_tts_router, run_worker,
+    AudioResponseFormat, FishDrama3Backend, MockTtsBackend, SynthesisInput, TtsBackend,
+    TtsFactory, TtsRouterState, ValidatedSpeechRequest, build_tts_router, run_worker,
 };
 pub use tower::{CodebookTower, TowerAttention, TowerBlock, TowerGateUpProj, TowerLayer, TowerMlp};
 pub use voice_cache::{

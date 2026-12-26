@@ -16,6 +16,16 @@ use crate::error::MlxError;
 use crate::fast::{MetalKernel, TemplateArg};
 use crate::metallib::metal_is_available;
 use crate::ops;
+use crate::primitives;
+use crate::telemetry::{KernelId, record_dispatch};
+
+/// Exact Top-K (`1 <= k <= min(64, V)`) over the last axis of BF16/FP16/F32 tensors
+/// (`rumlx_mlx_base.metallib`), returning sorted descending `(indices [..., k] Int32, values [..., k] Float32)`.
+pub fn topk_indices(x: &MlxArray, k: i32) -> Result<(MlxArray, MlxArray), MlxError> {
+    let out = primitives::topk_indices_prim(x, k)?;
+    record_dispatch(KernelId::TopkIndices);
+    Ok(out)
+}
 
 const TOP_K_CHUNK: i32 = 128;
 const TOPK_METAL_MIN_VOCAB: i32 = 256;
@@ -928,4 +938,223 @@ pub fn gpu_sample_with_density(
         topk_log_density: None,
         full_log_density: Some(full_log_density),
     })
+}
+
+const FUSED_TOPK_SAMPLE_INCLUSIVE_SOURCE: &str = r#"
+    uint lane = thread_position_in_threadgroup.x;
+    uint row = threadgroup_position_in_grid.y;
+    float top_p = params[0];
+    threadgroup float sv[64];
+    threadgroup int si[64];
+    for (int i = int(lane); i < K; i += 32) {
+        sv[i] = float(vals[row * uint(K) + uint(i)]);
+        si[i] = int(idx[row * uint(K) + uint(i)]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (K <= 32) {
+        bool live = int(lane) < K;
+        float lp = live ? sv[lane] : -INFINITY;
+        int id = live ? si[lane] : 0;
+        if (top_p > 0.0f && top_p < 1.0f) {
+            float p = (live && lp > -INFINITY) ? exp(lp) : 0.0f;
+            float passed = simd_prefix_inclusive_sum(p);
+            if (lane > 0u && passed > top_p) {
+                lp = -INFINITY;
+            }
+        }
+        float sm = simd_max(lp);
+        float e = (lp > -INFINITY) ? exp(lp - sm) : 0.0f;
+        float total = simd_sum(e);
+        float cdf = total > 0.0f ? (simd_prefix_inclusive_sum(e) / total) : 0.0f;
+        float u = uniforms[row];
+        int first = simd_min((e > 0.0f && cdf > u) ? int(lane) : K);
+        int last = simd_max(e > 0.0f ? int(lane) : -1);
+        int pick = first < K ? first : (last >= 0 ? last : 0);
+        int chosen = simd_shuffle(id, ushort(pick));
+        if (lane == 0u) {
+            out[row] = chosen;
+        }
+    } else {
+        float lp0 = sv[lane];
+        float lp1 = (int(lane) + 32 < K) ? sv[lane + 32] : -INFINITY;
+        if (top_p > 0.0f && top_p < 1.0f) {
+            float p0 = (lp0 > -INFINITY) ? exp(lp0) : 0.0f;
+            float p1 = (lp1 > -INFINITY) ? exp(lp1) : 0.0f;
+            float pass0 = simd_prefix_inclusive_sum(p0);
+            float sum_p0 = simd_sum(p0);
+            float pass1 = sum_p0 + simd_prefix_inclusive_sum(p1);
+            if (lane > 0u && pass0 > top_p) lp0 = -INFINITY;
+            if (pass1 > top_p) lp1 = -INFINITY;
+        }
+        float sm = simd_max(max(lp0, lp1));
+        float e0 = (lp0 > -INFINITY) ? exp(lp0 - sm) : 0.0f;
+        float e1 = (lp1 > -INFINITY) ? exp(lp1 - sm) : 0.0f;
+        float sum0 = simd_sum(e0);
+        float total = sum0 + simd_sum(e1);
+        float u = uniforms[row] * total;
+        if (u < sum0) {
+            float cdf = simd_prefix_inclusive_sum(e0);
+            int first = simd_min((e0 > 0.0f && cdf > u) ? int(lane) : 32);
+            int last = simd_max(e0 > 0.0f ? int(lane) : -1);
+            int pick = first < 32 ? first : (last >= 0 ? last : 0);
+            if (lane == 0u) {
+                out[row] = si[pick];
+            }
+        } else {
+            float cdf = sum0 + simd_prefix_inclusive_sum(e1);
+            int first = simd_min((e1 > 0.0f && cdf > u) ? int(lane) : 32);
+            int last = simd_max(e1 > 0.0f ? int(lane) : -1);
+            int pick = first < 32 ? first : (last >= 0 ? last : 0);
+            if (lane == 0u) {
+                out[row] = si[pick + 32];
+            }
+        }
+    }
+"#;
+
+static FUSED_TOPK_SAMPLE_INCLUSIVE_KERNEL: OnceLock<Result<MetalKernel, String>> = OnceLock::new();
+
+fn get_fused_topk_sample_inclusive_kernel() -> Result<&'static MetalKernel, MlxError> {
+    let entry = FUSED_TOPK_SAMPLE_INCLUSIVE_KERNEL.get_or_init(|| {
+        MetalKernel::new(
+            "rumlx_fused_topk_sample_inclusive",
+            &["vals", "idx", "params", "uniforms"],
+            &["out"],
+            FUSED_TOPK_SAMPLE_INCLUSIVE_SOURCE,
+            "",
+            true,
+            false,
+        )
+        .map_err(|e| e.to_string())
+    });
+    entry.as_ref().map_err(|msg| MlxError::CApi(msg.clone()))
+}
+
+/// Samples one `Int32` token ID per row from `logits: [..., V]` using descending
+/// top-k followed by **inclusive** prefix-sum top-p nucleus masking (rank 0 is
+/// always kept; any rank > 0 whose inclusive cumulative probability exceeds
+/// `top_p` is dropped).
+///
+/// Engages the fused Metal fast path (`fused_topk_logprobs` + single-simdgroup
+/// inclusive draw) for `1 <= top_k <= 64`, `top_k < V`, and `256 <= V <= 262_144`,
+/// with a pure-GPU fallback outside that envelope.
+pub fn gpu_sample_top_k_inclusive_top_p(
+    logits: &MlxArray,
+    top_k: usize,
+    top_p: f32,
+    temperature: f32,
+    key: Option<&MlxArray>,
+) -> Result<MlxArray, MlxError> {
+    let shape = logits.shape();
+    if shape.is_empty() {
+        return Err(MlxError::ShapeMismatch(
+            "gpu_sample_top_k_inclusive_top_p requires at least a 1D logits tensor".into(),
+        ));
+    }
+    let vocab = *shape.last().unwrap();
+    if vocab <= 0 {
+        return Err(MlxError::ShapeMismatch(format!(
+            "gpu_sample_top_k_inclusive_top_p invalid vocab size {vocab}"
+        )));
+    }
+    let lead = &shape[..shape.len() - 1];
+    let rows: i32 = lead.iter().copied().product::<i32>().max(1);
+
+    if temperature <= 0.0 {
+        return ops::argmax_axis(logits, -1, false)?.astype(Dtype::Int32);
+    }
+
+    let k = if top_k == 0 {
+        vocab
+    } else {
+        (top_k as i32).min(vocab).max(1)
+    };
+
+    let logits_f32 = if logits.dtype() == Dtype::Float32 {
+        logits.clone()
+    } else {
+        logits.astype(Dtype::Float32)?
+    };
+    let logits_2d = logits_f32.reshape(&[rows, vocab])?;
+    let scaled = if (temperature - 1.0).abs() < 1e-6 {
+        logits_2d
+    } else {
+        logits_2d.mul(&MlxArray::from_f32(1.0 / temperature))?
+    };
+    let row_max = ops::max_axis(&scaled, -1, true)?;
+    let shifted = scaled.sub(&row_max)?;
+
+    let use_metal_topk = metal_is_available()
+        && (1..=TOPK_METAL_MAX_K).contains(&k)
+        && k < vocab
+        && (TOPK_METAL_MIN_VOCAB..=TOPK_METAL_MAX_VOCAB).contains(&vocab);
+
+    if use_metal_topk {
+        let (sorted_ids, sorted_logprobs) = fused_topk_logprobs(&shifted, k, true)?;
+        let params = MlxArray::from_slice_f32(
+            &[if top_p > 0.0 && top_p < 1.0 {
+                top_p
+            } else {
+                0.0
+            }],
+            &[1],
+        )?;
+        let low = MlxArray::from_f32(0.0);
+        let high = MlxArray::from_f32(1.0);
+        let uniforms = ops::random_uniform(&low, &high, &[rows], Dtype::Float32, key)?;
+        let kernel = get_fused_topk_sample_inclusive_kernel()?;
+        let mut outs = kernel.apply(
+            &[&sorted_logprobs, &sorted_ids, &params, &uniforms],
+            &[&[rows]],
+            &[Dtype::Int32],
+            (32, rows, 1),
+            (32, 1, 1),
+            &[("K", TemplateArg::Int(k))],
+            None,
+            false,
+        )?;
+        let raw = outs.pop().unwrap();
+        return if lead.is_empty() {
+            raw.reshape(&[])
+        } else {
+            raw.reshape(lead)
+        };
+    }
+
+    let (ids, values) = if k < vocab {
+        let part = ops::argpartition_axis(&shifted.neg()?, k - 1, -1)?;
+        let top_ids = part.slice_axis(-1, 0, k)?;
+        let top_vals = ops::take_along_axis(&shifted, &top_ids, -1)?;
+        (top_ids, top_vals)
+    } else {
+        let arange = MlxArray::arange(0.0, vocab as f64, 1.0, Dtype::Int32)?.reshape(&[1, vocab])?;
+        let all_ids = ops::broadcast_to(&arange, &[rows, vocab])?;
+        (all_ids, shifted.clone())
+    };
+
+    let order = ops::argsort_axis(&values.neg()?, -1)?;
+    let sorted_values = ops::take_along_axis(&values, &order, -1)?;
+    let sorted_ids = ops::take_along_axis(&ids, &order, -1)?;
+
+    let masked_logits = if top_p > 0.0 && top_p < 1.0 {
+        let lse = ops::logsumexp_axis(&shifted, -1, true)?;
+        let probs = sorted_values.sub(&lse)?.exp()?;
+        let passed = ops::cumsum(&probs, -1, false, true)?;
+        let ranks = MlxArray::arange(0.0, k as f64, 1.0, Dtype::Int32)?.reshape(&[1, k])?;
+        let r_gt_0 = ops::greater(&ranks, &MlxArray::from_i32(0))?;
+        let dropped = ops::logical_and(&ops::greater(&passed, &MlxArray::from_f32(top_p))?, &r_gt_0)?;
+        ops::where_cond(&dropped, &MlxArray::from_f32(f32::NEG_INFINITY), &sorted_values)?
+    } else {
+        sorted_values
+    };
+
+    let choice = ops::random_categorical(&masked_logits, -1, key)?;
+    let picked = ops::take_along_axis(&sorted_ids, &choice.expand_dims(-1)?, -1)?
+        .squeeze_axis(-1)?
+        .astype(Dtype::Int32)?;
+    if lead.is_empty() {
+        picked.reshape(&[])
+    } else {
+        picked.reshape(lead)
+    }
 }

@@ -14,12 +14,14 @@
 use std::path::Path;
 use std::sync::OnceLock;
 
+use rumlx_mlx::kernels::{
+    GpuSamplingConfig, QsaPrepRope, apply_min_p, apply_top_k, apply_top_p, dflash2_select,
+    dflash_block_attention, prep_qk_mrope_fused, topk_indices,
+};
 use rumlx_mlx::{
-    Dtype, GpuSamplingConfig, Linear, MaybeQuantizedLinear, MetalKernel, MlxArray, MlxError,
-    QsaPrepRope, QuantMode, QuantizedLinear, RmsNorm, RmsNormConfig, RotatingKvCache,
-    SafetensorsLoader, TemplateArg, apply_min_p, apply_top_k, apply_top_p,
-    dflash_block_attention_prim, dflash2_select_prim, eval, fast, metal_is_available, ops,
-    prep_qk_mrope_fused,
+    Dtype, Linear, MaybeQuantizedLinear, MetalKernel, MlxArray, MlxError, QuantMode,
+    QuantizedLinear, RmsNorm, RmsNormConfig, RotatingKvCache, SafetensorsLoader, TemplateArg, eval,
+    fast, metal_is_available, ops,
 };
 
 use crate::config::DFlash2Config;
@@ -651,7 +653,7 @@ impl CandidateSelector {
                 Dtype::BFloat16 | Dtype::Float16 | Dtype::Float32
             )
         {
-            rumlx_mlx::topk_indices_prim(&search_logits, c)?
+            topk_indices(&search_logits, c)?
         } else {
             let logits_f32 = search_logits.astype(Dtype::Float32)?; // [B, P, valid_vocab]
             let lc = if c < valid_vocab {
@@ -720,7 +722,7 @@ impl CandidateSelector {
             && matches!(cb_dtype, Dtype::BFloat16 | Dtype::Float16 | Dtype::Float32)
             && c <= 32
         {
-            let (tokens, logq, conf) = dflash2_select_prim(
+            let (tokens, logq, conf) = dflash2_select(
                 &global_cands,
                 &unary,
                 &proj,
@@ -1239,7 +1241,7 @@ impl DFlash2Layer {
             && self.head_dim <= 512
             && matches!(q_dt, Dtype::BFloat16 | Dtype::Float16 | Dtype::Float32);
         let attn = if use_ring_kernel {
-            dflash_block_attention_prim(&q, &rk_in, &rv_in, &kn_in, &vn_in, mask, self.scale)?
+            dflash_block_attention(&q, &rk_in, &rv_in, &kn_in, &vn_in, mask, self.scale)?
         } else {
             let keys = ops::concatenate(&[&rk_in, &kn_in], 2)?;
             let values = ops::concatenate(&[&rv_in, &vn_in], 2)?;

@@ -919,8 +919,15 @@ impl InflatedCausalConv3d {
         self.add_bias(out)
     }
 
-    /// Strictly lossless temporal-tap decomposition of 3D convolution into `kT` calls to MLX's
-    /// implicit-GEMM `ops::conv2d` (`steel_conv`), avoiding MLX's explicit 3D im2col workspace.
+    /// Temporal-tap decomposition of 3D convolution into `kT` calls to MLX's implicit-GEMM
+    /// `ops::conv2d` (`steel_conv`), avoiding MLX's explicit 3D im2col workspace.
+    ///
+    /// - When `self.stride.0 > 1` (temporal stride-2 downsampling in `Encoder3D`
+    ///   `down_blocks[1..=2]`, which only runs at small spatial sizes `<= 360x480`), delegates
+    ///   directly to [`Self::run_conv3d`] so cross-tap accumulation is 100% bit-identical to
+    ///   native Metal `conv3d`.
+    /// - When `self.stride.0 == 1` and `kt > 1`, accumulates temporal taps and bias in `Float32`
+    ///   before casting once back to `self.weight.dtype()` to prevent BF16 tap cancellation.
     fn run_conv3d_via_conv2d(
         &self,
         x_in: &MlxArray,
@@ -933,33 +940,25 @@ impl InflatedCausalConv3d {
         let (st, sh, sw) = self.stride;
         let (dt_dil, dh, dw) = self.dilation;
         let eff_kt = dt_dil * (kt - 1) + 1;
-        if t_in < eff_kt {
+        if st > 1 || t_in < eff_kt {
             return self.run_conv3d(x_in, kh, kw);
         }
-        let t_out = (t_in - eff_kt) / st + 1;
+        let t_out = t_in - eff_kt + 1;
         let (pad_h, pad_w) = if self.spatial_same {
             (dh * (kh / 2), dw * (kw / 2))
         } else {
             (0, 0)
         };
         let bt_out = checked_prod_i32(&[b, t_out], "conv3d_via_conv2d B*T_out")?;
+        let out_dtype = self.weight.dtype();
+        let accumulate_f32 = kt > 1 && out_dtype != Dtype::Float32;
 
         let large_spatial = (h as i64) * (w as i64) >= 65_536;
         let mut acc: Option<MlxArray> = None;
         for k in 0..kt {
             let t_start = k * dt_dil;
-            let x_t = if st == 1 {
-                let s = x_in.slice_axis(1, t_start, t_start + t_out)?;
-                if b == 1 { s } else { s.contiguous()? }
-            } else {
-                let t_stop = t_start + (t_out - 1) * st + 1;
-                x_in.slice(
-                    &[0, t_start, 0, 0, 0],
-                    &[b, t_stop, h, w, c_in],
-                    &[1, st, 1, 1, 1],
-                )?
-                .contiguous()?
-            };
+            let s = x_in.slice_axis(1, t_start, t_start + t_out)?;
+            let x_t = if b == 1 { s } else { s.contiguous()? };
             let x_2d = x_t.reshape(&[bt_out, h, w, c_in])?;
             let y_k = ops::conv2d(
                 &x_2d,
@@ -969,9 +968,14 @@ impl InflatedCausalConv3d {
                 (dh, dw),
                 self.groups,
             )?;
+            let y_k_acc = if accumulate_f32 {
+                y_k.astype(Dtype::Float32)?
+            } else {
+                y_k
+            };
             let next = match acc {
-                None => y_k,
-                Some(prev) => prev.add(&y_k)?,
+                None => y_k_acc,
+                Some(prev) => prev.add(&y_k_acc)?,
             };
             if large_spatial {
                 array::eval(&[&next])?;
@@ -982,7 +986,12 @@ impl InflatedCausalConv3d {
         let y_2d = acc.expect("InflatedCausalConv3d kernel kT must be >= 1");
         let y_shape = y_2d.shape();
         let out = y_2d.reshape(&[b, t_out, y_shape[1], y_shape[2], y_shape[3]])?;
-        self.add_bias(out)
+        let out = self.add_bias(out)?;
+        if out.dtype() == out_dtype {
+            Ok(out)
+        } else {
+            Ok(out.astype(out_dtype)?)
+        }
     }
 
     fn add_bias(&self, out: MlxArray) -> Result<MlxArray, VaeError> {
@@ -1624,6 +1633,10 @@ impl Encoder3D {
         self.opt_flags = flags;
     }
 
+    pub fn is_streaming(&self) -> bool {
+        self.conv_in.is_streaming()
+    }
+
     pub fn set_streaming(&mut self, enabled: bool) {
         self.conv_in.set_streaming(enabled);
         for b in &mut self.down_blocks {
@@ -1780,6 +1793,10 @@ impl Decoder3D {
         self.opt_flags = flags;
     }
 
+    pub fn is_streaming(&self) -> bool {
+        self.conv_in.is_streaming()
+    }
+
     pub fn set_streaming(&mut self, enabled: bool) {
         self.conv_in.set_streaming(enabled);
         self.mid_block.set_streaming(enabled);
@@ -1860,6 +1877,70 @@ impl<'a> DecoderStreamingGuard<'a> {
 impl Drop for DecoderStreamingGuard<'_> {
     fn drop(&mut self) {
         self.decoder.set_streaming(false);
+    }
+}
+
+/// Disjoint mutable encoding session returned by [`VideoAutoencoder3D::start_streaming_sessions`].
+///
+/// Enables rolling encode -> diffusion -> blend -> decode pipelines in `O(chunk_size)` memory.
+/// Resets all encoder streaming caches and sets `streaming = false` when dropped.
+#[derive(Debug)]
+pub struct VaeEncodeSession<'a> {
+    encoder: &'a mut Encoder3D,
+    scaling_factor: f32,
+    shifting_factor: f32,
+}
+
+impl<'a> VaeEncodeSession<'a> {
+    /// Validates and encodes one `NDHWC` RGB slice `[B, T_rgb_slice, H, W, 3]` into scaled
+    /// latents `[B, T_lat_slice, Z_H, Z_W, 16]`, evaluating and clearing Metal cache.
+    pub fn encode_slice(&mut self, chunk_ndhwc: &MlxArray) -> Result<MlxArray, VaeError> {
+        validate_encoder_input(chunk_ndhwc)?;
+        let out =
+            self.encoder
+                .encode_latent(chunk_ndhwc, self.scaling_factor, self.shifting_factor)?;
+        array::eval(&[&out])?;
+        safe_clear_cache()?;
+        Ok(out)
+    }
+}
+
+impl Drop for VaeEncodeSession<'_> {
+    fn drop(&mut self) {
+        self.encoder.set_streaming(false);
+        let _ = safe_clear_cache();
+    }
+}
+
+/// Disjoint mutable decoding session returned by [`VideoAutoencoder3D::start_streaming_sessions`].
+///
+/// Enables rolling encode -> diffusion -> blend -> decode pipelines in `O(chunk_size)` memory.
+/// Resets all decoder streaming caches and sets `streaming = false` when dropped.
+#[derive(Debug)]
+pub struct VaeDecodeSession<'a> {
+    decoder: &'a mut Decoder3D,
+    scaling_factor: f32,
+    shifting_factor: f32,
+}
+
+impl<'a> VaeDecodeSession<'a> {
+    /// Validates and decodes one scaled latent slice `[B, T_lat_slice, Z_H, Z_W, 16]` into
+    /// `NDHWC` RGB `[B, T_rgb_slice, H, W, 3]` in `[-1, 1]`, evaluating and clearing Metal cache.
+    pub fn decode_slice(&mut self, z_chunk_ndhwc: &MlxArray) -> Result<MlxArray, VaeError> {
+        validate_decoder_input(z_chunk_ndhwc, self.decoder.latent_channels)?;
+        let out =
+            self.decoder
+                .decode_latent(z_chunk_ndhwc, self.scaling_factor, self.shifting_factor)?;
+        array::eval(&[&out])?;
+        safe_clear_cache()?;
+        Ok(out)
+    }
+}
+
+impl Drop for VaeDecodeSession<'_> {
+    fn drop(&mut self) {
+        self.decoder.set_streaming(false);
+        let _ = safe_clear_cache();
     }
 }
 
@@ -1946,6 +2027,29 @@ impl VideoAutoencoder3D {
         }
         if let Some(dec) = &mut self.decoder {
             dec.set_opt_flags(flags);
+        }
+    }
+
+    /// Configures separate optimization flags for the 3D VAE encoder and decoder.
+    ///
+    /// Splitting encoder vs. decoder flags allows keeping `Encoder3D` on bit-exact native
+    /// `conv3d` (so 0 ULP enters NaDiT's `CFG = 7.5` diffusion loop) while enabling
+    /// `conv3d_via_conv2d` in `Decoder3D` as a near-lossless Tier 2 memory/speed optimization
+    /// (`~41.4-42.3 dB / 0.9876`, `-21 GiB` peak Metal memory at 720p; Tier 1 lossless baseline
+    /// keeps it off by default behind `RUMLX_RESTORE_T1_DEC_CONV2D=1`).
+    pub fn set_encoder_decoder_opt_flags(
+        &mut self,
+        enc_flags: VaeOptFlags,
+        dec_flags: VaeOptFlags,
+    ) {
+        self.opt_flags = dec_flags;
+        self.use_metal_kernels =
+            dec_flags.fused_groupnorm_silu_pad || dec_flags.fused_upsample_shuffle_pad;
+        if let Some(enc) = &mut self.encoder {
+            enc.set_opt_flags(enc_flags);
+        }
+        if let Some(dec) = &mut self.decoder {
+            dec.set_opt_flags(dec_flags);
         }
     }
 
@@ -2038,6 +2142,213 @@ impl VideoAutoencoder3D {
         Ok(())
     }
 
+    /// Starts disjoint rolling streaming sessions for encoder and decoder simultaneously so
+    /// callers can stream encode -> diffusion -> blend -> decode in `O(chunk_size)` memory.
+    ///
+    /// Both sessions reset all internal streaming caches and set `streaming = false` on drop.
+    pub fn start_streaming_sessions(
+        &mut self,
+        encode_streaming: bool,
+        decode_streaming: bool,
+    ) -> Result<(VaeEncodeSession<'_>, VaeDecodeSession<'_>), VaeError> {
+        let scaling = self.scaling_factor;
+        let shifting = self.shifting_factor;
+        let encoder = self.encoder.as_mut().ok_or(VaeError::EncoderNotLoaded)?;
+        let decoder = self.decoder.as_mut().ok_or(VaeError::DecoderNotLoaded)?;
+        encoder.set_streaming(encode_streaming);
+        decoder.set_streaming(decode_streaming);
+        Ok((
+            VaeEncodeSession {
+                encoder,
+                scaling_factor: scaling,
+                shifting_factor: shifting,
+            },
+            VaeDecodeSession {
+                decoder,
+                scaling_factor: scaling,
+                shifting_factor: shifting,
+            },
+        ))
+    }
+
+    /// Builds a tiny deterministic in-memory BF16 [`VideoAutoencoder3D`] with the exact SLP26
+    /// 3-spatial / 2-temporal causal topology (`enc = [4, 4, 8, 8]`, `dec = [8, 8, 4, 4]`,
+    /// 16-channel latents, 3-channel RGB) for fast unit tests without checkpoint files.
+    #[doc(hidden)]
+    pub fn new_synthetic_tiny() -> Result<Self, VaeError> {
+        struct TinyBuilder(u64);
+
+        impl TinyBuilder {
+            fn bf16(&mut self, shape: &[i32], scale: f32) -> Result<MlxArray, VaeError> {
+                let len: usize = shape.iter().map(|&d| d as usize).product();
+                let mut vals = Vec::with_capacity(len);
+                for _ in 0..len {
+                    self.0 = self
+                        .0
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
+                    let u = ((self.0 >> 33) as f32) / ((1u64 << 31) as f32) * 2.0 - 1.0;
+                    vals.push(u * scale);
+                }
+                Ok(MlxArray::from_slice_f32(&vals, shape)?.astype(Dtype::BFloat16)?)
+            }
+
+            fn gn(&mut self, ch: usize) -> Result<GroupNorm3D, VaeError> {
+                let w = MlxArray::ones(&[ch as i32], Dtype::BFloat16)?;
+                let b = self.bf16(&[ch as i32], 0.05)?;
+                GroupNorm3D::new(w, b, 2, GROUP_NORM_EPS)
+            }
+
+            fn conv(
+                &mut self,
+                c_out: usize,
+                c_in: usize,
+                k: (i32, i32, i32),
+                stride: (i32, i32, i32),
+                spatial_same: bool,
+            ) -> Result<InflatedCausalConv3d, VaeError> {
+                let w = self.bf16(&[c_out as i32, k.0, k.1, k.2, c_in as i32], 0.08)?;
+                let b = self.bf16(&[c_out as i32], 0.02)?;
+                InflatedCausalConv3d::from_ndhwc_weights(
+                    w,
+                    Some(b),
+                    stride,
+                    (1, 1, 1),
+                    1,
+                    spatial_same,
+                )
+            }
+
+            fn resnet(&mut self, c_in: usize, c_out: usize) -> Result<ResnetBlock3D, VaeError> {
+                let norm1 = self.gn(c_in)?;
+                let conv1 = self.conv(c_out, c_in, (3, 3, 3), (1, 1, 1), true)?;
+                let norm2 = self.gn(c_out)?;
+                let conv2 = self.conv(c_out, c_out, (3, 3, 3), (1, 1, 1), true)?;
+                let conv_shortcut = if c_in != c_out {
+                    let sw = self.bf16(&[c_out as i32, c_in as i32], 0.08)?;
+                    let sb = self.bf16(&[c_out as i32], 0.02)?;
+                    Some(PointwiseConv3d::from_weight(sw, Some(sb))?)
+                } else {
+                    None
+                };
+                Ok(ResnetBlock3D::new(
+                    norm1,
+                    conv1,
+                    norm2,
+                    conv2,
+                    conv_shortcut,
+                ))
+            }
+
+            fn mid(&mut self, ch: usize) -> Result<UNetMidBlock3D, VaeError> {
+                let r0 = self.resnet(ch, ch)?;
+                let gn = self.gn(ch)?;
+                let to_q = Linear::from_weights(
+                    self.bf16(&[ch as i32, ch as i32], 0.08)?,
+                    Some(self.bf16(&[ch as i32], 0.02)?),
+                );
+                let to_k = Linear::from_weights(
+                    self.bf16(&[ch as i32, ch as i32], 0.08)?,
+                    Some(self.bf16(&[ch as i32], 0.02)?),
+                );
+                let to_v = Linear::from_weights(
+                    self.bf16(&[ch as i32, ch as i32], 0.08)?,
+                    Some(self.bf16(&[ch as i32], 0.02)?),
+                );
+                let to_out = Linear::from_weights(
+                    self.bf16(&[ch as i32, ch as i32], 0.08)?,
+                    Some(self.bf16(&[ch as i32], 0.02)?),
+                );
+                let attn = SelfAttention3D::new(gn, to_q, to_k, to_v, to_out)?;
+                let r1 = self.resnet(ch, ch)?;
+                Ok(UNetMidBlock3D::new(r0, attn, r1))
+            }
+        }
+
+        let mut b = TinyBuilder(0x51A7_BEEF_CAFE_1234_u64);
+
+        // Tiny Encoder: [4, 4, 8, 8], 3 spatial downsamples (2 temporal), 3 -> 32 (16 mean).
+        let enc_ch = [4usize, 4, 8, 8];
+        let enc_conv_in = b.conv(enc_ch[0], 3, (3, 3, 3), (1, 1, 1), true)?;
+        let mut down_blocks = Vec::with_capacity(enc_ch.len());
+        for (i, &c_out) in enc_ch.iter().enumerate() {
+            let c_in = if i == 0 { c_out } else { enc_ch[i - 1] };
+            let r0 = b.resnet(c_in, c_out)?;
+            let r1 = b.resnet(c_out, c_out)?;
+            let downsampler = if i < 3 {
+                let temporal = i > 0;
+                let (k, stride) = if temporal {
+                    ((3, 3, 3), (2, 2, 2))
+                } else {
+                    ((1, 3, 3), (1, 2, 2))
+                };
+                let conv = b.conv(c_out, c_out, k, stride, false)?;
+                Some(Downsample3D::new(conv, temporal)?)
+            } else {
+                None
+            };
+            down_blocks.push(DownBlock3D {
+                resnets: [r0, r1],
+                downsampler,
+            });
+        }
+        let enc_mid = b.mid(8)?;
+        let enc_norm_out = b.gn(8)?;
+        let enc_conv_out = b.conv(VAE_LATENT_CHANNELS * 2, 8, (3, 3, 3), (1, 1, 1), true)?;
+        let encoder = Encoder3D {
+            conv_in: enc_conv_in,
+            down_blocks,
+            mid_block: enc_mid,
+            conv_norm_out: enc_norm_out,
+            conv_out: enc_conv_out,
+            latent_channels: VAE_LATENT_CHANNELS,
+            opt_flags: VaeOptFlags::default(),
+            loaded_path: PathBuf::from("<synthetic-encoder>"),
+        };
+
+        // Tiny Decoder: [8, 8, 4, 4], 3 spatial upsamples (2 temporal), 16 -> 3.
+        let dec_ch = [8usize, 8, 4, 4];
+        let dec_conv_in = b.conv(8, VAE_LATENT_CHANNELS, (3, 3, 3), (1, 1, 1), true)?;
+        let dec_mid = b.mid(8)?;
+        let mut up_blocks = Vec::with_capacity(dec_ch.len());
+        for (i, &c_out) in dec_ch.iter().enumerate() {
+            let c_in = if i == 0 { 8 } else { dec_ch[i - 1] };
+            let r0 = b.resnet(c_in, c_out)?;
+            let r1 = b.resnet(c_out, c_out)?;
+            let r2 = b.resnet(c_out, c_out)?;
+            let upsampler = if i < 3 {
+                let temporal = i < 2;
+                let factor = if temporal { 8 } else { 4 };
+                let up_w = b.bf16(&[(c_out * factor) as i32, c_out as i32], 0.08)?;
+                let up_b = b.bf16(&[(c_out * factor) as i32], 0.02)?;
+                let upscale_conv = PointwiseConv3d::from_weight(up_w, Some(up_b))?;
+                let conv = b.conv(c_out, c_out, (3, 3, 3), (1, 1, 1), true)?;
+                Some(Upsample3D::new(upscale_conv, conv, temporal)?)
+            } else {
+                None
+            };
+            up_blocks.push(UpBlock3D {
+                resnets: [r0, r1, r2],
+                upsampler,
+            });
+        }
+        let dec_norm_out = b.gn(4)?;
+        let dec_conv_out = b.conv(3, 4, (3, 3, 3), (1, 1, 1), true)?;
+        let decoder = Decoder3D {
+            conv_in: dec_conv_in,
+            mid_block: dec_mid,
+            up_blocks,
+            conv_norm_out: dec_norm_out,
+            conv_out: dec_conv_out,
+            latent_channels: VAE_LATENT_CHANNELS,
+            opt_flags: VaeOptFlags::default(),
+            loaded_filename: DEFAULT_DECODER_FILENAME.to_string(),
+            loaded_path: PathBuf::from("<synthetic-decoder>"),
+        };
+
+        Ok(Self::new(Some(encoder), Some(decoder)))
+    }
+
     /// Encodes `total_frames` in `5 + 4n` causal streaming slices (`first_chunk = split_size + 1`,
     /// followed by chunks of `split_size`), evaluating and clearing Metal cache after every slice.
     ///
@@ -2073,12 +2384,13 @@ impl VideoAutoencoder3D {
                 "encode_sliced requires total_frames > 0".into(),
             ));
         }
-        if split_size == 0 {
-            return Err(VaeError::InvalidInput(
-                "encode_sliced requires split_size > 0".into(),
-            ));
+        if split_size < 4 || !split_size.is_multiple_of(4) {
+            return Err(VaeError::InvalidInput(format!(
+                "encode_sliced requires split_size >= 4 and a multiple of 4, got {split_size}"
+            )));
         }
 
+        let expected_lat_frames = 1 + (total_frames - 1) / 4;
         let scaling = self.scaling_factor;
         let shifting = self.shifting_factor;
         let encoder = self.encoder.as_mut().ok_or(VaeError::EncoderNotLoaded)?;
@@ -2092,6 +2404,12 @@ impl VideoAutoencoder3D {
             drop(chunk);
             array::eval(&[&out])?;
             safe_clear_cache()?;
+            let actual_lat_frames = out.dim(1) as usize;
+            if actual_lat_frames != expected_lat_frames {
+                return Err(VaeError::InvalidInput(format!(
+                    "encode_sliced latent frame count mismatch: got {actual_lat_frames}, expected {expected_lat_frames} for total_frames={total_frames}"
+                )));
+            }
             on_progress(1, 1);
             return Ok(out);
         }
@@ -2125,6 +2443,12 @@ impl VideoAutoencoder3D {
         let refs: Vec<&MlxArray> = outputs.iter().collect();
         let concatenated = ops::concatenate(&refs, 1)?;
         array::eval(&[&concatenated])?;
+        let actual_lat_frames = concatenated.dim(1) as usize;
+        if actual_lat_frames != expected_lat_frames {
+            return Err(VaeError::InvalidInput(format!(
+                "encode_sliced latent frame count mismatch: got {actual_lat_frames}, expected {expected_lat_frames} for total_frames={total_frames}"
+            )));
+        }
         Ok(concatenated)
     }
 
@@ -2204,10 +2528,10 @@ impl VideoAutoencoder3D {
         F: FnMut(MlxArray) -> Result<(), VaeError>,
         P: FnMut(usize, usize),
     {
-        if split_size == 0 {
-            return Err(VaeError::InvalidInput(
-                "decode_sliced requires split_size > 0".into(),
-            ));
+        if split_size < 4 || !split_size.is_multiple_of(4) {
+            return Err(VaeError::InvalidInput(format!(
+                "decode_sliced requires split_size >= 4 and a multiple of 4, got {split_size}"
+            )));
         }
         validate_decoder_input(z, VAE_LATENT_CHANNELS)?;
 

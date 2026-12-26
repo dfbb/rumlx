@@ -1,15 +1,15 @@
 use serde::{Deserialize, Serialize};
 
-use crate::array::{Dtype, MlxArray};
+use crate::array::{Dtype, MlxArray, QuantMode};
 use crate::error::MlxError;
 use crate::kernels::deltanet::fused_gdn_replay_state;
+pub use crate::kernels::quant_kv::{Nvfp4Tensor, QuantizedTensor};
 use crate::kernels::quant_kv::{
     nvfp4_kv_commit, nvfp4_kv_dequant, nvfp4_kv_sdpa, nvfp4_kv_sparse_sdpa, nvfp4_kv_write,
     quantized_kv_sdpa_with_visible, quantized_kv_sparse_sdpa_with_visible, rht_rotate_forward,
     rht_rotate_inverse, rht_sign_vector,
 };
 use crate::ops;
-use crate::quant::QuantMode;
 
 /// Layout version tag for 4.5 bpw NVFP4 KV storage (8B E2M1 codes + 1B E4M3 scale per 16 values,
 /// no global scale), included in prefix-cache `compat_sig` to prevent format aliasing.
@@ -82,56 +82,7 @@ impl KvQuantFormat {
     }
 }
 
-/// Exact 4.5 bpw NVFP4 packed KV tensor:
-/// - `codes`: `UInt8 [B, Hkv, T, D / 2]` (2 E2M1 codes per byte, no global scale)
-/// - `scales`: `UInt8 [B, Hkv, T, D / 16]` (1 FP8 E4M3 scale byte per 16 values)
-#[derive(Debug, Clone)]
-pub struct Nvfp4Tensor {
-    pub codes: MlxArray,
-    pub scales: MlxArray,
-}
-
-impl Nvfp4Tensor {
-    pub fn slice_seq(&self, end: i32) -> Result<Self, MlxError> {
-        Ok(Self {
-            codes: self.codes.slice_axis(2, 0, end)?,
-            scales: self.scales.slice_axis(2, 0, end)?,
-        })
-    }
-
-    pub fn slice_seq_range(&self, start: i32, end: i32) -> Result<Self, MlxError> {
-        Ok(Self {
-            codes: self.codes.slice_axis(2, start, end)?,
-            scales: self.scales.slice_axis(2, start, end)?,
-        })
-    }
-
-    pub fn deep_copy(&self) -> Result<Self, MlxError> {
-        Ok(Self {
-            codes: self.codes.deep_copy()?,
-            scales: self.scales.deep_copy()?,
-        })
-    }
-
-    pub fn collect_eval_arrays<'a>(&'a self, out: &mut Vec<&'a MlxArray>) {
-        out.push(&self.codes);
-        out.push(&self.scales);
-    }
-
-    /// Exact byte size of active tokens `[0..visible)` (4.5 bpw = 9 bytes per 16 values).
-    pub fn active_nbytes(&self, visible: usize) -> usize {
-        let shape_c = self.codes.shape();
-        let shape_s = self.scales.shape();
-        if shape_c.len() != 4 || shape_s.len() != 4 {
-            return 0;
-        }
-        let b = shape_c[0].max(0) as usize;
-        let hkv = shape_c[1].max(0) as usize;
-        let c_dim = shape_c[3].max(0) as usize;
-        let s_dim = shape_s[3].max(0) as usize;
-        b * hkv * visible * (c_dim + s_dim)
-    }
-}
+/// Affine-quantized KV cache supporting:
 
 /// Exact 4.5 bpw NVFP4 KV cache with independent GQA8 (`16Q/2KV/256D`) and
 /// GQA12 (`24Q/2KV/256D`) write / dense-read / sparse-read / commit Metal kernels.
@@ -805,46 +756,6 @@ impl KvCache {
 // ============================================================================
 // QuantizedKvCache (Asymmetric K/V bits + optional RHT + 2-pass fused SDPA)
 // ============================================================================
-
-/// Quantized tuple `(packed_data, scales, biases)` stored inside [`QuantizedKvCache`].
-#[derive(Debug, Clone)]
-pub struct QuantizedTensor {
-    pub weight: MlxArray,
-    pub scales: MlxArray,
-    pub biases: Option<MlxArray>,
-}
-
-impl QuantizedTensor {
-    fn slice_seq(&self, stop: i32) -> Result<Self, MlxError> {
-        Ok(Self {
-            weight: self.weight.slice_axis(2, 0, stop)?,
-            scales: self.scales.slice_axis(2, 0, stop)?,
-            biases: match &self.biases {
-                Some(b) => Some(b.slice_axis(2, 0, stop)?),
-                None => None,
-            },
-        })
-    }
-
-    fn deep_copy_seq(&self, stop: i32) -> Result<Self, MlxError> {
-        Ok(Self {
-            weight: self.weight.slice_axis(2, 0, stop)?.deep_copy()?,
-            scales: self.scales.slice_axis(2, 0, stop)?.deep_copy()?,
-            biases: match &self.biases {
-                Some(b) => Some(b.slice_axis(2, 0, stop)?.deep_copy()?),
-                None => None,
-            },
-        })
-    }
-
-    pub fn collect_eval_arrays<'a>(&'a self, out: &mut Vec<&'a MlxArray>) {
-        out.push(&self.weight);
-        out.push(&self.scales);
-        if let Some(b) = &self.biases {
-            out.push(b);
-        }
-    }
-}
 
 /// Affine-quantized KV cache supporting:
 /// - Symmetric (`bits = 4 | 8`) AND asymmetric K/V bit widths (`k_bits`, `v_bits`,

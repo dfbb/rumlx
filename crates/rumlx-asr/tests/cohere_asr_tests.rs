@@ -14,8 +14,9 @@ use rumlx_asr::{
     DEFAULT_MAX_AUDIO_MONO_SAMPLES, DEFAULT_TRANSCRIPT_MODE, DecoderAttention, DecoderConfig,
     EncoderConfig, GpuMelFrontend, ProcessorSettings, SwiGluFeedForward, TranscribeOptions,
     TranscriptSegment, TranscriptionOutput, WordAligner, WordTimestamp, WordTimestampHead,
-    build_asr_graph_spec, build_asr_router, build_prompt_tokens, ctc_spans,
-    decode_and_resample_asr_audio, format_prompt_string, greedy_decode_batch,
+    build_asr_graph_spec, build_asr_router, build_prompt_tokens, compute_effective_workspace,
+    ctc_spans, decode_and_resample_asr_audio, estimate_cohere_asr_budget, format_prompt_string,
+    greedy_decode_batch,
     greedy_decode_single, join_segment_texts, max_mono_samples_for_workspace,
     place_word_boundaries, plan_audio_chunks, resolve_decode_batch_size,
 };
@@ -1758,6 +1759,14 @@ fn test_multi_chunk_batched_decode_exact_parity_with_serial() {
             None,
         )
         .unwrap();
+        assert_eq!(model.runtime_workspace_bytes, ASR_RUNTIME_WORKSPACE_BYTES);
+        let narrowed = model.with_runtime_workspace_bytes(192 * 1024 * 1024);
+        assert_eq!(narrowed.runtime_workspace_bytes, 192 * 1024 * 1024);
+        assert_eq!(
+            resolve_decode_batch_size(8, false, narrowed.runtime_workspace_bytes),
+            2
+        );
+        let model = narrowed.with_runtime_workspace_bytes(ASR_RUNTIME_WORKSPACE_BYTES);
 
         // 5 seconds @ 16 kHz -> splits into 3 chunks under `max_audio_clip_secs=2`
         let sr = 16_000usize;
@@ -2033,8 +2042,21 @@ fn test_gpu_mel_frontend_parity_with_cpu_and_35s_perf() {
         );
     }
 
-    // 4. Default cohere_asr_v2 (with dither=1e-5) smoke + 35s chunk timing check
+    // 4. Default cohere_asr_v2 (with non-zero dither=1e-5) parity + 35s chunk timing check
+    let default_cfg = MelConfig::cohere_asr_v2();
+    assert!(default_cfg.dither > 0.0);
     let gpu_default = GpuMelFrontend::cohere_asr_v2().expect("default GpuMelFrontend");
+    let (cpu_dither, fc_d, _) = compute_log_mel_spectrogram(&speech_like, &default_cfg);
+    let (gpu_dither, fg_d, _) = gpu_default
+        .extract_to_vec(&speech_like)
+        .expect("gpu mel with default dither=1e-5");
+    assert_eq!(fc_d, fg_d);
+    let diff_dither = max_abs_diff_f32(&cpu_dither, &gpu_dither);
+    assert!(
+        diff_dither < 1e-4,
+        "GPU Mel vs CPU Mel with default dither=1e-5 max_abs_diff {diff_dither:.3e} >= 1e-4"
+    );
+
     let wav_35s: Vec<f32> = (0..35 * sr)
         .map(|i| 0.2 * ((i as f32) * 0.05).sin())
         .collect();
@@ -2054,6 +2076,27 @@ fn test_gpu_mel_frontend_parity_with_cpu_and_35s_perf() {
     let cpu_ms = t1.elapsed().as_secs_f64() * 1000.0;
 
     println!(
-        "GPU Mel parity PASS (synth_diff={diff_synth:.2e}, speech_diff={diff_speech:.2e}; 35s chunk: GPU={gpu_ms:.2}ms vs CPU={cpu_ms:.2}ms)"
+        "GPU Mel parity PASS (synth_diff={diff_synth:.2e}, dither_diff={diff_dither:.2e}, speech_diff={diff_speech:.2e}; 35s chunk: GPU={gpu_ms:.2}ms vs CPU={cpu_ms:.2}ms)"
     );
+}
+
+#[test]
+fn test_compute_effective_workspace_monotonic() {
+    let budget = estimate_cohere_asr_budget(&sample_model_entry(false));
+    let r = budget.resident_weights_bytes;
+    let w = budget.runtime_workspace_bytes;
+    assert!(r > 0 && w > 0);
+
+    let uncapped = compute_effective_workspace(0, &budget);
+    let below = compute_effective_workspace(r - 1, &budget);
+    let eq = compute_effective_workspace(r, &budget);
+    let plus1 = compute_effective_workspace(r + 1, &budget);
+    let over = compute_effective_workspace(r + w + 1024, &budget);
+
+    assert_eq!(uncapped, w);
+    assert_eq!(below, 0);
+    assert_eq!(eq, 0);
+    assert_eq!(plus1, 1);
+    assert_eq!(over, w);
+    assert!(below <= eq && eq <= plus1 && plus1 <= over);
 }

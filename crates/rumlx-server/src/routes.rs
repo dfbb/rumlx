@@ -116,6 +116,42 @@ impl WorkerServerState {
     }
 }
 
+/// Panic-safe RAII guard tracking an in-flight Modality Worker slot/request.
+///
+/// Increments `requests_active` on acquisition. On drop (including early return or panic),
+/// decrements `requests_active` and optionally resets [`ProgressSnapshot::idle()`] **before**
+/// releasing the owned `_slot` permit/lock so idle observers never see a stale active count.
+pub struct ActiveSlotGuard<T = ()> {
+    base: Arc<WorkerServerState>,
+    reset_progress_on_drop: bool,
+    _slot: T,
+}
+
+impl<T> ActiveSlotGuard<T> {
+    /// Acquires the active-request counter alongside an optional owned slot lock/permit `slot`.
+    pub fn acquire(base: Arc<WorkerServerState>, slot: T, reset_progress_on_drop: bool) -> Self {
+        base.update_stats(|s| {
+            s.requests_active = s.requests_active.saturating_add(1);
+        });
+        Self {
+            base,
+            reset_progress_on_drop,
+            _slot: slot,
+        }
+    }
+}
+
+impl<T> Drop for ActiveSlotGuard<T> {
+    fn drop(&mut self) {
+        self.base.update_stats(|s| {
+            s.requests_active = s.requests_active.saturating_sub(1);
+        });
+        if self.reset_progress_on_drop {
+            self.base.set_progress(ProgressSnapshot::idle());
+        }
+    }
+}
+
 /// Builds the shared worker observability & control router (`axum` 0.8).
 ///
 /// Mounted endpoints:

@@ -2,29 +2,35 @@
 //! and streaming video reader/writer for `rumlx-restore`.
 //!
 //! Strictly enforces the `dfbb/videomod` (`slp26.py`) media I/O invariants:
-//! - Reader uses `-fps_mode passthrough -vf scale=<scaled_w>:<target_h>:flags=lanczos -f rawvideo -pix_fmt rgb24 pipe:1`.
+//! - Reader uses `-fps_mode passthrough -vf scale=<scaled_w>:<target_h>:flags=lanczos,setsar=1 -f rawvideo -pix_fmt rgb24 pipe:1`.
 //! - Width padding uses NumPy `mode="symmetric"` (boundary-repeating reflection) on the right edge.
 //! - Temporal reflection uses `config::padded_frame_indices(orig_frames)` with a compact tail cache (<= 3 frames).
-//! - Writer uses `-frames:v <orig_frames>` (never `-shortest`), only maps input audio when `probe.has_audio == true`,
+//! - Writer uses `-vf setsar=1 -frames:v <orig_frames>` (never `-shortest`), only maps input audio when `probe.has_audio == true`,
 //!   writes to a same-directory temporary file `.<stem>.rumlx_tmp.<uuid>.mp4`, and commits atomically without
 //!   overwriting existing files unless `allow_overwrite == true` (and never overwrites `input`).
 
 use std::collections::HashSet;
 use std::ffi::OsStr;
-use std::fs::{self, File, OpenOptions};
+use std::fs;
 use std::io::{ErrorKind, Read, Write};
-use std::path::{Component, Path, PathBuf};
-use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::LazyLock;
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, Output, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock};
 use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 use half::bf16;
 use rumlx_mlx::{Dtype, MlxArray, MlxError};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
 use uuid::Uuid;
 
-use crate::config::{GeometryPlan, RestoreConfigError, padded_frame_indices};
+use crate::config::{
+    GeometryPlan, JobCancelState, RestoreConfigError, atomic_move_no_overwrite,
+    padded_frame_indices, paths_refer_to_same_file,
+};
 
 /// Environment variable override for the `ffmpeg` binary path.
 pub const ENV_RUMLX_FFMPEG: &str = "RUMLX_FFMPEG";
@@ -84,6 +90,9 @@ pub enum MediaError {
 
     #[error("streaming video writer has already been finished or aborted")]
     WriterClosed,
+
+    #[error("media operation cancelled")]
+    Cancelled,
 }
 
 /// Discovered paths to the `ffmpeg` and `ffprobe` binaries.
@@ -110,10 +119,10 @@ pub fn discover_ffmpeg_bins() -> Result<FfmpegBins, MediaError> {
 
 fn find_binary(
     default_name: &str,
-    env_override: Option<&OsStr>,
+    explicit_bin_path: Option<&OsStr>,
     path_var: Option<&OsStr>,
 ) -> Result<PathBuf, MediaError> {
-    if let Some(raw) = env_override
+    if let Some(raw) = explicit_bin_path
         && !raw.is_empty()
     {
         let candidate = PathBuf::from(raw);
@@ -124,7 +133,7 @@ fn find_binary(
             }
             return Err(MediaError::BinaryNotFound {
                 name: default_name.to_string(),
-                searched: format!("env override `{}`", candidate.display()),
+                searched: format!("explicit binary path `{}`", candidate.display()),
             });
         }
         return search_dirs_for_binary(&candidate.to_string_lossy(), path_var);
@@ -187,8 +196,9 @@ fn is_executable_file(path: &Path) -> bool {
     }
 }
 
-/// Probed metadata of an input video file.
-#[derive(Debug, Clone, PartialEq)]
+/// Probed metadata of an input video file (display-oriented square-pixel dimensions,
+/// exact frame rate expression, frame count, audio presence, and primary video stream index).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct VideoProbe {
     pub width: usize,
     pub height: usize,
@@ -196,13 +206,40 @@ pub struct VideoProbe {
     pub fps_f64: f64,
     pub frame_count: usize,
     pub has_audio: bool,
+    #[serde(default)]
+    pub video_stream_index: usize,
 }
 
-/// Probes video dimensions, exact frame rate expression, frame count, and audio presence.
+/// Probes video dimensions, exact frame rate expression, frame count, primary video stream index,
+/// and audio presence.
 ///
+/// Applies non-square `sample_aspect_ratio` and Display Matrix / `tags.rotate` quarter-turn
+/// rotation so `width` and `height` reflect true square-pixel display geometry.
 /// When container metadata omits `nb_frames` (e.g. `N/A` in MKV/WebM/TS), falls back to
 /// exact frame counting via `ffprobe -count_frames`.
 pub fn probe_video(bins: &FfmpegBins, input: &Path) -> Result<VideoProbe, MediaError> {
+    let never = AtomicBool::new(false);
+    probe_video_cancellable(bins, input, &never)
+}
+
+/// Like [`probe_video`], polling `cancel` every 20 ms while `ffprobe` runs and immediately
+/// killing/reaping the child process with [`MediaError::Cancelled`] if cancelled.
+pub fn probe_video_cancellable(
+    bins: &FfmpegBins,
+    input: &Path,
+    cancel: &AtomicBool,
+) -> Result<VideoProbe, MediaError> {
+    probe_video_with_cancel(bins, input, || cancel.load(Ordering::Acquire))
+}
+
+pub(crate) fn probe_video_with_cancel(
+    bins: &FfmpegBins,
+    input: &Path,
+    is_cancelled: impl Fn() -> bool,
+) -> Result<VideoProbe, MediaError> {
+    if is_cancelled() {
+        return Err(MediaError::Cancelled);
+    }
     if !input.exists() {
         return Err(MediaError::ProbeFailed(format!(
             "input video does not exist: {}",
@@ -210,15 +247,16 @@ pub fn probe_video(bins: &FfmpegBins, input: &Path) -> Result<VideoProbe, MediaE
         )));
     }
 
-    let output = Command::new(&bins.ffprobe)
-        .arg("-v")
+    let mut cmd = Command::new(&bins.ffprobe);
+    cmd.arg("-v")
         .arg("error")
         .arg("-print_format")
         .arg("json")
         .arg("-show_streams")
         .arg("-show_format")
-        .arg(input)
-        .output()?;
+        .arg(input);
+
+    let output = run_command_cancellable(&mut cmd, "ffprobe", &is_cancelled)?;
 
     if !output.status.success() {
         return Err(MediaError::FfmpegFailed {
@@ -237,23 +275,41 @@ pub fn probe_video(bins: &FfmpegBins, input: &Path) -> Result<VideoProbe, MediaE
         .and_then(Value::as_array)
         .ok_or_else(|| MediaError::ProbeFailed("ffprobe output missing `streams` array".into()))?;
 
-    let video = streams
-        .iter()
-        .find(|s| s.get("codec_type").and_then(Value::as_str) == Some("video"))
-        .ok_or_else(|| {
-            MediaError::ProbeFailed(format!("no video stream found in `{}`", input.display()))
-        })?;
+    let video = select_primary_video_stream(streams).ok_or_else(|| {
+        MediaError::ProbeFailed(format!("no video stream found in `{}`", input.display()))
+    })?;
+
+    let video_stream_index = parse_nonneg_usize(video.get("index")).unwrap_or(0);
 
     let has_audio = streams
         .iter()
         .any(|s| s.get("codec_type").and_then(Value::as_str) == Some("audio"));
 
-    let width = parse_positive_usize(video.get("width")).ok_or_else(|| {
+    let coded_w = parse_positive_usize(video.get("width")).ok_or_else(|| {
         MediaError::ProbeFailed(format!("invalid video width in `{}`", input.display()))
     })?;
-    let height = parse_positive_usize(video.get("height")).ok_or_else(|| {
+    let coded_h = parse_positive_usize(video.get("height")).ok_or_else(|| {
         MediaError::ProbeFailed(format!("invalid video height in `{}`", input.display()))
     })?;
+
+    // Apply non-square SAR to coded dimensions to obtain square-pixel display dimensions
+    // BEFORE applying any Display Matrix / `tags.rotate` quarter-turn swap.
+    let (sq_w, sq_h) = match parse_sample_aspect_ratio(video) {
+        Some((sar_num, sar_den)) if sar_num != sar_den => {
+            let w = ((coded_w as u128 * sar_num as u128 + (sar_den as u128 / 2)) / sar_den as u128)
+                .max(1) as usize;
+            (w, coded_h)
+        }
+        _ => (coded_w, coded_h),
+    };
+
+    let rot_deg = parse_stream_rotation_deg(video);
+    let quarter_turn = matches!(rot_deg, 45..135 | 225..315);
+    let (width, height) = if quarter_turn {
+        (sq_h, sq_w)
+    } else {
+        (sq_w, sq_h)
+    };
 
     let (fps_expr, fps_f64) = video
         .get("r_frame_rate")
@@ -274,7 +330,7 @@ pub fn probe_video(bins: &FfmpegBins, input: &Path) -> Result<VideoProbe, MediaE
 
     let frame_count = match parse_positive_usize(video.get("nb_frames")) {
         Some(n) => n,
-        None => count_video_frames_exact(bins, input)?,
+        None => count_video_frames_exact(bins, input, video_stream_index, &is_cancelled)?,
     };
 
     Ok(VideoProbe {
@@ -284,23 +340,119 @@ pub fn probe_video(bins: &FfmpegBins, input: &Path) -> Result<VideoProbe, MediaE
         fps_f64,
         frame_count,
         has_audio,
+        video_stream_index,
     })
 }
 
-fn count_video_frames_exact(bins: &FfmpegBins, input: &Path) -> Result<usize, MediaError> {
+fn select_primary_video_stream(streams: &[Value]) -> Option<&Value> {
+    let is_video = |s: &&Value| s.get("codec_type").and_then(Value::as_str) == Some("video");
+    let is_attached_pic = |s: &Value| {
+        s.get("disposition")
+            .and_then(|d| d.get("attached_pic"))
+            .and_then(Value::as_i64)
+            == Some(1)
+    };
+    let is_default = |s: &Value| {
+        s.get("disposition")
+            .and_then(|d| d.get("default"))
+            .and_then(Value::as_i64)
+            == Some(1)
+    };
+
+    streams
+        .iter()
+        .filter(is_video)
+        .find(|s| !is_attached_pic(s) && is_default(s))
+        .or_else(|| {
+            streams
+                .iter()
+                .filter(is_video)
+                .find(|s| !is_attached_pic(s))
+        })
+        .or_else(|| streams.iter().find(is_video))
+}
+
+fn parse_stream_rotation_deg(video: &Value) -> i32 {
+    if let Some(side_data) = video.get("side_data_list").and_then(Value::as_array) {
+        // Prefer explicit `Display Matrix` entry, falling back to any entry carrying `rotation`.
+        let dm = side_data.iter().find(|entry| {
+            entry
+                .get("side_data_type")
+                .and_then(Value::as_str)
+                .is_some_and(|t| t.eq_ignore_ascii_case("Display Matrix"))
+                && entry.get("rotation").is_some()
+        });
+        if let Some(angle) = dm.and_then(|e| parse_f64_value(e.get("rotation"))) {
+            return (angle.round() as i32).rem_euclid(360);
+        }
+        for entry in side_data {
+            if let Some(angle) = parse_f64_value(entry.get("rotation")) {
+                return (angle.round() as i32).rem_euclid(360);
+            }
+        }
+    }
+
+    if let Some(angle) = video
+        .get("tags")
+        .and_then(|t| t.get("rotate"))
+        .and_then(|v| parse_f64_value(Some(v)))
+    {
+        return (angle.round() as i32).rem_euclid(360);
+    }
+
+    0
+}
+
+fn parse_f64_value(val: Option<&Value>) -> Option<f64> {
+    let v = val?;
+    let parsed = match v {
+        Value::Number(num) => num.as_f64(),
+        Value::String(s) => s.trim().parse::<f64>().ok(),
+        _ => None,
+    }?;
+    parsed.is_finite().then_some(parsed)
+}
+
+fn parse_sample_aspect_ratio(video: &Value) -> Option<(usize, usize)> {
+    let raw = video.get("sample_aspect_ratio").and_then(Value::as_str)?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("n/a") {
+        return None;
+    }
+    let (num_s, den_s) = trimmed
+        .split_once(':')
+        .or_else(|| trimmed.split_once('/'))?;
+    let num = num_s.trim().parse::<usize>().ok()?;
+    let den = den_s.trim().parse::<usize>().ok()?;
+    if num == 0 || den == 0 {
+        return None;
+    }
+    Some((num, den))
+}
+
+fn count_video_frames_exact(
+    bins: &FfmpegBins,
+    input: &Path,
+    video_stream_index: usize,
+    is_cancelled: &impl Fn() -> bool,
+) -> Result<usize, MediaError> {
+    let stream_selector = video_stream_index.to_string();
+
     // Pass 1: exact decoded frame count (`-count_frames` -> `nb_read_frames`).
-    let output = Command::new(&bins.ffprobe)
+    let mut cmd_frames = Command::new(&bins.ffprobe);
+    cmd_frames
         .arg("-v")
         .arg("error")
         .arg("-select_streams")
-        .arg("v:0")
+        .arg(&stream_selector)
         .arg("-count_frames")
         .arg("-show_entries")
         .arg("stream=nb_read_frames")
         .arg("-print_format")
         .arg("json")
-        .arg(input)
-        .output()?;
+        .arg(input);
+
+    let output = run_command_cancellable(&mut cmd_frames, "ffprobe_count_frames", is_cancelled)?;
 
     if !output.status.success() {
         return Err(MediaError::FfmpegFailed {
@@ -321,18 +473,20 @@ fn count_video_frames_exact(bins: &FfmpegBins, input: &Path) -> Result<usize, Me
     }
 
     // Pass 2: fallback packet count (`-count_packets` -> `nb_read_packets`).
-    let pkt_out = Command::new(&bins.ffprobe)
+    let mut cmd_packets = Command::new(&bins.ffprobe);
+    cmd_packets
         .arg("-v")
         .arg("error")
         .arg("-select_streams")
-        .arg("v:0")
+        .arg(&stream_selector)
         .arg("-count_packets")
         .arg("-show_entries")
         .arg("stream=nb_read_packets")
         .arg("-print_format")
         .arg("json")
-        .arg(input)
-        .output()?;
+        .arg(input);
+
+    let pkt_out = run_command_cancellable(&mut cmd_packets, "ffprobe_count_packets", is_cancelled)?;
 
     if !pkt_out.status.success() {
         return Err(MediaError::FfmpegFailed {
@@ -358,14 +512,89 @@ fn count_video_frames_exact(bins: &FfmpegBins, input: &Path) -> Result<usize, Me
     )))
 }
 
-fn parse_positive_usize(val: Option<&Value>) -> Option<usize> {
+fn run_command_cancellable(
+    cmd: &mut Command,
+    _stage: &'static str,
+    is_cancelled: &impl Fn() -> bool,
+) -> Result<Output, MediaError> {
+    if is_cancelled() {
+        return Err(MediaError::Cancelled);
+    }
+
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+
+    let stdout_handle = child.stdout.take().map(|mut s| {
+        thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = s.read_to_end(&mut buf);
+            buf
+        })
+    });
+    let stderr_handle = child.stderr.take().map(|mut s| {
+        thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = s.read_to_end(&mut buf);
+            buf
+        })
+    });
+
+    let status = loop {
+        if is_cancelled() {
+            let _ = child.kill();
+            let _ = child.wait();
+            if let Some(h) = stdout_handle {
+                let _ = h.join();
+            }
+            if let Some(h) = stderr_handle {
+                let _ = h.join();
+            }
+            return Err(MediaError::Cancelled);
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => thread::sleep(Duration::from_millis(20)),
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                if let Some(h) = stdout_handle {
+                    let _ = h.join();
+                }
+                if let Some(h) = stderr_handle {
+                    let _ = h.join();
+                }
+                return Err(MediaError::Io(e));
+            }
+        }
+    };
+
+    let stdout = stdout_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    let stderr = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    Ok(Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+fn parse_nonneg_usize(val: Option<&Value>) -> Option<usize> {
     let v = val?;
-    let parsed = match v {
+    match v {
         Value::Number(num) => num.as_u64().and_then(|n| usize::try_from(n).ok()),
         Value::String(s) => s.trim().parse::<usize>().ok(),
         _ => None,
-    }?;
-    if parsed > 0 { Some(parsed) } else { None }
+    }
+}
+
+fn parse_positive_usize(val: Option<&Value>) -> Option<usize> {
+    parse_nonneg_usize(val).filter(|&n| n > 0)
 }
 
 fn parse_fps_expr(expr: &str) -> Option<(String, f64)> {
@@ -582,12 +811,38 @@ pub struct StreamingVideoReader {
     child: Option<Child>,
     stdout: Option<ChildStdout>,
     stderr_thread: Option<JoinHandle<String>>,
+    cancel: Option<Arc<AtomicBool>>,
     aborted: bool,
 }
 
 impl StreamingVideoReader {
     /// Spawns `ffmpeg` to decode and Lanczos-scale `input` into raw `rgb24` frames on `pipe:1`.
     pub fn open(bins: &FfmpegBins, input: &Path, geom: &GeometryPlan) -> Result<Self, MediaError> {
+        Self::open_internal(bins, input, geom, None, None)
+    }
+
+    /// Spawns `ffmpeg` mapping the exact probed stream (`-map 0:{video_stream_index}`) with
+    /// optional cooperative cancellation (`libc::poll` + child kill/reap).
+    pub fn open_with_stream(
+        bins: &FfmpegBins,
+        input: &Path,
+        geom: &GeometryPlan,
+        video_stream_index: usize,
+        cancel: Option<Arc<AtomicBool>>,
+    ) -> Result<Self, MediaError> {
+        Self::open_internal(bins, input, geom, Some(video_stream_index), cancel)
+    }
+
+    fn open_internal(
+        bins: &FfmpegBins,
+        input: &Path,
+        geom: &GeometryPlan,
+        video_stream_index: Option<usize>,
+        cancel: Option<Arc<AtomicBool>>,
+    ) -> Result<Self, MediaError> {
+        if cancel.as_ref().is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Err(MediaError::Cancelled);
+        }
         validate_geometry(geom)?;
         let frame_indices = padded_frame_indices(geom.orig_frames);
         if frame_indices.len() != geom.padded_frames {
@@ -621,16 +876,18 @@ impl StreamingVideoReader {
             (usize::MAX, 0)
         };
 
-        let mut child = Command::new(&bins.ffmpeg)
-            .arg("-v")
-            .arg("error")
-            .arg("-i")
-            .arg(input)
+        let mut cmd = Command::new(&bins.ffmpeg);
+        cmd.arg("-v").arg("error").arg("-i").arg(input);
+        if let Some(stream_idx) = video_stream_index {
+            cmd.arg("-map").arg(format!("0:{stream_idx}"));
+        }
+        // Keep FFmpeg default auto-rotation enabled and normalize output SAR to 1:1.
+        let mut child = cmd
             .arg("-fps_mode")
             .arg("passthrough")
             .arg("-vf")
             .arg(format!(
-                "scale={}:{}:flags=lanczos",
+                "scale={}:{}:flags=lanczos,setsar=1",
                 geom.scaled_w, geom.target_h
             ))
             .arg("-f")
@@ -644,6 +901,8 @@ impl StreamingVideoReader {
             .spawn()?;
 
         let stdout = child.stdout.take().ok_or_else(|| {
+            let _ = child.kill();
+            let _ = child.wait();
             MediaError::ProbeFailed("failed to capture ffmpeg decode stdout".into())
         })?;
         let stderr_thread = child.stderr.take().map(spawn_stderr_drain);
@@ -661,6 +920,7 @@ impl StreamingVideoReader {
             child: Some(child),
             stdout: Some(stdout),
             stderr_thread,
+            cancel,
             aborted: false,
         })
     }
@@ -683,8 +943,25 @@ impl StreamingVideoReader {
         &mut self,
         count: usize,
     ) -> Result<Option<(Vec<u8>, usize)>, MediaError> {
+        self.next_slice_rgb_u8_with_cancel(count, || false)
+    }
+
+    pub(crate) fn next_slice_rgb_u8_with_cancel(
+        &mut self,
+        count: usize,
+        extra_cancel: impl Fn() -> bool,
+    ) -> Result<Option<(Vec<u8>, usize)>, MediaError> {
         if self.aborted {
             return Err(MediaError::ReaderClosed);
+        }
+        if self
+            .cancel
+            .as_deref()
+            .is_some_and(|c| c.load(Ordering::Acquire))
+            || extra_cancel()
+        {
+            self.abort();
+            return Err(MediaError::Cancelled);
         }
         if self.cursor >= self.geom.padded_frames {
             return Ok(None);
@@ -702,13 +979,28 @@ impl StreamingVideoReader {
         let mut out = Vec::with_capacity(out_cap);
 
         for _ in 0..take {
+            if self
+                .cancel
+                .as_deref()
+                .is_some_and(|c| c.load(Ordering::Acquire))
+                || extra_cancel()
+            {
+                self.abort();
+                return Err(MediaError::Cancelled);
+            }
+
             let out_idx = self.cursor;
             let src_idx = self.frame_indices[out_idx];
 
             if out_idx < self.geom.orig_frames {
                 let read_result = {
                     let stdout = self.stdout.as_mut().ok_or(MediaError::ReaderClosed)?;
-                    read_exact_frame(stdout, &mut self.raw_frame_buf)
+                    read_exact_frame_cancellable(
+                        stdout,
+                        &mut self.raw_frame_buf,
+                        self.cancel.as_deref(),
+                        &extra_cancel,
+                    )
                 };
                 match read_result {
                     Ok(n) if n == self.scaled_frame_bytes => {}
@@ -726,9 +1018,13 @@ impl StreamingVideoReader {
                             actual: self.raw_frames_read,
                         });
                     }
+                    Err(MediaError::Cancelled) => {
+                        self.abort();
+                        return Err(MediaError::Cancelled);
+                    }
                     Err(e) => {
                         let _ = self.reap_decode_child();
-                        return Err(MediaError::Io(e));
+                        return Err(e);
                     }
                 }
 
@@ -750,7 +1046,7 @@ impl StreamingVideoReader {
                 }
 
                 if self.raw_frames_read == self.geom.orig_frames {
-                    self.finish_decode_child()?;
+                    self.finish_decode_child(&extra_cancel)?;
                 }
             } else {
                 let slot = src_idx.checked_sub(self.tail_min_idx).ok_or(
@@ -798,7 +1094,15 @@ impl StreamingVideoReader {
         &mut self,
         count: usize,
     ) -> Result<Option<(MlxArray, usize)>, MediaError> {
-        let Some((rgb, frames)) = self.next_slice_rgb_u8(count)? else {
+        self.next_slice_rgb_bf16_mlx_with_cancel(count, || false)
+    }
+
+    pub(crate) fn next_slice_rgb_bf16_mlx_with_cancel(
+        &mut self,
+        count: usize,
+        extra_cancel: impl Fn() -> bool,
+    ) -> Result<Option<(MlxArray, usize)>, MediaError> {
+        let Some((rgb, frames)) = self.next_slice_rgb_u8_with_cancel(count, extra_cancel)? else {
             return Ok(None);
         };
         let arr = rgb24_to_bf16_mlx(&rgb, frames, self.geom.target_h, self.geom.padded_w)?;
@@ -812,10 +1116,36 @@ impl StreamingVideoReader {
         self.tail_cache.clear();
     }
 
-    fn finish_decode_child(&mut self) -> Result<(), MediaError> {
+    fn finish_decode_child(&mut self, extra_cancel: &impl Fn() -> bool) -> Result<(), MediaError> {
         if let Some(mut stdout) = self.stdout.take() {
             let mut probe_byte = [0u8; 1];
             loop {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::io::AsRawFd;
+                    if let Err(err) = poll_fd_cancellable(
+                        stdout.as_raw_fd(),
+                        libc::POLLIN,
+                        self.cancel.as_deref(),
+                        extra_cancel,
+                    ) {
+                        drop(stdout);
+                        self.abort();
+                        return Err(err);
+                    }
+                }
+                #[cfg(not(unix))]
+                if self
+                    .cancel
+                    .as_deref()
+                    .is_some_and(|c| c.load(Ordering::Acquire))
+                    || extra_cancel()
+                {
+                    drop(stdout);
+                    self.abort();
+                    return Err(MediaError::Cancelled);
+                }
+
                 match stdout.read(&mut probe_byte) {
                     Ok(0) => break,
                     Ok(_) => {
@@ -837,7 +1167,31 @@ impl StreamingVideoReader {
         }
 
         if let Some(mut child) = self.child.take() {
-            let status = child.wait()?;
+            let status = loop {
+                if self
+                    .cancel
+                    .as_deref()
+                    .is_some_and(|c| c.load(Ordering::Acquire))
+                    || extra_cancel()
+                {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = join_stderr_thread(self.stderr_thread.take());
+                    self.aborted = true;
+                    self.tail_cache.clear();
+                    return Err(MediaError::Cancelled);
+                }
+                match child.try_wait() {
+                    Ok(Some(status)) => break status,
+                    Ok(None) => thread::sleep(Duration::from_millis(20)),
+                    Err(e) => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        let _ = join_stderr_thread(self.stderr_thread.take());
+                        return Err(MediaError::Io(e));
+                    }
+                }
+            };
             let stderr = join_stderr_thread(self.stderr_thread.take());
             if !status.success() {
                 return Err(MediaError::FfmpegFailed {
@@ -891,7 +1245,8 @@ impl Drop for StreamingVideoReader {
 // ============================================================================
 
 /// Streams cropped RGB24 frames into an `ffmpeg` H.264 encoder writing to a same-directory
-/// temporary file and commits atomically on [`StreamingVideoWriter::finish`].
+/// temporary file and commits atomically on [`StreamingVideoWriter::finish`] /
+/// [`StreamingVideoWriter::finish_cancellable`].
 pub struct StreamingVideoWriter {
     input_path: PathBuf,
     final_output: PathBuf,
@@ -905,6 +1260,7 @@ pub struct StreamingVideoWriter {
     child: Option<Child>,
     stdin: Option<ChildStdin>,
     stderr_thread: Option<JoinHandle<String>>,
+    cancel: Option<Arc<AtomicBool>>,
     committed: bool,
 }
 
@@ -920,6 +1276,32 @@ impl StreamingVideoWriter {
         probe: &VideoProbe,
         allow_overwrite: bool,
     ) -> Result<Self, MediaError> {
+        Self::open_cancellable(
+            bins,
+            input,
+            final_output,
+            geom,
+            probe,
+            allow_overwrite,
+            None,
+        )
+    }
+
+    /// Like [`Self::open`], supporting cooperative cancellation (`POLLOUT` poll + child kill/reap
+    /// + temp-file unlink).
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_cancellable(
+        bins: &FfmpegBins,
+        input: &Path,
+        final_output: &Path,
+        geom: &GeometryPlan,
+        probe: &VideoProbe,
+        allow_overwrite: bool,
+        cancel: Option<Arc<AtomicBool>>,
+    ) -> Result<Self, MediaError> {
+        if cancel.as_ref().is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Err(MediaError::Cancelled);
+        }
         validate_geometry(geom)?;
         if probe.fps_expr.trim().is_empty() || !probe.fps_f64.is_finite() || probe.fps_f64 <= 0.0 {
             return Err(MediaError::ProbeFailed(format!(
@@ -1000,7 +1382,10 @@ impl StreamingVideoWriter {
                 .arg("copy");
         }
 
-        cmd.arg("-frames:v")
+        // Explicit 1:1 SAR on output video stream (and no rotation side-data from audio source).
+        cmd.arg("-vf")
+            .arg("setsar=1")
+            .arg("-frames:v")
             .arg(geom.orig_frames.to_string())
             .arg("-c:v")
             .arg("libx264")
@@ -1024,6 +1409,17 @@ impl StreamingVideoWriter {
             let _ = fs::remove_file(&temp_path);
             MediaError::OutputCommitFailed("failed to capture ffmpeg encode stdin".into())
         })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            if let Err(err) = set_fd_nonblocking(stdin.as_raw_fd()) {
+                drop(stdin);
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = fs::remove_file(&temp_path);
+                return Err(MediaError::Io(err));
+            }
+        }
         let stderr_thread = child.stderr.take().map(spawn_stderr_drain);
 
         Ok(Self {
@@ -1043,6 +1439,7 @@ impl StreamingVideoWriter {
             child: Some(child),
             stdin: Some(stdin),
             stderr_thread,
+            cancel,
             committed: false,
         })
     }
@@ -1065,8 +1462,26 @@ impl StreamingVideoWriter {
         padded_rgb: &[u8],
         frame_count: usize,
     ) -> Result<(), MediaError> {
+        self.write_frames_rgb24_with_cancel(padded_rgb, frame_count, || false)
+    }
+
+    pub(crate) fn write_frames_rgb24_with_cancel(
+        &mut self,
+        padded_rgb: &[u8],
+        frame_count: usize,
+        extra_cancel: impl Fn() -> bool,
+    ) -> Result<(), MediaError> {
         if self.stdin.is_none() {
             return Err(MediaError::WriterClosed);
+        }
+        if self
+            .cancel
+            .as_deref()
+            .is_some_and(|c| c.load(Ordering::Acquire))
+            || extra_cancel()
+        {
+            let _ = self.fail_and_cleanup();
+            return Err(MediaError::Cancelled);
         }
 
         let expected = frame_count
@@ -1090,11 +1505,17 @@ impl StreamingVideoWriter {
         }
         let take = remaining.min(frame_count);
 
-        let write_result: std::io::Result<()> = (|| {
+        let write_result: Result<(), MediaError> = (|| {
             let stdin = self.stdin.as_mut().expect("checked stdin is Some");
+            let cancel_state = self.cancel.as_deref();
             if self.geom.padded_w == self.geom.scaled_w {
                 let bytes_to_write = take * self.scaled_frame_bytes;
-                stdin.write_all(&padded_rgb[..bytes_to_write])?;
+                write_all_cancellable(
+                    stdin,
+                    &padded_rgb[..bytes_to_write],
+                    cancel_state,
+                    &extra_cancel,
+                )?;
             } else {
                 for f in 0..take {
                     let frame =
@@ -1106,35 +1527,76 @@ impl StreamingVideoWriter {
                         self.geom.scaled_w,
                         &mut self.crop_buf,
                     );
-                    stdin.write_all(&self.crop_buf)?;
+                    write_all_cancellable(stdin, &self.crop_buf, cancel_state, &extra_cancel)?;
                 }
             }
             Ok(())
         })();
 
-        if let Err(io_err) = write_result {
-            let (code, stderr) = self.fail_and_cleanup();
-            if code.is_some_and(|c| c != 0) || !stderr.is_empty() {
-                return Err(MediaError::FfmpegFailed {
-                    stage: "encode",
-                    code,
-                    stderr,
-                });
+        match write_result {
+            Ok(()) => {
+                self.frames_written += take;
+                Ok(())
             }
-            return Err(MediaError::Io(io_err));
+            Err(MediaError::Cancelled) => {
+                let _ = self.fail_and_cleanup();
+                Err(MediaError::Cancelled)
+            }
+            Err(MediaError::Io(io_err)) => {
+                let (code, stderr) = self.fail_and_cleanup();
+                if code.is_some_and(|c| c != 0) || !stderr.is_empty() {
+                    return Err(MediaError::FfmpegFailed {
+                        stage: "encode",
+                        code,
+                        stderr,
+                    });
+                }
+                Err(MediaError::Io(io_err))
+            }
+            Err(other) => {
+                let _ = self.fail_and_cleanup();
+                Err(other)
+            }
         }
-
-        self.frames_written += take;
-        Ok(())
     }
 
     /// Finalizes `ffmpeg` encoding and atomically commits the output file.
     ///
-    /// - When `allow_overwrite == false`, uses `std::fs::hard_link` + `remove_file(&tmp)` and
-    ///   automatically retries with `_slp_1.mp4`, `_slp_2.mp4`, ... on `ErrorKind::AlreadyExists`.
+    /// - When `allow_overwrite == false`, uses strict atomic exclusive move (`renamex_np` /
+    ///   `renameat2` / `hard_link` + `unlink`) and automatically retries with `_slp_1.mp4`,
+    ///   `_slp_2.mp4`, ... on `ErrorKind::AlreadyExists`.
     /// - When `allow_overwrite == true`, atomically replaces `final_output` via `std::fs::rename`
     ///   (still refusing if `final_output` refers to `input`).
-    pub fn finish(mut self) -> Result<PathBuf, MediaError> {
+    pub fn finish(self) -> Result<PathBuf, MediaError> {
+        let cancel_state = JobCancelState::new();
+        self.finish_cancellable(&cancel_state)
+    }
+
+    /// Finalizes `ffmpeg` encoding and atomically commits the output file coordinated through
+    /// [`JobCancelState`] (`Running -> Cancelling` vs `Running -> Committing`).
+    pub fn finish_cancellable(self, cancel_state: &JobCancelState) -> Result<PathBuf, MediaError> {
+        self.finish_with_cancel(cancel_state, || false)
+    }
+
+    pub(crate) fn finish_with_cancel(
+        mut self,
+        cancel_state: &JobCancelState,
+        extra_cancel: impl Fn() -> bool,
+    ) -> Result<PathBuf, MediaError> {
+        let writer_cancel = self.cancel.clone();
+        let cancelled_now = || {
+            cancel_state.is_cancelled()
+                || writer_cancel
+                    .as_deref()
+                    .is_some_and(|c| c.load(Ordering::Acquire))
+                || extra_cancel()
+        };
+
+        if cancelled_now() {
+            let _ = self.fail_and_cleanup();
+            return Err(MediaError::Cancelled);
+        }
+
         if self.frames_written != self.geom.orig_frames {
             let actual = self.frames_written;
             let expected = self.geom.orig_frames;
@@ -1142,14 +1604,35 @@ impl StreamingVideoWriter {
             return Err(MediaError::FrameCountMismatch { expected, actual });
         }
 
-        // Flush and close stdin so ffmpeg finalizes the MP4 container (+faststart).
+        // 1. Flush and close stdin so ffmpeg finalizes the MP4 container (+faststart).
         if let Some(mut stdin) = self.stdin.take() {
             let _ = stdin.flush();
         }
 
-        let status = match self.child.take() {
-            Some(mut child) => child.wait()?,
-            None => return Err(MediaError::WriterClosed),
+        // 2. Wait for ffmpeg child via cancellable try_wait() every 20ms.
+        let Some(mut child) = self.child.take() else {
+            let _ = self.fail_and_cleanup();
+            return Err(MediaError::WriterClosed);
+        };
+        let status = loop {
+            if cancelled_now() {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = join_stderr_thread(self.stderr_thread.take());
+                let _ = fs::remove_file(&self.temp_path);
+                return Err(MediaError::Cancelled);
+            }
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) => thread::sleep(Duration::from_millis(20)),
+                Err(e) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = join_stderr_thread(self.stderr_thread.take());
+                    let _ = fs::remove_file(&self.temp_path);
+                    return Err(MediaError::Io(e));
+                }
+            }
         };
         let stderr = join_stderr_thread(self.stderr_thread.take());
 
@@ -1162,6 +1645,16 @@ impl StreamingVideoWriter {
             });
         }
 
+        // 3. ONLY after ffmpeg exits 0, atomically transition Running -> Committing.
+        if extra_cancel() {
+            let _ = cancel_state.request_cancel();
+        }
+        if !cancel_state.try_begin_commit() {
+            let _ = fs::remove_file(&self.temp_path);
+            return Err(MediaError::Cancelled);
+        }
+
+        // 4. Atomically commit temp_path -> final path.
         let committed_path = if self.allow_overwrite {
             if paths_refer_to_same_file(&self.input_path, &self.final_output) {
                 let _ = fs::remove_file(&self.temp_path);
@@ -1169,10 +1662,19 @@ impl StreamingVideoWriter {
                     path: self.final_output.clone(),
                 }));
             }
-            fs::rename(&self.temp_path, &self.final_output)?;
+            if let Err(e) = fs::rename(&self.temp_path, &self.final_output) {
+                let _ = fs::remove_file(&self.temp_path);
+                return Err(MediaError::Io(e));
+            }
             self.final_output.clone()
         } else {
-            self.commit_non_overwriting()?
+            match self.commit_non_overwriting() {
+                Ok(path) => path,
+                Err(e) => {
+                    let _ = fs::remove_file(&self.temp_path);
+                    return Err(e);
+                }
+            }
         };
 
         self.committed = true;
@@ -1282,17 +1784,117 @@ fn validate_geometry(geom: &GeometryPlan) -> Result<(), MediaError> {
     Ok(())
 }
 
-fn read_exact_frame(reader: &mut impl Read, buf: &mut [u8]) -> std::io::Result<usize> {
+#[cfg(unix)]
+fn set_fd_nonblocking(fd: std::os::unix::io::RawFd) -> std::io::Result<()> {
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let rc = unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) };
+    if rc < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn poll_fd_cancellable(
+    fd: std::os::unix::io::RawFd,
+    events: libc::c_short,
+    cancel_state: Option<&AtomicBool>,
+    extra_cancel: &impl Fn() -> bool,
+) -> Result<(), MediaError> {
+    loop {
+        if cancel_state.is_some_and(|c| c.load(Ordering::Acquire)) || extra_cancel() {
+            return Err(MediaError::Cancelled);
+        }
+        let mut pfd = libc::pollfd {
+            fd,
+            events,
+            revents: 0,
+        };
+        let rc = unsafe { libc::poll(&mut pfd, 1, 50) };
+        if rc > 0 {
+            return Ok(());
+        }
+        if rc == 0 {
+            continue;
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() == ErrorKind::Interrupted {
+            continue;
+        }
+        return Err(MediaError::Io(err));
+    }
+}
+
+fn read_exact_frame_cancellable(
+    reader: &mut ChildStdout,
+    buf: &mut [u8],
+    cancel_state: Option<&AtomicBool>,
+    extra_cancel: &impl Fn() -> bool,
+) -> Result<usize, MediaError> {
     let mut filled = 0usize;
     while filled < buf.len() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            poll_fd_cancellable(reader.as_raw_fd(), libc::POLLIN, cancel_state, extra_cancel)?;
+        }
+        #[cfg(not(unix))]
+        if cancel_state.is_some_and(|c| c.load(Ordering::Acquire)) || extra_cancel() {
+            return Err(MediaError::Cancelled);
+        }
         match reader.read(&mut buf[filled..]) {
             Ok(0) => return Ok(filled),
             Ok(n) => filled += n,
             Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e),
+            Err(e) => return Err(MediaError::Io(e)),
         }
     }
     Ok(filled)
+}
+
+fn write_all_cancellable(
+    stdin: &mut ChildStdin,
+    data: &[u8],
+    cancel_state: Option<&AtomicBool>,
+    extra_cancel: &impl Fn() -> bool,
+) -> Result<(), MediaError> {
+    let mut written = 0usize;
+    while written < data.len() {
+        if cancel_state.is_some_and(|c| c.load(Ordering::Acquire)) || extra_cancel() {
+            return Err(MediaError::Cancelled);
+        }
+        match stdin.write(&data[written..]) {
+            Ok(0) => {
+                return Err(MediaError::Io(std::io::Error::new(
+                    ErrorKind::WriteZero,
+                    "failed to write frame bytes to ffmpeg stdin",
+                )));
+            }
+            Ok(n) => written += n,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::io::AsRawFd;
+                    poll_fd_cancellable(
+                        stdin.as_raw_fd(),
+                        libc::POLLOUT,
+                        cancel_state,
+                        extra_cancel,
+                    )?;
+                }
+                #[cfg(not(unix))]
+                {
+                    thread::sleep(Duration::from_millis(10));
+                }
+            }
+            Err(e) => return Err(MediaError::Io(e)),
+        }
+    }
+    Ok(())
 }
 
 fn spawn_stderr_drain(mut stderr: ChildStderr) -> JoinHandle<String> {
@@ -1308,28 +1910,7 @@ fn join_stderr_thread(handle: Option<JoinHandle<String>>) -> String {
 }
 
 fn link_temp_no_overwrite(tmp: &Path, dst: &Path) -> std::io::Result<()> {
-    match fs::hard_link(tmp, dst) {
-        Ok(()) => {
-            let _ = fs::remove_file(tmp);
-            Ok(())
-        }
-        Err(e) if e.kind() == ErrorKind::Unsupported => {
-            // Fallback for filesystems without hard-link support (e.g. exFAT):
-            // `create_new(true)` still provides atomic `O_EXCL` collision detection.
-            let mut out = OpenOptions::new().write(true).create_new(true).open(dst)?;
-            let mut src = File::open(tmp)?;
-            if let Err(copy_err) = std::io::copy(&mut src, &mut out).and_then(|_| out.sync_all()) {
-                drop(out);
-                let _ = fs::remove_file(dst);
-                return Err(copy_err);
-            }
-            drop(out);
-            drop(src);
-            let _ = fs::remove_file(tmp);
-            Ok(())
-        }
-        Err(e) => Err(e),
-    }
+    atomic_move_no_overwrite(tmp, dst)
 }
 
 fn split_slp_collision_stem(out_stem: &str) -> (&str, u64) {
@@ -1345,61 +1926,4 @@ fn split_slp_collision_stem(out_stem: &str) -> (&str, u64) {
         return (prefix, 1);
     }
     (out_stem, 1)
-}
-
-fn normalize_lexical(path: &Path) -> PathBuf {
-    let abs = if path.is_absolute() {
-        path.to_path_buf()
-    } else if let Ok(cwd) = std::env::current_dir() {
-        cwd.join(path)
-    } else {
-        path.to_path_buf()
-    };
-
-    let mut out = PathBuf::new();
-    for comp in abs.components() {
-        match comp {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                out.pop();
-            }
-            other => out.push(other.as_os_str()),
-        }
-    }
-    out
-}
-
-fn paths_refer_to_same_file(a: &Path, b: &Path) -> bool {
-    if a == b {
-        return true;
-    }
-    if normalize_lexical(a) == normalize_lexical(b) {
-        return true;
-    }
-    if let (Ok(ca), Ok(cb)) = (fs::canonicalize(a), fs::canonicalize(b))
-        && ca == cb
-    {
-        return true;
-    }
-    if let (Some(pa), Some(pb), Some(fa), Some(fb)) =
-        (a.parent(), b.parent(), a.file_name(), b.file_name())
-    {
-        let pa = if pa.as_os_str().is_empty() {
-            Path::new(".")
-        } else {
-            pa
-        };
-        let pb = if pb.as_os_str().is_empty() {
-            Path::new(".")
-        } else {
-            pb
-        };
-        if fa == fb
-            && let (Ok(cpa), Ok(cpb)) = (fs::canonicalize(pa), fs::canonicalize(pb))
-            && cpa == cpb
-        {
-            return true;
-        }
-    }
-    false
 }

@@ -3,6 +3,7 @@
 
 pub mod api;
 pub mod assets;
+mod fs_bridge;
 pub mod proxy;
 pub mod supervisor;
 

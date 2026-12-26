@@ -8,12 +8,15 @@
 //! - 64-frame chunked causal native-NLC Fish S1 DAC streaming audio decode
 //! - Zero-sync static `ModelGraphSpec` & post-eval MoE expert histograms
 
+use std::collections::HashSet;
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
+use parking_lot::RwLock;
 use rumlx_audio_io::{
-    AudioIoError, decode_to_mono_resampled_bounded, probe_audio_mono_sample_count_bounded,
+    AudioIoError, decode_to_mono_resampled_bounded, raw_sample_cap_for_target,
 };
 use rumlx_core::{GraphEdge, GraphNode, ModelGraphSpec, TraceRegistry};
 use rumlx_mlx::nn::{KvCache, Linear, MaybeQuantizedLinear, MoeLayer};
@@ -50,54 +53,19 @@ pub struct ReferenceAudioInput {
     pub ref_text: String,
 }
 
-/// Validates that all reference audio clips decode cleanly and that their combined duration
-/// (projected to `target_sample_rate`) does not exceed `max_total_samples`, without allocating
-/// a full PCM sample buffer.
-pub fn validate_reference_audio_limits(
+/// Validates `speaker_tag` (defaulting to `<|speaker:0|>`) and computes the deterministic
+/// voice-cache key once so HTTP routing and backend synthesis share one validation & hash path.
+pub fn resolve_voice_cache_key(
     references: &[ReferenceAudioInput],
-    target_sample_rate: u32,
-    max_total_samples: usize,
-) -> Result<usize, AudioIoError> {
-    let max_total = max_total_samples.min(MAX_REF_AUDIO_SAMPLES);
-    let max_raw_cap = max_total.saturating_mul(3).max(max_total);
-    let mut total_samples = 0usize;
-    let mut remaining = max_total;
-
-    for r in references {
-        if remaining == 0 {
-            return Err(AudioIoError::DurationLimitExceeded {
-                actual_samples: total_samples.saturating_add(1),
-                max_samples: max_total,
-                sample_rate: target_sample_rate,
-            });
-        }
-        let (clip_samples, _) = probe_audio_mono_sample_count_bounded(
-            &r.audio_bytes,
-            r.hint_ext.as_deref(),
-            target_sample_rate,
-            remaining,
-            max_raw_cap,
-        )
-        .map_err(|err| match err {
-            AudioIoError::DurationLimitExceeded {
-                actual_samples,
-                sample_rate,
-                ..
-            } => AudioIoError::DurationLimitExceeded {
-                actual_samples: total_samples.saturating_add(actual_samples),
-                max_samples: max_total,
-                sample_rate,
-            },
-            other => other,
-        })?;
-        if clip_samples == 0 {
-            return Err(AudioIoError::EmptyInput);
-        }
-        total_samples = total_samples.saturating_add(clip_samples);
-        remaining = remaining.saturating_sub(clip_samples);
-    }
-
-    Ok(total_samples)
+    speaker_tag: Option<&str>,
+) -> Result<(String, String), TtsError> {
+    let canonical_speaker = validate_speaker_tag(speaker_tag)?;
+    let key_refs: Vec<(&[u8], &str)> = references
+        .iter()
+        .map(|r| (r.audio_bytes.as_slice(), r.ref_text.as_str()))
+        .collect();
+    let cache_key = compute_voice_cache_key(&key_refs, &canonical_speaker);
+    Ok((canonical_speaker, cache_key))
 }
 
 /// Decodes and resamples all reference audio clips to `target_sample_rate` mono while enforcing
@@ -108,7 +76,7 @@ pub fn decode_reference_audio_bounded(
     max_total_samples: usize,
 ) -> Result<Vec<Vec<f32>>, AudioIoError> {
     let max_total = max_total_samples.min(MAX_REF_AUDIO_SAMPLES);
-    let max_raw_cap = max_total.saturating_mul(3).max(max_total);
+    let max_raw_cap = raw_sample_cap_for_target(max_total);
     let mut out = Vec::with_capacity(references.len());
     let mut total_samples = 0usize;
     let mut remaining = max_total;
@@ -377,7 +345,8 @@ pub struct FishDrama3Model {
     pub candidate_ids: MlxArray,
     pub tokenizer: PromptTokenizer,
     pub codec: Option<FishS1Dac>,
-    pub voice_cache: VoicePrefixCache,
+    voice_cache: VoicePrefixCache,
+    cached_voice_keys: Arc<RwLock<HashSet<String>>>,
     pub graph_layout: TtsGraphLayout,
     pub admitted_decode_frames: usize,
     pub admitted_max_frames: usize,
@@ -451,6 +420,7 @@ impl FishDrama3Model {
             tokenizer: PromptTokenizer::Hf(Box::new(tokenizer)),
             codec: Some(codec),
             voice_cache,
+            cached_voice_keys: Arc::new(RwLock::new(HashSet::new())),
             graph_layout,
             admitted_decode_frames: runtime_params.decode_frames.max(1),
             admitted_max_frames: runtime_params.max_frames.max(1),
@@ -491,6 +461,7 @@ impl FishDrama3Model {
             candidate_ids,
             codec: None,
             voice_cache: VoicePrefixCache::new(VOICE_CACHE_SIZE),
+            cached_voice_keys: Arc::new(RwLock::new(HashSet::new())),
             graph_layout,
             admitted_decode_frames: DECODE_FRAMES,
             admitted_max_frames: DEFAULT_MAX_FRAMES,
@@ -511,6 +482,44 @@ impl FishDrama3Model {
     pub fn with_max_ref_audio_samples(mut self, max_ref_audio_samples: usize) -> Self {
         self.max_ref_audio_samples = max_ref_audio_samples.clamp(1, MAX_REF_AUDIO_SAMPLES);
         self
+    }
+
+    /// Returns read-only access to the voice prefix cache (preventing callers from mutating
+    /// membership without updating `cached_voice_keys`).
+    pub fn voice_cache(&self) -> &VoicePrefixCache {
+        &self.voice_cache
+    }
+
+    /// Looks up a cached voice entry (promoting it to MRU and updating hit/miss stats).
+    pub fn get_cached_voice_mut(&mut self, key: &str) -> Option<&mut CachedVoice> {
+        self.voice_cache.get_mut(key)
+    }
+
+    /// Returns the shared contention-free index of keys currently present in `voice_cache`.
+    pub fn cached_voice_keys_index(&self) -> Arc<RwLock<HashSet<String>>> {
+        Arc::clone(&self.cached_voice_keys)
+    }
+
+    /// Inserts or updates a cached voice entry in `voice_cache` and keeps the contention-free
+    /// key index synchronized (including LRU eviction and same-key updates).
+    pub fn put_cached_voice(
+        &mut self,
+        key: String,
+        voice: CachedVoice,
+    ) -> Option<(String, CachedVoice)> {
+        let evicted = self.voice_cache.put(key.clone(), voice);
+        let mut index = self.cached_voice_keys.write();
+        if let Some((ref evicted_key, _)) = evicted {
+            index.remove(evicted_key);
+        }
+        index.insert(key);
+        evicted
+    }
+
+    /// Clears `voice_cache` and its contention-free key index together.
+    pub fn clear_voice_cache(&mut self) {
+        self.voice_cache.clear();
+        self.cached_voice_keys.write().clear();
     }
 
     fn build_candidate_ids(config: &FishDrama3Config) -> Result<MlxArray, MlxError> {
@@ -796,15 +805,9 @@ impl FishDrama3Model {
     fn get_or_encode_voice(
         &mut self,
         references: &[ReferenceAudioInput],
-        speaker_tag: &str,
+        cache_key: String,
         predecoded_refs: Option<Vec<Vec<f32>>>,
     ) -> Result<(String, Vec<(String, MlxArray)>), TtsError> {
-        let key_refs: Vec<(&[u8], &str)> = references
-            .iter()
-            .map(|r| (r.audio_bytes.as_slice(), r.ref_text.as_str()))
-            .collect();
-        let cache_key = compute_voice_cache_key(&key_refs, speaker_tag);
-
         if let Some(existing) = self.voice_cache.get_mut(&cache_key) {
             return Ok((cache_key, existing.references.clone()));
         }
@@ -845,7 +848,7 @@ impl FishDrama3Model {
             references: encoded_refs.clone(),
             prefix: None,
         };
-        self.voice_cache.put(cache_key.clone(), cached);
+        self.put_cached_voice(cache_key.clone(), cached);
         Ok((cache_key, encoded_refs))
     }
 
@@ -1184,6 +1187,35 @@ impl FishDrama3Model {
         predecoded_refs: Option<Vec<Vec<f32>>>,
         trace: Option<&TraceRegistry>,
         cancel_flag: Option<&AtomicBool>,
+        on_progress: P,
+        on_pcm_chunk: F,
+    ) -> Result<SynthesisStats, TtsError>
+    where
+        F: FnMut(Vec<f32>) -> Result<(), TtsError>,
+        P: FnMut(usize, usize, &str),
+    {
+        self.synthesize_streaming_with_resolved_voice(
+            opts,
+            predecoded_refs,
+            None,
+            trace,
+            cancel_flag,
+            on_progress,
+            on_pcm_chunk,
+        )
+    }
+
+    /// Same as [`Self::synthesize_streaming_with_decoded_refs`], optionally accepting a
+    /// pre-validated `(canonical_speaker_tag, voice_cache_key)` pair computed by the HTTP layer
+    /// so speaker validation and SHA-256 key computation happen only once per request.
+    #[allow(clippy::too_many_arguments)]
+    pub fn synthesize_streaming_with_resolved_voice<F, P>(
+        &mut self,
+        opts: &SynthesisOptions,
+        predecoded_refs: Option<Vec<Vec<f32>>>,
+        resolved_voice: Option<(String, String)>,
+        trace: Option<&TraceRegistry>,
+        cancel_flag: Option<&AtomicBool>,
         mut on_progress: P,
         mut on_pcm_chunk: F,
     ) -> Result<SynthesisStats, TtsError>
@@ -1211,9 +1243,12 @@ impl FishDrama3Model {
         }
 
         let started = Instant::now();
-        let speaker_tag = validate_speaker_tag(opts.speaker_tag.as_deref())?;
+        let (speaker_tag, cache_key) = match resolved_voice {
+            Some(pair) => pair,
+            None => resolve_voice_cache_key(&opts.references, opts.speaker_tag.as_deref())?,
+        };
         let (cache_key, encoded_refs) =
-            self.get_or_encode_voice(&opts.references, &speaker_tag, predecoded_refs)?;
+            self.get_or_encode_voice(&opts.references, cache_key, predecoded_refs)?;
 
         let sample_rate = self.sample_rate();
         let frame_length = self.frame_length();

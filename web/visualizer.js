@@ -107,7 +107,7 @@ export class ArchitectureVisualizer {
       const resp = await fetch(`/proxy/${kind}/api/graph`);
       if (!resp.ok) {
         if (kind === 'restore' && resp.status === 403) {
-          const port = window.location.port || '9000';
+          const port = window.location.port || (window.location.protocol === 'https:' ? '443' : '9000');
           throw new Error(`local_only: 请在本机通过 http://127.0.0.1:${port} 打开以查看本地视频修复监控与架构图`);
         }
         throw new Error(`HTTP ${resp.status}`);

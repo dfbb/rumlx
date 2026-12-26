@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use crate::array::{Dtype, MlxArray, eval};
 use crate::error::MlxError;
 use crate::fast;
-use crate::kernels::moe::{make_one_expert_view, router_gemv_topk, router_softmax_topk};
+use crate::kernels::moe::make_one_expert_view;
 use crate::kernels::oqh::{
     GatedNormAct, oqh_act_pair_had, oqh_act_split_had, oqh_dequantize_group_affine,
     oqh_dequantize_group_affine_rotated, oqh_dequantize_row_scale,
@@ -23,7 +23,6 @@ use crate::kernels::trellis::{
     trellis_moe_combine, trellis_moe_decode_dn, trellis_moe_decode_gu, trellis_moe_gemm,
     trellis_moe_plan, trellis_rot_in_for, trellis_rotate,
 };
-use crate::nn::linear::MaybeQuantizedLinear;
 use crate::ops;
 use crate::runtime::has_metal4_nax;
 
@@ -1239,6 +1238,11 @@ impl TrellisLinear {
     }
 
     #[inline]
+    pub(crate) fn isign_flat(&self) -> &MlxArray {
+        &self.rt.isign_flat
+    }
+
+    #[inline]
     pub fn rot_in(&self) -> i32 {
         self.rot_in
     }
@@ -1571,8 +1575,18 @@ pub(crate) struct TrellisMoeBlock {
 }
 
 impl TrellisMoeBlock {
+    #[inline]
+    pub(crate) fn code(&self) -> TrellisCode {
+        self.code
+    }
+
+    #[inline]
+    pub(crate) fn shared_code(&self) -> TrellisCode {
+        self.shared_code
+    }
+
     #[allow(clippy::too_many_arguments)]
-    pub fn new(
+    pub(crate) fn new(
         routed_gu: &TrellisExpertStack,
         routed_dn: &TrellisExpertStack,
         shared: Option<TrellisSharedBundle>,
@@ -2143,178 +2157,6 @@ impl TrellisMoeBlock {
         let topk1 = self.top_k + if self.has_shared { 1 } else { 0 };
         let (contrib, inv) = self.run_prefill_contrib(x_bf, inds_u32, scores_bf)?;
         trellis_moe_combine(residual, &contrib, &inv, m, self.hidden, topk1, out_dtype)
-    }
-}
-
-/// Complete `oQh v2` FITQ 16x16 Trellis MoE block with router, gated `shared_expert`,
-/// and SwiGLU activation (e.g. Qwen3.5 / Qwen4).
-#[derive(Debug, Clone)]
-pub struct TrellisMoE {
-    pub gate: MaybeQuantizedLinear,
-    pub shared_expert_gate: MaybeQuantizedLinear,
-    pub top_k: i32,
-    pub norm_topk_prob: bool,
-    pub num_experts: i32,
-    block: TrellisMoeBlock,
-}
-
-impl TrellisMoE {
-    #[allow(clippy::too_many_arguments)]
-    pub fn from_parts(
-        gate: MaybeQuantizedLinear,
-        shared_expert_gate: MaybeQuantizedLinear,
-        routed_gu: TrellisExpertStack,
-        routed_dn: TrellisExpertStack,
-        shared_gu: TrellisLinear,
-        shared_dn: TrellisLinear,
-        top_k: i32,
-        norm_topk_prob: bool,
-    ) -> Result<Self, MlxError> {
-        let gw_arr = match &shared_expert_gate {
-            MaybeQuantizedLinear::Dense(lin) => lin.weight.clone(),
-            MaybeQuantizedLinear::Quantized(ql) => ql.dequantize(Some(Dtype::BFloat16))?,
-            MaybeQuantizedLinear::Oqh(oqh) => oqh.dequantize()?,
-            MaybeQuantizedLinear::Trellis(tl) => tl.dequantize_bf16()?,
-            MaybeQuantizedLinear::Gguf(gl) => {
-                // Evaluate identity rows via forward or reject if unsupported
-                return Err(MlxError::InvalidArg(format!(
-                    "TrellisMoE shared_expert_gate does not support GGUF carrier ({}x{})",
-                    gl.out_features(),
-                    gl.in_features()
-                )));
-            }
-        };
-        let hidden = routed_gu.in_features;
-        let inter = routed_dn.in_features;
-        if shared_gu.out_features() != 2 * inter
-            || shared_gu.in_features() != hidden
-            || shared_dn.out_features() != hidden
-            || shared_dn.in_features() != inter
-        {
-            return Err(MlxError::ShapeMismatch(format!(
-                "TrellisMoE shared expert dimensions mismatch: shared_gu=[{}, {}], shared_dn=[{}, {}], expected gu=[{}, {}], dn=[{}, {}]",
-                shared_gu.out_features(),
-                shared_gu.in_features(),
-                shared_dn.out_features(),
-                shared_dn.in_features(),
-                2 * inter,
-                hidden,
-                hidden,
-                inter
-            )));
-        }
-        if gw_arr.size() != hidden as usize {
-            return Err(MlxError::ShapeMismatch(format!(
-                "TrellisMoE shared_expert_gate size {} != hidden {hidden}",
-                gw_arr.size()
-            )));
-        }
-        if shared_gu.code() != shared_dn.code() {
-            return Err(MlxError::InvalidArg(format!(
-                "TrellisMoE requires matching shared gate_up ({:?}) and down ({:?}) codes",
-                shared_gu.code(),
-                shared_dn.code()
-            )));
-        }
-        if shared_gu.rot_in() != routed_gu.rot_in || shared_dn.rot_in() != routed_dn.rot_in {
-            return Err(MlxError::InvalidArg(format!(
-                "TrellisMoE shared rot_in mismatch: shared=({}, {}), routed=({}, {})",
-                shared_gu.rot_in(),
-                shared_dn.rot_in(),
-                routed_gu.rot_in,
-                routed_dn.rot_in
-            )));
-        }
-        let routed_isg_flat = routed_gu.tq_isign.reshape(&[-1])?;
-        eval(&[&shared_gu.rt.isign_flat, &routed_isg_flat])?;
-        if shared_gu.rt.isign_flat.to_vec_u32()? != routed_isg_flat.to_vec_u32()? {
-            return Err(MlxError::InvalidArg(
-                "TrellisMoE shared_gu.tq_isign must match routed_gu.tq_isign word-for-word".into(),
-            ));
-        }
-        let shared = TrellisSharedBundle {
-            gate_up_words: shared_gu.tq_words.clone(),
-            gate_up_rscale: shared_gu.tq_rscale.clone(),
-            gate_up_isign: shared_gu.tq_isign.clone(),
-            gate_up_osign: shared_gu.tq_osign.clone(),
-            down_words: shared_dn.tq_words.clone(),
-            down_rscale: shared_dn.tq_rscale.clone(),
-            down_osign: shared_dn.tq_osign.clone(),
-            down_isign: shared_dn.tq_isign.clone(),
-            gate_weight: gw_arr,
-            shared_code: shared_gu.code(),
-        };
-        let num_experts = routed_gu.num_experts;
-        let block = TrellisMoeBlock::new(
-            &routed_gu,
-            &routed_dn,
-            Some(shared),
-            top_k,
-            TrellisActivation::SiLU,
-        )?;
-        Ok(Self {
-            gate,
-            shared_expert_gate,
-            top_k,
-            norm_topk_prob,
-            num_experts,
-            block,
-        })
-    }
-
-    pub fn code(&self) -> TrellisCode {
-        self.block.code
-    }
-
-    pub fn shared_code(&self) -> TrellisCode {
-        self.block.shared_code
-    }
-
-    pub fn collect_eval_arrays<'a>(&'a self, out: &mut Vec<&'a MlxArray>) {
-        self.gate.collect_eval_arrays(out);
-        self.shared_expert_gate.collect_eval_arrays(out);
-        self.block.collect_eval_arrays(out);
-    }
-
-    pub fn eval_weights(&self) -> Result<(), MlxError> {
-        let mut refs = Vec::with_capacity(24);
-        self.collect_eval_arrays(&mut refs);
-        eval(&refs)
-    }
-
-    /// Runs the full TrellisMoE block (router + routed experts + gated shared expert).
-    /// Returns `(hidden, topk_indices)`.
-    pub fn forward(&self, x: &MlxArray) -> Result<(MlxArray, MlxArray), MlxError> {
-        let shape = x.shape();
-        if shape.len() != 3 {
-            return Err(MlxError::ShapeMismatch(format!(
-                "TrellisMoE::forward expects 3D [B, L, H], got {shape:?}"
-            )));
-        }
-        let m = shape[0] * shape[1];
-        let (indices, weights) = match &self.gate {
-            MaybeQuantizedLinear::Dense(lin) if lin.bias.is_none() && m <= 16 => {
-                router_gemv_topk(x, &lin.weight, self.top_k, self.norm_topk_prob)?
-            }
-            other => {
-                let logits = other.forward(x)?;
-                router_softmax_topk(&logits, self.top_k, self.norm_topk_prob)?
-            }
-        };
-        let hidden = self.forward_routed(x, &indices, &weights, None)?;
-        Ok((hidden, indices))
-    }
-
-    /// Runs routed + gated shared Trellis experts given precomputed `(inds, scores)`
-    /// and optional fused residual addition.
-    pub fn forward_routed(
-        &self,
-        x: &MlxArray,
-        inds: &MlxArray,
-        scores: &MlxArray,
-        residual: Option<&MlxArray>,
-    ) -> Result<MlxArray, MlxError> {
-        self.block.forward_weighted(x, inds, scores, residual)
     }
 }
 

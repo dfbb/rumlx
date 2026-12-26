@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -9,11 +9,13 @@ use chrono::Utc;
 use parking_lot::{Mutex, RwLock};
 use rumlx_core::{
     ActiveAllocation, AdmissionError, ArchitectureId, CoreError, GIB, HardwareProfile, MIB,
-    MemoryBudget, MemorySnapshot, ModelCapabilities, ModelEntry, ModelFactory, ModelKind,
-    PersistedState, StateStore, WorkerStatus, check_admission, discover_models,
-    hardware_default_params, merge_params, metal_wired_cap_bytes, read_chip_name,
-    read_memory_snapshot, read_process_rss_bytes, read_total_ram_bytes, safety_margin_bytes,
+    MemoryBudget, MemorySnapshot, ModalityMetadata, ModelCapabilities, ModelEntry, ModelFactory,
+    ModelKind, PersistedState, StateStore, WorkerStatus, check_admission, collect_scan_dirs,
+    discover_models, hardware_default_params, load_models_toml, merge_params,
+    metal_wired_cap_bytes, param_enums_schema, read_memory_snapshot, read_process_rss_bytes,
+    safety_margin_bytes,
 };
+use rumlx_metal::{HostHardwareProbe, probe_host_hardware};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use thiserror::Error;
@@ -270,31 +272,12 @@ struct WorkerSlot {
     _pipe_write_fd: Option<OwnedPipeFd>,
 }
 
-/// Optional user overrides from `<data_dir>/models.toml`.
-#[derive(Debug, Clone, Default, Deserialize)]
-struct ModelsToml {
-    #[serde(default)]
-    models_dirs: Vec<PathBuf>,
-    #[serde(default)]
-    aliases: BTreeMap<String, String>,
-    #[serde(default)]
-    params: BTreeMap<String, Value>,
-}
-
 struct SupervisorState {
     entries: Vec<ModelEntry>,
     persisted: PersistedState,
     toml_params: BTreeMap<String, Value>,
     slots: HashMap<ModelKind, WorkerSlot>,
     logs_by_model: HashMap<String, Arc<Mutex<LogRingBuffer>>>,
-}
-
-/// Probed GPU + unified memory host details.
-#[derive(Debug, Clone)]
-struct ProbedHardware {
-    profile: HardwareProfile,
-    gpu_name: String,
-    architecture_gen: u32,
 }
 
 /// Summary of an active/crashed modality slot returned inside `GET /api/system`.
@@ -309,7 +292,7 @@ pub struct ActiveWorkerSummary {
 }
 
 /// Live system & memory telemetry returned by `GET /api/system`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct SystemInfo {
     pub chip_name: String,
     pub gpu_name: String,
@@ -327,6 +310,8 @@ pub struct SystemInfo {
     pub mock_workers: bool,
     pub lan_ips: Vec<String>,
     pub active_workers: BTreeMap<String, ActiveWorkerSummary>,
+    pub param_enums: Value,
+    pub modalities: Vec<ModalityMetadata>,
 }
 
 /// OpenAI-compatible connection hints rendered on each model card.
@@ -387,7 +372,7 @@ pub struct StartModelResponse {
 /// crash isolation, and ring-buffered log capture.
 pub struct Supervisor {
     config: SupervisorConfig,
-    hw: ProbedHardware,
+    hw: HostHardwareProbe,
     state_store: StateStore,
     state: RwLock<SupervisorState>,
     /// Serializes start/stop admission & slot mutation so concurrent starts cannot race.
@@ -398,10 +383,42 @@ pub struct Supervisor {
     shutdown_tx: watch::Sender<bool>,
 }
 
+/// Lightweight [`ModelFactory`] adapter used in `--mock-workers` mode so mock admission
+/// passes through the same factory seam as real modality factories with a 128 MiB budget.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct MockModelFactory;
+
+impl ModelFactory for MockModelFactory {
+    fn kind(&self) -> ModelKind {
+        ModelKind::Llm
+    }
+
+    fn supports(&self, _entry: &ModelEntry) -> bool {
+        true
+    }
+
+    fn estimate_budget(
+        &self,
+        _entry: &ModelEntry,
+        _params: &Value,
+        _hw: &HardwareProfile,
+    ) -> Result<MemoryBudget, CoreError> {
+        Ok(MemoryBudget {
+            resident_weights_bytes: 64 * MIB,
+            runtime_workspace_bytes: 32 * MIB,
+            metal_wired_bytes: 64 * MIB,
+            hard_ram_cap_bytes: 128 * MIB,
+        })
+    }
+}
+
 impl Supervisor {
     /// Creates a new supervisor, probes Metal/Mach hardware, loads persisted state,
     /// and scans configured model directories.
-    pub fn new(config: SupervisorConfig) -> Result<Arc<Self>, CtlError> {
+    pub fn new(mut config: SupervisorConfig) -> Result<Arc<Self>, CtlError> {
+        if config.mock_workers && config.factories.is_empty() {
+            config.factories.push(Arc::new(MockModelFactory));
+        }
         let hw = probe_host_hardware();
         let state_store = StateStore::from_data_dir(&config.data_dir);
         let persisted = state_store.load().unwrap_or_default();
@@ -546,6 +563,8 @@ impl Supervisor {
             mock_workers: self.config.mock_workers,
             lan_ips: enumerate_lan_ips(),
             active_workers,
+            param_enums: param_enums_schema(),
+            modalities: ModelKind::ALL.iter().map(ModelKind::metadata).collect(),
         }
     }
 
@@ -1244,14 +1263,6 @@ impl Supervisor {
                 return factory.estimate_budget(entry, effective_params, &self.hw.profile);
             }
         }
-        if self.config.mock_workers {
-            return Ok(MemoryBudget {
-                resident_weights_bytes: 64 * MIB,
-                runtime_workspace_bytes: 32 * MIB,
-                metal_wired_bytes: 64 * MIB,
-                hard_ram_cap_bytes: 128 * MIB,
-            });
-        }
         fallback_architecture_budget(entry, effective_params, &self.hw.profile)
     }
 
@@ -1296,367 +1307,28 @@ impl Supervisor {
     }
 }
 
-/// Architecture-aligned fallback estimator used when no modality `ModelFactory` is registered
-/// (e.g. `rumlx models` before Wave 4 wires all 5 engine crates, or unrecognized checkpoints).
+/// Bounded generic checkpoint estimator used only when no registered [`ModelFactory`]
+/// adapter claims `entry` (for example, unrecognized `ArchitectureId::Unknown` checkpoints
+/// or unit tests constructing a bare `Supervisor` without modality factories).
 pub fn fallback_architecture_budget(
     entry: &ModelEntry,
-    params: &Value,
-    hw: &HardwareProfile,
+    _params: &Value,
+    _hw: &HardwareProfile,
 ) -> Result<MemoryBudget, CoreError> {
-    match entry.arch {
-        ArchitectureId::Qwen4Moe => {
-            let language_only = params
-                .get("language_only")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            let ple_mode = params
-                .get("ple_mode")
-                .and_then(Value::as_str)
-                .unwrap_or("auto");
-            let is_gguf_ssd_ple = entry
-                .default_params
-                .get("has_ssd_streaming_ple")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-
-            if is_gguf_ssd_ple {
-                // GGUF Flash-Next (79.35 GiB + 0.85 GiB mmproj) keeps 26.82 GiB PLE on SSD
-                // with a 237 MiB row cache -> ~53.6 GiB resident (52.75 GiB language-only).
-                let resident: u64 = if language_only {
-                    (52.8 * GIB as f64) as u64
-                } else {
-                    (53.65 * GIB as f64) as u64
-                };
-                let kv_reserve: u64 = 4 * GIB;
-                let wired = resident.saturating_add(kv_reserve);
-                return Ok(MemoryBudget {
-                    resident_weights_bytes: resident,
-                    runtime_workspace_bytes: kv_reserve,
-                    metal_wired_bytes: wired,
-                    hard_ram_cap_bytes: wired.saturating_add(GIB),
-                });
-            }
-
-            let non_ple_bytes: u64 = if language_only {
-                (27.83 * GIB as f64) as u64
-            } else {
-                (28.66 * GIB as f64) as u64
-            };
-            let ple_bytes: u64 = (16.71 * GIB as f64) as u64;
-            let kv_reserve: u64 = 4 * GIB;
-            let wired_85 = ((hw.metal_wired_limit_bytes as u128) * 85 / 100) as u64;
-            let wired_cap = metal_wired_cap_bytes(hw.metal_wired_limit_bytes);
-
-            if non_ple_bytes.saturating_add(2 * GIB) > wired_cap {
-                return Err(CoreError::InvalidConfig(
-                    "本机内存不足：Qwen4-35B-oQ6e 常驻骨干需 ≥27.8 GiB Wired，至少需要 48 GB Mac"
-                        .to_string(),
-                ));
-            }
-
-            let use_in_ram = match ple_mode {
-                "in_ram" => true,
-                "ssd" | "off" => false,
-                _ => non_ple_bytes
-                    .saturating_add(ple_bytes)
-                    .saturating_add(kv_reserve)
-                    <= wired_85,
-            };
-
-            let resident = if use_in_ram {
-                non_ple_bytes.saturating_add(ple_bytes)
-            } else {
-                non_ple_bytes
-            };
-            let wired = resident.saturating_add(kv_reserve);
-            Ok(MemoryBudget {
-                resident_weights_bytes: resident,
-                runtime_workspace_bytes: kv_reserve,
-                metal_wired_bytes: wired,
-                hard_ram_cap_bytes: wired.saturating_add(2 * GIB),
-            })
-        }
-        ArchitectureId::Qwen35 => {
-            let resident = if entry.disk_bytes > 0 {
-                entry.disk_bytes.max(2 * GIB)
-            } else {
-                20 * GIB
-            };
-            let workspace = if hw.total_ram_bytes >= 48 * GIB {
-                3 * GIB
-            } else {
-                2 * GIB
-            };
-            let wired = resident.saturating_add(workspace);
-            Ok(MemoryBudget {
-                resident_weights_bytes: resident,
-                runtime_workspace_bytes: workspace,
-                metal_wired_bytes: wired,
-                hard_ram_cap_bytes: wired.saturating_add(GIB),
-            })
-        }
-        ArchitectureId::Inkling2Loop => {
-            let resident = if entry.disk_bytes > 0 {
-                entry.disk_bytes.max(2 * GIB)
-            } else {
-                18 * GIB
-            };
-            let workspace = (2.5 * GIB as f64) as u64;
-            let wired = resident.saturating_add(workspace);
-            Ok(MemoryBudget {
-                resident_weights_bytes: resident,
-                runtime_workspace_bytes: workspace,
-                metal_wired_bytes: wired,
-                hard_ram_cap_bytes: wired.saturating_add(GIB),
-            })
-        }
-        ArchitectureId::InklingSmall => {
-            let resident = if entry.disk_bytes > 0 {
-                entry.disk_bytes.max(GIB)
-            } else {
-                6 * GIB
-            };
-            let workspace = (1.5 * GIB as f64) as u64;
-            let wired = resident.saturating_add(workspace);
-            Ok(MemoryBudget {
-                resident_weights_bytes: resident,
-                runtime_workspace_bytes: workspace,
-                metal_wired_bytes: wired,
-                hard_ram_cap_bytes: wired.saturating_add(512 * MIB),
-            })
-        }
-        ArchitectureId::Glm4MoeHyV3 => {
-            let resident = if entry.disk_bytes > 0 {
-                entry.disk_bytes.max(2 * GIB)
-            } else {
-                (21.5 * GIB as f64) as u64
-            };
-            let workspace = 3 * GIB;
-            let wired = resident.saturating_add(workspace);
-            Ok(MemoryBudget {
-                resident_weights_bytes: resident,
-                runtime_workspace_bytes: workspace,
-                metal_wired_bytes: wired,
-                hard_ram_cap_bytes: wired.saturating_add(GIB),
-            })
-        }
-        ArchitectureId::Gemma4 => {
-            let resident = if entry.disk_bytes > 0 {
-                entry.disk_bytes.max(GIB)
-            } else {
-                16 * GIB
-            };
-            let workspace = (2.5 * GIB as f64) as u64;
-            let wired = resident.saturating_add(workspace);
-            Ok(MemoryBudget {
-                resident_weights_bytes: resident,
-                runtime_workspace_bytes: workspace,
-                metal_wired_bytes: wired,
-                hard_ram_cap_bytes: wired.saturating_add(GIB),
-            })
-        }
-        ArchitectureId::DeepSeekV41Flash => {
-            let resident = if entry.disk_bytes > 0 {
-                entry.disk_bytes.max(4 * GIB)
-            } else {
-                36 * GIB
-            };
-            let workspace = 4 * GIB;
-            let wired = resident.saturating_add(workspace);
-            Ok(MemoryBudget {
-                resident_weights_bytes: resident,
-                runtime_workspace_bytes: workspace,
-                metal_wired_bytes: wired,
-                hard_ram_cap_bytes: wired.saturating_add(2 * GIB),
-            })
-        }
-        ArchitectureId::QwenImage21 => {
-            let quantize = params.get("quantize").and_then(Value::as_u64).unwrap_or(4);
-            let dit_bytes: u64 = match quantize {
-                4 => (5.5 * GIB as f64) as u64,
-                8 => (9.5 * GIB as f64) as u64,
-                _ => (13.5 * GIB as f64) as u64,
-            };
-            let policy = params
-                .get("text_encoder_policy")
-                .and_then(Value::as_str)
-                .unwrap_or(if hw.total_ram_bytes >= 48 * GIB {
-                    "resident"
-                } else if hw.total_ram_bytes >= 32 * GIB {
-                    "unload_after_encode"
-                } else {
-                    "ssd_layer_stream"
-                });
-            let text_enc_bytes: u64 = match policy {
-                "resident" => (15.8 * GIB as f64) as u64,
-                "unload_after_encode" => 0,
-                _ => (1.5 * GIB as f64) as u64,
-            };
-            let vae_workspace: u64 = 2 * GIB;
-            let resident = dit_bytes.saturating_add(text_enc_bytes);
-            let wired = resident.saturating_add(vae_workspace);
-            let peak_ram = if policy == "unload_after_encode" {
-                wired.max((17.5 * GIB as f64) as u64)
-            } else {
-                wired.saturating_add(GIB)
-            };
-            Ok(MemoryBudget {
-                resident_weights_bytes: resident,
-                runtime_workspace_bytes: vae_workspace,
-                metal_wired_bytes: wired,
-                hard_ram_cap_bytes: peak_ram,
-            })
-        }
-        ArchitectureId::FishDrama3 => {
-            if hw.total_ram_bytes < 36 * GIB {
-                return Err(CoreError::InvalidConfig(
-                    "本机内存不足：Fish Audio Drama 3 (4-bit) 峰值约 26.5 GiB，需 ≥36 GB Mac"
-                        .to_string(),
-                ));
-            }
-            let resident = (22.13 * GIB as f64) as u64;
-            let workspace = (4.4 * GIB as f64) as u64;
-            let wired = (25.5 * GIB as f64) as u64;
-            Ok(MemoryBudget {
-                resident_weights_bytes: resident,
-                runtime_workspace_bytes: workspace,
-                metal_wired_bytes: wired,
-                hard_ram_cap_bytes: resident.saturating_add(workspace),
-            })
-        }
-        ArchitectureId::CohereAsrV2 => {
-            let resident = (2.1 * GIB as f64) as u64;
-            let workspace = (0.7 * GIB as f64) as u64;
-            Ok(MemoryBudget {
-                resident_weights_bytes: resident,
-                runtime_workspace_bytes: workspace,
-                metal_wired_bytes: (2.4 * GIB as f64) as u64,
-                hard_ram_cap_bytes: resident.saturating_add(workspace),
-            })
-        }
-        ArchitectureId::MiniMaxH3Fast => {
-            if hw.has_metal4_nax && hw.total_ram_bytes >= 48 * GIB {
-                Ok(MemoryBudget {
-                    resident_weights_bytes: (25.0 * GIB as f64) as u64,
-                    runtime_workspace_bytes: (13.0 * GIB as f64) as u64,
-                    metal_wired_bytes: (34.0 * GIB as f64) as u64,
-                    hard_ram_cap_bytes: (38.0 * GIB as f64) as u64,
-                })
-            } else if hw.has_metal4_nax && hw.total_ram_bytes >= 32 * GIB {
-                Ok(MemoryBudget {
-                    resident_weights_bytes: (20.5 * GIB as f64) as u64,
-                    runtime_workspace_bytes: (3.5 * GIB as f64) as u64,
-                    metal_wired_bytes: (21.5 * GIB as f64) as u64,
-                    hard_ram_cap_bytes: (24.0 * GIB as f64) as u64,
-                })
-            } else if !hw.has_metal4_nax && hw.total_ram_bytes >= 36 * GIB {
-                Ok(MemoryBudget {
-                    resident_weights_bytes: (14.0 * GIB as f64) as u64,
-                    runtime_workspace_bytes: (6.0 * GIB as f64) as u64,
-                    metal_wired_bytes: (18.0 * GIB as f64) as u64,
-                    hard_ram_cap_bytes: (20.0 * GIB as f64) as u64,
-                })
-            } else {
-                Ok(MemoryBudget {
-                    resident_weights_bytes: (7.5 * GIB as f64) as u64,
-                    runtime_workspace_bytes: (4.5 * GIB as f64) as u64,
-                    metal_wired_bytes: (9.5 * GIB as f64) as u64,
-                    hard_ram_cap_bytes: (12.0 * GIB as f64) as u64,
-                })
-            }
-        }
-        ArchitectureId::TopazStarLightPrecise => {
-            let block_residency = params
-                .get("block_residency")
-                .and_then(Value::as_str)
-                .unwrap_or(if hw.total_ram_bytes >= 24 * GIB {
-                    "resident"
-                } else {
-                    "streaming"
-                });
-            let precision = params
-                .get("precision")
-                .and_then(Value::as_str)
-                .unwrap_or("bf16");
-            if block_residency.trim().eq_ignore_ascii_case("streaming") {
-                Ok(MemoryBudget {
-                    resident_weights_bytes: (1.2 * GIB as f64) as u64,
-                    runtime_workspace_bytes: (4.8 * GIB as f64) as u64,
-                    metal_wired_bytes: (5.0 * GIB as f64) as u64,
-                    hard_ram_cap_bytes: (6.0 * GIB as f64) as u64,
-                })
-            } else if precision.trim().eq_ignore_ascii_case("q8_mixed") {
-                Ok(MemoryBudget {
-                    resident_weights_bytes: (4.3 * GIB as f64) as u64,
-                    runtime_workspace_bytes: (5.0 * GIB as f64) as u64,
-                    metal_wired_bytes: (8.0 * GIB as f64) as u64,
-                    hard_ram_cap_bytes: (9.5 * GIB as f64) as u64,
-                })
-            } else {
-                Ok(MemoryBudget {
-                    resident_weights_bytes: (7.0 * GIB as f64) as u64,
-                    runtime_workspace_bytes: (5.0 * GIB as f64) as u64,
-                    metal_wired_bytes: (10.5 * GIB as f64) as u64,
-                    hard_ram_cap_bytes: (12.0 * GIB as f64) as u64,
-                })
-            }
-        }
-        ArchitectureId::Unknown(_) => {
-            // Never blindly mirror raw disk size for unknown checkpoints; use a bounded heuristic.
-            let est_weights = entry.disk_bytes.clamp(512 * MIB, 32 * GIB);
-            let workspace = (est_weights / 5).clamp(256 * MIB, 4 * GIB);
-            let cap = est_weights.saturating_add(workspace);
-            Ok(MemoryBudget {
-                resident_weights_bytes: est_weights,
-                runtime_workspace_bytes: workspace,
-                metal_wired_bytes: cap,
-                hard_ram_cap_bytes: cap,
-            })
-        }
-    }
-}
-
-fn probe_host_hardware() -> ProbedHardware {
-    let chip_name = read_chip_name();
-    let total_ram_bytes = read_total_ram_bytes().unwrap_or(16 * GIB);
-
-    match rumlx_metal::probe_metal_device() {
-        Ok(metal) => {
-            let resolved_chip = if chip_name == "Unknown" || chip_name == "Apple Silicon" {
-                metal.name.clone()
-            } else {
-                chip_name
-            };
-            let wired_limit = if metal.recommended_max_working_set_size > 0 {
-                metal.recommended_max_working_set_size
-            } else {
-                total_ram_bytes * 3 / 4
-            };
-            ProbedHardware {
-                profile: HardwareProfile {
-                    chip_name: resolved_chip,
-                    total_ram_bytes,
-                    metal_wired_limit_bytes: wired_limit,
-                    has_metal4_nax: metal.has_metal4_nax,
-                },
-                gpu_name: metal.name,
-                architecture_gen: metal.architecture_gen,
-            }
-        }
-        Err(err) => {
-            tracing::warn!(error = %err, "Metal device probe unavailable; using fallback hardware profile");
-            ProbedHardware {
-                profile: HardwareProfile {
-                    chip_name: chip_name.clone(),
-                    total_ram_bytes,
-                    metal_wired_limit_bytes: total_ram_bytes * 3 / 4,
-                    has_metal4_nax: false,
-                },
-                gpu_name: chip_name,
-                architecture_gen: 0,
-            }
-        }
-    }
+    // Unknown checkpoints stay bounded to avoid mirroring arbitrary directory noise;
+    // recognized architectures without a factory never clamp down large weights.
+    let est_weights = match entry.arch {
+        ArchitectureId::Unknown(_) => entry.disk_bytes.clamp(512 * MIB, 32 * GIB),
+        _ => entry.disk_bytes.max(GIB),
+    };
+    let workspace = (est_weights / 5).clamp(256 * MIB, 4 * GIB);
+    let cap = est_weights.saturating_add(workspace);
+    Ok(MemoryBudget {
+        resident_weights_bytes: est_weights,
+        runtime_workspace_bytes: workspace,
+        metal_wired_bytes: cap,
+        hard_ram_cap_bytes: cap,
+    })
 }
 
 fn read_live_memory_snapshot(hw: &HardwareProfile) -> MemorySnapshot {
@@ -1668,32 +1340,6 @@ fn read_live_memory_snapshot(hw: &HardwareProfile) -> MemorySnapshot {
             metal_wired_limit_bytes: hw.metal_wired_limit_bytes,
         },
     }
-}
-
-fn load_models_toml(data_dir: &Path) -> ModelsToml {
-    let path = data_dir.join("models.toml");
-    let Ok(text) = std::fs::read_to_string(&path) else {
-        return ModelsToml::default();
-    };
-    toml::from_str(&text).unwrap_or_default()
-}
-
-fn collect_scan_dirs(
-    cli_dirs: &[PathBuf],
-    persisted: &PersistedState,
-    models_toml: &ModelsToml,
-) -> Vec<PathBuf> {
-    let mut dirs = Vec::new();
-    for d in cli_dirs
-        .iter()
-        .chain(persisted.models_dirs.iter())
-        .chain(models_toml.models_dirs.iter())
-    {
-        if !dirs.contains(d) {
-            dirs.push(d.clone());
-        }
-    }
-    dirs
 }
 
 fn status_label(status: &WorkerStatus) -> &'static str {
@@ -1721,46 +1367,29 @@ fn build_openai_example(
         "http://{url_host}:{serve_port}/proxy/{}/v1",
         entry.kind.as_str()
     );
-    let (endpoint, curl) = match entry.kind {
-        ModelKind::Llm => (
-            "/v1/chat/completions".to_string(),
-            format!(
-                "curl -sN {direct_base_url}/chat/completions \\\n  -H 'Content-Type: application/json' \\\n  -d '{{\"model\":\"{}\",\"stream\":true,\"messages\":[{{\"role\":\"user\",\"content\":\"你好，请介绍一下你自己\"}}]}}'",
-                entry.id
-            ),
+    let endpoint = entry.kind.primary_endpoint().to_string();
+    let curl = match entry.kind {
+        ModelKind::Llm => format!(
+            "curl -sN {direct_base_url}/chat/completions \\\n  -H 'Content-Type: application/json' \\\n  -d '{{\"model\":\"{}\",\"stream\":true,\"messages\":[{{\"role\":\"user\",\"content\":\"你好，请介绍一下你自己\"}}]}}'",
+            entry.id
         ),
-        ModelKind::Image => (
-            "/v1/images/generations".to_string(),
-            format!(
-                "curl -s {direct_base_url}/images/generations \\\n  -H 'Content-Type: application/json' \\\n  -d '{{\"model\":\"{}\",\"prompt\":\"a cinematic studio portrait of an apple silicon mac\",\"width\":1024,\"height\":1024,\"steps\":4}}'",
-                entry.id
-            ),
+        ModelKind::Image => format!(
+            "curl -s {direct_base_url}/images/generations \\\n  -H 'Content-Type: application/json' \\\n  -d '{{\"model\":\"{}\",\"prompt\":\"a cinematic studio portrait of an apple silicon mac\",\"width\":1024,\"height\":1024,\"steps\":4}}'",
+            entry.id
         ),
-        ModelKind::Tts => (
-            "/v1/audio/speech".to_string(),
-            format!(
-                "curl -s {direct_base_url}/audio/speech \\\n  -H 'Content-Type: application/json' \\\n  -d '{{\"model\":\"{}\",\"input\":\"你好，欢迎使用 rumlx 本地语音合成。\"}}' \\\n  --output speech.wav",
-                entry.id
-            ),
+        ModelKind::Tts => format!(
+            "curl -s {direct_base_url}/audio/speech \\\n  -H 'Content-Type: application/json' \\\n  -d '{{\"model\":\"{}\",\"input\":\"你好，欢迎使用 rumlx 本地语音合成。\"}}' \\\n  --output speech.wav",
+            entry.id
         ),
-        ModelKind::Asr => (
-            "/v1/audio/transcriptions".to_string(),
-            format!(
-                "curl -s {direct_base_url}/audio/transcriptions \\\n  -F 'file=@sample.wav' \\\n  -F 'language=auto' \\\n  -F 'transcript_mode=clean'"
-            ),
+        ModelKind::Asr => format!(
+            "curl -s {direct_base_url}/audio/transcriptions \\\n  -F 'file=@sample.wav' \\\n  -F 'language=auto' \\\n  -F 'transcript_mode=clean'"
         ),
-        ModelKind::Video => (
-            "/v1/videos/generations".to_string(),
-            format!(
-                "curl -s {direct_base_url}/videos/generations \\\n  -H 'Content-Type: application/json' \\\n  -d '{{\"model\":\"{}\",\"prompt\":\"ocean waves hitting volcanic cliffs at golden hour\",\"width\":768,\"height\":448,\"num_frames\":49,\"steps\":4}}'",
-                entry.id
-            ),
+        ModelKind::Video => format!(
+            "curl -s {direct_base_url}/videos/generations \\\n  -H 'Content-Type: application/json' \\\n  -d '{{\"model\":\"{}\",\"prompt\":\"ocean waves hitting volcanic cliffs at golden hour\",\"width\":768,\"height\":448,\"num_frames\":49,\"steps\":4}}'",
+            entry.id
         ),
-        ModelKind::Restore => (
-            "/v1/restore/jobs".to_string(),
-            format!(
-                "curl -s {direct_base_url}/restore/jobs \\\n  -H 'Content-Type: application/json' \\\n  -d '{{\"input_path\":\"/path/to/video.mp4\",\"resolution_mode\":\"auto\"}}'"
-            ),
+        ModelKind::Restore => format!(
+            "curl -s {direct_base_url}/restore/jobs \\\n  -H 'Content-Type: application/json' \\\n  -d '{{\"input_path\":\"/path/to/video.mp4\",\"resolution_mode\":\"auto\"}}'"
         ),
     };
 
@@ -1866,5 +1495,33 @@ mod pass_a_supervisor_tests {
                 tiny_bud.resident_weights_bytes
             );
         }
+    }
+
+    #[test]
+    fn test_mock_model_factory_registered_automatically_for_mock_workers() {
+        let entry = ModelEntry {
+            id: "Topaz-StarLightPrecise".to_string(),
+            name: "Topaz-StarLightPrecise".to_string(),
+            path: PathBuf::from("/tmp/Topaz-StarLightPrecise"),
+            kind: ModelKind::Restore,
+            arch: ArchitectureId::TopazStarLightPrecise,
+            capabilities: ModelCapabilities {
+                video_restore: true,
+                ..Default::default()
+            },
+            disk_bytes: 7 * GIB,
+            default_params: json!({}),
+        };
+        let hw = HardwareProfile {
+            chip_name: "Apple M5 Max".into(),
+            total_ram_bytes: 128 * GIB,
+            metal_wired_limit_bytes: 96 * GIB,
+            has_metal4_nax: true,
+        };
+        let b = MockModelFactory
+            .estimate_budget(&entry, &json!({}), &hw)
+            .unwrap();
+        assert_eq!(b.resident_weights_bytes, 64 * MIB);
+        assert_eq!(b.hard_ram_cap_bytes, 128 * MIB);
     }
 }

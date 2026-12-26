@@ -3,23 +3,11 @@ use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-#[cfg(target_os = "macos")]
-use std::os::unix::io::AsRawFd;
-
 use memmap2::Mmap;
 use safetensors::SafeTensors;
 use serde::{Deserialize, Serialize};
 
-#[cfg(target_os = "macos")]
-pub(crate) fn set_fd_nocache(file: &File) {
-    // Best-effort hint; ignore non-fatal errors (e.g. virtual filesystems).
-    unsafe {
-        let _ = libc::fcntl(file.as_raw_fd(), libc::F_NOCACHE, 1 as libc::c_int);
-    }
-}
-
-#[cfg(not(target_os = "macos"))]
-pub(crate) fn set_fd_nocache(_file: &File) {}
+pub(crate) use rumlx_core::set_fd_nocache;
 
 #[cfg(target_os = "macos")]
 fn advise_mmap(mmap: &Mmap, advice: libc::c_int) {
@@ -30,50 +18,17 @@ fn advise_mmap(mmap: &Mmap, advice: libc::c_int) {
     }
 }
 
+pub use crate::array::QuantMode;
 use crate::array::{Dtype, MlxArray};
 use crate::error::MlxError;
 use crate::kernels::trellis::{TrellisActivation, TrellisCode, trellis_rot_in_for};
 use crate::nn::{
     Embedding, Linear, MaybeQuantizedEmbedding, MaybeQuantizedLinear, OffloadExpertSource,
-    OffloadSwitchLinear, QuantizedEmbedding, QuantizedLinear, SwitchLinear,
+    OffloadSwitchLinear, QuantizedEmbedding, QuantizedLinear, SwitchLinear, TrellisMoE,
 };
 use crate::oqh::{
-    OqhLinear, OqhSwitchLinear, TrellisExpertStack, TrellisExperts, TrellisLinear, TrellisMoE,
+    OqhLinear, OqhSwitchLinear, TrellisExpertStack, TrellisExperts, TrellisLinear,
 };
-
-/// Quantization scheme supported by MLX v0.32.5 (`affine`, `mxfp4`, `nvfp4`, `mxfp8`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum QuantMode {
-    #[default]
-    Affine,
-    Mxfp4,
-    Nvfp4,
-    Mxfp8,
-}
-
-impl QuantMode {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Affine => "affine",
-            Self::Mxfp4 => "mxfp4",
-            Self::Nvfp4 => "nvfp4",
-            Self::Mxfp8 => "mxfp8",
-        }
-    }
-
-    pub fn parse(s: &str) -> Result<Self, MlxError> {
-        match s.to_ascii_lowercase().as_str() {
-            "affine" => Ok(Self::Affine),
-            "mxfp4" => Ok(Self::Mxfp4),
-            "nvfp4" => Ok(Self::Nvfp4),
-            "mxfp8" => Ok(Self::Mxfp8),
-            other => Err(MlxError::InvalidArg(format!(
-                "unsupported quantization mode: {other}"
-            ))),
-        }
-    }
-}
 
 /// Quantization parameters for a single weight matrix or default checkpoint config.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

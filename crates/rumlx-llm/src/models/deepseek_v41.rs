@@ -49,9 +49,9 @@ use rumlx_mlx::nn::{
     QuantizedLinear, SwitchLinear,
 };
 use rumlx_mlx::oqh::{TrellisExperts, TrellisFoldedMoE};
+use rumlx_mlx::telemetry::{QmmDispatchMode, current_qmm_dispatch_mode, with_qmm_dispatch_mode};
 use rumlx_mlx::{
-    Dtype, LinearWeightKind, MlxArray, MlxError, QmmDispatchMode, QuantMode, SafetensorsLoader,
-    current_qmm_dispatch_mode, eval, ops, with_qmm_dispatch_mode,
+    Dtype, LinearWeightKind, MlxArray, MlxError, QuantMode, SafetensorsLoader, eval, ops,
 };
 use safetensors::SafeTensors;
 use serde_json::Value;

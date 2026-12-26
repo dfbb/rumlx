@@ -272,8 +272,20 @@ pub(crate) fn extract_err(buf: &[c_char]) -> String {
         .into_owned()
 }
 
+fn apply_nax_override(mut info: MetalDeviceInfo) -> MetalDeviceInfo {
+    if rumlx_core::is_nax_force_disabled() {
+        info.has_metal4_nax = false;
+        info.fragment_layout = FragmentLayout::Unknown;
+    }
+    info
+}
+
 /// Probes the default Apple Silicon Metal GPU for working set limits and dynamic
 /// `mpp::tensor_ops` / Metal 4 NAX capability across M1–M6 Macs.
+///
+/// Respects runtime override `RUMLX_FORCE_DISABLE_NAX=1` (matching `rumlx-mlx`), forcing
+/// `has_metal4_nax = false` and `fragment_layout = FragmentLayout::Unknown` for deterministic
+/// M1–M4 MPS fallback testing on M5/M6 hardware.
 pub fn probe_metal_device() -> Result<MetalDeviceInfo, MetalError> {
     #[cfg(target_os = "macos")]
     {
@@ -284,7 +296,7 @@ pub fn probe_metal_device() -> Result<MetalDeviceInfo, MetalError> {
         if ok == 0 {
             return Err(MetalError::Device(extract_err(&err)));
         }
-        Ok(raw.into_public())
+        Ok(apply_nax_override(raw.into_public()))
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -292,6 +304,62 @@ pub fn probe_metal_device() -> Result<MetalDeviceInfo, MetalError> {
             "Metal runtime is only available on macOS".to_string(),
         ))
     }
+}
+
+/// Canonical host hardware + Metal GPU probe result shared by the Control Plane, CLI, and
+/// non-MLX Modality Workers (`rumlx-video`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostHardwareProbe {
+    pub profile: rumlx_core::HardwareProfile,
+    pub gpu_name: String,
+    pub architecture_gen: u32,
+}
+
+/// Probes host Apple Silicon unified memory and Metal GPU capabilities with safe fallbacks
+/// (`recommended_max_working_set_size > 0` guard and `"Apple Silicon"` chip fallback).
+pub fn probe_host_hardware() -> HostHardwareProbe {
+    let chip_name = rumlx_core::read_chip_name();
+    let total_ram_bytes = rumlx_core::read_total_ram_bytes().unwrap_or(16 * rumlx_core::GIB);
+
+    match probe_metal_device() {
+        Ok(metal) => {
+            let resolved_chip = if chip_name == "Unknown" || chip_name == "Apple Silicon" {
+                metal.name.clone()
+            } else {
+                chip_name
+            };
+            let wired_limit = if metal.recommended_max_working_set_size > 0 {
+                metal.recommended_max_working_set_size
+            } else {
+                total_ram_bytes * 3 / 4
+            };
+            HostHardwareProbe {
+                profile: rumlx_core::HardwareProfile {
+                    chip_name: resolved_chip,
+                    total_ram_bytes,
+                    metal_wired_limit_bytes: wired_limit,
+                    has_metal4_nax: metal.has_metal4_nax,
+                },
+                gpu_name: metal.name,
+                architecture_gen: metal.architecture_gen,
+            }
+        }
+        Err(_) => HostHardwareProbe {
+            profile: rumlx_core::HardwareProfile {
+                chip_name: chip_name.clone(),
+                total_ram_bytes,
+                metal_wired_limit_bytes: total_ram_bytes * 3 / 4,
+                has_metal4_nax: false,
+            },
+            gpu_name: chip_name,
+            architecture_gen: 0,
+        },
+    }
+}
+
+/// Convenience wrapper returning only the canonical [`rumlx_core::HardwareProfile`].
+pub fn probe_hardware_profile() -> rumlx_core::HardwareProfile {
+    probe_host_hardware().profile
 }
 
 struct PipelineInner {
@@ -364,15 +432,26 @@ impl MetalContext {
         #[cfg(target_os = "macos")]
         {
             let mut err = [0 as c_char; 1024];
+            let disable_nax = rumlx_core::is_nax_force_disabled();
+            let (nax_ptr, nax_len, nax_reg_ptr, nax_reg_len) = if disable_nax {
+                (std::ptr::null(), 0, std::ptr::null(), 0)
+            } else {
+                (
+                    NAX_METALLIB_BYTES.as_ptr(),
+                    NAX_METALLIB_BYTES.len(),
+                    NAX_REG_SOURCE.as_ptr().cast::<c_char>(),
+                    NAX_REG_SOURCE.len(),
+                )
+            };
             // SAFETY: static embedded slices remain valid for the duration of the call.
             let raw = unsafe {
                 rumlx_metal_ctx_create_ex(
                     BASE_METALLIB_BYTES.as_ptr(),
                     BASE_METALLIB_BYTES.len(),
-                    NAX_METALLIB_BYTES.as_ptr(),
-                    NAX_METALLIB_BYTES.len(),
-                    NAX_REG_SOURCE.as_ptr().cast::<c_char>(),
-                    NAX_REG_SOURCE.len(),
+                    nax_ptr,
+                    nax_len,
+                    nax_reg_ptr,
+                    nax_reg_len,
                     err.as_mut_ptr(),
                     err.len(),
                 )
@@ -384,7 +463,7 @@ impl MetalContext {
             // SAFETY: `raw` is non-null and valid.
             unsafe { rumlx_metal_ctx_info(raw, &mut raw_info) };
             let max_buffer_length = raw_info.max_buffer_length;
-            let info = raw_info.into_public();
+            let info = apply_nax_override(raw_info.into_public());
             Ok(Self {
                 inner: Arc::new(ContextInner {
                     raw,
@@ -423,10 +502,14 @@ impl MetalContext {
         self.inner.info.fragment_layout
     }
 
-    /// Returns `true` if `rumlx_nax.metallib` was actually loaded into the device.
+    /// Returns `true` if `rumlx_nax.metallib` was actually loaded into the device
+    /// and NAX is not force-disabled via `RUMLX_FORCE_DISABLE_NAX`.
     pub fn has_nax_library(&self) -> bool {
         #[cfg(target_os = "macos")]
         {
+            if !self.inner.info.has_metal4_nax {
+                return false;
+            }
             // SAFETY: `self.inner.raw` is valid for `&self`.
             unsafe { rumlx_metal_ctx_has_nax_library(self.inner.raw) != 0 }
         }

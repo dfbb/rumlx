@@ -15,14 +15,13 @@ use std::sync::Arc;
 use rumlx_core::{ArchitectureId, CoreError, ModelGraphSpec, TraceRegistry};
 use rumlx_mlx::kernels::GpuSamplingConfig;
 use rumlx_mlx::{MlxArray, MlxError};
-pub use rumlx_mlx::VerifyTree;
+pub use rumlx_mlx::kernels::VerifyTree;
 use serde::{Deserialize, Serialize};
 
-use crate::config::{LlmEffectiveParams, Qwen4MoeConfig};
+use crate::config::LlmEffectiveParams;
 use crate::qwen4::model::{LogitsMode, Qwen4Model};
 use crate::tokenizer::{
-    ChatMessage, ChatOptions, Qwen4ChatEncoder, Qwen4Tokenizer, StreamingDelta,
-    StreamingResponseParser, ToolDefinition,
+    ChatMessage, ChatOptions, Qwen4Tokenizer, StreamingDelta, ToolDefinition,
 };
 
 // ============================================================================
@@ -148,67 +147,25 @@ pub trait ModelChatAdapter: Send + Sync {
     ) -> Box<dyn ChatResponseParser>;
 }
 
-/// Qwen4-family [`ModelChatAdapter`] wrapping the existing anti-injection [`Qwen4ChatEncoder`]
-/// and control-token-aware [`StreamingResponseParser`] with zero behavior regression.
-#[derive(Debug, Clone)]
-pub struct Qwen4ChatAdapter {
-    stop_ids: Vec<u32>,
-    image_pad_id: Option<u32>,
-}
-
-impl Qwen4ChatAdapter {
-    pub fn new(stop_ids: Vec<u32>, image_pad_id: Option<u32>) -> Self {
-        Self {
-            stop_ids,
-            image_pad_id,
-        }
-    }
-
-    pub fn from_config(cfg: &Qwen4MoeConfig) -> Self {
-        let stop_ids = cfg.stop_token_ids();
-        let image_pad_id = (cfg.image_token_id >= 0).then_some(cfg.image_token_id as u32);
-        Self {
-            stop_ids,
-            image_pad_id,
-        }
-    }
-}
-
-impl ModelChatAdapter for Qwen4ChatAdapter {
-    fn family_name(&self) -> &str {
-        "qwen4"
-    }
-
-    fn stop_token_ids(&self) -> &[u32] {
-        &self.stop_ids
-    }
-
-    fn image_pad_token_id(&self) -> Option<u32> {
-        self.image_pad_id
-    }
-
-    fn encode_chat_prompt(
-        &self,
-        messages: &[ChatMessage],
-        tools: &[ToolDefinition],
-        options: &ChatOptions,
-        tokenizer: &Qwen4Tokenizer,
-    ) -> Result<(Vec<u32>, bool), CoreError> {
-        Qwen4ChatEncoder::new().render_tokens(messages, tools, options, tokenizer)
-    }
-
-    fn build_response_parser(
-        &self,
-        in_thinking: bool,
-        tools: Vec<ToolDefinition>,
-    ) -> Box<dyn ChatResponseParser> {
-        Box::new(StreamingResponseParser::with_tools(in_thinking, tools))
-    }
-}
-
 // ============================================================================
-// Unified LlmCache & LlmModel: Send Trait
+// Unified LlmCache, PrefixSnapshot & LlmModel: Send Trait
 // ============================================================================
+
+/// Opaque, family-neutral prefix snapshot captured at a token boundary.
+///
+/// Standard KV caches ([`crate::cache::StandardKvLlmCache`]) and families that opt in
+/// implement [`LlmCache::capture_prefix_snapshot`] / [`LlmCache::restore_prefix_snapshot`];
+/// heterogeneous hybrid-state caches safely inherit the default `Ok(None)` / `Ok(false)`.
+pub trait PrefixSnapshot: Send + Any {
+    /// Number of committed tokens represented by this snapshot.
+    fn token_count(&self) -> usize;
+
+    /// Approximate memory footprint in bytes for cache pool budgeting and eviction.
+    fn estimated_bytes(&self) -> u64;
+
+    /// Downcast hook for the owning [`LlmCache`] implementation.
+    fn as_any(&self) -> &dyn Any;
+}
 
 /// Opaque per-request KV / recurrent / sliding-window cache managed by the scheduler.
 pub trait LlmCache: Send + Any {
@@ -223,6 +180,27 @@ pub trait LlmCache: Send + Any {
 
     /// Appends references to all live MLX arrays inside this cache for batched `eval()`.
     fn collect_eval_arrays<'a>(&'a self, out: &mut Vec<&'a MlxArray>);
+
+    /// Optional prefix snapshot capture at the cache's current token boundary.
+    /// Heterogeneous hybrid-state caches safely return `Ok(None)` until opted in.
+    fn capture_prefix_snapshot(&self) -> Result<Option<Box<dyn PrefixSnapshot>>, MlxError> {
+        Ok(None)
+    }
+
+    /// Restores a previously captured [`PrefixSnapshot`] into this cache.
+    /// Returns `Ok(true)` when applied, or `Ok(false)` if unsupported or incompatible.
+    fn restore_prefix_snapshot(
+        &mut self,
+        _snapshot: &dyn PrefixSnapshot,
+    ) -> Result<bool, MlxError> {
+        Ok(false)
+    }
+
+    /// Truncates committed tokens back to `new_len <= token_pos()` when supported.
+    /// Returns `Ok(true)` if truncated, or `Ok(false)` if unsupported.
+    fn truncate_to(&mut self, _new_len: usize) -> Result<bool, MlxError> {
+        Ok(false)
+    }
 
     /// Downcast hook for concrete model implementations.
     fn as_any(&self) -> &dyn Any;
@@ -365,6 +343,12 @@ pub trait LlmModel: Send {
         self.info().has_vision
     }
 
+    /// Load-time serving optimization hook invoked once by `LlmEngine` after loading a model
+    /// (e.g., Qwen4 DFlash2 Turbo linear-only Q4 quantization). Defaults to a no-op.
+    fn prepare_for_serving(&mut self, _params: &LlmEffectiveParams) -> Result<(), MlxError> {
+        Ok(())
+    }
+
     /// Encodes raw encoded image bytes (PNG/JPEG/WebP) into visual feature tokens `[N_vis, H]`
     /// and returns `(visual_features, num_vision_tokens)` for generic multimodal models.
     fn encode_vision_image(&self, _raw_bytes: &[u8]) -> Result<(MlxArray, usize), MlxError> {
@@ -372,6 +356,20 @@ pub trait LlmModel: Send {
             "model `{}` does not implement generic vision image encoding",
             self.info().model_id
         ))))
+    }
+
+    /// Encodes raw image bytes and returns `(visual_features, grid_thw, num_vision_tokens)`.
+    ///
+    /// Default implementation delegates to [`Self::encode_vision_image`] with a flat
+    /// `[1, 1, num_vision_tokens]` grid; models with spatial M-RoPE grids (such as Qwen4)
+    /// override this to report their native `[T, H, W]` grid and record vision trace nodes.
+    fn encode_vision_image_with_grid(
+        &self,
+        raw_bytes: &[u8],
+        _trace: Option<&TraceRegistry>,
+    ) -> Result<(MlxArray, [i32; 3], usize), MlxError> {
+        let (vis_emb, n_vis) = self.encode_vision_image(raw_bytes)?;
+        Ok((vis_emb, [1, 1, n_vis as i32], n_vis))
     }
 
     /// Executes a multimodal prefill chunk where image placeholder tokens in `token_ids` are
@@ -549,6 +547,45 @@ pub trait LlmModel: Send {
     /// Optional per-layer PLE prefetch telemetry `(layer_idx, hits, misses)`.
     fn ple_prefetch_stats(&self) -> Vec<(usize, u64, u64)> {
         Vec::new()
+    }
+
+    /// Builds an architecture-specialized block-paged prefix cache when supported.
+    /// Returning `None` falls back to `GenericPrefixCachePool`.
+    fn build_prefix_cache(
+        &self,
+        _model_key: &str,
+        _max_bytes: u64,
+        _params: &LlmEffectiveParams,
+        _ssd_dir: Option<std::path::PathBuf>,
+        _ssd_cap_bytes: u64,
+    ) -> Option<Arc<parking_lot::Mutex<crate::cache::BlockPagedPrefixCache>>> {
+        None
+    }
+
+    /// Optional load-time coarse draft head for accelerated speculative drafting.
+    fn build_coarse_draft_head(
+        &self,
+        _params: &LlmEffectiveParams,
+    ) -> Option<crate::speculative::CoarseDraftHead> {
+        None
+    }
+
+    /// Optional load-time pruned draft vocabulary for accelerated block drafting.
+    fn build_draft_vocabulary(
+        &self,
+        _params: &LlmEffectiveParams,
+    ) -> Option<crate::speculative::DraftVocabulary> {
+        None
+    }
+
+    /// Returns `true` when this model provides a fused continuous-batching decode path.
+    fn supports_continuous_batch(&self) -> bool {
+        false
+    }
+
+    /// Returns `true` when `cache` is eligible to join this model's continuous-batch group.
+    fn is_continuous_batch_cache_compatible(&self, _cache: &dyn LlmCache) -> bool {
+        false
     }
 
     /// Zero-overhead fast-path accessor for Qwen4's specialized Lightning MTP / DFlash2 /

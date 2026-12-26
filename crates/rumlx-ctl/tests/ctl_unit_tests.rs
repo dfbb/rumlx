@@ -182,6 +182,15 @@ async fn test_embedded_web_assets_and_api_routes() {
     assert_eq!(sys["serve_port"], 19910);
     assert_eq!(sys["mock_workers"], true);
     assert!(sys["total_ram_bytes"].as_u64().unwrap() > 0);
+    assert!(sys["param_enums"]["step_cache_mode"].is_array());
+    assert!(sys["param_enums"]["ple_mode"].is_array());
+    let modalities = sys["modalities"].as_array().expect("modalities array");
+    assert_eq!(modalities.len(), 6);
+    assert!(
+        modalities
+            .iter()
+            .any(|m| m["kind"] == "restore" && m["port_offset"] == 6 && m["local_only"] == true)
+    );
 
     let models: Value = client
         .get(format!("{base}/api/models"))
@@ -263,6 +272,105 @@ async fn test_embedded_web_assets_protocol_fixes() {
     assert!(
         !app_js.contains("MediaRecorder"),
         "ASR recording must use AudioContext PCM -> 16 kHz WAV instead of MediaRecorder .webm"
+    );
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn test_embedded_web_chat_truncation_and_cancel_guards() {
+    let models_tmp = tempfile::tempdir().expect("models tmp");
+    let data_tmp = tempfile::tempdir().expect("data tmp");
+    create_mock_llm_dir(models_tmp.path(), "mock-qwen4-ui");
+
+    let cfg = SupervisorConfig {
+        worker_bin: PathBuf::from("/usr/bin/false"),
+        host: "127.0.0.1".to_string(),
+        serve_port: 19925,
+        models_dirs: vec![models_tmp.path().to_path_buf()],
+        data_dir: data_tmp.path().to_path_buf(),
+        mock_workers: true,
+        factories: Vec::new(),
+    };
+    let sup = Supervisor::new(cfg).expect("supervisor");
+    let router = build_ctl_router(sup);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+
+    let client = reqwest::Client::new();
+    let base = format!("http://{addr}");
+
+    let html = client.get(format!("{base}/")).send().await.unwrap().text().await.unwrap();
+    let max_tokens_line = html
+        .lines()
+        .find(|line| line.contains(r#"id="chat-max-tokens""#))
+        .expect("index.html must define #chat-max-tokens");
+    assert!(
+        max_tokens_line.contains(r#"value="""#) && !max_tokens_line.contains(r#"value="1024""#),
+        "chat-max-tokens must default to empty auto value, got: {max_tokens_line}"
+    );
+    assert!(
+        max_tokens_line.contains(r#"max="1048576""#) && !max_tokens_line.contains(r#"max="32768""#),
+        "chat-max-tokens max must be 1048576, got: {max_tokens_line}"
+    );
+
+    let app_js = client
+        .get(format!("{base}/app.js"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        !app_js.contains("parsePositiveNumber(document.getElementById('chat-max-tokens').value, 1024)"),
+        "chat-max-tokens must not fall back to 1024"
+    );
+    assert!(
+        app_js.contains("if (explicitMaxTokens !== null)") && app_js.contains("reqBody.max_tokens"),
+        "app.js must omit max_tokens when chat-max-tokens is blank"
+    );
+    assert!(
+        app_js.contains("function processChatSsePayload")
+            && app_js.contains("function finalizeChatStreamState")
+            && app_js.contains("decoder.decode()"),
+        "app.js must implement pure SSE helpers and trailing decoder.decode() flush"
+    );
+    assert!(
+        app_js.contains("streamState.finishReason === 'length'")
+            && app_js.contains("streamState.finishReason === 'content_filter'")
+            && app_js.contains("streamState.finishReason === 'cancelled'")
+            && app_js.contains("streamState.streamError")
+            && app_js.contains("!streamState.sawDone && !streamState.finishReason")
+            && app_js.contains("chat-msg-notice"),
+        "app.js must surface finish_reason, chunk.error, and premature EOF via .chat-msg-notice"
+    );
+    assert!(
+        app_js.contains("if (state.chatAbort) return;") && app_js.contains("!e.isComposing"),
+        "app.js must guard sendChatMessage overlap and IME composition Enter presses"
+    );
+    assert!(
+        app_js.contains("function stopChatGeneration()")
+            && app_js.contains("/proxy/llm/api/cancel/")
+            && app_js.contains("'/proxy/llm/api/cancel'"),
+        "app.js must send per-request cancel with fallback in stopChatGeneration"
+    );
+
+    let styles_css = client
+        .get(format!("{base}/styles.css"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        styles_css.contains(".chat-msg-notice"),
+        "styles.css must style .chat-msg-notice"
     );
 
     server.abort();

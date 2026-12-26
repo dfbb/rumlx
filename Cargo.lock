@@ -2059,6 +2059,7 @@ name = "rumlx-cli"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "axum",
  "base64 0.22.1",
  "bytes",
@@ -2098,6 +2099,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror",
+ "toml",
 ]
 
 [[package]]
@@ -2115,6 +2117,7 @@ dependencies = [
  "reqwest",
  "rumlx-core",
  "rumlx-metal",
+ "rumlx-server",
  "rust-embed",
  "serde",
  "serde_json",

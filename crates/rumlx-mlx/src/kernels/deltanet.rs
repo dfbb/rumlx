@@ -7,35 +7,19 @@
 //! - [`fused_gdn_replay_state`] & [`fused_gdn_verify_with_replay`]: MTP verify with deferred
 //!   state commit and in-register replay, eliminating 300-480 MB/verify `state_trace` writes.
 
-use std::cell::Cell;
 use std::sync::OnceLock;
 
 use crate::array::{Dtype, MlxArray};
 use crate::error::MlxError;
 use crate::fast::{MetalKernel, TemplateArg};
 use crate::kernels::VerifyTree;
+use crate::telemetry::{KernelId, record_dispatch};
 use crate::metallib::metal_is_available;
 use crate::ops;
 use crate::primitives::{
     GDN_FUSED_FLAG_DEFERRED, GDN_FUSED_FLAG_IS_TREE, GDN_FUSED_FLAG_SIGMOID_GATE,
     GDN_FUSED_FLAG_TILED_V_HEADS, GdnStepFusedOutputs, gdn_step_fused_prim,
 };
-
-thread_local! {
-    static GDN_STEP_FUSED_DISPATCH_COUNT: Cell<u64> = const { Cell::new(0) };
-}
-
-/// Resets the thread-local dispatch counter for the single-launch Metal 3.2
-/// `rumlx_gdn_step_fused_*` primitive.
-pub fn reset_gdn_step_fused_dispatch_count() {
-    GDN_STEP_FUSED_DISPATCH_COUNT.with(|c| c.set(0));
-}
-
-/// Returns how many times the compiled `rumlx_gdn_step_fused_*` primitive was
-/// dispatched on the current thread since the last reset.
-pub fn gdn_step_fused_dispatch_count() -> u64 {
-    GDN_STEP_FUSED_DISPATCH_COUNT.with(Cell::get)
-}
 
 /// Dispatches the offline-compiled Metal 3.2 single-launch fused GDN step
 /// (`metal/base/gdn_qsa_fused.metal` in `rumlx_mlx_base.metallib`), fusing:
@@ -235,7 +219,7 @@ pub fn fused_gdn_step_single_launch(
         rms_norm_eps,
         flags,
     )?;
-    GDN_STEP_FUSED_DISPATCH_COUNT.with(|c| c.set(c.get() + 1));
+    record_dispatch(KernelId::GdnStepFused);
     Ok(out)
 }
 

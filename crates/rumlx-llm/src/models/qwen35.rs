@@ -27,9 +27,7 @@ use std::sync::Arc;
 use rumlx_core::{
     ArchitectureId, CoreError, GraphEdge, GraphNode, ModelGraphSpec, TraceRegistry,
 };
-use rumlx_mlx::kernels::{
-    GpuSamplingConfig,
-};
+use rumlx_mlx::kernels::{GpuSamplingConfig, TrellisActivation};
 use rumlx_mlx::metallib::has_nax_jit_consecutive;
 use rumlx_mlx::nn::{
     DeltaNetCache, Embedding, GatedDeltaNetConfig, GatedDeltaNetLayer, GgufSwitchLinear, KvCache,
@@ -38,8 +36,7 @@ use rumlx_mlx::nn::{
 };
 use rumlx_mlx::{
     Dtype, GgufArchive, GgufEmbedding, GgufQuantFormat, GgufTensorClass, GgufTiledVHeadRowOrder,
-    LinearWeightKind, MlxArray, MlxError, QuantMode, SafetensorsLoader, TrellisActivation, eval,
-    fast, ops,
+    LinearWeightKind, MlxArray, MlxError, QuantMode, SafetensorsLoader, eval, fast, ops,
 };
 use serde_json::Value;
 
@@ -50,7 +47,8 @@ use crate::tokenizer::{
 };
 use crate::traits::{
     GenericDraftOutput, HiddenTap, HiddenTapKind, LlmCache, LlmForwardOutput,
-    LlmModel, LlmModelInfo, ModelChatAdapter, SpeculativeCapability, SpeculativeDraftState,
+    LlmModel, LlmModelInfo, ModelChatAdapter, PrefixSnapshot, SpeculativeCapability,
+    SpeculativeDraftState,
 };
 
 // ============================================================================
@@ -1616,6 +1614,35 @@ impl Qwen35LayerCache {
             Self::Full(c) => c.reset(),
         }
     }
+
+    pub fn deep_copy(&self) -> Result<Self, MlxError> {
+        match self {
+            Self::Linear(c) => Ok(Self::Linear(c.deep_copy()?)),
+            Self::Full(c) => Ok(Self::Full(c.deep_copy()?)),
+        }
+    }
+}
+
+/// Deep-copied hybrid SiLU-GDN + FullAttn snapshot captured at a prompt token boundary.
+#[derive(Debug)]
+pub struct Qwen35PrefixSnapshot {
+    pub layers: Vec<Qwen35LayerCache>,
+    pub token_count: usize,
+    pub estimated_bytes: u64,
+}
+
+impl PrefixSnapshot for Qwen35PrefixSnapshot {
+    fn token_count(&self) -> usize {
+        self.token_count
+    }
+
+    fn estimated_bytes(&self) -> u64 {
+        self.estimated_bytes
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
 }
 
 /// Hybrid 3:1 SiLU-GDN + FullAttn cache with exact speculative verify & rollback.
@@ -1666,6 +1693,11 @@ impl LlmCache for Qwen35Cache {
 
     fn set_max_context(&mut self, max_context: usize) {
         self.max_context = Some(max_context);
+        for c in &mut self.layers {
+            if let Qwen35LayerCache::Full(kv) = c {
+                kv.set_max_capacity(Some(max_context));
+            }
+        }
     }
 
     fn reset(&mut self) {
@@ -1688,6 +1720,69 @@ impl LlmCache for Qwen35Cache {
                 Qwen35LayerCache::Full(kv) => kv.collect_eval_arrays(out),
             }
         }
+    }
+
+    fn capture_prefix_snapshot(&self) -> Result<Option<Box<dyn PrefixSnapshot>>, MlxError> {
+        let token_count = self.token_pos();
+        if self.layers.is_empty() || token_count == 0 {
+            return Ok(None);
+        }
+        // Refuse to snapshot mid-speculative verify before uncommitted windows are resolved.
+        for layer in &self.layers {
+            if let Qwen35LayerCache::Linear(dn) = layer
+                && (dn.deferred_verify.is_some() || dn.speculative_snapshot.is_some())
+            {
+                return Ok(None);
+            }
+        }
+        let mut layers = Vec::with_capacity(self.layers.len());
+        for layer in &self.layers {
+            layers.push(layer.deep_copy()?);
+        }
+        let mut eval_refs = Vec::new();
+        for layer in &layers {
+            match layer {
+                Qwen35LayerCache::Linear(dn) => dn.collect_eval_arrays(&mut eval_refs),
+                Qwen35LayerCache::Full(kv) => kv.collect_eval_arrays(&mut eval_refs),
+            }
+        }
+        let mut estimated_bytes = 0u64;
+        if !eval_refs.is_empty() {
+            eval(&eval_refs)?;
+            for arr in &eval_refs {
+                estimated_bytes = estimated_bytes.saturating_add(arr.nbytes() as u64);
+            }
+        }
+        Ok(Some(Box::new(Qwen35PrefixSnapshot {
+            layers,
+            token_count,
+            estimated_bytes,
+        })))
+    }
+
+    fn restore_prefix_snapshot(&mut self, snapshot: &dyn PrefixSnapshot) -> Result<bool, MlxError> {
+        let Some(snap) = snapshot.as_any().downcast_ref::<Qwen35PrefixSnapshot>() else {
+            return Ok(false);
+        };
+        if snap.layers.len() != self.layers.len() {
+            return Ok(false);
+        }
+        let mut restored = Vec::with_capacity(snap.layers.len());
+        for (src, dst) in snap.layers.iter().zip(self.layers.iter()) {
+            match (src, dst) {
+                (Qwen35LayerCache::Linear(dn), Qwen35LayerCache::Linear(_)) => {
+                    restored.push(Qwen35LayerCache::Linear(dn.deep_copy()?));
+                }
+                (Qwen35LayerCache::Full(kv), Qwen35LayerCache::Full(_)) => {
+                    let mut copy = kv.deep_copy()?;
+                    copy.set_max_capacity(self.max_context);
+                    restored.push(Qwen35LayerCache::Full(copy));
+                }
+                _ => return Ok(false),
+            }
+        }
+        self.layers = restored;
+        Ok(true)
     }
 
     fn as_any(&self) -> &dyn Any {

@@ -2,8 +2,6 @@ use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::io::Read;
 use std::os::unix::fs::FileExt;
-#[cfg(target_os = "macos")]
-use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -16,23 +14,7 @@ use crate::MetalError;
 use crate::buffer::{MetalBuffer, PurgeableState};
 use crate::device::{MetalCommandStream, MetalContext};
 
-/// Advisory hint on macOS disabling XNU Unified Buffer Cache (UBC) page retention for `file`.
-///
-/// Prevents streaming multi-gigabyte `.safetensors` shards from polluting the OS page cache
-/// and evicting resident GPU/Metal weights during repeated inference runs.
-pub fn set_fd_nocache(file: &File) {
-    #[cfg(target_os = "macos")]
-    {
-        // SAFETY: `file.as_raw_fd()` is a valid open file descriptor and `F_NOCACHE` takes an int flag.
-        unsafe {
-            let _ = libc::fcntl(file.as_raw_fd(), libc::F_NOCACHE, 1);
-        }
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = file;
-    }
-}
+pub use rumlx_core::set_fd_nocache;
 
 const TENSOR_ALIGN: usize = 256;
 

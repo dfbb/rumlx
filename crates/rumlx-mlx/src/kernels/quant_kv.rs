@@ -5,7 +5,6 @@
 //! `group_size ∈ {32,64,128}`, supporting asymmetric `k_bits != v_bits` such as K=3/4 + V=4
 //! or K=8 + V=4) without ever dequantizing historical KV buffers back to BF16/FP16.
 
-use std::cell::Cell;
 use std::sync::OnceLock;
 
 use crate::array::{Dtype, MlxArray};
@@ -13,11 +12,102 @@ use crate::error::MlxError;
 use crate::fast::{MetalKernel, TemplateArg};
 use crate::kernels::qsa::sparse_gqa_attention;
 use crate::metallib::metal_is_available;
-use crate::nn::cache::{Nvfp4Tensor, QuantizedTensor};
 use crate::ops;
 use crate::primitives::{
     nvfp4_kv_attend_prim, nvfp4_kv_commit_prim, nvfp4_kv_dequant_prim, nvfp4_kv_write_prim,
 };
+use crate::telemetry::{KernelId, record_dispatch};
+
+/// Exact 4.5 bpw NVFP4 packed KV tensor:
+/// - `codes`: `UInt8 [B, Hkv, T, D / 2]` (2 E2M1 codes per byte, no global scale)
+/// - `scales`: `UInt8 [B, Hkv, T, D / 16]` (1 FP8 E4M3 scale byte per 16 values)
+#[derive(Debug, Clone)]
+pub struct Nvfp4Tensor {
+    pub codes: MlxArray,
+    pub scales: MlxArray,
+}
+
+impl Nvfp4Tensor {
+    pub fn slice_seq(&self, end: i32) -> Result<Self, MlxError> {
+        Ok(Self {
+            codes: self.codes.slice_axis(2, 0, end)?,
+            scales: self.scales.slice_axis(2, 0, end)?,
+        })
+    }
+
+    pub fn slice_seq_range(&self, start: i32, end: i32) -> Result<Self, MlxError> {
+        Ok(Self {
+            codes: self.codes.slice_axis(2, start, end)?,
+            scales: self.scales.slice_axis(2, start, end)?,
+        })
+    }
+
+    pub fn deep_copy(&self) -> Result<Self, MlxError> {
+        Ok(Self {
+            codes: self.codes.deep_copy()?,
+            scales: self.scales.deep_copy()?,
+        })
+    }
+
+    pub fn collect_eval_arrays<'a>(&'a self, out: &mut Vec<&'a MlxArray>) {
+        out.push(&self.codes);
+        out.push(&self.scales);
+    }
+
+    /// Exact byte size of active tokens `[0..visible)` (4.5 bpw = 9 bytes per 16 values).
+    pub fn active_nbytes(&self, visible: usize) -> usize {
+        let shape_c = self.codes.shape();
+        let shape_s = self.scales.shape();
+        if shape_c.len() != 4 || shape_s.len() != 4 {
+            return 0;
+        }
+        let b = shape_c[0].max(0) as usize;
+        let hkv = shape_c[1].max(0) as usize;
+        let c_dim = shape_c[3].max(0) as usize;
+        let s_dim = shape_s[3].max(0) as usize;
+        b * hkv * visible * (c_dim + s_dim)
+    }
+}
+
+/// Quantized tuple `(packed_data, scales, biases)` stored inside `QuantizedKvCache`.
+#[derive(Debug, Clone)]
+pub struct QuantizedTensor {
+    pub weight: MlxArray,
+    pub scales: MlxArray,
+    pub biases: Option<MlxArray>,
+}
+
+impl QuantizedTensor {
+    pub fn slice_seq(&self, stop: i32) -> Result<Self, MlxError> {
+        Ok(Self {
+            weight: self.weight.slice_axis(2, 0, stop)?,
+            scales: self.scales.slice_axis(2, 0, stop)?,
+            biases: match &self.biases {
+                Some(b) => Some(b.slice_axis(2, 0, stop)?),
+                None => None,
+            },
+        })
+    }
+
+    pub fn deep_copy_seq(&self, stop: i32) -> Result<Self, MlxError> {
+        Ok(Self {
+            weight: self.weight.slice_axis(2, 0, stop)?.deep_copy()?,
+            scales: self.scales.slice_axis(2, 0, stop)?.deep_copy()?,
+            biases: match &self.biases {
+                Some(b) => Some(b.slice_axis(2, 0, stop)?.deep_copy()?),
+                None => None,
+            },
+        })
+    }
+
+    pub fn collect_eval_arrays<'a>(&'a self, out: &mut Vec<&'a MlxArray>) {
+        out.push(&self.weight);
+        out.push(&self.scales);
+        if let Some(b) = &self.biases {
+            out.push(b);
+        }
+    }
+}
 
 // ============================================================================
 // 1. Deterministic Orthogonal Randomized Hadamard Transform (RHT) for KV Quant
@@ -952,33 +1042,12 @@ pub fn quantized_kv_sparse_sdpa_with_visible(
 // 3. Exact 4.5 bpw NVFP4 KV Cache Dispatchers (GQA8 & GQA12 Independent Kernels)
 // ============================================================================
 
-thread_local! {
-    static NVFP4_GQA8_DISPATCH_COUNT: Cell<u64> = const { Cell::new(0) };
-    static NVFP4_GQA12_DISPATCH_COUNT: Cell<u64> = const { Cell::new(0) };
-}
-
 fn record_nvfp4_dispatch(gqa_ratio: i32) {
     match gqa_ratio {
-        8 => NVFP4_GQA8_DISPATCH_COUNT.with(|c| c.set(c.get() + 1)),
-        12 => NVFP4_GQA12_DISPATCH_COUNT.with(|c| c.set(c.get() + 1)),
+        8 => record_dispatch(KernelId::Nvfp4KvGqa8),
+        12 => record_dispatch(KernelId::Nvfp4KvGqa12),
         _ => {}
     }
-}
-
-/// Resets thread-local NVFP4 KV GQA8/GQA12 Metal kernel dispatch counters.
-pub fn reset_nvfp4_kv_dispatch_counts() {
-    NVFP4_GQA8_DISPATCH_COUNT.with(|c| c.set(0));
-    NVFP4_GQA12_DISPATCH_COUNT.with(|c| c.set(0));
-}
-
-/// Returns how many times an independent GQA8 (`16Q/2KV/256D`) NVFP4 KV kernel ran on this thread.
-pub fn nvfp4_kv_gqa8_dispatch_count() -> u64 {
-    NVFP4_GQA8_DISPATCH_COUNT.with(Cell::get)
-}
-
-/// Returns how many times an independent GQA12 (`24Q/2KV/256D`) NVFP4 KV kernel ran on this thread.
-pub fn nvfp4_kv_gqa12_dispatch_count() -> u64 {
-    NVFP4_GQA12_DISPATCH_COUNT.with(Cell::get)
 }
 
 /// Quantizes `k_in`, `v_in` (`[B, Hkv, S, D]`) into exact 4.5 bpw NVFP4 storage

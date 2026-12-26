@@ -7,39 +7,18 @@
 //! 3. `take_axis` KV gather copies & `[B, 1, S, kv_len]` dense bool masks via direct-index
 //!    2-launch online-softmax [`sparse_gqa_attention`] (supporting GQA 1:1..16:1 and MTP `QRows <= 8`).
 
-use std::cell::Cell;
 use std::sync::OnceLock;
 
 use crate::array::{Dtype, MlxArray};
 use crate::error::MlxError;
 use crate::fast::{self, MetalKernel, TemplateArg};
+use crate::telemetry::{KernelId, record_dispatch};
 use crate::metallib::metal_is_available;
 use crate::ops;
 use crate::primitives::{
     QSA_PREP_FLAG_HAS_GATE, QSA_PREP_FLAG_USE_COS_SIN, qsa_prep_qk_mrope_prim,
     qsa_verify_sdpa_prim,
 };
-
-thread_local! {
-    static QSA_PREP_FUSED_COUNT: Cell<u64> = const { Cell::new(0) };
-    static QSA_VERIFY_SDPA_FUSED_COUNT: Cell<u64> = const { Cell::new(0) };
-}
-
-/// Resets the thread-local dispatch counters for `prep_qk_mrope_fused` and `verify_sdpa_fused`.
-pub fn reset_qsa_fused_dispatch_counts() {
-    QSA_PREP_FUSED_COUNT.with(|c| c.set(0));
-    QSA_VERIFY_SDPA_FUSED_COUNT.with(|c| c.set(0));
-}
-
-/// Returns how many times `prep_qk_mrope_fused` dispatched the compiled Metal 3.2 primitive.
-pub fn qsa_prep_qk_mrope_fused_dispatch_count() -> u64 {
-    QSA_PREP_FUSED_COUNT.with(Cell::get)
-}
-
-/// Returns how many times `verify_sdpa_fused` dispatched the compiled Metal 3.2 primitive.
-pub fn qsa_verify_sdpa_fused_dispatch_count() -> u64 {
-    QSA_VERIFY_SDPA_FUSED_COUNT.with(Cell::get)
-}
 
 /// RoPE parameterization for [`prep_qk_mrope_fused`].
 #[derive(Debug, Clone, Copy)]
@@ -192,7 +171,7 @@ pub fn prep_qk_mrope_fused(
             rms_norm_eps,
             flags,
         )?;
-        QSA_PREP_FUSED_COUNT.with(|c| c.set(c.get() + 1));
+        record_dispatch(KernelId::QsaPrepQkMrope);
         return Ok(res);
     }
 
@@ -323,7 +302,7 @@ pub fn verify_sdpa_fused(
         let out = qsa_verify_sdpa_prim(
             queries, &k_same, &v_same, &anc_u32, kv_len, scale, use_anc,
         )?;
-        QSA_VERIFY_SDPA_FUSED_COUNT.with(|c| c.set(c.get() + 1));
+        record_dispatch(KernelId::QsaVerifySdpa);
         return Ok(out);
     }
 

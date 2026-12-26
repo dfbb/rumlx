@@ -474,47 +474,6 @@ impl AlignmentHeads {
         [self.timestamp_head.layer_idx, self.boundary_head.layer_idx]
     }
 
-    /// Runs both L8 CTC and L24 Word Boundary heads for a single audio chunk.
-    pub fn forward_chunk(
-        &self,
-        captured: &HashMap<usize, MlxArray>,
-        mel_features_f32: &MlxArray,
-        mel_length: usize,
-        trace: Option<(&TraceRegistry, &AsrGraphNodes)>,
-    ) -> Result<(MlxArray, MlxArray), AsrError> {
-        let ts_state = captured.get(&self.timestamp_head.layer_idx).ok_or_else(|| {
-            AsrError::Config(format!(
-                "missing captured encoder state at L{}",
-                self.timestamp_head.layer_idx
-            ))
-        })?;
-        let bd_state = captured.get(&self.boundary_head.layer_idx).ok_or_else(|| {
-            AsrError::Config(format!(
-                "missing captured encoder state at L{}",
-                self.boundary_head.layer_idx
-            ))
-        })?;
-
-        if let Some((reg, nodes)) = trace {
-            if let Some(id) = nodes.word_timestamp_head {
-                reg.inc_node(id);
-            }
-            if let Some(id) = nodes.word_boundary_head {
-                reg.inc_node(id);
-            }
-        }
-
-        let sub_len = mel_length.div_ceil(8) as i32;
-        let ts_sliced = ts_state.slice_axis(1, 0, sub_len.min(ts_state.dim(1)))?;
-        let bd_sliced = bd_state.slice_axis(1, 0, sub_len.min(bd_state.dim(1)))?;
-        let mel_sliced =
-            mel_features_f32.slice_axis(1, 0, (mel_length as i32).min(mel_features_f32.dim(1)))?;
-
-        let ctc_logits = self.timestamp_head.forward(&ts_sliced)?;
-        let boundary_logits = self.boundary_head.forward(&bd_sliced, &mel_sliced)?;
-        Ok((ctc_logits, boundary_logits))
-    }
-
     /// Runs sparse L8 CTC (`class_indices` = `unique_labels + blank`, ~150× less compute &
     /// host copy) and L24 Word Boundary heads for a single audio chunk.
     pub fn forward_chunk_sparse(

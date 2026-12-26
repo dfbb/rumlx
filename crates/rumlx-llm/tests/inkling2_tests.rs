@@ -13,11 +13,9 @@ use rumlx_llm::{
     LogitsMode, ModelChatAdapter, Qwen4Tokenizer, SpeculativeCapability, ToolDefinition,
     run_worker, validate_inkling2_checkpoint_layout,
 };
-use rumlx_mlx::kernels::{GpuSamplingConfig, gpu_sample};
-use rumlx_mlx::{
-    Dtype, MlxArray, QmmDispatchMode, QuantMode, eval, init_embedded_mlx_runtime, ops, primitives,
-    with_qmm_dispatch_mode,
-};
+use rumlx_mlx::kernels::{GpuSamplingConfig, gpu_sample, inkling2 as model_kernels};
+use rumlx_mlx::telemetry::{QmmDispatchMode, with_qmm_dispatch_mode};
+use rumlx_mlx::{Dtype, MlxArray, QuantMode, eval, init_embedded_mlx_runtime, ops};
 use serde_json::{Value, json};
 
 const REAL_INKLING2_DIR: &str = "/Volumes/DFBBDISK/ai/local/models/Inkling-2-Mini-Uncensored-MLX-oQ8";
@@ -90,7 +88,7 @@ fn test_inkling2_tri_format_router_bias_interleaved_w13_softcap_and_gguf_mapping
     let logits_arr = MlxArray::from_slice_f32(&logits_cpu, &[n_rows as i32, n_experts as i32]).unwrap();
     let bias_arr = MlxArray::from_slice_f32(&bias_cpu, &[n_experts as i32]).unwrap();
     let (inds_gpu, weights_gpu) =
-        primitives::inkling2_route_topk(&logits_arr, &bias_arr, top_k as i32, route_scale).unwrap();
+        model_kernels::inkling2_route_topk(&logits_arr, &bias_arr, top_k as i32, route_scale).unwrap();
     eval(&[&inds_gpu, &weights_gpu]).unwrap();
     let inds_got = inds_gpu.to_vec_u32().unwrap();
     let weights_got = weights_gpu.to_vec_f32().unwrap();
@@ -153,7 +151,7 @@ fn test_inkling2_tri_format_router_bias_interleaved_w13_softcap_and_gguf_mapping
     let w13_arr = MlxArray::from_slice_f32(&raw_w13, &[n_routes as i32, (2 * inter) as i32]).unwrap();
     let gs_arr = MlxArray::from_slice_f32(&gs_vals, &[n_exp_small as i32]).unwrap();
     let e_arr = MlxArray::from_slice_u32(&route_e, &[n_routes as i32]).unwrap();
-    let act_gpu = primitives::inkling2_situ_interleaved(
+    let act_gpu = model_kernels::inkling2_situ_interleaved(
         &w13_arr,
         Some(&gs_arr),
         Some(&e_arr),
@@ -198,7 +196,7 @@ fn test_inkling2_tri_format_router_bias_interleaved_w13_softcap_and_gguf_mapping
     let state0 = MlxArray::zeros(&[1, k_conv - 1, h_dim], Dtype::Float32).unwrap();
     let scale_sconv = 1.0f32 / ((k_conv + 1) as f32).sqrt();
     let (out_all, xp_all) =
-        primitives::inkling2_short_conv(&x_seq, &w_conv, &state0, None, scale_sconv, false).unwrap();
+        model_kernels::inkling2_short_conv(&x_seq, &w_conv, &state0, None, scale_sconv, false).unwrap();
     // Serial token-by-token step and rollback at keep = 3 (accepted = 2 out of 4 drafts)
     let mut cur_state = state0.clone();
     let mut serial_outs = Vec::new();
@@ -206,7 +204,7 @@ fn test_inkling2_tri_format_router_bias_interleaved_w13_softcap_and_gguf_mapping
     for t in 0..5 {
         let xt = x_seq.slice_axis(1, t, t + 1).unwrap();
         let (ot, xpt) =
-            primitives::inkling2_short_conv(&xt, &w_conv, &cur_state, None, scale_sconv, false).unwrap();
+            model_kernels::inkling2_short_conv(&xt, &w_conv, &cur_state, None, scale_sconv, false).unwrap();
         cur_state = xpt.slice_axis(1, 1, k_conv).unwrap();
         if t == 2 {
             state_after_3 = Some(cur_state.clone());
@@ -236,7 +234,7 @@ fn test_inkling2_tri_format_router_bias_interleaved_w13_softcap_and_gguf_mapping
     let st_d0 = MlxArray::zeros(&[1, k_conv - 1, dkv_d], Dtype::Float32).unwrap();
     let dconv_sc = 1.0f32 / ((2 * k_conv + 1) as f32).sqrt();
     let (dout_all, dxp_all) =
-        primitives::inkling2_dynamic_conv(&x_d, &dyn_d, &sw_d, &st_d0, n_kv_d, dconv_sc, false).unwrap();
+        model_kernels::inkling2_dynamic_conv(&x_d, &dyn_d, &sw_d, &st_d0, n_kv_d, dconv_sc, false).unwrap();
     let mut cur_dst = st_d0.clone();
     let mut dserial = Vec::new();
     let mut dst_after_3 = None;
@@ -244,7 +242,7 @@ fn test_inkling2_tri_format_router_bias_interleaved_w13_softcap_and_gguf_mapping
         let xt = x_d.slice_axis(1, t, t + 1).unwrap();
         let dt = dyn_d.slice_axis(1, t, t + 1).unwrap();
         let (ot, xpt) =
-            primitives::inkling2_dynamic_conv(&xt, &dt, &sw_d, &cur_dst, n_kv_d, dconv_sc, false).unwrap();
+            model_kernels::inkling2_dynamic_conv(&xt, &dt, &sw_d, &cur_dst, n_kv_d, dconv_sc, false).unwrap();
         cur_dst = xpt.slice_axis(1, 1, k_conv).unwrap();
         if t == 2 {
             dst_after_3 = Some(cur_dst.clone());
@@ -276,7 +274,7 @@ fn test_inkling2_tri_format_router_bias_interleaved_w13_softcap_and_gguf_mapping
     let rel_ver = ops::random_normal(&[1, l_ver, hq, r_ext], Dtype::Float32, 0.0, 0.2, None).unwrap();
     let sink_ver = ops::random_normal(&[1, l_ver, hq], Dtype::Float32, 0.0, 0.5, None).unwrap();
     let attn_scale = (d_head as f32).powf(-0.5);
-    let attn_ver = primitives::inkling2_banded_sink_attn(
+    let attn_ver = model_kernels::inkling2_banded_sink_attn(
         &q_ver, &k_tot, &v_tot, &rel_ver, &sink_ver, attn_scale, r_ext,
     )
     .unwrap();
@@ -286,7 +284,7 @@ fn test_inkling2_tri_format_router_bias_interleaved_w13_softcap_and_gguf_mapping
         let v1 = v_tot.slice_axis(2, 0, s_tot - l_ver + 1 + row).unwrap();
         let r1 = rel_ver.slice_axis(1, row, row + 1).unwrap();
         let s1 = sink_ver.slice_axis(1, row, row + 1).unwrap();
-        let out1 = primitives::inkling2_banded_sink_attn(
+        let out1 = model_kernels::inkling2_banded_sink_attn(
             &q1, &k1, &v1, &r1, &s1, attn_scale, r_ext,
         )
         .unwrap();
@@ -848,16 +846,16 @@ async fn test_inkling2_mini_real_e2e_with_dspark() {
             ));
             let _ = std::fs::create_dir_all(&data_dir);
             let worker_task = tokio::spawn(async move {
-                run_worker(
+                run_worker(rumlx_server::WorkerLaunchConfig {
                     entry,
-                    Value::Object(params),
-                    "127.0.0.1".into(),
+                    effective_params: Value::Object(params),
+                    host: "127.0.0.1".into(),
                     port,
-                    0,
-                    0,
+                    memory_cap_bytes: 0,
+                    metal_wired_cap_bytes: 0,
                     data_dir,
-                    rx,
-                )
+                    shutdown_rx: rx,
+                })
                 .await
             });
 

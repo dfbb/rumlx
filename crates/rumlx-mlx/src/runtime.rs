@@ -1,3 +1,4 @@
+use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
 
@@ -13,24 +14,16 @@ use crate::error::MlxError;
 use crate::metallib::init_embedded_mlx_runtime;
 pub use crate::metallib::is_nax_available;
 
-fn is_nax_force_disabled() -> bool {
-    std::env::var("RUMLX_FORCE_DISABLE_NAX")
-        .ok()
-        .is_some_and(|v| {
-            let trimmed = v.trim();
-            trimmed == "1"
-                || trimmed.eq_ignore_ascii_case("true")
-                || trimmed.eq_ignore_ascii_case("yes")
-        })
-}
-
 /// Independent host Metal 4 NAX capability probe (`macOS >= 26.2`, `MTLGPUFamilyMetal4`,
 /// and `MTLGPUFamilyApple10`), decoupled from MLX compile-time macros.
 ///
-/// Respects runtime override `RUMLX_FORCE_DISABLE_NAX=1` (returning `false` so
+/// Respects both thread-local [`crate::telemetry::NaxOverride::ForceBaseMetal32`]
+/// and runtime env override `RUMLX_FORCE_DISABLE_NAX=1` (returning `false` so
 /// M1–M4 fallback paths can be verified deterministically on M5/M6 hardware).
 pub fn has_metal4_nax() -> bool {
-    if is_nax_force_disabled() {
+    if crate::telemetry::current_nax_override() == crate::telemetry::NaxOverride::ForceBaseMetal32
+        || rumlx_core::is_nax_force_disabled()
+    {
         return false;
     }
     // SAFETY: Pure cached Metal/OS capability query returning bool.
@@ -147,7 +140,12 @@ impl Drop for MlxGpuExecutor {
 pub fn probe_hardware_profile() -> Result<HardwareProfile, MlxError> {
     let chip_name = read_chip_name();
     let total_ram_bytes = read_total_ram_bytes()?;
-    let metal_wired_limit_bytes = device_recommended_max_working_set_size();
+    let raw_wired_limit = device_recommended_max_working_set_size();
+    let metal_wired_limit_bytes = if raw_wired_limit > 0 {
+        raw_wired_limit
+    } else {
+        total_ram_bytes * 3 / 4
+    };
     let has_metal4_nax = has_metal4_nax();
     Ok(HardwareProfile {
         chip_name,
@@ -167,4 +165,39 @@ pub fn recommended_safe_wired_limit(total_ram_bytes: u64) -> u64 {
     } else {
         os_headroom_cap
     }
+}
+
+/// Canonical MLX **Worker Bootstrap** shared by all 5 MLX Modality Workers
+/// (`llm`, `image`, `tts`, `asr`, `restore`).
+///
+/// 1. Extracts and binds the embedded `mlx.metallib` while guarding `memory_cap_bytes > 0`
+///    (never passing `Some(0)` to `mlx_set_memory_limit`, which would evict Metal buffers on
+///    every allocation).
+/// 2. Probes the host Apple Silicon [`HardwareProfile`].
+/// 3. Bounds MLX's free-buffer cache to `hw.total_ram_bytes` and clamps any requested
+///    `metal_wired_cap_bytes` against [`recommended_safe_wired_limit`].
+pub fn bootstrap_mlx_worker(
+    memory_cap_bytes: u64,
+    metal_wired_cap_bytes: u64,
+) -> Result<(PathBuf, HardwareProfile), MlxError> {
+    let mem_cap_opt = (memory_cap_bytes > 0).then_some(memory_cap_bytes);
+    let metallib_path = init_embedded_mlx_runtime(mem_cap_opt, None)?;
+    let hw = probe_hardware_profile()?;
+    let _ = set_cache_limit(hw.total_ram_bytes);
+    if metal_wired_cap_bytes > 0 {
+        let safe_wired = recommended_safe_wired_limit(hw.total_ram_bytes);
+        let target_wired = if safe_wired > 0 {
+            metal_wired_cap_bytes.min(safe_wired)
+        } else {
+            metal_wired_cap_bytes
+        };
+        if let Err(err) = set_wired_limit(target_wired) {
+            tracing::warn!(
+                target_wired,
+                error = %err,
+                "failed to apply MLX Metal wired limit; continuing with system default"
+            );
+        }
+    }
+    Ok((metallib_path, hw))
 }

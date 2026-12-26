@@ -77,36 +77,47 @@ const FUSED_RMSNORM_ADA_2560_SRC: &str = r#"
     uint lane = thread_index_in_simdgroup;
     uint sg = simdgroup_index_in_threadgroup;
     constexpr int64_t D = 2560;
-    constexpr int64_t THREADS = 256;
-    constexpr uint NSG = 8;
+    constexpr int N_READS = 4;
+    constexpr uint SIMD_SIZE = 32;
 
-    threadgroup float sg_sum[NSG];
+    threadgroup float local_inv_mean[1];
+    threadgroup float local_sums[SIMD_SIZE];
 
-    int64_t base = row * D;
-    float vals[10];
-    float local_sq = 0.0f;
-    for (int64_t k = 0; k < 10; ++k) {
-        int64_t col = tid + k * THREADS;
-        float v = float(x[base + col]);
-        vals[k] = v;
-        local_sq += v * v;
+    int64_t base = row * D + tid * N_READS;
+    int64_t col0 = tid * N_READS;
+    float vals[N_READS];
+    float acc = 0.0f;
+    for (int i = 0; i < N_READS; ++i) {
+        float v = float(x[base + i]);
+        vals[i] = v;
+        acc += v * v;
     }
 
-    float s = simd_sum(local_sq);
-    if (lane == 0) {
-        sg_sum[sg] = s;
+    acc = simd_sum(acc);
+    if (sg == 0) {
+        local_sums[lane] = 0.0f;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    float total_sq = (lane < NSG) ? sg_sum[lane] : 0.0f;
-    total_sq = simd_sum(total_sq);
-    float inv_rms = metal::precise::rsqrt(total_sq * (1.0f / 2560.0f) + 1e-5f);
+    if (lane == 0) {
+        local_sums[sg] = acc;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    for (int64_t k = 0; k < 10; ++k) {
-        int64_t col = tid + k * THREADS;
-        float sc = float(scale[col]);
-        float sh = float(shift[col]);
-        out[base + col] = bfloat16_t(vals[k] * inv_rms * sc + sh);
+    if (sg == 0) {
+        float total = simd_sum(local_sums[lane]);
+        if (lane == 0) {
+            local_inv_mean[0] = metal::precise::rsqrt(total / float(D) + 1e-5f);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float inv_rms = local_inv_mean[0];
+    for (int i = 0; i < N_READS; ++i) {
+        int64_t col = col0 + i;
+        bfloat16_t n_q = bfloat16_t(vals[i] * inv_rms);
+        bfloat16_t p_q = bfloat16_t(float(n_q) * float(scale[col]));
+        out[base + i] = bfloat16_t(float(p_q) + float(shift[col]));
     }
 "#;
 
@@ -154,14 +165,14 @@ pub fn fused_rmsnorm_ada_2560_bf16(
         return Ok(x_bf16);
     }
 
-    if metal_is_available() && (n as i64) * 256 <= i32::MAX as i64 {
+    if metal_is_available() && (n as i64) * 640 <= i32::MAX as i64 {
         let kernel = get_rmsnorm_ada_2560_kernel()?;
         let mut outs = kernel.apply(
             &[&x_bf16, &scale_bf16, &shift_bf16],
             &[&[n, NADIT_DIM]],
             &[Dtype::BFloat16],
-            (n * 256, 1, 1),
-            (256, 1, 1),
+            (n * 640, 1, 1),
+            (640, 1, 1),
             &[],
             None,
             false,
@@ -183,39 +194,51 @@ const FUSED_RES_GATE_RMSNORM_ADA_2560_SRC: &str = r#"
     uint lane = thread_index_in_simdgroup;
     uint sg = simdgroup_index_in_threadgroup;
     constexpr int64_t D = 2560;
-    constexpr int64_t THREADS = 256;
-    constexpr uint NSG = 8;
+    constexpr int N_READS = 4;
+    constexpr uint SIMD_SIZE = 32;
 
-    threadgroup float sg_sum[NSG];
+    threadgroup float local_inv_mean[1];
+    threadgroup float local_sums[SIMD_SIZE];
 
-    int64_t base = row * D;
-    float yv_vals[10];
-    float local_sq = 0.0f;
-    for (int64_t k = 0; k < 10; ++k) {
-        int64_t col = tid + k * THREADS;
-        float v = float(vid[base + col]) + float(attn_gate[col]) * float(yv_proj[base + col]);
-        bfloat16_t yv_q = bfloat16_t(v);
-        yv_out[base + col] = yv_q;
+    int64_t base = row * D + tid * N_READS;
+    int64_t col0 = tid * N_READS;
+    float yv_vals[N_READS];
+    float acc = 0.0f;
+    for (int i = 0; i < N_READS; ++i) {
+        int64_t col = col0 + i;
+        bfloat16_t prod = bfloat16_t(float(attn_gate[col]) * float(yv_proj[base + i]));
+        bfloat16_t yv_q = bfloat16_t(float(vid[base + i]) + float(prod));
+        yv_out[base + i] = yv_q;
         float yv_f = float(yv_q);
-        yv_vals[k] = yv_f;
-        local_sq += yv_f * yv_f;
+        yv_vals[i] = yv_f;
+        acc += yv_f * yv_f;
     }
 
-    float s = simd_sum(local_sq);
-    if (lane == 0) {
-        sg_sum[sg] = s;
+    acc = simd_sum(acc);
+    if (sg == 0) {
+        local_sums[lane] = 0.0f;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    float total_sq = (lane < NSG) ? sg_sum[lane] : 0.0f;
-    total_sq = simd_sum(total_sq);
-    float inv_rms = metal::precise::rsqrt(total_sq * (1.0f / 2560.0f) + 1e-5f);
+    if (lane == 0) {
+        local_sums[sg] = acc;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    for (int64_t k = 0; k < 10; ++k) {
-        int64_t col = tid + k * THREADS;
-        float sc = float(mlp_scale[col]);
-        float sh = float(mlp_shift[col]);
-        hv2_out[base + col] = bfloat16_t(yv_vals[k] * inv_rms * sc + sh);
+    if (sg == 0) {
+        float total = simd_sum(local_sums[lane]);
+        if (lane == 0) {
+            local_inv_mean[0] = metal::precise::rsqrt(total / float(D) + 1e-5f);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float inv_rms = local_inv_mean[0];
+    for (int i = 0; i < N_READS; ++i) {
+        int64_t col = col0 + i;
+        bfloat16_t n_q = bfloat16_t(yv_vals[i] * inv_rms);
+        bfloat16_t p_q = bfloat16_t(float(n_q) * float(mlp_scale[col]));
+        hv2_out[base + i] = bfloat16_t(float(p_q) + float(mlp_shift[col]));
     }
 "#;
 
@@ -267,15 +290,15 @@ pub fn fused_res_gate_rmsnorm_ada_2560_bf16(
         return Ok((vid_bf16.clone(), vid_bf16));
     }
 
-    if metal_is_available() && (n as i64) * 256 <= i32::MAX as i64 {
+    if metal_is_available() && (n as i64) * 640 <= i32::MAX as i64 {
         let kernel = get_res_gate_rmsnorm_ada_2560_kernel()?;
         let out_shape = [n, NADIT_DIM];
         let outs = kernel.apply(
             &[&vid_bf16, &proj_bf16, &gate_bf16, &scale_bf16, &shift_bf16],
             &[&out_shape, &out_shape],
             &[Dtype::BFloat16, Dtype::BFloat16],
-            (n * 256, 1, 1),
-            (256, 1, 1),
+            (n * 640, 1, 1),
+            (640, 1, 1),
             &[],
             None,
             false,
@@ -304,11 +327,12 @@ const FUSED_SWIGLU_GU_SRC: &str = r#"
     if (col >= H || row >= n_rows) return;
 
     int64_t in_base = row * (2 * H);
-    float g = float(gu[in_base + col]);
-    float u = float(gu[in_base + H + col]);
-    float sy = 1.0f / (1.0f + metal::precise::exp(metal::abs(g)));
-    float sig = (g < 0.0f) ? sy : (1.0f - sy);
-    out[row * H + col] = bfloat16_t((g * sig) * u);
+    bfloat16_t g = gu[in_base + col];
+    bfloat16_t u = gu[in_base + H + col];
+    bfloat16_t y = bfloat16_t(1) / (bfloat16_t(1) + metal::precise::exp(metal::abs(g)));
+    bfloat16_t sig = (g < bfloat16_t(0)) ? y : (bfloat16_t(1) - y);
+    bfloat16_t silu_g = bfloat16_t(float(g) * float(sig));
+    out[row * H + col] = bfloat16_t(float(silu_g) * float(u));
 "#;
 
 static SWIGLU_GU_KERNEL: OnceLock<Result<MetalKernel, String>> = OnceLock::new();
@@ -362,9 +386,7 @@ pub fn fused_swiglu_gu_bf16(gu: &MlxArray) -> Result<MlxArray, MlxError> {
         let mut parts = ops::split(&gu_bf16, 2, -1)?;
         let up = parts.pop().unwrap();
         let gate = parts.pop().unwrap();
-        let g32 = gate.astype(Dtype::Float32)?;
-        let u32 = up.astype(Dtype::Float32)?;
-        ops::silu(&g32)?.mul(&u32)?.astype(Dtype::BFloat16)
+        ops::silu(&gate)?.mul(&up)
     }
 }
 
@@ -380,8 +402,8 @@ const FUSED_RES_GATE_SRC: &str = r#"
     if (col >= D || row >= n_rows) return;
 
     int64_t idx = row * D + col;
-    float v = float(yv[idx]) + float(mlp_gate[col]) * float(mlp_v[idx]);
-    out[idx] = bfloat16_t(v);
+    bfloat16_t prod = bfloat16_t(float(mlp_gate[col]) * float(mlp_v[idx]));
+    out[idx] = bfloat16_t(float(yv[idx]) + float(prod));
 "#;
 
 static RES_GATE_KERNEL: OnceLock<Result<MetalKernel, String>> = OnceLock::new();
@@ -451,75 +473,91 @@ const FUSED_QKV_QKNORM_ROPE_PACK_SRC: &str = r#"
     int64_t tid = int64_t(thread_position_in_threadgroup.x);
     int64_t seq = int64_t(threadgroup_position_in_grid.y);
     int64_t bh  = int64_t(threadgroup_position_in_grid.z);
-    uint lane = thread_index_in_simdgroup;
-    uint sg   = simdgroup_index_in_threadgroup;
 
     int64_t b_win = params[0];
     int64_t n_tok = params[1];
     int64_t n_txt = params[2];
     int64_t total_seq = n_tok + n_txt;
 
-    if (tid >= 64 || seq >= total_seq || bh >= b_win * 20) return;
+    if (tid >= 32 || seq >= total_seq || bh >= b_win * 20) return;
 
     int64_t b = bh / 20;
     int64_t h = bh - b * 20;
     int64_t out_base = (bh * total_seq + seq) * 128;
-    int64_t d0 = tid * 2;
-    int64_t d1 = d0 + 1;
-
-    threadgroup float sg_q[2];
-    threadgroup float sg_k[2];
+    int64_t d0 = tid * 4;
 
     if (seq < n_tok) {
         int64_t tok = int64_t(bucket_indices[b * n_tok + seq]);
         int64_t tok_base = tok * 7680;
         int64_t h_off = h * 128;
-        int64_t q_base = tok_base + h_off;
-        int64_t k_base = tok_base + 2560 + h_off;
-        int64_t v_base = tok_base + 5120 + h_off;
+        int64_t q_base = tok_base + h_off + d0;
+        int64_t k_base = tok_base + 2560 + h_off + d0;
+        int64_t v_base = tok_base + 5120 + h_off + d0;
 
-        float q0 = float(qkv_v[q_base + d0]);
-        float q1 = float(qkv_v[q_base + d1]);
-        float k0 = float(qkv_v[k_base + d0]);
-        float k1 = float(qkv_v[k_base + d1]);
-        bfloat16_t v0 = qkv_v[v_base + d0];
-        bfloat16_t v1 = qkv_v[v_base + d1];
-
-        float q_sq = simd_sum(q0 * q0 + q1 * q1);
-        float k_sq = simd_sum(k0 * k0 + k1 * k1);
-        if (lane == 0) {
-            sg_q[sg] = q_sq;
-            sg_k[sg] = k_sq;
+        float qv[4];
+        float kv[4];
+        float q_acc = 0.0f;
+        float k_acc = 0.0f;
+        for (int i = 0; i < 4; ++i) {
+            qv[i] = float(qkv_v[q_base + i]);
+            kv[i] = float(qkv_v[k_base + i]);
+            q_acc += qv[i] * qv[i];
+            k_acc += kv[i] * kv[i];
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        float q_inv_rms = metal::precise::rsqrt((sg_q[0] + sg_q[1]) * (1.0f / 128.0f) + 1e-5f);
-        float k_inv_rms = metal::precise::rsqrt((sg_k[0] + sg_k[1]) * (1.0f / 128.0f) + 1e-5f);
+        float q_sq = simd_sum(q_acc);
+        float k_sq = simd_sum(k_acc);
+        float q_inv_rms = metal::precise::rsqrt(q_sq / 128.0f + 1e-5f);
+        float k_inv_rms = metal::precise::rsqrt(k_sq / 128.0f + 1e-5f);
 
-        float qn0 = q0 * q_inv_rms * float(norm_q[d0]);
-        float qn1 = q1 * q_inv_rms * float(norm_q[d1]);
-        float kn0 = k0 * k_inv_rms * float(norm_k[d0]);
-        float kn1 = k1 * k_inv_rms * float(norm_k[d1]);
+        bfloat16_t qn[4];
+        bfloat16_t kn[4];
+        for (int i = 0; i < 4; ++i) {
+            bfloat16_t q_norm = bfloat16_t(qv[i] * q_inv_rms);
+            bfloat16_t k_norm = bfloat16_t(kv[i] * k_inv_rms);
+            qn[i] = bfloat16_t(float(norm_q[d0 + i]) * float(q_norm));
+            kn[i] = bfloat16_t(float(norm_k[d0 + i]) * float(k_norm));
+        }
 
-        int64_t rope_idx = tok * 64 + tid;
-        float c = cos_h[rope_idx];
-        float s = sin_h[rope_idx];
+        for (int p = 0; p < 2; ++p) {
+            int64_t pair_idx = tid * 2 + p;
+            int i0 = p * 2;
+            int i1 = i0 + 1;
+            int64_t rope_idx = tok * 64 + pair_idx;
+            if (pair_idx < 63) {
+                bfloat16_t c = bfloat16_t(cos_h[rope_idx]);
+                bfloat16_t s = bfloat16_t(sin_h[rope_idx]);
+                bfloat16_t q_ac = bfloat16_t(float(qn[i0]) * float(c));
+                bfloat16_t q_bs = bfloat16_t(float(qn[i1]) * float(s));
+                bfloat16_t q_bc = bfloat16_t(float(qn[i1]) * float(c));
+                bfloat16_t q_as = bfloat16_t(float(qn[i0]) * float(s));
+                q_pack[out_base + d0 + i0] = bfloat16_t(float(q_ac) - float(q_bs));
+                q_pack[out_base + d0 + i1] = bfloat16_t(float(q_bc) + float(q_as));
 
-        q_pack[out_base + d0] = bfloat16_t(qn0 * c - qn1 * s);
-        q_pack[out_base + d1] = bfloat16_t(qn1 * c + qn0 * s);
-        k_pack[out_base + d0] = bfloat16_t(kn0 * c - kn1 * s);
-        k_pack[out_base + d1] = bfloat16_t(kn1 * c + kn0 * s);
-        v_pack[out_base + d0] = v0;
-        v_pack[out_base + d1] = v1;
+                bfloat16_t k_ac = bfloat16_t(float(kn[i0]) * float(c));
+                bfloat16_t k_bs = bfloat16_t(float(kn[i1]) * float(s));
+                bfloat16_t k_bc = bfloat16_t(float(kn[i1]) * float(c));
+                bfloat16_t k_as = bfloat16_t(float(kn[i0]) * float(s));
+                k_pack[out_base + d0 + i0] = bfloat16_t(float(k_ac) - float(k_bs));
+                k_pack[out_base + d0 + i1] = bfloat16_t(float(k_bc) + float(k_as));
+            } else {
+                // Channels 126..128 pass through unchanged (matches apply_rope_half used=126).
+                q_pack[out_base + d0 + i0] = qn[i0];
+                q_pack[out_base + d0 + i1] = qn[i1];
+                k_pack[out_base + d0 + i0] = kn[i0];
+                k_pack[out_base + d0 + i1] = kn[i1];
+            }
+            v_pack[out_base + d0 + i0] = qkv_v[v_base + i0];
+            v_pack[out_base + d0 + i1] = qkv_v[v_base + i1];
+        }
     } else {
         int64_t t_idx = seq - n_tok;
-        int64_t txt_base = (h * n_txt + t_idx) * 128;
-        q_pack[out_base + d0] = qt[txt_base + d0];
-        q_pack[out_base + d1] = qt[txt_base + d1];
-        k_pack[out_base + d0] = kt[txt_base + d0];
-        k_pack[out_base + d1] = kt[txt_base + d1];
-        v_pack[out_base + d0] = vt[txt_base + d0];
-        v_pack[out_base + d1] = vt[txt_base + d1];
+        int64_t txt_base = (h * n_txt + t_idx) * 128 + d0;
+        for (int i = 0; i < 4; ++i) {
+            q_pack[out_base + d0 + i] = qt[txt_base + i];
+            k_pack[out_base + d0 + i] = kt[txt_base + i];
+            v_pack[out_base + d0 + i] = vt[txt_base + i];
+        }
     }
 "#;
 
@@ -648,8 +686,8 @@ pub fn fused_qkv_qknorm_rope_pack_joint_sdpa_bf16(
             ],
             &[&out_shape, &out_shape, &out_shape],
             &[Dtype::BFloat16, Dtype::BFloat16, Dtype::BFloat16],
-            (64, total_seq as i32, (b_win as i32) * NADIT_HEADS),
-            (64, 1, 1),
+            (32, total_seq as i32, (b_win as i32) * NADIT_HEADS),
+            (32, 1, 1),
             &[],
             None,
             false,
@@ -678,27 +716,28 @@ pub fn fused_qkv_qknorm_rope_pack_joint_sdpa_bf16(
             .reshape(&[n_vid, NADIT_HEADS, NADIT_HEAD_DIM])?
             .swapaxes(0, 1)?;
 
-        let qv_n =
-            fast::rms_norm(&qv, Some(&nq_bf16), NADIT_RMS_NORM_EPS)?.astype(Dtype::Float32)?;
-        let kv_n =
-            fast::rms_norm(&kv, Some(&nk_bf16), NADIT_RMS_NORM_EPS)?.astype(Dtype::Float32)?;
+        let qv_n = fast::rms_norm(&qv, Some(&nq_bf16), NADIT_RMS_NORM_EPS)?;
+        let kv_n = fast::rms_norm(&kv, Some(&nk_bf16), NADIT_RMS_NORM_EPS)?;
+        let cos_bf16 = cos_2d.astype(Dtype::BFloat16)?.slice_axis(1, 0, 63)?;
+        let sin_bf16 = sin_2d.astype(Dtype::BFloat16)?.slice_axis(1, 0, 63)?;
 
-        let apply_rope_64 = |x: &MlxArray| -> Result<MlxArray, MlxError> {
-            let pairs = x.reshape(&[NADIT_HEADS, n_vid, 64, 2])?;
+        let apply_rope_63 = |x: &MlxArray| -> Result<MlxArray, MlxError> {
+            let x_rot = ops::slice_axis(x, -1, 0, 126)?;
+            let x_pass = ops::slice_axis(x, -1, 126, 128)?;
+            let pairs = x_rot.reshape(&[NADIT_HEADS, n_vid, 63, 2])?;
             let mut ab = ops::split(&pairs, 2, -1)?;
             let b = ab.pop().unwrap().squeeze_axis(-1)?;
             let a = ab.pop().unwrap().squeeze_axis(-1)?;
-            let c = cos_2d.expand_dims(0)?;
-            let s = sin_2d.expand_dims(0)?;
+            let c = cos_bf16.expand_dims(0)?;
+            let s = sin_bf16.expand_dims(0)?;
             let ye = a.mul(&c)?.sub(&b.mul(&s)?)?;
             let yo = b.mul(&c)?.add(&a.mul(&s)?)?;
-            ops::stack(&[&ye, &yo], -1)?
-                .reshape(&[NADIT_HEADS, n_vid, NADIT_HEAD_DIM])?
-                .astype(Dtype::BFloat16)
+            let y_rot = ops::stack(&[&ye, &yo], -1)?.reshape(&[NADIT_HEADS, n_vid, 126])?;
+            ops::concatenate(&[&y_rot, &x_pass], -1)
         };
 
-        let qv_r = apply_rope_64(&qv_n)?;
-        let kv_r = apply_rope_64(&kv_n)?;
+        let qv_r = apply_rope_63(&qv_n)?;
+        let kv_r = apply_rope_63(&kv_n)?;
 
         let mut q_wins = Vec::with_capacity(b_win);
         let mut k_wins = Vec::with_capacity(b_win);

@@ -23,7 +23,7 @@ use std::any::Any;
 
 use rumlx_mlx::metallib::metal_is_available;
 use rumlx_mlx::nn::{MaybeQuantizedEmbedding, MaybeQuantizedLinear, RmsNorm, RmsNormConfig};
-use rumlx_mlx::primitives::gemma4_geglu;
+use rumlx_mlx::kernels::gemma4::gemma4_geglu;
 use rumlx_mlx::{Dtype, MlxArray, MlxError, SafetensorsLoader, fast, ops};
 use serde_json::Value;
 

@@ -15,10 +15,10 @@
 
 use std::cell::Cell;
 
-use rumlx_mlx::{
-    Dtype, GpuSamplingConfig, MaybeQuantizedLinear, MlxArray, MlxError, QuantMode, QuantizedLinear,
-    apply_min_p, apply_top_k, apply_top_p, eval, ops, oqh_rotate,
+use rumlx_mlx::kernels::{
+    GpuSamplingConfig, apply_min_p, apply_top_k, apply_top_p, oqh_rotate, topk_indices,
 };
+use rumlx_mlx::{Dtype, MaybeQuantizedLinear, MlxArray, MlxError, QuantMode, QuantizedLinear, eval, ops};
 
 /// Coarse draft projection quantization bit-width (3-bit).
 pub const COARSE_HEAD_BITS: i32 = 3;
@@ -332,7 +332,7 @@ impl CoarseDraftHead {
                     Dtype::BFloat16 | Dtype::Float16 | Dtype::Float32
                 )
             {
-                let (ids, _vals) = rumlx_mlx::topk_indices_prim(&approx, k)?;
+                let (ids, _vals) = topk_indices(&approx, k)?;
                 ids
             } else {
                 let approx_f32 = approx.astype(Dtype::Float32)?;

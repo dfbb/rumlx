@@ -19,10 +19,10 @@
 use std::any::Any;
 use std::path::Path;
 
-use rumlx_mlx::kernels::{GpuSamplingConfig, fused_swiglu};
+use rumlx_mlx::kernels::{GpuSamplingConfig, dflash_block_attention, fused_swiglu};
 use rumlx_mlx::{
     Dtype, Embedding, Linear, MaybeQuantizedEmbedding, MaybeQuantizedLinear, MlxArray, MlxError,
-    QuantMode, RmsNorm, RmsNormConfig, SafetensorsLoader, eval, fast, ops, primitives,
+    QuantMode, RmsNorm, RmsNormConfig, SafetensorsLoader, eval, fast, ops,
 };
 use serde::{Deserialize, Serialize};
 
@@ -224,7 +224,7 @@ impl DSparkLayer {
                 // AND all `blk` block keys (1u8 everywhere).
                 let bidir_mask =
                     MlxArray::ones(&[b, 1, blk, c_len + blk], Dtype::UInt8)?;
-                primitives::dflash_block_attention_prim(
+                dflash_block_attention(
                     &q,
                     &rk_c,
                     &rv_c,

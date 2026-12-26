@@ -603,7 +603,7 @@ pub(crate) fn load_moe_layer_with_offload(
         }
         let gate = loader.load_linear(&format!("{prefix}.gate"))?;
         let experts =
-            loader.load_trellis_experts(&exp_prefix, rumlx_mlx::TrellisActivation::SiLU)?;
+            loader.load_trellis_experts(&exp_prefix, rumlx_mlx::kernels::TrellisActivation::SiLU)?;
         let switch_mlp = SwitchGlu::from_trellis_experts(experts);
         let shared_expert = load_shared_mlp(loader, &sp)?;
         let shared_expert_gate = if has_shared_gate {

@@ -9,8 +9,9 @@ use std::path::Path;
 
 use half::{bf16, f16};
 use rumlx_metal::{
-    GemmEpilogue, MetalBuffer, MetalCommandStream, MetalContext, MetalError, SafetensorsIndex,
-    TensorDtype, cast_bf16_to_f16, gemm_bf16_nax, gemm_fp16_to_f32_mps,
+    BufferSlice, GemmEpilogue, MetalBuffer, MetalCommandStream, MetalContext, MetalError,
+    SafetensorsIndex, TensorDtype, cast_bf16_to_f16, cast_bf16_to_f16_offset,
+    cast_f32_to_f16_offset, gemm_bf16_nax, gemm_fp16_to_f32_mps,
 };
 
 use crate::config::{DitModelConfig, FASTH3_AUDIO_SHIFT, FASTH3_DMD_STEPS, FASTH3_VIDEO_SHIFT};
@@ -626,208 +627,11 @@ fn compute_time_embeddings_cpu(
     Ok(t_emb)
 }
 
-/// Convenience helper for dispatching `"gemm_bf16_nax_f32"` directly against a sliced offset
-/// inside a reusable `SsdBlockStreamer` slot buffer with zero intermediate copies.
-#[repr(C)]
-#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
-pub(crate) struct RawGemmParams {
-    pub m: i32,
-    pub n: i32,
-    pub k: i32,
-    pub a_stride: i32,
-    pub w_stride: i32,
-    pub c_stride: i32,
-    pub groups: i32,
-    pub g_stride: i32,
-    pub has_bias: i32,
-    pub has_residual: i32,
-    pub has_gate: i32,
-    pub has_lora: i32,
-    pub lora_rank: i32,
-    pub lora_t_stride: i32,
-    pub lora_b_stride: i32,
-    pub lora_scale: f32,
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn gemm_bf16_nax_with_weight_offset_typed(
-    stream: &mut MetalCommandStream,
-    a_bf16: &MetalBuffer,
-    w_bf16_slot: &MetalBuffer,
-    w_byte_offset: usize,
-    out: &MetalBuffer,
-    out_dtype: rumlx_metal::GemmOutputDtype,
-    m: usize,
-    n: usize,
-    k: usize,
-    epilogue: &GemmEpilogue<'_>,
-) -> Result<(), MetalError> {
-    if m == 0 || n == 0 || k == 0 {
-        return Ok(());
-    }
-    let (has_gate, rtype_buf, gate_buf, g_stride) = match epilogue.gate {
-        Some((rt, g, gs)) => (1i32, rt, g, gs as i32),
-        None => (0i32, out, out, 0i32),
-    };
-    let (has_lora, lora_t_buf, lora_b_buf, lora_rank, lora_scale) = match epilogue.lora {
-        Some((lt, lb, r, sc)) => (1i32, lt, lb, r as i32, sc),
-        None => (0i32, out, out, 0i32, 1.0f32),
-    };
-    let (has_bias, bias_buf) = match epilogue.bias {
-        Some(b) => (1i32, b),
-        None => (0i32, out),
-    };
-    let params = RawGemmParams {
-        m: m as i32,
-        n: n as i32,
-        k: k as i32,
-        a_stride: k as i32,
-        w_stride: k as i32,
-        c_stride: n as i32,
-        groups: 1,
-        g_stride,
-        has_bias,
-        has_residual: i32::from(epilogue.residual_add || has_gate != 0),
-        has_gate,
-        has_lora,
-        lora_rank,
-        lora_t_stride: lora_rank,
-        lora_b_stride: lora_rank,
-        lora_scale,
-    };
-    let plain = epilogue.bias.is_none()
-        && !epilogue.residual_add
-        && epilogue.gate.is_none()
-        && epilogue.lora.is_none();
-    let (kernel_name, tm, tn, tpg): (&str, u32, u32, u32) = if m >= 128 && n >= 128 {
-        let name = match (out_dtype, plain) {
-            (rumlx_metal::GemmOutputDtype::F32, true) => "gemm_bf16_nax_t128x128_plain_f32",
-            (rumlx_metal::GemmOutputDtype::F32, false) => "gemm_bf16_nax_t128x128_gen_f32",
-            (rumlx_metal::GemmOutputDtype::Bf16, true) => "gemm_bf16_nax_t128x128_plain_bf16",
-            (rumlx_metal::GemmOutputDtype::Bf16, false) => "gemm_bf16_nax_t128x128_gen_bf16",
-            (rumlx_metal::GemmOutputDtype::F16, true) => "gemm_bf16_nax_t128x128_plain_f16",
-            (rumlx_metal::GemmOutputDtype::F16, false) => "gemm_bf16_nax_t128x128_gen_f16",
-        };
-        (name, 128, 128, 256)
-    } else if m <= 96 && n >= 256 && out_dtype != rumlx_metal::GemmOutputDtype::F16 {
-        let name = match (out_dtype, plain) {
-            (rumlx_metal::GemmOutputDtype::F32, true) => "gemm_bf16_nax_t64x256_plain_f32",
-            (rumlx_metal::GemmOutputDtype::F32, false) => "gemm_bf16_nax_t64x256_gen_f32",
-            (rumlx_metal::GemmOutputDtype::Bf16, true) => "gemm_bf16_nax_t64x256_plain_bf16",
-            (rumlx_metal::GemmOutputDtype::Bf16, false) => "gemm_bf16_nax_t64x256_gen_bf16",
-            _ => unreachable!(),
-        };
-        (name, 64, 256, 256)
-    } else {
-        let name = match out_dtype {
-            rumlx_metal::GemmOutputDtype::F32 => "gemm_bf16_nax_f32",
-            rumlx_metal::GemmOutputDtype::F16 => "gemm_bf16_nax_f16",
-            rumlx_metal::GemmOutputDtype::Bf16 => "gemm_bf16_nax_bf16",
-        };
-        (name, 64, 128, 128)
-    };
-    let bindings = [
-        rumlx_metal::KernelBinding::Buffer {
-            buffer: a_bf16,
-            offset: 0,
-            index: 0,
-        },
-        rumlx_metal::KernelBinding::Buffer {
-            buffer: w_bf16_slot,
-            offset: w_byte_offset,
-            index: 1,
-        },
-        rumlx_metal::KernelBinding::Buffer {
-            buffer: out,
-            offset: 0,
-            index: 2,
-        },
-        rumlx_metal::KernelBinding::Buffer {
-            buffer: bias_buf,
-            offset: 0,
-            index: 3,
-        },
-        rumlx_metal::KernelBinding::Buffer {
-            buffer: rtype_buf,
-            offset: 0,
-            index: 4,
-        },
-        rumlx_metal::KernelBinding::Buffer {
-            buffer: gate_buf,
-            offset: 0,
-            index: 5,
-        },
-        rumlx_metal::KernelBinding::Buffer {
-            buffer: lora_t_buf,
-            offset: 0,
-            index: 6,
-        },
-        rumlx_metal::KernelBinding::Buffer {
-            buffer: lora_b_buf,
-            offset: 0,
-            index: 7,
-        },
-        rumlx_metal::KernelBinding::Bytes {
-            data: bytemuck::bytes_of(&params),
-            index: 8,
-        },
-    ];
-    let grid_x = (n as u32).div_ceil(tn);
-    let grid_y = (m as u32).div_ceil(tm);
-    stream.dispatch_threadgroups(
-        kernel_name,
-        true,
-        &bindings,
-        None,
-        (grid_x, grid_y, 1),
-        (tpg, 1, 1),
-    )
-}
-
-#[allow(dead_code, clippy::too_many_arguments)]
-pub(crate) fn gemm_bf16_nax_with_weight_offset(
-    stream: &mut MetalCommandStream,
-    a_bf16: &MetalBuffer,
-    w_bf16_slot: &MetalBuffer,
-    w_byte_offset: usize,
-    out_f32: &MetalBuffer,
-    m: usize,
-    n: usize,
-    k: usize,
-    epilogue: &GemmEpilogue<'_>,
-) -> Result<(), MetalError> {
-    gemm_bf16_nax_with_weight_offset_typed(
-        stream,
-        a_bf16,
-        w_bf16_slot,
-        w_byte_offset,
-        out_f32,
-        rumlx_metal::GemmOutputDtype::F32,
-        m,
-        n,
-        k,
-        epilogue,
-    )
-}
-
 /// Lookup helper for locating a named view inside a `StreamedBlockGuard`'s view slice.
 pub(crate) fn view_map(
     views: &[rumlx_metal::StreamedTensorView],
 ) -> HashMap<&str, &rumlx_metal::StreamedTensorView> {
     views.iter().map(|v| (v.name.as_str(), v)).collect()
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Default, bytemuck::Pod, bytemuck::Zeroable)]
-struct RawElemParams {
-    count: u32,
-    rows: u32,
-    cols: u32,
-    stride: u32,
-    alpha: f32,
-    beta: f32,
-    pad0: u32,
-    pad1: u32,
 }
 
 /// GPU-side zero-sync cast of a tensor slice at `byte_offset` inside a streamed slot buffer
@@ -847,41 +651,18 @@ pub(crate) fn cast_slot_slice_to_f16_gpu(
     if count == 0 {
         return Ok(());
     }
-    let kernel_name = match dtype {
-        TensorDtype::Bf16 => "cast_bf16_to_f16",
-        TensorDtype::F32 => "cast_f32_to_f16",
+    let slice = BufferSlice::offset(slot_buf, byte_offset);
+    match dtype {
+        TensorDtype::Bf16 => cast_bf16_to_f16_offset(stream, slice, dst_f16, count),
+        TensorDtype::F32 => cast_f32_to_f16_offset(stream, slice, dst_f16, count),
         TensorDtype::F16 => {
             // Rare F16 checkpoint fallback: synchronize before host copy into shared buffer.
             stream.sync()?;
             let raw = &slot_buf.as_bytes()?[byte_offset..byte_offset + byte_len];
-            dst_f16.copy_from_slice(bytemuck::cast_slice::<u8, f16>(raw))?;
-            return Ok(());
+            dst_f16.copy_from_slice(bytemuck::cast_slice::<u8, f16>(raw))
         }
-        other => {
-            return Err(MetalError::Streaming(format!(
-                "unsupported dtype {other:?} for streamed tensor '{name}'"
-            )));
-        }
-    };
-    let p = RawElemParams {
-        count: count as u32,
-        ..Default::default()
-    };
-    let bindings = [
-        rumlx_metal::KernelBinding::Buffer {
-            buffer: slot_buf,
-            offset: byte_offset,
-            index: 0,
-        },
-        rumlx_metal::KernelBinding::Buffer {
-            buffer: dst_f16,
-            offset: 0,
-            index: 1,
-        },
-        rumlx_metal::KernelBinding::Bytes {
-            data: bytemuck::bytes_of(&p),
-            index: 2,
-        },
-    ];
-    stream.dispatch_threads(kernel_name, false, &bindings, None, (count as u32, 1, 1), (256, 1, 1))
+        other => Err(MetalError::Streaming(format!(
+            "unsupported dtype {other:?} for streamed tensor '{name}'"
+        ))),
+    }
 }

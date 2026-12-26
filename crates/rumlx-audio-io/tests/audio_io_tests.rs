@@ -3,11 +3,14 @@ use std::path::Path;
 
 use rumlx_audio_io::{
     AudioIoError, CohereMelExtractor, MelConfig, MonoResampler, ResamplerKind, WavStreamHeader,
-    cohere_hann_window, cohere_mel_filterbank_f32, compute_log_mel_spectrogram, decode_audio_bytes,
-    decode_audio_bytes_mono_bounded, decode_to_mono_resampled_bounded, encode_pcm16_chunk,
-    encode_wav_pcm16, encode_wav_pcm16_with_channels, expected_resampled_len, into_resampled_mono,
-    is_rational_fft_fast_path, padded_hann_window, probe_audio_mono_sample_count_bounded,
-    resample_mono, slaney_mel_filterbank_f32, to_mono,
+    cohere_hann_window, cohere_mel_filterbank_csr, cohere_mel_filterbank_f32,
+    compute_log_mel_spectrogram, decode_audio_bytes, decode_audio_bytes_mono_bounded,
+    decode_to_mono_resampled_bounded, decode_vec_to_mono_resampled_bounded, encode_pcm16_chunk,
+    encode_wav_pcm16, encode_wav_pcm16_with_channels, expected_resampled_len,
+    generate_gaussian_dither, into_resampled_mono, is_rational_fft_fast_path,
+    matches_cohere_spectral_layout, padded_hann_window, probe_audio_mono_sample_count_bounded,
+    raw_sample_cap_for_target, resample_mono, slaney_mel_filterbank_dense_and_csr,
+    slaney_mel_filterbank_f32, to_mono,
 };
 
 fn generate_sine(freq_hz: f32, sample_rate: u32, duration_secs: f32, amp: f32) -> Vec<f32> {
@@ -978,4 +981,71 @@ fn test_rational_fft_fast_path_antialiasing_impulse_and_sinc_fallback() {
         "resampler leaked non-zero state into subsequent silence"
     );
     assert_eq!(first, second, "resampler output must be deterministic across resets");
+}
+
+#[test]
+fn test_shared_csr_filterbank_dither_and_vec_bounded_decode() {
+    let cfg = MelConfig::cohere_asr_v2();
+    assert!(matches_cohere_spectral_layout(&cfg));
+    assert!(matches_cohere_spectral_layout(&MelConfig {
+        dither: 0.0,
+        preemph: 0.0,
+        hop_length: 80,
+        ..cfg.clone()
+    }));
+    assert!(!matches_cohere_spectral_layout(&MelConfig {
+        n_mels: 80,
+        ..cfg.clone()
+    }));
+
+    // Cached CSR filterbank matches dense matrix element-for-element.
+    let dense = cohere_mel_filterbank_f32();
+    let csr = cohere_mel_filterbank_csr();
+    assert_eq!(csr.n_mels, 128);
+    assert_eq!(csr.n_freqs, 257);
+    assert_eq!(csr.spans.len(), 128);
+    for (m, span) in csr.spans.iter().enumerate() {
+        let mut reconstructed = vec![0.0_f32; csr.n_freqs];
+        let slice = &csr.weights[span.weight_offset..span.weight_offset + span.len];
+        reconstructed[span.start_bin..span.start_bin + span.len].copy_from_slice(slice);
+        assert_eq!(
+            &reconstructed[..],
+            &dense[m * csr.n_freqs..(m + 1) * csr.n_freqs],
+            "CSR filterbank row {m} mismatch"
+        );
+    }
+
+    let custom_cfg = MelConfig {
+        n_mels: 64,
+        ..cfg.clone()
+    };
+    let (custom_dense, custom_spans, custom_weights) =
+        slaney_mel_filterbank_dense_and_csr(&custom_cfg);
+    assert_eq!(custom_dense, slaney_mel_filterbank_f32(&custom_cfg));
+    assert_eq!(custom_spans.len(), 64);
+    assert!(!custom_weights.is_empty());
+
+    // Deterministic Gaussian dither contract.
+    let d1 = generate_gaussian_dither(256, 1e-5, 256);
+    let d2 = generate_gaussian_dither(256, 1e-5, 256);
+    assert_eq!(d1, d2);
+    assert!(d1.iter().any(|&v| v != 0.0));
+    assert!(generate_gaussian_dither(64, 0.0, 64).iter().all(|&v| v == 0.0));
+
+    // Shared raw sample cap and owned bounded decode-and-resample helper.
+    assert_eq!(raw_sample_cap_for_target(16_000), 48_000);
+    let wav_1s_48k = encode_wav_pcm16(&generate_sine(440.0, 48_000, 1.0, 0.4), 48_000);
+    let pcm = decode_vec_to_mono_resampled_bounded(wav_1s_48k, Some("wav"), 16_000, 16_000)
+        .expect("1s @ 48 kHz must fit 1s @ 16 kHz owned bounded decode");
+    assert_eq!(pcm.len(), 16_000);
+
+    let wav_2s_16k = encode_wav_pcm16(&generate_sine(440.0, 16_000, 2.0, 0.4), 16_000);
+    assert!(matches!(
+        decode_vec_to_mono_resampled_bounded(wav_2s_16k, Some("wav"), 16_000, 16_000),
+        Err(AudioIoError::DurationLimitExceeded {
+            max_samples: 16_000,
+            sample_rate: 16_000,
+            ..
+        })
+    ));
 }

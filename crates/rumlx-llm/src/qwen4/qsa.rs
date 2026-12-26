@@ -13,11 +13,14 @@
 
 use std::sync::OnceLock;
 
+use rumlx_mlx::kernels::{
+    QsaPrepRope, VerifyTree, prep_qk_mrope_fused, qsa_indexer_score_topk, sparse_gqa_attention,
+    verify_sdpa_fused,
+};
 use rumlx_mlx::{
     BatchKvCache, CompiledFn, Dtype, GgufArchive, GgufQuantFormat, GgufTensorClass, KvCache,
-    KvQuantFormat, Linear, MaybeQuantizedLinear, MlxArray, MlxError, Nvfp4KvCache, QsaPrepRope,
-    QuantizedKvCache, RmsNorm, RmsNormConfig, SafetensorsLoader, VerifyTree, fast, ladder_capacity,
-    ops, prep_qk_mrope_fused, qsa_indexer_score_topk, sparse_gqa_attention, verify_sdpa_fused,
+    KvQuantFormat, Linear, MaybeQuantizedLinear, MlxArray, MlxError, Nvfp4KvCache,
+    QuantizedKvCache, RmsNorm, RmsNormConfig, SafetensorsLoader, fast, ladder_capacity, ops,
 };
 
 use crate::config::Qwen4TextConfig;
@@ -2584,8 +2587,8 @@ impl QsaAttention {
                         self.scale,
                         self.n_heads,
                         self.n_kv_heads,
-                        rumlx_mlx::current_qmm_dispatch_mode()
-                            == rumlx_mlx::QmmDispatchMode::VerifyRowExact,
+                        rumlx_mlx::telemetry::current_qmm_dispatch_mode()
+                            == rumlx_mlx::telemetry::QmmDispatchMode::VerifyRowExact,
                     )?
                 } else if offset == 0 && ancestors_mask.is_none() {
                     fast::scaled_dot_product_attention(

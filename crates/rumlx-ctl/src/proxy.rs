@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use tokio::sync::watch;
 
 use crate::MAX_BODY_LIMIT_BYTES;
-use crate::api::{VerifiedLoopbackRestore, error_response, local_only_response};
+use crate::api::{VerifiedLoopbackRestore, error_response};
 use crate::supervisor::{CtlError, Supervisor};
 
 /// `ANY /proxy/{kind}/{*path}` — streaming same-origin reverse proxy to the running worker.
@@ -52,7 +52,7 @@ async fn proxy_dispatch(
     // the `:9006` strict-loopback worker does not see `:9000` browser origin headers.
     if kind == ModelKind::Restore {
         if req.extensions().get::<VerifiedLoopbackRestore>().is_none() {
-            return local_only_response();
+            return rumlx_server::LoopbackRejection::LocalOnly.into_response();
         }
         strip_restore_origin_headers(req.headers_mut());
     }

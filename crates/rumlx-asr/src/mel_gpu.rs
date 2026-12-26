@@ -9,8 +9,10 @@
 use std::sync::OnceLock;
 
 use rumlx_audio_io::{
-    COHERE_LOG_ZERO_GUARD_VALUE, COHERE_PER_FEATURE_NORM_EPS, MelConfig, cohere_hann_window,
-    cohere_mel_filterbank_f32, padded_hann_window, slaney_mel_filterbank_f32,
+    COHERE_LOG_ZERO_GUARD_VALUE, COHERE_PER_FEATURE_NORM_EPS, CsrMelFilterbank, MelConfig,
+    cohere_hann_window, cohere_mel_filterbank_csr, cohere_mel_filterbank_f32,
+    generate_gaussian_dither, matches_cohere_spectral_layout, padded_hann_window,
+    slaney_mel_filterbank_dense_and_csr,
 };
 use rumlx_mlx::{
     Dtype, MetalKernel, MlxArray, TemplateArg, eval, metal_is_available, ops,
@@ -163,91 +165,85 @@ pub struct GpuMelFrontend {
     zero_f32: MlxArray,
 }
 
-fn is_standard_cohere_spectral_layout(cfg: &MelConfig) -> bool {
-    let std = MelConfig::cohere_asr_v2();
-    cfg.sample_rate == std.sample_rate
-        && cfg.n_fft == std.n_fft
-        && cfg.win_length == std.win_length
-        && cfg.n_mels == std.n_mels
-        && cfg.fmin == std.fmin
-        && cfg.fmax == std.fmax
-}
-
-fn build_csr_from_dense_fb(
-    fb_dense: &[f32],
-    n_mels: usize,
-    n_freqs: usize,
-) -> (Vec<i32>, Vec<i32>, Vec<i32>, Vec<f32>) {
-    let mut starts = Vec::with_capacity(n_mels);
-    let mut offsets = Vec::with_capacity(n_mels);
-    let mut lens = Vec::with_capacity(n_mels);
-    let mut weights = Vec::with_capacity(n_freqs * 2);
-
-    for m in 0..n_mels {
-        let row = &fb_dense[m * n_freqs..(m + 1) * n_freqs];
-        let mut start = n_freqs;
-        let mut end = 0usize;
-        for (k, &w) in row.iter().enumerate() {
-            if w != 0.0 {
-                if start == n_freqs {
-                    start = k;
-                }
-                end = k + 1;
-            }
-        }
-        if start < end {
-            starts.push(start as i32);
-            offsets.push(weights.len() as i32);
-            lens.push((end - start) as i32);
-            weights.extend_from_slice(&row[start..end]);
+fn csr_spans_to_gpu_buffers(csr: CsrMelFilterbank<'_>) -> (Vec<i32>, Vec<i32>, Vec<i32>) {
+    let mut starts = Vec::with_capacity(csr.n_mels);
+    let mut offsets = Vec::with_capacity(csr.n_mels);
+    let mut lens = Vec::with_capacity(csr.n_mels);
+    for span in csr.spans {
+        if span.len > 0 {
+            starts.push(span.start_bin as i32);
+            offsets.push(span.weight_offset as i32);
+            lens.push(span.len as i32);
         } else {
             starts.push(0);
             offsets.push(0);
             lens.push(0);
         }
     }
-    (starts, offsets, lens, weights)
+    (starts, offsets, lens)
 }
 
 impl GpuMelFrontend {
     /// Builds and evaluates GPU-resident Hann window and Slaney Mel filterbank tensors for `config`.
     ///
-    /// Reuses process-wide cached slices from `rumlx_audio_io::{cohere_hann_window,
-    /// cohere_mel_filterbank_f32}` whenever `config` matches the standard `cohere_asr_v2` layout.
+    /// Reuses process-wide cached dense and CSR filterbank slices from `rumlx_audio_io`
+    /// whenever `config` matches the standard `cohere_asr_v2` layout.
     pub fn new(config: MelConfig) -> Result<Self, AsrError> {
         let n_fft = config.n_fft;
         let n_mels = config.n_mels;
         let n_freqs = n_fft / 2 + 1;
 
-        let (window, fb, csr) = if is_standard_cohere_spectral_layout(&config) {
-            let w_slice = cohere_hann_window();
-            let fb_slice = cohere_mel_filterbank_f32();
-            (
-                MlxArray::from_slice_f32(w_slice, &[n_fft as i32])?,
-                MlxArray::from_slice_f32(fb_slice, &[n_mels as i32, n_freqs as i32])?,
-                build_csr_from_dense_fb(fb_slice, n_mels, n_freqs),
-            )
-        } else {
-            let w_vec = padded_hann_window(config.win_length, n_fft);
-            let fb_vec = slaney_mel_filterbank_f32(&config);
-            let csr = build_csr_from_dense_fb(&fb_vec, n_mels, n_freqs);
-            (
-                MlxArray::from_slice_f32(&w_vec, &[n_fft as i32])?,
-                MlxArray::from_slice_f32(&fb_vec, &[n_mels as i32, n_freqs as i32])?,
-                csr,
-            )
-        };
+        let (window, fb, starts_v, offsets_v, lens_v, fb_weights, has_csr_weights) =
+            if matches_cohere_spectral_layout(&config) {
+                let w_slice = cohere_hann_window();
+                let fb_slice = cohere_mel_filterbank_f32();
+                let csr = cohere_mel_filterbank_csr();
+                let (starts_v, offsets_v, lens_v) = csr_spans_to_gpu_buffers(csr);
+                let has_weights = !csr.weights.is_empty();
+                let fb_weights = if has_weights {
+                    MlxArray::from_slice_f32(csr.weights, &[csr.weights.len() as i32])?
+                } else {
+                    MlxArray::zeros(&[1], Dtype::Float32)?
+                };
+                (
+                    MlxArray::from_slice_f32(w_slice, &[n_fft as i32])?,
+                    MlxArray::from_slice_f32(fb_slice, &[n_mels as i32, n_freqs as i32])?,
+                    starts_v,
+                    offsets_v,
+                    lens_v,
+                    fb_weights,
+                    has_weights,
+                )
+            } else {
+                let w_vec = padded_hann_window(config.win_length, n_fft);
+                let (fb_vec, spans_v, weights_v) = slaney_mel_filterbank_dense_and_csr(&config);
+                let csr = CsrMelFilterbank {
+                    spans: &spans_v,
+                    weights: &weights_v,
+                    n_mels,
+                    n_freqs,
+                };
+                let (starts_v, offsets_v, lens_v) = csr_spans_to_gpu_buffers(csr);
+                let has_weights = !weights_v.is_empty();
+                let fb_weights = if has_weights {
+                    MlxArray::from_slice_f32(&weights_v, &[weights_v.len() as i32])?
+                } else {
+                    MlxArray::zeros(&[1], Dtype::Float32)?
+                };
+                (
+                    MlxArray::from_slice_f32(&w_vec, &[n_fft as i32])?,
+                    MlxArray::from_slice_f32(&fb_vec, &[n_mels as i32, n_freqs as i32])?,
+                    starts_v,
+                    offsets_v,
+                    lens_v,
+                    fb_weights,
+                    has_weights,
+                )
+            };
 
-        let (starts_v, offsets_v, lens_v, weights_v) = csr;
-        let has_csr_weights = !weights_v.is_empty();
         let fb_starts = MlxArray::from_slice_i32(&starts_v, &[n_mels as i32])?;
         let fb_offsets = MlxArray::from_slice_i32(&offsets_v, &[n_mels as i32])?;
         let fb_lens = MlxArray::from_slice_i32(&lens_v, &[n_mels as i32])?;
-        let fb_weights = if has_csr_weights {
-            MlxArray::from_slice_f32(&weights_v, &[weights_v.len() as i32])?
-        } else {
-            MlxArray::zeros(&[1], Dtype::Float32)?
-        };
 
         let fb_t = fb.transpose()?.contiguous()?;
         let guard_buf = MlxArray::from_slice_f32(&[COHERE_LOG_ZERO_GUARD_VALUE], &[1])?;
@@ -333,16 +329,12 @@ impl GpuMelFrontend {
 
         let mut x = MlxArray::from_slice_f32(mono, &[n_i32])?;
 
-        // Deterministic Gaussian dither matching `CohereAudioFrontend._apply_dither`.
+        // Deterministic Gaussian dither sharing `rumlx_audio_io::CohereMelExtractor`'s exact
+        // `SplitMix64` Box-Muller sequence (`seed = n as u64`) so CPU and GPU Mel match even
+        // when `dither > 0.0`.
         if self.config.dither > 0.0 {
-            let key = ops::random_key(n as u64)?;
-            let noise = ops::random_normal(
-                &[n_i32],
-                Dtype::Float32,
-                0.0,
-                self.config.dither,
-                Some(&key),
-            )?;
+            let noise_vec = generate_gaussian_dither(n, self.config.dither, n as u64);
+            let noise = MlxArray::from_slice_f32(&noise_vec, &[n_i32])?;
             x = x.add(&noise)?;
         }
 
