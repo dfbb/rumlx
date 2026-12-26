@@ -1,5 +1,7 @@
 # rumlx
 
+[![License: MITNC-1.1](https://img.shields.io/badge/License-MITNC--1.1-red.svg)](https://github.com/the-shop/mitnc/blob/v1.1/LICENSE)
+
 纯 Rust 单二进制 Apple Silicon 本地多模态推理引擎与控制台。编译产物仅为单个独立 Mach-O 可执行文件 `rumlx`（`minos = 15.0`，约 `54 MiB`），内置零构建 Web 控制台与全部 **5 份 GPU 着色器库**（`mlx.metallib`、`rumlx_mlx_base.metallib`、`rumlx_mlx_nax.metallib`、`rumlx_base.metallib`、`rumlx_nax.metallib`）；五大核心推理模态（`llm`、`image`、`tts`、`asr`、`video`）运行时**零 Python、零 venv、零 Node、零 `ffmpeg`、零 Swift 外部依赖**，拷贝到任意空目录在 `env -i` 下即可独立运行。可选的 `:9006` 本地视频修复模态（`rumlx-restore`）仅在容器解码/封装阶段调用系统 `ffmpeg`/`ffprobe`。
 
 ## 核心架构与 v2.0 特性
